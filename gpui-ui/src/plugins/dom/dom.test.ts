@@ -117,6 +117,27 @@ describe("attributes, classes, style", () => {
 		e.style.display = "";
 		expect(e.getAttribute("style")).toBeNull();
 	});
+	test("menulist XUL API: appendItem, value after items, label, removeAllItems, ownerGlobal", () => {
+		const d = html();
+		const win = createPluginWindow(d, {});
+		const ml = asEl(d.createElement("menulist"));
+		ml.setAttribute("value", "b"); // value first (a pref binding), items after
+		const a = ml.appendItem("Alpha", "a");
+		ml.appendItem("Beta", "b");
+		expect(ml.itemCount).toBe(2);
+		expect(ml.getItemAtIndex(0)).toBe(a);
+		expect(ml.selectedIndex).toBe(1);
+		expect(ml.label).toBe("Beta");
+		ml.selectedItem = a;
+		ml.value = "b"; // choosing by value after a selectedIndex choice must win
+		expect(ml.selectedIndex).toBe(1);
+		expect(ml.querySelector("menupopup")).not.toBeNull();
+		expect(() => ml.querySelector("menupopup")!.hidePopup()).not.toThrow();
+		ml.removeAllItems();
+		expect(ml.itemCount).toBe(0);
+		expect(ml.selectedIndex).toBe(-1);
+		expect(ml.ownerGlobal).toBe(win);
+	});
 	test("form values: value, checked, select options", () => {
 		const d = html();
 		const s = asEl(d.createElement("select"));

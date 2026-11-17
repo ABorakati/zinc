@@ -311,6 +311,10 @@ export class NodeImpl extends EventTargetBase implements PluginNode {
 	get ownerDocument(): DocumentImpl | null {
 		return this._doc;
 	}
+	/** Gecko's Node.ownerGlobal: the window of the owning document (what `event.target.ownerGlobal` in an onload handler is) */
+	get ownerGlobal(): DocumentImpl["defaultView"] {
+		return this._doc?.defaultView ?? null;
+	}
 	get parentElement(): ElementImpl | null {
 		return this.parentNode instanceof ElementImpl ? this.parentNode : null;
 	}
@@ -802,10 +806,15 @@ export class ElementImpl extends NodeImpl implements PluginElement {
 		return "";
 	}
 	set value(v: string) {
+		// choosing by value replaces an earlier choice (an option's `selected` would otherwise keep winning in selectedIndex)
+		if (this.localName === "select" || this.localName === "menulist") for (const o of this.options) if (o.selected) o.selected = false;
 		this.setAttribute("value", v == null ? "" : String(v));
 	}
 	get label(): string {
-		return this._attrs.get("label") ?? "";
+		const own = this._attrs.get("label");
+		if (own !== undefined) return own;
+		if (this.localName === "menulist") return this.selectedItem?.getAttribute("label") ?? (this.selectedItem?.textContent ?? "").trim();
+		return "";
 	}
 	set label(v: string) {
 		this.setAttribute("label", v);
@@ -879,6 +888,49 @@ export class ElementImpl extends NodeImpl implements PluginElement {
 		const sel = o[i];
 		if (sel) this.setAttribute("value", sel.getAttribute("value") ?? sel.textContent ?? "");
 	}
+	// XUL menulist / menupopup list API (plugins fill a menulist from script: menulist.appendItem(label, value), removeAllItems())
+	get itemCount(): number {
+		return this.options.length;
+	}
+	getItemAtIndex(i: number): ElementImpl | null {
+		return this.options[i] ?? null;
+	}
+	/** the <menupopup> items live in: the menulist's own, made on first use */
+	private _itemPopup(): ElementImpl {
+		if (this.localName === "menupopup") return this;
+		let p = this._kids.find((k): k is ElementImpl => k instanceof ElementImpl && k.localName === "menupopup");
+		if (!p) {
+			p = this._doc!.createElementNS(XUL_NS, "menupopup") as ElementImpl;
+			this.appendChild(p);
+		}
+		return p;
+	}
+	appendItem(label: string, value?: string): ElementImpl {
+		return this.insertItemAt(this.options.length, label, value);
+	}
+	insertItemAt(index: number, label: string, value?: string): ElementImpl {
+		const item = this._doc!.createElementNS(XUL_NS, "menuitem") as ElementImpl;
+		item.setAttribute("label", String(label ?? ""));
+		if (value !== undefined) item.setAttribute("value", String(value));
+		const popup = this._itemPopup();
+		const at = this.options[index];
+		if (at && at.parentNode) at.parentNode.insertBefore(item, at);
+		else popup.appendChild(item);
+		return item;
+	}
+	removeItemAt(index: number): ElementImpl | null {
+		const o = this.options[index];
+		o?.parentNode?.removeChild(o);
+		return o ?? null;
+	}
+	removeAllItems(): void {
+		for (const o of this.options) o.parentNode?.removeChild(o);
+		this._attrs.has("value") && this.localName === "menulist" && this.removeAttribute("value");
+	}
+	/** popups are drawn by the renderer when a menulist / select is clicked: opening and closing one from script does nothing */
+	openPopup(): void {}
+	showPopup(): void {}
+	hidePopup(): void {}
 	get selectedItem(): ElementImpl | null {
 		return this.options[this.selectedIndex] ?? null;
 	}

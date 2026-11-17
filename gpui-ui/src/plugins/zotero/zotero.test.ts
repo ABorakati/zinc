@@ -282,6 +282,25 @@ describe("HTTP", () => {
 		const err: any = await Z.HTTP.request("GET", baseUrl + "/slow", { timeout: 50 }).catch((e: unknown) => e);
 		expect(err.name).toContain("TimeoutException");
 	});
+	test("chrome:// and resource:// read the plugin's own packaged files (Actions & Tags loads its icons this way)", async () => {
+		const icon = join(t.host.dataDir, "pkg", "icon.svg");
+		mkdirSync(join(t.host.dataDir, "pkg"), { recursive: true });
+		writeFileSync(icon, "<svg/>");
+		const resolve = t.host.resolveURI;
+		t.host.resolveURI = (u: string) => (u === "chrome://myplug/content/icon.svg" ? icon : null);
+		try {
+			const r = await Z.HTTP.request("GET", "chrome://myplug/content/icon.svg");
+			expect(r.status).toBe(200);
+			expect(r.responseText).toBe("<svg/>");
+			// outside what the plugin registered: a 404, as Zotero gives for a missing chrome file
+			const err: any = await Z.HTTP.request("GET", "chrome://other/content/x.js").catch((e: unknown) => e);
+			expect(err.status).toBe(404);
+			// other schemes still go to host.fetch and fail there (the app's guarded fetch allows http(s) only)
+			await expect(Z.HTTP.request("GET", "ftp://example.org/x")).rejects.toThrow();
+		} finally {
+			t.host.resolveURI = resolve;
+		}
+	});
 });
 
 describe("file access is confined", () => {

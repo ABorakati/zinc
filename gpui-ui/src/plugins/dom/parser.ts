@@ -265,7 +265,8 @@ export function parseMarkup(docIn: PluginDocument, src: string, kind: "html" | "
 			continue;
 		}
 		if ((RAW.has(local) && !xml) || (xml && (local === "style" || local === "script"))) {
-			const close = new RegExp(`</${local}\\s*>`, "i").exec(src.slice(i));
+			// the closing tag may carry a namespace prefix (`</html:style>` in XHTML panes); without it the rest of the file was swallowed
+			const close = new RegExp(`</(?:[\\w.-]+:)?${local}\\s*>`, "i").exec(src.slice(i));
 			const end = close ? i + close.index : src.length;
 			const body = src.slice(i, end);
 			if (body) el.appendChild(doc.createTextNode(local === "textarea" || local === "title" ? decodeEntities(body) : body));

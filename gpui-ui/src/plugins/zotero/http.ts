@@ -68,7 +68,16 @@ export function createHttp(host: PluginHostServices) {
 		if (options.debug) host.log("debug", `HTTP ${method} ${url}`);
 		let res: Response;
 		try {
-			res = await host.fetch(url, { method, headers, body: body ?? undefined, signal: ctrl.signal });
+			// chrome:// and resource:// are the plugin's own packaged files (Zotero serves them through HTTP.request too, e.g. Actions &
+			// Tags' icons): read them from its unpacked folder (resolveURI only maps inside it); the network stays http(s) only
+			const local = /^(chrome|resource):/i.test(url) ? host.resolveURI(url) : null;
+			if (/^(chrome|resource):/i.test(url) && !local) res = new Response(null, { status: 404, statusText: "Not Found" });
+			else if (local) {
+				const file = Bun.file(local);
+				res = (await file.exists())
+					? new Response(file, { status: 200, headers: { "Content-Type": file.type } })
+					: new Response(null, { status: 404, statusText: "Not Found" });
+			} else res = await host.fetch(url, { method, headers, body: body ?? undefined, signal: ctrl.signal });
 		} catch (e) {
 			if (ctrl.signal.aborted && ctrl.signal.reason instanceof TimeoutException) throw ctrl.signal.reason;
 			throw e;

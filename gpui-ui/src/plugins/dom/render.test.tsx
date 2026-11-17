@@ -215,6 +215,54 @@ run("renderPluginDom", () => {
 		expect(m.text()).toContain("One");
 		m.unmount();
 	});
+	test("a menulist swapped in for a placeholder after the first render (PDF Translate's pane) shows its value's label", () => {
+		const d = htmlDoc();
+		const root = d.createElement("div");
+		root.innerHTML = `<hbox><label value="Service"/><box id="ph"></box></hbox>`;
+		const m = mount(d, root);
+		const ph = root.querySelector("#ph") as ElementImpl;
+		const ml = d.createXULElement("menulist") as unknown as ElementImpl;
+		ml.setAttribute("native", "true");
+		ml.setAttribute("value", "google");
+		const popup = d.createXULElement("menupopup");
+		for (const [label, value] of [
+			["Bing", "bing"],
+			["Google(API)", "google"],
+		]) {
+			const mi = d.createXULElement("menuitem");
+			mi.setAttribute("label", label!);
+			mi.setAttribute("value", value!);
+			popup.appendChild(mi);
+		}
+		ml.appendChild(popup);
+		ph.parentNode!.replaceChild(ml, ph);
+		m.sync();
+		expect(m.text()).toContain("Google(API)");
+		m.unmount();
+	});
+	test("a menulist filled from script (appendItem / removeAllItems / value) redraws its label", () => {
+		const d = xulDoc();
+		const root = d.createXULElement("vbox");
+		root.innerHTML = `<menulist id="ml"/>`;
+		const ml = root.querySelector("#ml") as ElementImpl;
+		const m = mount(d, root);
+		expect(m.text()).toContain("▾"); // an empty menulist still has its trigger
+		ml.appendItem("Alpha", "a");
+		ml.appendItem("Beta", "b");
+		ml.value = "b";
+		m.sync();
+		expect(m.text()).toContain("Beta");
+		ml.selectedIndex = 0;
+		m.sync();
+		expect(m.text()).toContain("Alpha");
+		ml.removeAllItems();
+		ml.appendItem("Gamma", "g");
+		ml.selectedIndex = 0;
+		m.sync();
+		expect(m.text()).toContain("Gamma");
+		expect(m.text()).not.toContain("Alpha");
+		m.unmount();
+	});
 	test("unsupported embedded content says so instead of vanishing", () => {
 		const d = xulDoc();
 		const root = d.createXULElement("vbox");

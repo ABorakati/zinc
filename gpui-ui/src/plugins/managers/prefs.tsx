@@ -2,7 +2,8 @@
 // pane's XHTML with the dom layer. Controls with a `preference="extensions.x.y"` attribute (checkbox, text / number input, textarea,
 // menulist) are bound to host.prefs: shown from the stored value, written back on command / change / input. The pane's `scripts` run
 // in the plugin's sandbox with a window around the pane's own document (built when the section is first shown).
-// Not supported: `stylesheets`, `<preference>` type conversion beyond number / boolean / string, onload="" attribute handlers, the
+// The pane root's onload="" attribute runs once the pane is built (other attribute handlers are not supported).
+// Not supported: `stylesheets`, `<preference>` type conversion beyond number / boolean / string, the
 // image as a section icon (a puzzle icon is used), custom elements the plugin defined on the main window (the pane is its own document).
 import { readFileSync } from "node:fs";
 import { registerSettingsSection, unregisterSettingsSection } from "../../registry";
@@ -73,23 +74,37 @@ export function createPreferencePanes(host: PluginHostServices, regs: Registrati
 
 	/** The pane's `scripts`, run as Zotero runs them: in the plugin's own sandbox, with a window around the pane's document as their
 	 *  scope (`window`, `document`), then a "load" event on that window. A failing script is logged; the pane stays. */
-	function runPaneScripts(doc: PluginDocument, pluginID: string, scripts: unknown): void {
-		if (!Array.isArray(scripts) || !scripts.length) return;
+	function runPaneScripts(doc: PluginDocument, pluginID: string, scripts: unknown, root: PluginElement): void {
+		const hasScripts = Array.isArray(scripts) && scripts.length > 0;
+		/** The element carrying the pane's onload="" (the root, or a top-level child): the load event's target. */
+		const onloadEl = root.getAttribute("onload") ? root : root.children?.find((c) => c.getAttribute("onload"));
+		const onload = onloadEl?.getAttribute("onload");
+		if (!hasScripts && !onload) return;
 		const dom = domLayer();
 		const plugin = host.plugins().find((p) => p.id === pluginID);
 		const loadSubScript = (plugin?.sandbox.global.Services as { scriptloader?: { loadSubScript?: (u: string, t: object) => void } })
 			?.scriptloader?.loadSubScript;
-		if (!dom?.createPluginWindow || !loadSubScript) {
+		if (!dom?.createPluginWindow || (hasScripts && !loadSubScript)) {
 			host.log("warn", "PreferencePanes: the pane's scripts were not run", pluginID);
 			return;
 		}
 		const main = host.getMainWindow();
-		const win = dom.createPluginWindow(doc, { Zotero: main?.Zotero, MozXULElement: main?.MozXULElement });
-		for (const s of scripts) {
+		const win = dom.createPluginWindow(doc, { Zotero: main?.Zotero, MozXULElement: main?.MozXULElement, require: main?.require });
+		for (const s of hasScripts ? (scripts as unknown[]) : []) {
 			try {
-				if (typeof s === "string") loadSubScript(s, win);
+				if (typeof s === "string") loadSubScript?.(s, win);
 			} catch (e) {
 				host.log("error", `PreferencePanes script ${s}: ${e instanceof Error ? e.message : String(e)}`, pluginID);
+			}
+		}
+		// the pane's root <vbox onload="..."> (an attribute handler: Zotero compiles it with the pane's window in scope)
+		if (onload) {
+			try {
+				// an attribute handler gets `event` too: PDF Translate's onPrefsLoad(event) reads event.target.ownerGlobal
+				const event = { type: "load", target: onloadEl, currentTarget: onloadEl };
+				new Function("window", "document", "Zotero", "event", onload)(win, doc, main?.Zotero, event);
+			} catch (e) {
+				host.log("error", `PreferencePanes onload: ${e instanceof Error ? e.message : String(e)}`, pluginID);
 			}
 		}
 		try {
@@ -135,7 +150,7 @@ export function createPreferencePanes(host: PluginHostServices, regs: Registrati
 			} catch {
 				/* strings stay as written */
 			}
-			runPaneScripts(doc, pluginID, options.scripts);
+			runPaneScripts(doc, pluginID, options.scripts, root);
 			return (cache = root);
 		};
 		registerSettingsSection({

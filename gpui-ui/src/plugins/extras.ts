@@ -4,6 +4,7 @@
 //   ES modules              chrome://zotero/content/zotero.mjs ({ Zotero }), resource://zotero/concurrentCaller.mjs (ConcurrentCaller),
 //                           chrome://zotero/content/modules/filePicker.mjs (FilePicker: every dialog reports "cancelled")
 import { BOOTSTRAP_REASON, type PluginHostServices, type ZoteroGlobal } from "./contract";
+import { compatRequire } from "./compat/index";
 import { registerModule } from "./loader/index";
 
 type Observer = Partial<Record<"install" | "startup" | "shutdown" | "uninstall", (data: object, reason: number) => unknown>>;
@@ -111,10 +112,8 @@ export function windowStubs(host: PluginHostServices) {
 			exportCollection: () => host.ui.notify("Use Zinc's Export menu to export a collection", "info"),
 			exportFile: () => host.ui.notify("Use Zinc's Export menu to export the library", "info"),
 		},
-		// Zotero's window has a CommonJS require for its React components (react, components/virtualized-table): Zinc has none of them
-		require: (id: string) => {
-			throw new Error(`window.require("${id}") is not supported in Zinc: Zotero's React components are not part of Zinc`);
-		},
+		// Zotero's window has a CommonJS require for its React components: Zinc has stand-ins for react, react-dom, react-intl, components/virtualized-table and components/icons (compat/), nothing else
+		require: compatRequire,
 	};
 }
 
