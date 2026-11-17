@@ -17,7 +17,9 @@ import {
 } from "@tanstack/table-core";
 import type { ItemRow } from "../contracts";
 import { store } from "../store";
-import { getColumn, MENU_COLUMNS, moreColumns, schema } from "./defs";
+import { PLUGIN_COLUMN_PREFIX } from "../plugins/contract";
+import { itemColumns } from "../registry";
+import { getColumn, MENU_COLUMNS, moreColumns, registeredColumn, schema } from "./defs";
 import { columnLayout as layout } from "./layout";
 
 const EMPTY_SIZING_INFO: ColumnSizingInfoState = {
@@ -36,8 +38,10 @@ export function createColumnTable() {
 	/** Every column the table knows: the visible ones in order, then the picker's list and the schema's other fields. */
 	const allIds = createMemo(() => {
 		schema(); // more columns appear once the schema has loaded
-		return [...new Set([...layout.ids(), ...MENU_COLUMNS, ...moreColumns().map((c) => c.id)])];
+		return [...new Set([...layout.ids(), ...MENU_COLUMNS, ...moreColumns().map((c) => c.id), ...itemColumns().map((c) => c.id)])];
 	});
+	/** Shown: in the layout, and for a plugin column, its plugin is loaded (the saved id stays in the layout meanwhile). */
+	const shown = (id: string) => layout.has(id) && (!id.startsWith(PLUGIN_COLUMN_PREFIX) || !!registeredColumn(id));
 	const defs = createMemo<ColumnDef<ItemRow>[]>(() =>
 		allIds().map((id) => {
 			const c = getColumn(id);
@@ -64,7 +68,7 @@ export function createColumnTable() {
 	});
 
 	const state = () => ({
-		columnVisibility: Object.fromEntries(allIds().map((id) => [id, layout.has(id)])) as VisibilityState,
+		columnVisibility: Object.fromEntries(allIds().map((id) => [id, shown(id)])) as VisibilityState,
 		columnOrder: layout.ids().concat(allIds().filter((i) => !layout.has(i))) as ColumnOrderState,
 		columnSizing: Object.fromEntries(allIds().map((id) => [id, layout.widthOf(id)])) as ColumnSizingState,
 		columnSizingInfo: sizingInfo(),

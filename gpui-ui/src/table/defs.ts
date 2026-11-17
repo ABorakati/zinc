@@ -3,6 +3,8 @@
 import { createSignal } from "solid-js";
 import { api, type ZoteroSchema } from "../api";
 import type { ItemRow } from "../contracts";
+import { PLUGIN_COLUMN_PREFIX } from "../plugins/contract";
+import { itemColumns } from "../registry";
 
 export interface Column {
 	id: string;
@@ -15,6 +17,8 @@ export interface Column {
 	align?: "right" | "center";
 	/** header shows an icon instead of the label */
 	icon?: "attachments" | "notes";
+	/** false for plugin columns: the list sorts on the server, which knows nothing of them */
+	sortable?: boolean;
 	get(it: ItemRow): string;
 }
 
@@ -141,6 +145,7 @@ export function labelOf(id: string): string {
 const cache = new Map<string, Column>();
 /** Column definition for an id; the label is read live so it follows the schema once it arrives. */
 export function getColumn(id: string): Column {
+	if (id.startsWith(PLUGIN_COLUMN_PREFIX)) return pluginColumn(id);
 	let c = cache.get(id);
 	if (!c) {
 		const s = SPECIAL[id];
@@ -165,7 +170,29 @@ export function moreColumns(): { id: string; label: string }[] {
 		.sort((a, b) => a.label.localeCompare(b.label));
 }
 
-export const isKnownColumn = (id: string) => id in SPECIAL || MENU_COLUMNS.includes(id) || /^[A-Za-z][A-Za-z0-9]*$/.test(id);
+export const isKnownColumn = (id: string) =>
+	id in SPECIAL || MENU_COLUMNS.includes(id) || /^[A-Za-z][A-Za-z0-9]*$/.test(id) || id.startsWith(PLUGIN_COLUMN_PREFIX);
+
+/** Column of a plugin (registry.ts itemColumns), read live so it follows (un)registration. An id whose plugin is not loaded gives an
+ *  empty column; the layout leaves it out (`registeredColumn`) but keeps the saved id for when the plugin is back. */
+export const registeredColumn = (id: string) => itemColumns().find((c) => c.id === id);
+function pluginColumn(id: string): Column {
+	const reg = registeredColumn(id);
+	return {
+		id,
+		label: reg?.label ?? id,
+		sort: "",
+		sortable: false,
+		width: reg?.width ?? 120,
+		get: (it) => {
+			try {
+				return reg?.value(it) ?? "";
+			} catch {
+				return ""; // a plugin's dataProvider must not break painting the list
+			}
+		},
+	};
+}
 
 /** Sort keys of the common columns (SortBar chips list these first). */
 export const SORT_OPTIONS = [

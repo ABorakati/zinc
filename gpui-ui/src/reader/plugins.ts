@@ -107,3 +107,5 @@ export interface ReaderPlugin {
 const [plugins, setPlugins] = createSignal<ReaderPlugin[]>([]);
 export const registerReaderPlugin = (p: ReaderPlugin) => setPlugins((l) => [...l.filter((x) => x.id !== p.id), p]);
 export { plugins as readerPlugins };
+/** Remove a plugin (the Zotero plugin system drops a plugin's reader hooks when it shuts down). */
+export const unregisterReaderPlugin = (id: string) => setPlugins((l) => (l.some((x) => x.id === id) ? l.filter((x) => x.id !== id) : l));

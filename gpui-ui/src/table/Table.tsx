@@ -26,6 +26,7 @@ import { textStyle, tokens, tw } from "../theme";
 import { readState } from "../readState";
 import { DropdownMenu, openMenu, type MenuItem } from "../ui";
 import { getColumn, labelOf, loadSchema, MENU_COLUMNS, moreColumns, type Column } from "./defs";
+import { itemColumns } from "../registry";
 import { createColumnTable } from "./headless";
 import { columnLayout as layout } from "./layout";
 
@@ -46,6 +47,7 @@ type ColInfo = { id: string; def: Column; width: number };
 
 /** Sort by a column header (ItemTable.tsx HeaderRow.sortBy): click sorts (flips when already the level), Shift+click edits the level list. */
 function sortByColumn(c: Column, shift: boolean) {
+	if (c.sortable === false) return; // plugin columns: the server cannot sort on them
 	const flip = (d: "asc" | "desc") => (d === "asc" ? "desc" : "asc");
 	const levels = store.sortLevels();
 	const idx = levels.findIndex((l) => l.key === c.sort);
@@ -77,6 +79,7 @@ function openColumnMenu(at: { x: number; y: number }) {
 	const more = moreColumns().map((f) => entry(f.id, f.label));
 	openMenu(at, [
 		...MENU_COLUMNS.map((id) => entry(id, labelOf(id))),
+		...(itemColumns().length ? [{ separator: true } as MenuItem, ...itemColumns().map((c) => entry(c.id, c.label))] : []),
 		{ separator: true },
 		{ label: "More Columns", submenu: more.length ? more : [{ label: "No other fields", disabled: true }] },
 		{ separator: true },

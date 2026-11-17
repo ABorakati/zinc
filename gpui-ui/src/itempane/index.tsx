@@ -24,6 +24,7 @@ import { Skeleton, setCollapsed, setGoTo, setLabelW, t, tok, tx, type Entry } fr
 import { createPaneModel, PaneContext, usePane } from "./model";
 import { firstLine } from "./util";
 import { rightLayout, visible } from "../shell/sidebarLayout";
+import { pluginSectionEntry, pluginTabs } from "../plugins/managers/ItemPanePlugins";
 
 export { showNote } from "./Notes";
 
@@ -83,10 +84,11 @@ function Body(): JSX.Element {
 		related: entryOf("related", () => <RelatedSection />),
 	};
 	// the sections shown, in the order Settings > Appearance > Sidebars sets (shell/sidebarLayout.ts)
-	const sections = createMemo(() => visible(rightLayout.layout()).map((id) => SECTIONS.find((s) => s.id === id)!));
+	// plus the sections plugins registered (src/plugins/managers), after the built-in ones
+	const sections = createMemo(() => [...visible(rightLayout.layout()).map((id) => SECTIONS.find((s) => s.id === id)!), ...pluginTabs()]);
 	const entries = createMemo(() => {
 		const out: Entry[] = [];
-		for (const s of sections()) out.push(...(s.id === "info" ? infoEntries() : [others[s.id]!]));
+		for (const s of sections()) out.push(...(s.id === "info" ? infoEntries() : [others[s.id] ?? pluginSectionEntry(s.id)]));
 		// room below the last section, so it can scroll to the top
 		const last = sections().at(-1)?.id ?? "info";
 		out.push({ id: "spacer", section: last, render: () => <div style={{ width: "100%", height: 192, flexShrink: 0 }} /> });

@@ -22,6 +22,7 @@ import {
 } from "./kit";
 import { gatedHover } from "../cards/scrolling";
 import { usePane } from "./model";
+import { infoRowEntries } from "../plugins/managers/ItemPanePlugins";
 import { clearTitleEdit, titleEditWanted } from "./focus";
 import { openLink } from "./actions";
 import { CITATION_KEY_FIELD, CitationKeyBlock } from "../features/bbt/InfoRow";
@@ -498,13 +499,16 @@ export function useInfoEntries(): () => Entry[] {
 		if (isCollapsed("info")) return [head];
 		const out: Entry[] = [head, itemType];
 		if (pending()) out.push(warning);
+		out.push(...infoRowEntries("start", entry, pane)); // rows plugins registered (src/plugins/managers)
 		for (const f of fields()) {
 			out.push(entry(`f:${f.field}`, () => fieldRow(f.field)));
 			if (f.field === "title") {
 				out.push(...creatorEntries());
+				out.push(...infoRowEntries("afterCreators", entry, pane));
 				out.push(entry("citekey", () => <CitationKeyBlock itemType={data().itemType} />));
 			}
 		}
+		out.push(...infoRowEntries("end", entry, pane));
 		out.push(added, modified);
 		return out;
 	});

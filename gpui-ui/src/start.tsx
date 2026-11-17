@@ -194,5 +194,11 @@ export async function start(platform: Platform): Promise<void> {
 		() => mark("features-registered"),
 		(e) => console.error("[features]", e),
 	);
+	// Zotero plugins (experimental, src/plugins/app.tsx): Settings > Plugins, then the installed plugins start once the features are in
+	// (their menus and sections are what plugins add to). Not awaited: a plugin's startup must not hold up the platform's services.
+	void import("./plugins/app").then(
+		(m) => m.startInstalledPlugins(),
+		(e) => console.error("[plugins]", e),
+	);
 	await platform.afterFeatures?.(store, ctx);
 }

@@ -4,6 +4,7 @@
 // Icons are lucide kebab-case names (see icons.tsx).
 import { createSignal, type JSX } from "solid-js";
 import type { ItemRow, View } from "./contracts";
+import type { InfoRow, ItemColumn, ItemPaneSection } from "./plugins/contract";
 
 export interface ItemActionContext {
 	keys: string[]; // selected top-level item keys (at least the right-clicked one)
@@ -71,3 +72,24 @@ export const registerSidebarSection = (id: string, order: number, render: () => 
 export const registerSettingsSection = (s: SettingsSection) => setSettingsSections((l) => upsert(l, s).sort((a, b) => a.order - b.order));
 
 export { itemActions, collectionActions, appActions, overlays, sidebarSections, settingsSections };
+
+// ---- plugin slots (Zotero plugin system, src/plugins/): item-list columns, item-pane sections and Info rows, plus removal of the
+// existing points so a plugin's entries can go when it shuts down ----
+const [itemColumns, setItemColumns] = createSignal<ItemColumn[]>([]);
+const [itemPaneSections, setItemPaneSections] = createSignal<ItemPaneSection[]>([]);
+const [infoRows, setInfoRows] = createSignal<InfoRow[]>([]);
+const without = <T extends { id: string }>(list: T[], id: string) =>
+	list.some((y) => y.id === id) ? list.filter((y) => y.id !== id) : list;
+
+export const registerItemColumn = (c: ItemColumn) => setItemColumns((l) => upsert(l, c));
+export const unregisterItemColumn = (id: string) => setItemColumns((l) => without(l, id));
+export const registerItemPaneSection = (s: ItemPaneSection) => setItemPaneSections((l) => upsert(l, s));
+export const unregisterItemPaneSection = (id: string) => setItemPaneSections((l) => without(l, id));
+export const registerInfoRow = (r: InfoRow) => setInfoRows((l) => upsert(l, r));
+export const unregisterInfoRow = (id: string) => setInfoRows((l) => without(l, id));
+export const unregisterItemAction = (id: string) => setItemActions((l) => without(l, id));
+export const unregisterCollectionAction = (id: string) => setCollectionActions((l) => without(l, id));
+export const unregisterAppAction = (id: string) => setAppActions((l) => without(l, id));
+export const unregisterSettingsSection = (id: string) => setSettingsSections((l) => without(l, id));
+
+export { itemColumns, itemPaneSections, infoRows };

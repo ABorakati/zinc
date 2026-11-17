@@ -10,11 +10,13 @@
 		"aot-bench": "bun scripts/aot-bench.ts"
 	},
 	"dependencies": {
+		"@fluent/bundle": "^0.19.1",
 		"@gpuix/native": "0.11.0",
 		"@gpuix/solid": "0.11.0",
 		"@tanstack/table-core": "8.21.3",
 		"@types/pngjs": "6.0.5",
 		"clsx": "2.1.1",
+		"fflate": "0.8.3",
 		"lucide-static": "1.66.0",
 		"marked": "18.1.3",
 		"pixelmatch": "8.0.0",
@@ -31,7 +33,6 @@
 		"@types/turndown": "5.0.6",
 		"bun-types": "^1.4.4",
 		"fast-check": "^4.10.2",
-		"fflate": "^0.8.3",
 		"typescript": "^7.0.2"
 	}
 }
