@@ -3,7 +3,10 @@
 //   main/library/collection   -> registerCollectionAction
 //   main/menubar/tools        -> registerAppAction, menu "tools"
 //   main/library/addNote | addAttachment -> registerAppAction, menu "add" (the toolbar's + menu)
-// Every other target (other menubar menus, tab menu, reader menus, item pane menus) is refused (returns false, logs a warning).
+//   main/menubar/file | edit | view | go | help -> registerAppAction, menu "tools", the menu's name as a label prefix ("File: ..."; Zinc has
+//                              no menu bar: the same mapping menus.ts uses for entries added to menu_FilePopup and friends)
+// Every other target (tab menu, notes pane menus, reader menus, item pane menus) is refused (returns false, logs a warning): they have no
+// counterpart in Zinc, and notesPane/addStandaloneNote | addItemNote duplicate the entries plugins also put in main/library/addNote.
 // Differences from Zotero: separators are dropped; a submenu is one level (a nested one is flattened into its parent's label);
 // setEnabled(false) hides the entry (the registries have no disabled state); collection and app entries get no onShowing call
 // (their registries have no per-open hook), so setVisible/setEnabled there only apply to the context given to onCommand.
@@ -27,6 +30,19 @@ const TARGETS: Record<string, Target> = {
 	"main/menubar/tools": "tools",
 	"main/library/addNote": "add",
 	"main/library/addAttachment": "add",
+	"main/menubar/file": "tools",
+	"main/menubar/edit": "tools",
+	"main/menubar/view": "tools",
+	"main/menubar/go": "tools",
+	"main/menubar/help": "tools",
+};
+/** Zinc has one app menu for the whole menu bar: entries of the others say which one they came from */
+const MENUBAR_PREFIX: Record<string, string> = {
+	"main/menubar/file": "File",
+	"main/menubar/edit": "Edit",
+	"main/menubar/view": "View",
+	"main/menubar/go": "Go",
+	"main/menubar/help": "Help",
 };
 
 interface Leaf {
@@ -120,7 +136,11 @@ export function createMenuManager(zotero: ZoteroGlobal, host: PluginHostServices
 		for (const leaf of list) {
 			const id = `plugin-menu:${menuID}:${leaf.path}`;
 			const st = stateOf(leaf.node);
-			const fullLabel = () => (leaf.parent ? `${leaf.parent}: ${labelOfNode(leaf.node, st)}` : labelOfNode(leaf.node, st));
+			const bar = MENUBAR_PREFIX[target];
+			const fullLabel = () => {
+				const own = leaf.parent ? `${leaf.parent}: ${labelOfNode(leaf.node, st)}` : labelOfNode(leaf.node, st);
+				return bar ? `${bar}: ${own}` : own;
+			};
 			if (kind === "item") {
 				// the item list's menu: onShowing runs once per menu build (the shell asks visible/label with one context object)
 				const shown = new WeakSet<object>();

@@ -1,5 +1,6 @@
 // Routes under /api/add/. Returns null for other paths.
 //   POST /api/add/identifier         {text, collectionKey?}  -> {added: ItemDetail[], failed: {id, error}[], existing: {id, key}[]}
+//   POST /api/add/lookup             {text}  -> {found: {id, data}[], failed: {id, error}[]}  (the records only: nothing is saved)
 //   POST /api/add/file               JSON {name, contentType?, dataBase64 | path, mode?, parentKey?, collectionKey?} (201: ItemDetail)
 //                                    or multipart (file, mode, parentKey, collectionKey, path) -> ItemDetail
 //   POST /api/add/link               {url, title?, parentKey?, collectionKey?} -> ItemDetail (201)
@@ -11,7 +12,7 @@
 import type { Database } from "bun:sqlite";
 import { resolveLibrary } from "../libraries";
 import { HttpError } from "../db";
-import { addByIdentifier } from "./add";
+import { addByIdentifier, lookupIdentifiers } from "./add";
 import { addFile, addLink } from "./files";
 import { retrieveMetadata } from "./retrieve";
 import { createParent } from "./parent";
@@ -36,9 +37,11 @@ export async function handleAddItemsApi(req: Request, db: Database): Promise<Res
 	if (!pathname.startsWith("/api/add/")) return null;
 	try {
 		const route = pathname.slice("/api/add/".length).replace(/\/+$/, "");
-		if (!["identifier", "file", "link", "retrieve-metadata", "create-parent"].includes(route)) return json({ error: "not found" }, 404);
+		if (!["identifier", "lookup", "file", "link", "retrieve-metadata", "create-parent"].includes(route))
+			return json({ error: "not found" }, 404);
 		if (req.method !== "POST") throw new HttpError(405, "method not allowed");
 
+		if (route === "lookup") return json(await lookupIdentifiers(db, (await readJson(req)).text));
 		if (route === "identifier") {
 			const b = await readJson(req);
 			return json(

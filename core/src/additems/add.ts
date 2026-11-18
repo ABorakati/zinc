@@ -2,7 +2,7 @@
 import type { Database } from "bun:sqlite";
 import { assertWritable, libraryOfCollection } from "../libraries";
 import type { ItemDetail } from "../api-types";
-import { HttpError, createItem } from "../db";
+import { HttpError, createItem, getItemDetail } from "../db";
 import { itemDoi } from "../references/ids";
 import { mapLimit } from "../references/net";
 import { indexItem } from "../search";
@@ -145,6 +145,39 @@ export async function addOne(
 	indexItem(db, detail.data.key);
 	register(known, detail.data.key, detail.data as Record<string, unknown>);
 	return { added: detail };
+}
+
+/**
+ * Look identifiers up without saving anything: the records Zinc would add, as item data (POST /api/add/lookup). For callers that
+ * want the metadata only, such as a Zotero plugin's `Zotero.Translate.Search` with `libraryID: false`.
+ */
+export async function lookupIdentifiers(
+	db: Database,
+	text: unknown,
+): Promise<{ found: { id: string; data: ItemData }[]; failed: { id: string; error: string }[] }> {
+	if (typeof text !== "string" || !text.trim()) throw new HttpError(400, "text is required");
+	const { ids, unknown } = parseIdentifiers(text);
+	if (ids.length === 0 && unknown.length === 0) throw new HttpError(400, "no identifiers found");
+	const failed = unknown.map((id) => ({ id, error: "not a recognised identifier (DOI, PMID, PMCID, arXiv ID or ISBN)" }));
+	const found: { id: string; data: ItemData }[] = [];
+	// a record My Library already has is answered from it (no network); anything else is fetched
+	const known = loadKnown(db, 1);
+	const outcomes = await mapLimit(ids, 3, async (p) => {
+		try {
+			const have = knownFor(known, p);
+			const local = have ? getItemDetail(db, have) : null;
+			if (local) return { p, data: local.data as unknown as ItemData };
+			const data = await fetchByIdentifier(db, p);
+			return data ? { p, data } : { p, error: `no record found for this ${KIND_LABEL[p.kind]}` };
+		} catch (e) {
+			return { p, error: e instanceof Error ? e.message : String(e) };
+		}
+	});
+	for (const o of outcomes) {
+		if ("data" in o && o.data) found.push({ id: o.p.raw, data: o.data });
+		else failed.push({ id: o.p.raw, error: ("error" in o && o.error) || "lookup failed" });
+	}
+	return { found, failed };
 }
 
 export async function addByIdentifier(

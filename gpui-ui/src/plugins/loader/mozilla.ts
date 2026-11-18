@@ -17,6 +17,8 @@ export interface MozContext {
 	track(undo: () => void): void;
 	/** the sandbox's global object (Cu.getGlobalForObject of a plain object) */
 	global?: Record<string, unknown>;
+	/** the plugin membrane's unwrap-for-logging (identity without a membrane) */
+	raw?: (v: unknown) => unknown;
 }
 
 const OS_NAME = { win32: "WINNT", darwin: "Darwin", linux: "Linux" } as Record<string, string>;
@@ -220,7 +222,7 @@ function builtinModules(ctx: MozContext, services: unknown): Record<string, obje
 	return {
 		"resource://gre/modules/Services.sys.mjs": { Services: services },
 		"resource://gre/modules/Console.sys.mjs": {
-			console: createConsole((level, message) => host.log(level, message, ctx.pluginId)),
+			console: createConsole((level, message) => host.log(level, message, ctx.pluginId), ctx.raw),
 		},
 		"resource://gre/modules/XPCOMUtils.sys.mjs": {
 			XPCOMUtils: {

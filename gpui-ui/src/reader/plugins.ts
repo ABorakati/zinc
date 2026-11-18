@@ -2,6 +2,8 @@
 // (Reader.tsx) hosts plugins; features such as annotations, citations/figures (academic) and the reflowed reading
 // view register here from their own folder. CONTRACT: fixed signatures; the reader core implements the hosting.
 import { createSignal, type Accessor, type JSX } from "solid-js";
+import type { MenuItem } from "../ui/core";
+import type { Annotation } from "./annotations/model";
 
 /** A rect in page space, normalised 0..1 (x, y from the top-left of the page). */
 export interface NRect {
@@ -100,6 +102,15 @@ export interface ReaderPlugin {
 		ctx: ReaderContext,
 		e: { key: string; modifiers: { ctrl: boolean; shift: boolean; alt: boolean; cmd: boolean }; onRoot: boolean },
 	) => boolean;
+	/** extra items at the end of an annotation's context menu (the sidebar card and the annotation on the page); `ids` are the annotations
+	 *  the menu acts on (Zotero's createAnnotationContextMenu) */
+	annotationMenu?: (ctx: ReaderContext, e: { ids: string[]; annotation: Annotation }) => MenuItem[];
+	/** drawn in the header row of each annotation card in the sidebar, before the delete button (Zotero's renderSidebarAnnotationHeader) */
+	annotationHeader?: (ctx: ReaderContext, annotation: Accessor<Annotation>) => JSX.Element;
+	/** extra items at the end of the toolbar's View menu (Zotero's createViewContextMenu) */
+	viewMenu?: (ctx: ReaderContext) => MenuItem[];
+	/** extra items at the end of a thumbnail's right-click menu; `pages` are the 0-based pages it acts on (createThumbnailContextMenu) */
+	thumbnailMenu?: (ctx: ReaderContext, pages: number[]) => MenuItem[];
 	/** called once per open document */
 	onOpen?: (ctx: ReaderContext) => void | (() => void);
 }
@@ -109,3 +120,26 @@ export const registerReaderPlugin = (p: ReaderPlugin) => setPlugins((l) => [...l
 export { plugins as readerPlugins };
 /** Remove a plugin (the Zotero plugin system drops a plugin's reader hooks when it shuts down). */
 export const unregisterReaderPlugin = (id: string) => setPlugins((l) => (l.some((x) => x.id === id) ? l.filter((x) => x.id !== id) : l));
+
+/** The menu items the registered plugins add through `pick`, behind a separator (empty when none): a failing plugin is skipped. */
+export function pluginMenuItems(pick: (p: ReaderPlugin) => MenuItem[] | undefined): MenuItem[] {
+	const out: MenuItem[] = [];
+	for (const p of plugins()) {
+		try {
+			const items = pick(p);
+			if (items?.length) out.push(...items);
+		} catch (e) {
+			console.error(`[reader] plugin ${p.id} menu:`, e);
+		}
+	}
+	return out.length ? [{ separator: true }, ...out] : out;
+}
+
+const [openReaders, setOpenReaders] = createSignal<ReaderContext[]>([]);
+/** The documents open in a reader now, oldest first (Zotero.Reader._readers). The reader core adds a context here when it opens a document. */
+export { openReaders };
+/** Record an open document; returns the function that removes it. */
+export const trackOpenReader = (c: ReaderContext): (() => void) => {
+	setOpenReaders((l) => [...l, c]);
+	return () => setOpenReaders((l) => (l.includes(c) ? l.filter((x) => x !== c) : l));
+};

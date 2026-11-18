@@ -275,6 +275,32 @@ describe("POST /api/add/identifier", () => {
 	});
 });
 
+describe("POST /api/add/lookup (records only, nothing saved)", () => {
+	const count = () => (db.query("SELECT count(*) AS n FROM items").get() as { n: number }).n;
+	test("returns the records and writes nothing", async () => {
+		const before = count();
+		const r = await post("/api/add/lookup", { text: "10.1136/bmj-2023-078378 arXiv:1706.03762" });
+		expect(r.failed).toEqual([]);
+		expect(r.found.map((f: any) => f.id)).toEqual(["10.1136/bmj-2023-078378", "arXiv:1706.03762"]);
+		expect(r.found[0].data.title).toBe("Outcomes after liver transplantation");
+		expect(r.found[1].data.itemType).toBe("preprint");
+		expect(count()).toBe(before);
+	});
+	test("a record the library already has is answered from it, without the network", async () => {
+		insertItem(db, { key: "OLDDOI03", itemType: "journalArticle", title: "Already here", DOI: "10.1136/BMJ-2023-078378" });
+		const before = calls.length;
+		const r = await post("/api/add/lookup", { text: "10.1136/bmj-2023-078378" });
+		expect(r.found[0].data.title).toBe("Already here");
+		expect(calls.length).toBe(before);
+	});
+	test("failures are reported per identifier; an empty text is a 400", async () => {
+		const r = await post("/api/add/lookup", { text: "10.9999/nope notanid1" });
+		expect(r.found).toEqual([]);
+		expect(r.failed.map((f: any) => f.id).sort()).toEqual(["10.9999/nope", "notanid1"]);
+		expect((await call(db, "POST", "/api/add/lookup", { text: " " })).status).toBe(400);
+	});
+});
+
 describe("attachments", () => {
 	const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
 

@@ -4,7 +4,7 @@
 //   ES modules              chrome://zotero/content/zotero.mjs ({ Zotero }), resource://zotero/concurrentCaller.mjs (ConcurrentCaller),
 //                           chrome://zotero/content/modules/filePicker.mjs (FilePicker: every dialog reports "cancelled")
 import { BOOTSTRAP_REASON, type PluginHostServices, type ZoteroGlobal } from "./contract";
-import { compatRequire } from "./compat/index";
+import { compatRequire, type TreeContext } from "./compat/index";
 import { registerModule } from "./loader/index";
 
 type Observer = Partial<Record<"install" | "startup" | "shutdown" | "uninstall", (data: object, reason: number) => unknown>>;
@@ -106,6 +106,8 @@ export function zoteroStubs() {
 
 /** Window objects of the same kind (Zotero_File_Interface's export, which better-notes patches). */
 export function windowStubs(host: PluginHostServices) {
+	// Zotero's trees read the library through the Zotero object plugins see: the main window's, looked up when a tree is made
+	const trees: TreeContext = { host, zotero: () => host.getMainWindow()?.Zotero };
 	return {
 		Zotero_File_Interface: {
 			exportItems: () => host.ui.notify("Use Zinc's Export menu to export items", "info"),
@@ -113,7 +115,7 @@ export function windowStubs(host: PluginHostServices) {
 			exportFile: () => host.ui.notify("Use Zinc's Export menu to export the library", "info"),
 		},
 		// Zotero's window has a CommonJS require for its React components: Zinc has stand-ins for react, react-dom, react-intl, components/virtualized-table and components/icons (compat/), nothing else
-		require: compatRequire,
+		require: (id: string) => compatRequire(id, trees),
 	};
 }
 

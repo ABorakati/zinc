@@ -26,7 +26,7 @@ import { ListScrollbar } from "../cards/ListScrollbar";
 import { readerMode, windowDpr } from "./env";
 import { openPdf, fetchAttachment } from "./library";
 import { PdfDoc, type OutlineEntry, type PdfLink, type TextLayer, type TextWord } from "./pdf";
-import { readerPlugins, type NRect, type ReaderContext, type ReaderPlugin, type Word } from "./plugins";
+import { pluginMenuItems, readerPlugins, trackOpenReader, type NRect, type ReaderContext, type ReaderPlugin, type Word } from "./plugins";
 import {
 	readerAppearance as appearance,
 	initReaderAppearance,
@@ -1033,6 +1033,8 @@ export function Reader(props: ReaderProps): JSX.Element {
 		curPage: () => curPage(),
 		selected: () => (sbOpen() && sbTab() === "thumbs" ? selPages() : []),
 		read: async () => (props.path ? new Uint8Array(await Bun.file(props.path).arrayBuffer()) : fetchAttachment(props.attachmentKey)),
+		extraView: () => (ctxSig() ? pluginMenuItems((p) => p.viewMenu?.(ctx())) : []),
+		extraThumb: (pages) => (ctxSig() ? pluginMenuItems((p) => p.thumbnailMenu?.(ctx(), pages)) : []),
 		canEdit: () => !props.doc,
 		filesLocked: () => props.filesEditable === false || props.editable === false,
 		reopen: async (map) => {
@@ -1539,18 +1541,25 @@ export function Reader(props: ReaderProps): JSX.Element {
 		opened.clear();
 		linkHandlers.clear();
 	};
+	// the open documents, for Zotero.Reader._readers (src/plugins/managers/reader.tsx)
+	let untrackCtx: (() => void) | undefined;
 	createEffect(
 		on(doc, (d, prev) => {
 			if (prev && prev !== d) runCleanups();
+			untrackCtx?.();
+			untrackCtx = undefined;
 			setAltViewSig(null);
 			clearSel();
 			if (!d) {
 				setCtx(null);
 				return;
 			}
-			setCtx(makeContext(d));
+			const c = makeContext(d);
+			setCtx(c);
+			untrackCtx = trackOpenReader(c);
 		}),
 	);
+	onCleanup(() => untrackCtx?.());
 	createEffect(() => {
 		const c = ctxSig(),
 			ps = plugins();

@@ -1,5 +1,7 @@
 // One node:vm context per plugin. The context starts empty (its own JS builtins) and receives only the globals listed here:
 // no Bun, process, require, import(), fetch or filesystem beyond IOUtils. Plugin code runs only through run()/loadSubScript.
+// Every host object that reaches the context is wrapped by the membrane (membrane.ts), so plugin code never holds a host-realm
+// object. ZN_PLUGIN_MEMBRANE=0 turns the membrane off (the old behaviour: host objects cross as they are).
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import {
@@ -13,6 +15,7 @@ import {
 } from "../contract";
 import { createConsole } from "./console";
 import { createIO } from "./io";
+import { createMembrane, CTX_STRUCTURED_CLONE, passthroughMembrane } from "./membrane";
 import { createChromeUtils, createComponents, createServices, type MozContext } from "./mozilla";
 import { unsupported } from "./unsupported";
 
@@ -28,6 +31,7 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 	const run = (code: string, filename: string): unknown => new vm.Script(code, { filename }).runInContext(context);
 	const g = run("globalThis", "zinc:global") as Record<string, unknown>;
 	const U8 = run("Uint8Array", "zinc:u8") as new (b: ArrayLike<number>) => Uint8Array;
+	const m = process.env.ZN_PLUGIN_MEMBRANE === "0" ? passthroughMembrane : createMembrane((code) => run(code, "zinc:membrane"));
 
 	const undos: (() => void)[] = [];
 	const track = (undo: () => void) => void undos.push(undo);
@@ -42,10 +46,13 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 			run(code, url);
 			return;
 		}
-		const scope = new Proxy(target as Record<string, unknown>, {
-			has: (t, k) => typeof k === "string" && (k in t || !(k in g)),
-			get: (t, k) => (typeof k === "symbol" ? undefined : t[k]),
-		});
+		// the scope proxy is made inside the context, over the plugin's own object (a host-realm Proxy would be a host object in it)
+		const scope = (
+			run(
+				`(function (t, g) { return new Proxy(t, { has: function (t, k) { return typeof k === "string" && (k in t || !(k in g)); }, get: function (t, k) { return typeof k === "symbol" ? undefined : t[k]; } }); })`,
+				"zinc:scope",
+			) as (t: object, g: object) => object
+		)(m.toCtx(target) as object, g);
 		// Function declarations hoist to the wrapper function, not the target (var assignments do reach it). Copy the top-level ones
 		// (declared at column 0) over once the script has run, as Firefox would have defined them on the target.
 		const fnNames = [...code.matchAll(/^(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]);
@@ -55,7 +62,7 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 		fn.call(scope);
 	}
 
-	const mozCtx: MozContext = { host, pluginId, loadSubScript, track, global: g };
+	const mozCtx: MozContext = { host, pluginId, loadSubScript, track, global: g, raw: m.raw };
 	const Services = createServices(mozCtx);
 	const ChromeUtils = createChromeUtils(mozCtx, Services);
 	const Components = createComponents(mozCtx, Services, ChromeUtils);
@@ -89,7 +96,7 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 	};
 	track(() => [...timers.keys()].forEach(clearTimer));
 
-	const console_ = createConsole((level, msg) => host.log(level, msg, pluginId));
+	const console_ = createConsole((level, msg) => host.log(level, msg, pluginId), m.raw);
 
 	const globals: Record<string, unknown> = {
 		Zotero: env.zotero,
@@ -117,7 +124,8 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 		AbortSignal,
 		atob,
 		btoa,
-		structuredClone,
+		// the host's structuredClone refuses proxies: with the membrane, a clone written in (and running in) the context
+		structuredClone: m.enabled ? run(CTX_STRUCTURED_CLONE, "zinc:structuredClone") : structuredClone,
 		crypto: globalThis.crypto,
 		performance: { now: () => performance.now(), timeOrigin: performance.timeOrigin },
 		Blob,
@@ -134,16 +142,18 @@ export function createSandbox(env: PluginEnv, pluginId: string): SandboxHandle {
 		ADDON_DOWNGRADE: BOOTSTRAP_REASON.ADDON_DOWNGRADE,
 	};
 	for (const [k, v] of Object.entries(globals))
-		Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+		Object.defineProperty(g, k, { value: m.toCtx(v), writable: true, configurable: true, enumerable: false });
 
 	const sandbox: PluginSandbox = {
-		global: g,
-		run,
+		// host code sees the context through the membrane too: what it writes into `global` is wrapped for the plugin, what it
+		// reads (a callback, an object) is a host-facing proxy whose calls wrap their arguments
+		global: m.toHost(g),
+		run: (code, filename) => m.toHost(run(code, filename)),
 		async call(hook: LifecycleHook, data: BootstrapData | { window: PluginWindow }, reason: BootstrapReason) {
 			// typeof works for function declarations and let/const alike
 			const fn = run(`typeof ${hook} === "function" ? ${hook} : undefined`, `zinc:hook:${hook}`) as
 				((d: unknown, r: number) => unknown) | undefined;
-			if (fn) await fn(data, reason);
+			if (fn) await fn(m.toCtx(data), reason);
 		},
 	};
 	return {

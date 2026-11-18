@@ -4,7 +4,7 @@ import { createTestRoot, hasNativeTestRenderer } from "@gpuix/solid/testing";
 import { createPluginDocument } from "./document";
 import { configurePluginDom } from "./hooks";
 import type { DocumentImpl, ElementImpl } from "./nodes";
-import { flushPluginDom, imageSource, renderPluginDom } from "./render";
+import { flushPluginDom, imageSource, renderPluginDom, svgDataMarkup, tintSvg } from "./render";
 
 const xulDoc = () => createPluginDocument({ kind: "xul" }) as unknown as DocumentImpl;
 const htmlDoc = () => createPluginDocument({ kind: "html" }) as unknown as DocumentImpl;
@@ -304,5 +304,76 @@ describe("imageSource", () => {
 		expect(imageSource("chrome://p/content/a.png")).toBe("C:/plug/a.png");
 		configurePluginDom({ resolveURI: undefined });
 		expect(imageSource("")).toBeUndefined();
+	});
+});
+
+describe("icons", () => {
+	const SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="context-fill" fill-opacity="context-fill-opacity" stroke="context-stroke" d="M1 1h14v14H1z"/></svg>`;
+	const b64 = `data:image/svg+xml;base64,${btoa(SVG)}`;
+	const enc = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(SVG)}`;
+
+	test("svgDataMarkup decodes base64 and percent-encoded data URLs", () => {
+		expect(svgDataMarkup(b64)).toBe(SVG);
+		expect(svgDataMarkup(enc)).toBe(SVG);
+		expect(svgDataMarkup("data:image/png;base64,AAAA")).toBeUndefined();
+	});
+	test("tintSvg turns context paint into currentColor", () => {
+		const t = tintSvg(SVG);
+		expect(t).not.toContain("context-");
+		expect(t).toContain('fill="currentColor"');
+		expect(t).toContain('stroke="currentColor"');
+	});
+
+	run("rendered", () => {
+		const svgs = (m: ReturnType<typeof mount>) => m.t.renderer.findByType("svg");
+		test("a button with list-style-image + context fill draws a tinted 16px svg and keeps a visible label", () => {
+			const d = htmlDoc();
+			const root = d.createElement("div");
+			root.innerHTML = `<style>.ab { -moz-context-properties: fill; fill: currentColor; color: #336699 } #add { list-style-image: url("${b64}") } #inc { list-style-image: url("${enc}") }
+.ab .button-text { display: none }</style>
+<button id="add" class="ab" label="Add"></button><button id="inc" class="ab" label="Inc"></button><button id="plain" label="Plain"></button>`;
+			const m = mount(d, root);
+			const found = svgs(m);
+			expect(found.length).toBe(2);
+			for (const e of found) {
+				const source = String(e.customProps?.source);
+				const s = e as { style: Record<string, unknown> };
+				expect(source).toContain("currentColor");
+				expect(source).not.toContain("context-");
+				expect(s.style.color).toBe("#336699");
+				expect(s.style.width).toBe(16);
+				expect(s.style.height).toBe(16);
+			}
+			expect(m.text()).toContain("Plain");
+			m.unmount();
+		});
+		test("XUL image attribute on a toolbarbutton, and src on an image element, draw svgs", () => {
+			const d = xulDoc();
+			const root = d.createXULElement("hbox");
+			const tb = d.createXULElement("toolbarbutton");
+			tb.setAttribute("image", b64);
+			tb.setAttribute("label", "Tool");
+			const im = d.createXULElement("image");
+			im.setAttribute("src", enc);
+			im.setAttribute("style", "width: 24px; height: 24px; -moz-context-properties: fill; fill: #ff0000");
+			root.appendChild(tb);
+			root.appendChild(im);
+			const m = mount(d, root);
+			const found = svgs(m);
+			expect(found.length).toBe(2);
+			const sized = found.find((e) => e.style?.width === 24)!;
+			expect(sized.style?.color).toBe("#ff0000");
+			expect(m.text()).toContain("Tool");
+			m.unmount();
+		});
+		test("a raster list-style-image stays an img", () => {
+			const d = htmlDoc();
+			const root = d.createElement("div");
+			root.innerHTML = `<button style="list-style-image: url(data:image/png;base64,AAAA)" label="R"></button>`;
+			const m = mount(d, root);
+			expect(m.t.renderer.findByType("img").length).toBe(1);
+			expect(svgs(m).length).toBe(0);
+			m.unmount();
+		});
 	});
 });

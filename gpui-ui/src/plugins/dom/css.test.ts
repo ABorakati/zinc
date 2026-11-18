@@ -161,3 +161,25 @@ describe("convertDeclarations", () => {
 		expect(conv("border: 1px solid currentColor", { color: "#abcdef" }).box.borderColor).toBe("#abcdef");
 	});
 });
+
+describe("images and context paint", () => {
+	test("list-style-image: quoted, unquoted, base64, percent-encoded, none", () => {
+		expect(conv(`list-style-image: url("data:image/svg+xml;base64,AAA=")`).image).toBe("data:image/svg+xml;base64,AAA=");
+		expect(conv(`list-style-image: url('chrome://p/content/a.svg')`).image).toBe("chrome://p/content/a.svg");
+		expect(conv(`list-style-image: url(resource://p/a.png)`).image).toBe("resource://p/a.png");
+		expect(conv(`list-style-image: url("data:image/svg+xml;charset=utf-8,%3Csvg fill='context-fill'/%3E")`).image).toBe(
+			"data:image/svg+xml;charset=utf-8,%3Csvg fill='context-fill'/%3E",
+		);
+		expect(conv(`list-style-image: none`).image).toBeNull();
+		expect(conv(`color: red`).image).toBeUndefined();
+	});
+	test("-moz-context-properties and fill / stroke", () => {
+		const c = conv(`-moz-context-properties: fill, fill-opacity; fill: currentColor; color: #112233`);
+		expect(c.contextProps).toEqual({ fill: true, stroke: false });
+		expect(c.fill).toBe("#112233"); // currentColor resolves to the final colour, whatever the order
+		expect(conv(`-moz-context-properties: stroke; stroke: #ff0000`).contextProps).toEqual({ fill: false, stroke: true });
+		expect(conv(`-moz-context-properties: stroke; stroke: #ff0000`).stroke).toBe("#ff0000");
+		expect(conv(`fill: currentColor`, { color: "#abcdef" }).fill).toBe("#abcdef");
+		expect(conv(`-moz-context-properties: none`).contextProps).toBeUndefined();
+	});
+});

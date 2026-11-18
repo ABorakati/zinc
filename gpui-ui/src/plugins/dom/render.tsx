@@ -12,6 +12,7 @@ import { boundsOf, mode as appMode, t as twT, tok } from "../../ui/core";
 import { openMenu } from "../../ui/menu";
 import { textStyle, tw } from "../../theme";
 import type { RenderPluginDom } from "../contract";
+import { readFileSync } from "node:fs";
 import { convertDeclarations, type Converted, type TextProps } from "./css";
 import { parseDeclarations, parseStylesheet, type CssRule } from "./cssparse";
 import { documentHostL10n, translateTree } from "./l10n";
@@ -502,6 +503,91 @@ export function imageSource(src: string): string | undefined {
 	return /^[A-Za-z]:[\\/]/.test(src) || src.startsWith("/") ? src : undefined;
 }
 
+/** Decoded markup of a `data:image/svg+xml` URL (base64 or percent-encoded / raw), or undefined for anything else. */
+export function svgDataMarkup(url: string): string | undefined {
+	const m = /^data:image\/svg\+xml([^,]*),([\s\S]*)$/i.exec(url.trim());
+	if (!m) return undefined;
+	try {
+		if (/;base64/i.test(m[1])) return new TextDecoder().decode(Uint8Array.from(atob(m[2].replace(/\s+/g, "")), (c) => c.charCodeAt(0)));
+		try {
+			return decodeURIComponent(m[2]);
+		} catch {
+			return m[2];
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/** SVG markup behind an image URL: an inline data URL, or a resolved .svg file (chrome:// / resource:// / file:// go through imageSource). */
+function svgMarkup(url: string): string | undefined {
+	const d = svgDataMarkup(url);
+	if (d !== undefined) return d;
+	const p = imageSource(url);
+	if (p && !p.startsWith("data:") && /\.svg$/i.test(p)) {
+		try {
+			return readFileSync(p, "utf8");
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+/** Firefox context paint: context-fill / context-stroke (and their -opacity) become currentColor, which the host svg takes from its style color. */
+export function tintSvg(markup: string, stroke?: string): string {
+	return markup
+		.replace(/context-(fill|stroke)-opacity/g, "1")
+		.replace(/context-fill/g, "currentColor")
+		.replace(/context-stroke/g, stroke ?? "currentColor");
+}
+
+type IconSpec = { src: string } | { svg: string; color: string };
+
+/**
+ * What to draw for an element's image URL. SVGs that use context-fill / context-stroke (or whose element sets
+ * -moz-context-properties) are drawn as a host <svg> tinted with the computed fill (else stroke, else the text colour).
+ * TODO(host): chrome:// / resource:// only resolve when the integration configured domHooks().resolveURI.
+ */
+export function iconSpec(url: string | null | undefined, c: Converted, fg: string): IconSpec | undefined {
+	if (!url) return undefined;
+	const markup = svgMarkup(url);
+	if (markup !== undefined && (c.contextProps || /context-(fill|stroke)/.test(markup))) {
+		const color = c.fill ?? c.stroke ?? fg;
+		return { svg: tintSvg(markup, c.stroke && c.stroke !== color ? c.stroke : undefined), color };
+	}
+	const src = imageSource(url);
+	return src ? { src } : undefined;
+}
+
+function Icon(p: {
+	spec: Accessor<IconSpec | undefined>;
+	size: Accessor<Style>;
+	style?: Accessor<Style>;
+	alt?: string;
+	/** event wiring */
+	hs?: Accessor<object>;
+}): JSX.Element {
+	return (
+		<Show when={p.spec()}>
+			{(s) => {
+				const v = s() as IconSpec;
+				return "svg" in v ? (
+					<svg source={v.svg} style={{ flexShrink: 0, ...p.size(), color: v.color, ...p.style?.() }} {...p.hs?.()} />
+				) : (
+					<img
+						src={v.src}
+						alt={p.alt ?? ""}
+						objectFit="contain"
+						style={{ flexShrink: 0, ...p.size(), ...p.style?.() }}
+						{...p.hs?.()}
+					/>
+				);
+			}}
+		</Show>
+	);
+}
+
 // ------------------------------------------------------------------------------------------------ views
 
 interface ViewProps {
@@ -734,22 +820,17 @@ function EmbeddedView(a: ElProps): JSX.Element {
 
 function ImageView(a: ElProps): JSX.Element {
 	const hs = wired(a);
-	const src = createMemo(() => (a.sig.a(), imageSource(a.el.getAttribute("src") ?? "")));
+	// src / image attribute, else CSS list-style-image (XUL <image> is styled that way)
+	const spec = createMemo(() => {
+		a.sig.a();
+		const url = a.el.getAttribute("src") || a.el.getAttribute("image") || a.css().image;
+		return iconSpec(url, a.css(), a.inh().text.color ?? tok("foreground"));
+	});
 	const sized = (): Style => {
 		const box = a.css().box;
 		return box.width !== undefined || box.height !== undefined ? {} : { width: 16, height: 16 };
 	};
-	return (
-		<Show when={src()}>
-			<img
-				src={src()}
-				alt={a.el.getAttribute("alt") ?? ""}
-				objectFit="contain"
-				style={{ flexShrink: 0, ...sized(), ...a.css().box }}
-				{...hs()}
-			/>
-		</Show>
-	);
+	return <Icon spec={spec} size={sized} style={() => a.css().box} alt={a.el.getAttribute("alt") ?? ""} hs={hs} />;
 }
 
 /** <button> / XUL button / toolbarbutton (and input type=button|submit): a pressable box with image, label and children. */
@@ -757,7 +838,13 @@ function ButtonView(a: ElProps & { labelAttr?: string }): JSX.Element {
 	const hs = wired(a, true);
 	const toolbar = a.el.localName === "toolbarbutton";
 	const label = () => a.labelAttr ?? a.el.getAttribute("label") ?? a.el.getAttribute("value") ?? "";
-	const img = createMemo(() => (a.sig.a(), imageSource(a.el.getAttribute("image") ?? "")));
+	// CSS list-style-image wins over the XUL `image` attribute (it is what the attribute maps to in Firefox)
+	const img = createMemo(() => {
+		a.sig.a();
+		const c = a.css();
+		const url = c.image !== undefined ? c.image : a.el.getAttribute("image");
+		return iconSpec(url, c, a.inh().text.color ?? tok("foreground"));
+	});
 	const m = a.ctx.mode;
 	const base = (): Style => ({
 		...tw(
@@ -778,9 +865,7 @@ function ButtonView(a: ElProps & { labelAttr?: string }): JSX.Element {
 			style={base()}
 			{...hs()}
 		>
-			<Show when={img()}>
-				<img src={img()} objectFit="contain" style={{ width: 16, height: 16, flexShrink: 0 }} />
-			</Show>
+			<Icon spec={img} size={() => ({ width: 16, height: 16 })} />
 			<Show when={label() !== ""}>
 				<text style={textHostStyle({ ...a.inh().text, fontWeight: a.inh().text.fontWeight ?? 500 }, { whiteSpace: "nowrap" }, m())}>
 					{label()}

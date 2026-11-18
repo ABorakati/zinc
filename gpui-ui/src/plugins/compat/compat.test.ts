@@ -37,6 +37,7 @@ describe("window.require routing", () => {
 		expect(typeof ReactDOM.createRoot).toBe("function");
 		expect(typeof VT.makeRowRenderer).toBe("function");
 		expect(typeof IntlProvider).toBe("function");
+		// the trees need the Zotero object: without a context they stay unsupported
 		expect(() => compatRequire("chrome://zotero/content/collectionTree.js")).toThrow(/not supported in Zinc/);
 		expect(() => compatRequire("components/nope")).toThrow(/components\/nope/);
 	});

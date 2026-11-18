@@ -35,6 +35,19 @@ export interface Converted {
 	hidden: boolean;
 	/** custom properties declared here (merge into the children's `vars`) */
 	vars: Record<string, string>;
+	/** `list-style-image: url(...)` (the url, unquoted) or `image` for `none`; not inherited */
+	image?: string | null;
+	/** `-moz-context-properties`: which of fill / stroke the element hands to its SVG image (context-fill / context-stroke) */
+	contextProps?: { fill: boolean; stroke: boolean };
+	/** computed `fill` / `stroke` ("#rrggbb" / rgba); `fill: currentColor` resolves to the element's final `color` */
+	fill?: string;
+	stroke?: string;
+}
+
+/** The url inside `url("...")` / `url('...')` / `url(...)`, or undefined when `v` is not a single url(). */
+export function parseUrl(v: string): string | undefined {
+	const m = /^url\(\s*(?:"([\s\S]*?)"|'([\s\S]*?)'|([^"')][\s\S]*?))\s*\)(?:\s|$)/i.exec(v.trim());
+	return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
 }
 
 // ------------------------------------------------------------------------------------------------ colours
@@ -259,6 +272,10 @@ export function convertDeclarations(decls: [string, string][], ctx: CssCtx): Con
 	let hidden = false;
 	let fontSize = ctx.fontSize;
 	let color = ctx.color;
+	let image: string | null | undefined;
+	let contextProps: { fill: boolean; stroke: boolean } | undefined;
+	let fillRaw: string | undefined;
+	let strokeRaw: string | undefined;
 	const cc = (): Pick<CssCtx, "mode" | "color"> => ({ mode: ctx.mode, color });
 	// font-size first: em lengths of the other declarations are relative to it
 	for (const [k, raw] of decls) {
@@ -428,6 +445,30 @@ export function convertDeclarations(decls: [string, string][], ctx: CssCtx): Con
 				if (c) text.color = color = c;
 				break;
 			}
+			case "list-style-image":
+				if (v.toLowerCase() === "none") image = null;
+				else {
+					const u = parseUrl(v);
+					if (u !== undefined) image = u;
+				}
+				break;
+			case "list-style": {
+				// shorthand: only a url() part matters
+				const u = /url\(/i.test(v) ? parseUrl(v.slice(v.search(/url\(/i))) : undefined;
+				if (u !== undefined) image = u;
+				break;
+			}
+			case "-moz-context-properties": {
+				const p = v.toLowerCase().split(/[\s,]+/);
+				contextProps = p.includes("none") ? undefined : { fill: p.includes("fill"), stroke: p.includes("stroke") };
+				break;
+			}
+			case "fill":
+				fillRaw = v;
+				break;
+			case "stroke":
+				strokeRaw = v;
+				break;
 			case "background":
 			case "background-color": {
 				// `background: url(...) ...` / gradients are skipped; a colour token anywhere in the shorthand is used
@@ -573,7 +614,15 @@ export function convertDeclarations(decls: [string, string][], ctx: CssCtx): Con
 				break;
 		}
 	}
-	return { box, text, hidden, vars };
+	const out: Converted = { box, text, hidden, vars };
+	if (image !== undefined) out.image = image;
+	if (contextProps) out.contextProps = contextProps;
+	// resolved last so `fill: currentColor` sees the final `color` whatever the declaration order
+	const fill = fillRaw === undefined ? undefined : parseColor(fillRaw, cc());
+	if (fill) out.fill = fill;
+	const stroke = strokeRaw === undefined ? undefined : parseColor(strokeRaw, cc());
+	if (stroke) out.stroke = stroke;
+	return out;
 }
 
 const kebabCamel = (s: string) => s.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());

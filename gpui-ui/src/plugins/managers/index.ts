@@ -29,4 +29,9 @@ export const installManagers: InstallManagers = (zotero, host) => {
 		registerEventListener: events.registerEventListener,
 		unregisterEventListener: events.unregisterEventListener,
 	});
+	// Zinc's open readers. Accessors whose setter ignores writes: system.ts assigns the empty readerExtras() over Zotero.Reader after
+	// the managers are installed, and that must not replace these.
+	const reader = zotero.Reader as object;
+	Object.defineProperty(reader, "_readers", { get: events.open, set() {}, enumerable: true, configurable: true });
+	Object.defineProperty(reader, "getByTabID", { get: () => events.getByTabID, set() {}, enumerable: true, configurable: true });
 };

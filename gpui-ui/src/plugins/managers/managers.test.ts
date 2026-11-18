@@ -14,7 +14,8 @@ import {
 	settingsSections,
 	type ItemActionContext,
 } from "../../registry";
-import { readerPlugins } from "../../reader/plugins";
+import { createRoot } from "solid-js";
+import { readerPlugins, trackOpenReader, type ReaderContext } from "../../reader/plugins";
 import { getColumn, isKnownColumn, registeredColumn } from "../../table/defs";
 import type { ItemRow } from "../../contracts";
 import type { PluginElement, PluginHostServices, ZoteroGlobal } from "../contract";
@@ -293,7 +294,7 @@ describe("MenuManager", () => {
 	});
 
 	test("unsupported targets are refused with a warning; unregisterMenu removes entries", () => {
-		expect(z().MenuManager.registerMenu({ menuID: "x", pluginID: PID, target: "main/menubar/file", menus: [] })).toBe(false);
+		expect(z().MenuManager.registerMenu({ menuID: "x", pluginID: PID, target: "main/tab", menus: [] })).toBe(false);
 		expect(logs.some((l) => l.includes("not supported"))).toBe(true);
 		z().MenuManager.registerMenu({
 			menuID: "m6",
@@ -304,6 +305,34 @@ describe("MenuManager", () => {
 		expect(itemActions().some((a) => a.id.startsWith("plugin-menu:m6:"))).toBe(true);
 		expect(z().MenuManager.unregisterMenu("m6")).toBe(true);
 		expect(itemActions().some((a) => a.id.startsWith("plugin-menu:m6:"))).toBe(false);
+	});
+
+	test("menubar targets land in the Tools menu with the menu's name as a prefix", () => {
+		let ran = 0;
+		expect(
+			z().MenuManager.registerMenu({
+				menuID: "bar1",
+				pluginID: PID,
+				target: "main/menubar/file",
+				menus: [{ menuType: "menuitem", l10nID: "file-entry", onCommand: () => ran++ }],
+			}),
+		).toBe("bar1");
+		z().MenuManager.registerMenu({
+			menuID: "bar2",
+			pluginID: PID,
+			target: "main/menubar/help",
+			menus: [{ menuType: "menuitem", l10nID: "help-entry", onCommand() {} }],
+		});
+		const file = appActions().find((a) => a.id.startsWith("plugin-menu:bar1:"))!;
+		expect(file.menu).toBe("tools");
+		expect(String(typeof file.label === "function" ? file.label() : file.label)).toMatch(/^File: /);
+		file.run();
+		expect(ran).toBe(1);
+		const help = appActions().find((a) => a.id.startsWith("plugin-menu:bar2:"))!;
+		expect(String(typeof help.label === "function" ? help.label() : help.label)).toMatch(/^Help: /);
+		z().MenuManager.unregisterMenu("bar1");
+		z().MenuManager.unregisterMenu("bar2");
+		expect(appActions().some((a) => a.id.startsWith("plugin-menu:bar"))).toBe(false);
 	});
 
 	test("a throwing onCommand is logged, not thrown", () => {
@@ -424,10 +453,85 @@ describe("Reader.registerEventListener", () => {
 	});
 
 	test("events with no reader hook are accepted but warned about, and publish nothing", () => {
-		z().Reader.registerEventListener("createAnnotationContextMenu", () => {}, PID);
-		z().Reader.registerEventListener("renderSidebarAnnotationHeader", () => {}, PID);
+		z().Reader.registerEventListener("createColorContextMenu", () => {}, PID);
+		z().Reader.registerEventListener("renderSidebarAnnotationBody", () => {}, PID);
 		expect(logs.filter((l) => l.includes("no counterpart"))).toHaveLength(2);
 		expect(readerPlugins().some((x) => x.id === `zotero-plugin:${PID}`)).toBe(false);
+	});
+});
+
+describe("Reader menus, annotation header and open readers", () => {
+	const ctx = (key: string) => ({ attachmentKey: key, itemKey: "ITEM0001" }) as unknown as ReaderContext;
+	const ann = { id: "ANNO0001", type: "highlight", color: "#ffd400", text: "hi" } as never;
+
+	test("createAnnotationContextMenu / View / Thumbnail handlers fill the reader's menus", () => {
+		const seen: any[] = [];
+		z().Reader.registerEventListener(
+			"createAnnotationContextMenu",
+			(e: any) => {
+				seen.push(e);
+				e.append({ label: "Do it", onCommand: () => seen.push("ran") }, { label: "Off", disabled: true });
+				e.append({ label: "Sub", groups: [{ label: "Inner", checked: true }] });
+			},
+			PID,
+		);
+		z().Reader.registerEventListener("createViewContextMenu", (e: any) => e.append({ label: "View thing" }), PID);
+		z().Reader.registerEventListener("createThumbnailContextMenu", (e: any) => e.append({ label: `pages ${e.params.ids}` }), PID);
+		const p = readerPlugins().find((x) => x.id === `zotero-plugin:${PID}`)!;
+		const items = p.annotationMenu!(ctx("ATT00001"), { ids: ["ANNO0001"], annotation: ann });
+		expect(items.map((i) => i.label)).toEqual(["Do it", "Off", "Sub"]);
+		expect(items[1]!.disabled).toBe(true);
+		expect(items[2]!.submenu![0]).toMatchObject({ label: "Inner", checked: true });
+		expect(seen[0].params.ids).toEqual(["ANNO0001"]);
+		expect(seen[0].reader.attachmentKey).toBe("ATT00001");
+		items[0]!.onSelect!();
+		expect(seen).toContain("ran");
+		expect(p.viewMenu!(ctx("ATT00001")).map((i) => i.label)).toEqual(["View thing"]);
+		expect(p.thumbnailMenu!(ctx("ATT00001"), [2, 3]).map((i) => i.label)).toEqual(["pages 2,3"]);
+	});
+
+	test("a failing handler adds nothing and is logged", () => {
+		z().Reader.registerEventListener(
+			"createAnnotationContextMenu",
+			() => {
+				throw new Error("boom");
+			},
+			PID,
+		);
+		const p = readerPlugins().find((x) => x.id === `zotero-plugin:${PID}`)!;
+		expect(p.annotationMenu!(ctx("ATT00001"), { ids: ["A"], annotation: ann })).toEqual([]);
+		expect(logs.some((l) => l.includes("boom"))).toBe(true);
+	});
+
+	test("renderSidebarAnnotationHeader publishes annotationHeader and runs the handler with params.annotation", () => {
+		let got: any;
+		z().Reader.registerEventListener("renderSidebarAnnotationHeader", (e: any) => (got = e), PID);
+		const p = readerPlugins().find((x) => x.id === `zotero-plugin:${PID}`)!;
+		expect(p.annotationHeader).toBeDefined();
+		const dispose = createRoot((d) => {
+			p.annotationHeader!(ctx("ATT00001"), () => ann);
+			return d;
+		});
+		dispose();
+		expect(got.params.annotation.id).toBe("ANNO0001");
+		expect(got.reader.tabID).toBe("ATT00001");
+	});
+
+	test("Zotero.Reader._readers / getByTabID reflect the open readers, even after readerExtras is assigned over them", () => {
+		Object.assign(z().Reader, { _readers: [], getByTabID: () => undefined });
+		expect(z().Reader._readers).toEqual([]);
+		const untrack = trackOpenReader(ctx("TAB00001"));
+		try {
+			expect(z().Reader._readers.map((r: any) => r.tabID)).toEqual(["TAB00001"]);
+			const r = z().Reader.getByTabID("TAB00001");
+			expect(r.type).toBe("pdf");
+			expect(r.itemKey).toBe("ITEM0001");
+			expect(r._internalReader.getSelectedAnnotations()).toEqual([]);
+			expect(z().Reader.getByTabID("nope")).toBeUndefined();
+		} finally {
+			untrack();
+		}
+		expect(z().Reader._readers).toEqual([]);
 	});
 });
 

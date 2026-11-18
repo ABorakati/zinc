@@ -3,7 +3,8 @@
 // What is here: Items/Item, Collections/Collection, Libraries, Search (subset), Prefs, Notifier, HTTP, File, Utilities (+ Internal),
 // Date, Promise, ItemTypes/ItemFields/CreatorTypes, Tags.getColor, URI, Users, DB (transaction shim), Intl, debug/log, main-window
 // accessors, launchURL, ProgressWindow (notifications), version and platform flags, initializationPromise / uiReadyPromise.
-// What is not: Zotero.Reader/Notes/Plugins/Translate/Attachments/Sync/Fulltext (other layers or out of scope), SQL access (Zotero.DB.queryAsync
+// Zotero.Translate (Search/Web/Import/Export) and Zotero.Translators run on the core's lookup/import/export/web routes (translate.ts).
+// What is not: Zotero.Reader/Notes/Plugins/Attachments/Sync/Fulltext (other layers or out of scope), SQL access (Zotero.DB.queryAsync
 // rejects), annotations as items, permanent item deletion (erase = trash), numeric ids that match Zotero's database.
 import type { ZoteroItemData } from "../../../../core/src/api-types";
 import type { ItemRow, Library } from "../../contracts";
@@ -21,6 +22,7 @@ import { createModel } from "./model";
 import { createNotifier } from "./notifier";
 import { createPrefs } from "./prefs";
 import { createSchema } from "./schema";
+import { createTranslate, createTranslators } from "./translate";
 import { createUtilities, createZoteroDate, ZoteroPromise } from "./utilities";
 
 export { createIOUtils, createPathUtils };
@@ -61,6 +63,8 @@ export const createZoteroGlobal: CreateZoteroGlobal = (host: PluginHostServices)
 	const notifier = createNotifier(host);
 	const model = createModel(host, schema, notifier.fire);
 	const prefs = createPrefs(host);
+	const translators = createTranslators(host);
+	const translate = createTranslate({ host, model, translators, notify: notifier.fire });
 
 	const init = defer<void>();
 	const ui = defer<void>();
@@ -147,6 +151,8 @@ export const createZoteroGlobal: CreateZoteroGlobal = (host: PluginHostServices)
 		ItemFields: schema.ItemFields,
 		CreatorTypes: schema.CreatorTypes,
 		Prefs: prefs,
+		Translate: translate,
+		Translators: translators,
 		Notifier: notifier.api,
 		HTTP: createHttp(host),
 		File: createZoteroFile(host),
