@@ -113,7 +113,7 @@ Screenshots are in `%TEMP%\zn-plugins\shots\` (`<plugin>-table.png`, `-itemmenu.
 
 - **Zotero's own UI code.** React, `VirtualizedTable` and the collection and item trees have stand-ins, but the note editor (`note-editor`, `Zotero.Notes` internals) and `Zotero_Tabs`/`ZoteroContextPane` in depth cannot run. Zinc's UI is native GPUIX, not Zotero's DOM. better-notes is the main example.
 - **Zinc's own UI is not plugin DOM.** A plugin can style or extend its own elements but not Zinc's item list, item pane fields or reader.
-- **Reader.** The PDF.js iframe (`reader._iframeWindow`) is missing. The mapped events (toolbar, selection popup, sidebar header, annotation context menu and others) have unit tests but were not yet checked in a rendered reader.
+- **Reader.** The PDF.js iframe (`reader._iframeWindow`) is missing. The six mapped events (toolbar, selection popup, sidebar annotation header, and the annotation, View and thumbnail menus) are checked in the real reader by `scripts/shot-reader-zotero-events.tsx <attachment key>`, which drives a fixture plugin through each and screenshots it; the other reader events are kept but never called.
 - **Translation framework.** `Zotero.Translate.Search` and `Web` work for identifiers (DOI, PMID, PMCID, arXiv, ISBN) through Zinc's lookup. Site translators, `Web` with `libraryID: false`, `Zotero.Attachments`, `Zotero.Fulltext` and `HiddenBrowser` are not present.
 - **No SQL.** `Zotero.DB.queryAsync` rejects, because Zinc's database is not Zotero's schema.
 - **Notifier.** It only sees changes made through the plugin layer and Zinc's UI hooks, not sync or other clients.
@@ -136,7 +136,6 @@ bun scripts/shot-plugins.tsx             # every corpus plugin, headless; or: bu
 
 1. Hide a section after the plugin calls `setEnabled(false)`, as Zotero does. This needs an `enabled` signal on `ItemPaneSection` and a way to keep calling `onItemChange` while the section is hidden.
 2. Make `zotero://` links work: the protocol extensions plugins register (better-notes' `zotero://note`) are already collected in `Services.io.getProtocolHandler("zotero")`.
-3. Check the new reader events in a rendered reader, headless.
-4. A file dialog for plugins (`FilePicker`) through Zinc's native dialog.
-5. Draw icons on `menuitem`s, as on buttons.
-6. Real isolation if Zinc ever accepts plugins from unknown sources: a separate process, with the API proxied. The membrane stops the known escapes, not a determined attacker.
+3. A file dialog for plugins (`FilePicker`) through Zinc's native dialog.
+4. Draw icons on `menuitem`s, as on buttons.
+5. Real isolation if Zinc ever accepts plugins from unknown sources: a separate process, with the API proxied. The membrane stops the known escapes, not a determined attacker.
