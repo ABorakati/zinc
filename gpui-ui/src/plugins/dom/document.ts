@@ -207,8 +207,14 @@ export const createPluginWindow: CreatePluginWindow = (docIn, extra) => {
 		get content(): PluginNode | null {
 			return null;
 		}
+		// an accessor pair, not a field: a subclass may override the getter (Zotero's elements) or assign it (better-notes)
+		// (a plain backing property: a #private field throws when `this` is the sandbox membrane's proxy)
+		_useShadowRoot = false;
 		get useShadowRoot(): boolean {
-			return false;
+			return this._useShadowRoot;
+		}
+		set useShadowRoot(v: boolean) {
+			this._useShadowRoot = !!v;
 		}
 		init(): void {}
 		destroy(): void {}

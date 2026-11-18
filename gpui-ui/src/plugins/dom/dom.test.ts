@@ -606,4 +606,33 @@ describe("integration additions (window globals the corpus needs)", () => {
 		expect(early.getAttribute("ready")).toBe("1");
 		expect(early.querySelector("label")?.getAttribute("value")).toBe("hi");
 	});
+
+	test("XULElementBase.useShadowRoot can be assigned (better-notes) or overridden by a getter (Zotero)", () => {
+		const d = xul();
+		const w = createPluginWindow(d as never, {}) as unknown as Record<string, any>;
+		w.customElements.define(
+			"assign-el",
+			class extends w.XULElementBase {
+				constructor() {
+					super();
+					this.useShadowRoot = true;
+				}
+			},
+		);
+		w.customElements.define(
+			"getter-el",
+			class extends w.XULElementBase {
+				get useShadowRoot() {
+					return true;
+				}
+			},
+		);
+		const a = d.createXULElement("assign-el") as unknown as { useShadowRoot: boolean };
+		const g = d.createXULElement("getter-el") as unknown as { useShadowRoot: boolean };
+		w.customElements.define("plain-el", class extends w.XULElementBase {});
+		const plain = d.createXULElement("plain-el") as unknown as { useShadowRoot: boolean };
+		expect(a.useShadowRoot).toBe(true);
+		expect(g.useShadowRoot).toBe(true);
+		expect(plain.useShadowRoot).toBe(false);
+	});
 });
