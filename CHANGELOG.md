@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Pure-Rust GPUI browser edition (`zn-gpui-web`):** the same Rust GPUI interface compiles to single-threaded WebAssembly (`gpui_web` + `gpui_wgpu`) backed by `@sqlite.org/sqlite-wasm` with IndexedDB persistence, bundled fonts/icons, in-memory `hayro` PDF rendering, and both standalone web and Chrome/Edge MV3 extension targets.
 - **Plugin Install and Uninstall in the Rust app:** Settings > Plugins and the Plugin Manager modal now support installing `.znplugin`/`.zip` archives, `manifest.json` files, or folders and removing plugins with an inline two-step confirmation, powered by the embedded Wasmtime runtime (`zn-wasm-runtime`).
 - **Pure-Rust property fuzz suite (`fuzz_rust`):** added 8 deterministic, seed-replayable fuzz targets in `gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs` (BibTeX/RIS/NBIB/CSL/EndNote/MODS/RDF importers, SQLite FTS5 query parser, plugin ZIP/manifest installer, PDF/Reading View extractor, CSL formatter, BBT citekeys, and Word tracked-changes payloads), wired into the nightly fuzz workflow.
+- **Window position and size (macOS):** Zinc opens its window where it was when you last closed it, at the same size. If that screen is no longer connected, macOS moves the window onto one that is.
 
 ### Changed
 
