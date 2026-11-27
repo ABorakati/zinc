@@ -1,0 +1,12 @@
+[package]
+name = "zn-notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Note HTML <-> GFM Markdown converter, sanitizer, and plain-text/title extractor for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true

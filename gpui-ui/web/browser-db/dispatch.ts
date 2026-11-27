@@ -9,6 +9,8 @@
 // - What the host keeps in connector-host-state.json (the save target the user last picked, the in-flight save sessions) is kept in the
 //   library's own `meta` table here, so it survives the offscreen document being closed.
 import type { Database } from "bun:sqlite";
+import { existsSync, readFileSync } from "node:fs";
+import { extname } from "node:path";
 import { SessionManager } from "../../../core/src/connector/session";
 import { connectorRoutes, decodeRFC2047, isBusyError, runConnectorRoute } from "../../../core/src/connector/handlers";
 import { setSelection } from "../../../core/src/connector/state";
@@ -16,17 +18,120 @@ import { resolveTarget } from "../../../core/src/connector/targets";
 import { cancelSession, isCancelled, sessionItems, trashSession } from "../../../connector-host/src/sessions";
 import { hooks } from "../../../core/src/additems/files";
 import { extractFulltext } from "../../../core/src/extract";
+import { resolveStoredPath } from "../../../core/src/files/paths";
+import { indexItem } from "../../../core/src/search";
 
-// Full-text extraction as the host does it, minus the PDF pool: that is a Bun worker (new Worker with env), which a database worker in a
-// browser cannot start; the attempt only logged "full-text extraction failed: worker error" after every PDF save. HTML needs no pool.
-hooks.afterImport = (db: Database, attachmentKey: string) => {
-	const row = db.query("SELECT content_type FROM attachments WHERE item_key = ?").get(attachmentKey) as {
+export interface WasmCore {
+	extract_pdf_text_json(bytes: Uint8Array, max_pages?: number, max_chars?: number): string;
+	extract_html_text_json?(html: string, max_chars?: number): string;
+	wasm_migrate?(db_handle: number): string;
+	wasm_route_api?(db_handle: number, req_json: string): string | undefined;
+	wasm_search_items?(db_handle: number, q: string, opts_json: string): string;
+}
+
+const MAX_PDF_BYTES = 300 * 1024 * 1024;
+
+let wasmCore: WasmCore | null | undefined;
+let wasmCorePromise: Promise<WasmCore | null> | null = null;
+
+/** Inject or clear the `zn_core_wasm` module used for in-browser PDF full-text extraction. */
+export function setWasmCore(mod: WasmCore | null): void {
+	wasmCore = mod;
+	wasmCorePromise = null;
+}
+
+/** Lazily load `zn_core_wasm.js` + `zn_core_wasm_bg.wasm` alongside the worker bundle; returns null when absent. */
+export async function loadWasmCore(): Promise<WasmCore | null> {
+	if (wasmCore !== undefined) return wasmCore;
+	if (wasmCorePromise) return wasmCorePromise;
+	wasmCorePromise = (async () => {
+		try {
+			const base = typeof import.meta.url === "string" ? import.meta.url : "";
+			if (!base) {
+				wasmCore = null;
+				return null;
+			}
+			const jsUrl = new URL("./zn_core_wasm.js", base).href;
+			const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmCore & {
+				default?: (moduleOrPath?: unknown) => Promise<unknown>;
+			};
+			if (typeof mod.default === "function") {
+				const wasmUrl = new URL("./zn_core_wasm_bg.wasm", base).href;
+				await mod.default(wasmUrl);
+			}
+			if (typeof mod.extract_pdf_text_json !== "function") {
+				wasmCore = null;
+				return null;
+			}
+			wasmCore = mod;
+			return mod;
+		} catch {
+			wasmCore = null;
+			return null;
+		} finally {
+			wasmCorePromise = null;
+		}
+	})();
+	return wasmCorePromise;
+}
+
+function attachmentKind(contentType: string | null, path: string | null): "pdf" | "html" | null {
+	const ct = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+	const ext = path ? extname(path).toLowerCase() : "";
+	if (ct === "application/pdf" || (!ct && ext === ".pdf")) return "pdf";
+	if (ct === "text/html" || ct === "application/xhtml+xml" || (!ct && [".html", ".htm", ".xhtml"].includes(ext))) return "html";
+	return null;
+}
+
+/** Extract PDF text via `zn_core_wasm` (`hayro`) and index it into `fulltext` + `search`; no-ops cleanly if Wasm is absent. */
+export async function extractBrowserPdfFulltext(db: Database, attachmentKey: string): Promise<boolean> {
+	const row = db.query("SELECT content_type, path FROM attachments WHERE item_key = ?").get(attachmentKey) as {
 		content_type: string | null;
+		path: string | null;
 	} | null;
-	if (!/html/i.test(row?.content_type ?? "")) return;
-	void extractFulltext(db, attachmentKey).catch((e) =>
-		console.error("[browser-db] full-text extraction failed:", e instanceof Error ? e.message : e),
-	);
+	if (!row || attachmentKind(row.content_type, row.path) !== "pdf") return false;
+	const filePath = resolveStoredPath(db, row.path);
+	if (!filePath || !existsSync(filePath)) return false;
+	if (db.query("SELECT 1 FROM fulltext WHERE attachment_key = ?").get(attachmentKey)) return false;
+
+	const wasm = await loadWasmCore();
+	if (!wasm) return false;
+
+	const raw = readFileSync(filePath);
+	const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+	if (bytes.byteLength === 0 || bytes.byteLength > MAX_PDF_BYTES) return false;
+
+	const parsed = JSON.parse(wasm.extract_pdf_text_json(bytes)) as { text?: string };
+	const text = String(parsed.text ?? "")
+		.replace(/\0/g, "")
+		.replace(/[ \t]+\n/g, "\n")
+		.trim();
+
+	db.query(
+		`INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'hayro-wasm', ?)
+		 ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at`,
+	).run(attachmentKey, text, new Date().toISOString());
+	indexItem(db, attachmentKey);
+	return true;
+}
+
+// Full-text extraction in the browser library: HTML uses core's stripHtml path, and PDFs use pure-Rust `hayro` via zn_core_wasm
+// (no Bun worker pool needed). If zn_core_wasm has not been built yet, PDF extraction is a graceful no-op.
+hooks.afterImport = (db: Database, attachmentKey: string) => {
+	const row = db.query("SELECT content_type, path FROM attachments WHERE item_key = ?").get(attachmentKey) as {
+		content_type: string | null;
+		path: string | null;
+	} | null;
+	const kind = attachmentKind(row?.content_type ?? null, row?.path ?? null);
+	if (kind === "html") {
+		void extractFulltext(db, attachmentKey).catch((e) =>
+			console.error("[browser-db] full-text extraction failed:", e instanceof Error ? e.message : e),
+		);
+	} else if (kind === "pdf") {
+		void extractBrowserPdfFulltext(db, attachmentKey).catch((e) =>
+			console.error("[browser-db] PDF full-text extraction failed:", e instanceof Error ? e.message : e),
+		);
+	}
 };
 
 /** The version the extension sees as the "Zotero" version (as the host does: it only shows it in a few messages). */

@@ -138,6 +138,15 @@ jobs:
         run: |
           mkdir -p core/vendor/fulltext-wasm
           touch core/vendor/fulltext-wasm/fulltext.wasm
+      - name: Cache cargo (core/native)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/native/target
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/native/Cargo.lock', 'core/native/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: cargo-core-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache the Bun canary (AOT)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -214,6 +223,15 @@ jobs:
         run: |
           mkdir -p core/vendor/fulltext-wasm
           touch core/vendor/fulltext-wasm/fulltext.wasm
+      - name: Cache cargo (core/native)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/native/target
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/native/Cargo.lock', 'core/native/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: cargo-core-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache the Bun canary (AOT)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:

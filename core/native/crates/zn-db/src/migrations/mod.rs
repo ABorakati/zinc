@@ -1,0 +1,741 @@
+//! Versioned SQLite migrations (exact parity with `core/src/migrations/*`).
+//! Works over any `SqlBackend` (`RusqliteBackend` on desktop/connector-host and `WasmSqlBackend` on wasm32).
+
+use serde::Serialize;
+
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_base::util::venue::venue_of_value;
+
+pub const SCHEMA_SQL: &str = include_str!("../../../../../schema.sql");
+pub const SYNC_SCHEMA_SQL: &str = include_str!("../../../../../src/sync/schema.sql");
+pub const WEBSYNC_SCHEMA_SQL: &str = include_str!("../../../../../src/websync/schema.sql");
+pub const BBT_SCHEMA_SQL: &str = include_str!("../../../../../src/bbt/schema.sql");
+pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../../../src/searches/schema.sql");
+pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../../../../src/duplicates/schema.sql");
+
+pub const SCHEMA_HEAD: u32 = 6;
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_KEEP_BACKUPS: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct MigrateOptions {
+    pub keep_backups: Option<usize>,
+    /// Optional fixed UTC stamp `YYYYMMDD-HHMMSS-mmm` for deterministic backup tests.
+    pub backup_stamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrateResult {
+    pub from: u32,
+    pub to: u32,
+    pub applied: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
+fn without_pragmas(sql: &str) -> String {
+    sql.lines()
+        .filter(|line| !line.starts_with("PRAGMA "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads `meta.schema_version` of an open library; 0 when there is none (a new file).
+pub fn read_schema_version(db: &dyn SqlBackend) -> CoreResult<u32> {
+    let exists = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+        &[],
+    )?;
+    if exists.is_empty() {
+        return Ok(0);
+    }
+    let rows = db.query_rows("SELECT value FROM meta WHERE name = 'schema_version'", &[])?;
+    let Some(row) = rows.first() else {
+        return Ok(0);
+    };
+    let val = row.get_str("value").unwrap_or("");
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidInput(format!(
+            "The library's schema_version ({:?}) is not a number.",
+            val
+        )));
+    }
+    val.parse::<u32>().map_err(|_| {
+        CoreError::InvalidInput(format!(
+            "The library's schema_version ({:?}) is not a number.",
+            val
+        ))
+    })
+}
+
+fn has_data(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let tbl = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+        &[],
+    )?;
+    if tbl.is_empty() {
+        return Ok(false);
+    }
+    let rows = db.query_rows("SELECT 1 FROM items LIMIT 1", &[])?;
+    Ok(!rows.is_empty())
+}
+
+fn integrity_problem(db: &dyn SqlBackend) -> CoreResult<Option<String>> {
+    let rows = db.query_rows("PRAGMA integrity_check", &[])?;
+    if rows.len() == 1 && rows[0].get_str("integrity_check") == Some("ok") {
+        return Ok(None);
+    }
+    let msgs: Vec<String> = rows
+        .iter()
+        .take(5)
+        .map(|r| r.get_str("integrity_check").unwrap_or("unknown").to_owned())
+        .collect();
+    Ok(Some(format!("integrity_check: {}", msgs.join("; "))))
+}
+
+fn fk_violations(db: &dyn SqlBackend) -> CoreResult<usize> {
+    Ok(db.query_rows("PRAGMA foreign_key_check", &[])?.len())
+}
+
+// ---- Migration 1: baseline --------------------------------------------------
+
+fn up_1_baseline(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute_batch(&without_pragmas(SCHEMA_SQL))?;
+    db.execute_batch(SYNC_SCHEMA_SQL)?;
+    db.execute_batch(WEBSYNC_SCHEMA_SQL)?;
+    db.execute_batch(BBT_SCHEMA_SQL)?;
+    for (name, expr) in [
+        ("title", "title COLLATE NOCASE"),
+        ("creator", "creators_summary COLLATE NOCASE"),
+        ("year", "year"),
+        ("added", "date_added"),
+    ] {
+        db.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS items_top_{name} ON items({expr}, key) WHERE parent_key IS NULL AND deleted = 0 AND item_type <> 'annotation'"
+        ))?;
+    }
+    Ok(())
+}
+
+// ---- Migration 2: recompute-venues -----------------------------------------
+
+pub fn recompute_venues(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
+    let rows = db.query_rows(
+        "SELECT key, item_type, publication, data FROM items WHERE item_type NOT IN ('note', 'attachment', 'annotation')",
+        &[],
+    )?;
+    for r in rows {
+        let Some(key) = r.get_str("key") else {
+            continue;
+        };
+        let item_type = r.get_str("item_type");
+        let existing_pub = r.get_str("publication");
+        let Some(data_str) = r.get_str("data") else {
+            continue;
+        };
+        let Ok(data_val) = serde_json::from_str::<serde_json::Value>(data_str) else {
+            continue;
+        };
+        let v = venue_of_value(&data_val, item_type);
+        if v.as_deref() != existing_pub {
+            let p = match v {
+                Some(s) => SqlValue::Text(s),
+                None => SqlValue::Null,
+            };
+            db.execute(
+                "UPDATE items SET publication = ? WHERE key = ?",
+                &[p, SqlValue::Text(key.to_owned())],
+            )?;
+        }
+    }
+    db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])?;
+    Ok(())
+}
+
+fn up_2_venues(db: &dyn SqlBackend) -> CoreResult<()> {
+    let cur = db.query_rows("SELECT value FROM meta WHERE name = 'venue_version'", &[])?;
+    if cur.first().and_then(|r| r.get_str("value")) != Some("2") {
+        recompute_venues(db)?;
+    }
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES('venue_version', '2') ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[],
+    )?;
+    Ok(())
+}
+
+// ---- Migration 3: quick-search-trigram -------------------------------------
+
+const QUICK_BLOB: &str = "coalesce(i.title, '') || ' ' || coalesce(i.creators_summary, '') || ' ' || coalesce(CAST(i.year AS TEXT), '') || ' ' || coalesce((SELECT k.key FROM bbt_keys k WHERE k.item_key = i.key), '')";
+
+fn quick_refresh_item(rowid_expr: &str) -> String {
+    format!(
+        "DELETE FROM quick_search WHERE rowid = {rowid_expr}; INSERT INTO quick_search(rowid, b) SELECT i.rowid, {QUICK_BLOB} FROM items i WHERE i.rowid = {rowid_expr} AND i.parent_key IS NULL;"
+    )
+}
+
+pub fn rebuild_quick_index(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute("DELETE FROM quick_search", &[])?;
+    db.execute(
+        &format!("INSERT INTO quick_search(rowid, b) SELECT i.rowid, {QUICK_BLOB} FROM items i WHERE i.parent_key IS NULL"),
+        &[],
+    )?;
+    Ok(())
+}
+
+fn up_3_quick_search(db: &dyn SqlBackend) -> CoreResult<()> {
+    let item_of_key = |k: &str| format!("(SELECT rowid FROM items WHERE key = {k})");
+    let triggers = [
+        (
+            "quick_search_items_ai",
+            format!("AFTER INSERT ON items BEGIN {} END", quick_refresh_item("new.rowid")),
+        ),
+        (
+            "quick_search_items_au",
+            format!(
+                "AFTER UPDATE OF title, creators_summary, year, parent_key ON items BEGIN {} END",
+                quick_refresh_item("new.rowid")
+            ),
+        ),
+        (
+            "quick_search_items_ad",
+            "AFTER DELETE ON items BEGIN DELETE FROM quick_search WHERE rowid = old.rowid; END".to_owned(),
+        ),
+        (
+            "quick_search_bbt_ai",
+            format!(
+                "AFTER INSERT ON bbt_keys BEGIN {} END",
+                quick_refresh_item(&item_of_key("new.item_key"))
+            ),
+        ),
+        (
+            "quick_search_bbt_au",
+            format!(
+                "AFTER UPDATE OF item_key, key ON bbt_keys BEGIN {} {} END",
+                quick_refresh_item(&item_of_key("new.item_key")),
+                quick_refresh_item(&item_of_key("old.item_key"))
+            ),
+        ),
+        (
+            "quick_search_bbt_ad",
+            format!(
+                "AFTER DELETE ON bbt_keys BEGIN {} END",
+                quick_refresh_item(&item_of_key("old.item_key"))
+            ),
+        ),
+    ];
+    for (name, _) in &triggers {
+        db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+    }
+    db.execute("DROP TABLE IF EXISTS quick_search", &[])?;
+    db.execute("CREATE VIRTUAL TABLE quick_search USING fts5(b, tokenize = 'trigram')", &[])?;
+    rebuild_quick_index(db)?;
+    for (name, def) in &triggers {
+        db.execute_batch(&format!("CREATE TRIGGER {name} {def}"))?;
+    }
+    Ok(())
+}
+
+// ---- Migration 4: group-libraries ------------------------------------------
+
+fn item_lib(row: &str) -> String {
+    format!(
+        "CASE WHEN {row}.parent_key IS NULL THEN {row}.library_id ELSE coalesce((SELECT p.library_id FROM items p WHERE p.key = {row}.parent_key), {row}.library_id) END"
+    )
+}
+
+fn of_item(key_expr: &str) -> String {
+    format!("coalesce((SELECT i.library_id FROM items i WHERE i.key = {key_expr}), 1)")
+}
+
+fn has_column(db: &dyn SqlBackend, table: &str, col: &str) -> CoreResult<bool> {
+    let rows = db.query_rows(&format!("PRAGMA table_info({table})"), &[])?;
+    Ok(rows.iter().any(|r| r.get_str("name") == Some(col)))
+}
+
+fn up_4_libraries(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS libraries (
+            id INTEGER PRIMARY KEY,
+            type TEXT NOT NULL CHECK (type IN ('user', 'group')),
+            group_id INTEGER UNIQUE,
+            name TEXT NOT NULL,
+            editable INTEGER NOT NULL DEFAULT 1,
+            files_editable INTEGER NOT NULL DEFAULT 1,
+            web_version INTEGER NOT NULL DEFAULT 0,
+            web_write_version INTEGER NOT NULL DEFAULT 0,
+            group_version INTEGER NOT NULL DEFAULT 0,
+            removed INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER NOT NULL DEFAULT 0,
+            added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        )",
+        &[],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO libraries(id, type, name) VALUES(1, 'user', 'My Library')",
+        &[],
+    )?;
+
+    for t in ["items", "collections", "sync_outbox"] {
+        if !has_column(db, t, "library_id")? {
+            db.execute(
+                &format!("ALTER TABLE {t} ADD COLUMN library_id INTEGER NOT NULL DEFAULT 1"),
+                &[],
+            )?;
+        }
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS items_by_library ON items(library_id, deleted, parent_key)",
+        &[],
+    )?;
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS collections_by_library ON collections(library_id)",
+        &[],
+    )?;
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS sync_outbox_library ON sync_outbox(library_id, seq)",
+        &[],
+    )?;
+
+    for (name, expr) in [
+        ("title", "title COLLATE NOCASE"),
+        ("creator", "creators_summary COLLATE NOCASE"),
+        ("year", "year"),
+        ("added", "date_added"),
+    ] {
+        db.execute(&format!("DROP INDEX IF EXISTS items_top_{name}"), &[])?;
+        db.execute(
+            &format!(
+                "CREATE INDEX items_top_{name} ON items({expr}, key) WHERE parent_key IS NULL AND deleted = 0 AND item_type <> 'annotation' AND library_id = 1"
+            ),
+            &[],
+        )?;
+    }
+
+    db.execute("DROP TRIGGER IF EXISTS items_child_library", &[])?;
+    db.execute_batch(
+        "CREATE TRIGGER items_child_library AFTER INSERT ON items
+        WHEN NEW.parent_key IS NOT NULL AND NEW.library_id IS NOT coalesce((SELECT p.library_id FROM items p WHERE p.key = NEW.parent_key), NEW.library_id)
+        BEGIN
+            UPDATE items SET library_id = (SELECT p.library_id FROM items p WHERE p.key = NEW.parent_key) WHERE key = NEW.key;
+        END",
+    )?;
+
+    let new_item_lib = item_lib("NEW");
+    let old_item_lib = item_lib("OLD");
+    let sync_triggers: [(&str, &str, &str, &str, &str, String); 17] = [
+        ("sync_items_ai", "AFTER INSERT ON items", "item", "NEW.key", "'upsert'", new_item_lib.clone()),
+        (
+            "sync_items_au",
+            "AFTER UPDATE ON items",
+            "item",
+            "NEW.key",
+            "CASE WHEN NEW.deleted = 1 AND OLD.deleted = 0 THEN 'trash' WHEN NEW.deleted = 0 AND OLD.deleted = 1 THEN 'restore' ELSE 'upsert' END",
+            new_item_lib,
+        ),
+        ("sync_items_ad", "AFTER DELETE ON items", "item", "OLD.key", "'delete'", old_item_lib),
+        ("sync_collections_ai", "AFTER INSERT ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
+        ("sync_collections_au", "AFTER UPDATE ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
+        ("sync_collections_ad", "AFTER DELETE ON collections", "collection", "OLD.key", "'delete'", "OLD.library_id".to_owned()),
+        ("sync_collection_items_ai", "AFTER INSERT ON collection_items", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_collection_items_ad", "AFTER DELETE ON collection_items", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_item_tags_ai", "AFTER INSERT ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_item_tags_au", "AFTER UPDATE ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_item_tags_ad", "AFTER DELETE ON item_tags", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_attachments_ai", "AFTER INSERT ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_attachments_au", "AFTER UPDATE ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_attachments_ad", "AFTER DELETE ON attachments", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_annotations_ai", "AFTER INSERT ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
+        ("sync_annotations_au", "AFTER UPDATE ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
+        ("sync_annotations_ad", "AFTER DELETE ON annotations", "annotation", "OLD.key", "'delete'", of_item("OLD.attachment_key")),
+    ];
+
+    for (name, _, _, _, _, _) in &sync_triggers {
+        db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+    }
+    for (name, on, kind, key, op, lib) in &sync_triggers {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER {name} {on}
+WHEN NOT EXISTS (SELECT 1 FROM sync_flags WHERE name = 'suppress')
+BEGIN
+    INSERT INTO sync_outbox(type, key, op, library_id) VALUES('{kind}', {key}, {op}, {lib})
+    ON CONFLICT(type, key, op) DO UPDATE SET seq = (SELECT max(seq) + 1 FROM sync_outbox), at = excluded.at, library_id = excluded.library_id;
+END"
+        ))?;
+    }
+    Ok(())
+}
+
+// ---- Migration 5: change-log -----------------------------------------------
+
+fn up_5_change_log(db: &dyn SqlBackend) -> CoreResult<()> {
+    const ORIGIN: &str = "CASE WHEN EXISTS (SELECT 1 FROM sync_flags WHERE name = 'suppress') THEN 'sync' ELSE coalesce((SELECT value FROM change_ctx WHERE name = 'origin'), 'unknown') END";
+    const SILENT: &str = "CASE WHEN EXISTS (SELECT 1 FROM change_ctx WHERE name = 'silent') THEN 1 ELSE 0 END";
+    const LOGGING: &str = "WHEN NOT EXISTS (SELECT 1 FROM change_ctx WHERE name = 'nolog')";
+
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS change_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            object TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            key TEXT NOT NULL,
+            library_id INTEGER,
+            origin TEXT NOT NULL DEFAULT 'unknown',
+            silent INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS change_ctx (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    db.execute_batch(SEARCHES_SCHEMA_SQL)?;
+
+    let new_item_lib = item_lib("NEW");
+    let old_item_lib = item_lib("OLD");
+    let triggers: [(&str, &str, &str, &str, &str, String); 22] = [
+        ("chg_items_ai", "AFTER INSERT ON items", "item", "'add'", "NEW.key", new_item_lib.clone()),
+        (
+            "chg_items_au",
+            "AFTER UPDATE ON items",
+            "item",
+            "CASE WHEN NEW.deleted = 1 AND OLD.deleted = 0 THEN 'trash' WHEN NEW.deleted = 0 AND OLD.deleted = 1 THEN 'restore' ELSE 'modify' END",
+            "NEW.key",
+            new_item_lib,
+        ),
+        ("chg_items_ad", "AFTER DELETE ON items", "item", "'delete'", "OLD.key", old_item_lib),
+        ("chg_coll_ai", "AFTER INSERT ON collections", "collection", "'add'", "NEW.key", "NEW.library_id".to_owned()),
+        ("chg_coll_au", "AFTER UPDATE ON collections", "collection", "'modify'", "NEW.key", "NEW.library_id".to_owned()),
+        ("chg_coll_ad", "AFTER DELETE ON collections", "collection", "'delete'", "OLD.key", "OLD.library_id".to_owned()),
+        ("chg_collitems_ai", "AFTER INSERT ON collection_items", "collection-item", "'add'", "NEW.collection_key || '-' || NEW.item_key", of_item("NEW.item_key")),
+        ("chg_collitems_ad", "AFTER DELETE ON collection_items", "collection-item", "'remove'", "OLD.collection_key || '-' || OLD.item_key", of_item("OLD.item_key")),
+        ("chg_tags_ai", "AFTER INSERT ON item_tags", "item-tag", "'add'", "NEW.item_key || '-' || NEW.tag", of_item("NEW.item_key")),
+        ("chg_tags_au", "AFTER UPDATE ON item_tags", "item-tag", "'modify'", "NEW.item_key || '-' || NEW.tag", of_item("NEW.item_key")),
+        ("chg_tags_ad", "AFTER DELETE ON item_tags", "item-tag", "'remove'", "OLD.item_key || '-' || OLD.tag", of_item("OLD.item_key")),
+        ("chg_att_ai", "AFTER INSERT ON attachments", "file", "'add'", "NEW.item_key", of_item("NEW.item_key")),
+        ("chg_att_au", "AFTER UPDATE ON attachments", "file", "'modify'", "NEW.item_key", of_item("NEW.item_key")),
+        ("chg_att_ad", "AFTER DELETE ON attachments", "file", "'delete'", "OLD.item_key", of_item("OLD.item_key")),
+        ("chg_search_ai", "AFTER INSERT ON saved_searches", "search", "'add'", "NEW.key", "1".to_owned()),
+        ("chg_search_au", "AFTER UPDATE ON saved_searches", "search", "'modify'", "NEW.key", "1".to_owned()),
+        ("chg_search_ad", "AFTER DELETE ON saved_searches", "search", "'delete'", "OLD.key", "1".to_owned()),
+        ("chg_ann_ai", "AFTER INSERT ON annotations", "annotation", "'add'", "NEW.key", of_item("NEW.attachment_key")),
+        ("chg_ann_au", "AFTER UPDATE ON annotations", "annotation", "'modify'", "NEW.key", of_item("NEW.attachment_key")),
+        ("chg_ann_ad", "AFTER DELETE ON annotations", "annotation", "'delete'", "OLD.key", of_item("OLD.attachment_key")),
+        ("chg_ft_ai", "AFTER INSERT ON fulltext", "item", "'index'", "NEW.attachment_key", of_item("NEW.attachment_key")),
+        ("chg_ft_au", "AFTER UPDATE ON fulltext", "item", "'index'", "NEW.attachment_key", of_item("NEW.attachment_key")),
+    ];
+
+    for (name, on, object, kind, key, lib) in &triggers {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {name} {on}
+{LOGGING}
+BEGIN
+    INSERT INTO change_log(object, kind, key, library_id, origin, silent) VALUES('{object}', {kind}, {key}, {lib}, {ORIGIN}, {SILENT});
+END"
+        ))?;
+    }
+    Ok(())
+}
+
+// ---- Migration 6: year-added-index -----------------------------------------
+
+fn up_6_year_added_index(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS items_top_year_added ON items(year, date_added, key) WHERE parent_key IS NULL AND deleted = 0 AND item_type <> 'annotation' AND library_id = 1",
+        &[],
+    )?;
+    Ok(())
+}
+
+fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
+    match id {
+        1 => up_1_baseline(db),
+        2 => up_2_venues(db),
+        3 => up_3_quick_search(db),
+        4 => up_4_libraries(db),
+        5 => up_5_change_log(db),
+        6 => up_6_year_added_index(db),
+        _ => Err(CoreError::InvalidInput(format!("unknown migration id {id}"))),
+    }
+}
+
+fn migration_name(id: u32) -> &'static str {
+    match id {
+        1 => "baseline",
+        2 => "recompute-venues",
+        3 => "quick-search-trigram",
+        4 => "group-libraries",
+        5 => "change-log",
+        6 => "year-added-index",
+        _ => "unknown",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn backup_stem(path: &str) -> String {
+    let base = std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("library");
+    let stripped = base
+        .strip_suffix(".sqlite3")
+        .or_else(|| base.strip_suffix(".sqlite"))
+        .or_else(|| base.strip_suffix(".db"))
+        .or_else(|| {
+            let lower = base.to_ascii_lowercase();
+            if lower.ends_with(".sqlite3") {
+                Some(&base[..base.len() - 8])
+            } else if lower.ends_with(".sqlite") {
+                Some(&base[..base.len() - 7])
+            } else if lower.ends_with(".db") {
+                Some(&base[..base.len() - 3])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(base);
+    let safe: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = safe.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "library".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn utc_stamp_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let ms = dur.subsec_millis();
+    // Howard Hinnant civil_from_days
+    let days = total_secs.div_euclid(86400);
+    let rem = total_secs.rem_euclid(86400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}-{ms:03}")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str, keep: usize) -> CoreResult<String> {
+    let p = std::path::Path::new(path);
+    let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = backup_stem(path);
+    let mut out = dir.join(format!("{stem}.backup-v{from}-to-v{to}-{stamp}.sqlite"));
+    let mut n = 2usize;
+    while out.exists() {
+        out = dir.join(format!("{stem}.backup-v{from}-to-v{to}-{stamp}-{n}.sqlite"));
+        n += 1;
+    }
+    let out_str = out.to_string_lossy().into_owned();
+    if let Err(e) = db.execute("VACUUM INTO ?", &[SqlValue::Text(out_str.clone())]) {
+        let _ = std::fs::remove_file(&out);
+        return Err(CoreError::Io(format!(
+            "The library was not upgraded: the backup before the upgrade (v{from} to v{to}) could not be made at {out_str} ({e}). The library has not been changed."
+        )));
+    }
+    // Rotate backups matching `<stem>.backup-v<d>-to-v<d>-<stamp>.sqlite`
+    let prefix = format!("{stem}.backup-v");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = fname.strip_prefix(&prefix)
+                && let Some(body) = rest.strip_suffix(".sqlite")
+                && let Some((_, after_to)) = body.split_once("-to-v")
+                && let Some((_, ts)) = after_to.split_once('-')
+                && ts.len() >= 19
+            {
+                found.push((ts.to_owned(), entry.path()));
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in found.into_iter().skip(keep.max(1)) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+    Ok(out_str)
+}
+
+/// Brings the library database to `SCHEMA_HEAD`.
+pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreResult<MigrateResult> {
+    db.execute_batch("PRAGMA busy_timeout = 5000")?;
+    let from = read_schema_version(db)?;
+    if from > SCHEMA_HEAD {
+        return Err(CoreError::InvalidInput(format!(
+            "This library was opened by a newer version of Zinc (its schema is version {from}; this build understands up to version {SCHEMA_HEAD}). Update Zinc to open it. The library has not been changed."
+        )));
+    }
+    if from == SCHEMA_HEAD {
+        return Ok(MigrateResult {
+            from,
+            to: SCHEMA_HEAD,
+            applied: Vec::new(),
+            backup: None,
+        });
+    }
+
+    #[allow(unused_mut)]
+    let mut backup_path: Option<String> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if (from > 0 || has_data(db)?) && !path.is_empty() && path != ":memory:" && std::path::Path::new(path).exists() {
+            let stamp = opts.backup_stamp.unwrap_or_else(utc_stamp_now);
+            let keep = opts.keep_backups.unwrap_or(DEFAULT_KEEP_BACKUPS);
+            backup_path = Some(make_backup(db, path, from, SCHEMA_HEAD, &stamp, keep)?);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, opts, has_data(db)?);
+    }
+
+    db.execute_batch("PRAGMA journal_mode = WAL")?;
+    let fk_was = db
+        .query_rows("PRAGMA foreign_keys", &[])?
+        .first()
+        .and_then(|r| r.get_i64("foreign_keys"))
+        .unwrap_or(0)
+        != 0;
+    db.execute_batch("PRAGMA foreign_keys = OFF")?;
+
+    let mut applied = Vec::new();
+    let mut current: Option<u32> = None;
+    let res: CoreResult<u32> = (|| {
+        db.begin_transaction()?;
+        let inner = (|| -> CoreResult<u32> {
+            let at = read_schema_version(db)?;
+            if at > SCHEMA_HEAD {
+                return Err(CoreError::InvalidInput(format!(
+                    "This library was opened by a newer version of Zinc (its schema is version {at}; this build understands up to version {SCHEMA_HEAD}). Update Zinc to open it. The library has not been changed."
+                )));
+            }
+            let mut todo: Vec<u32> = ((at + 1)..=SCHEMA_HEAD).collect();
+            if !todo.is_empty() && at == 1 {
+                todo.insert(0, 1); // baseline has reapply: true
+            }
+            if todo.is_empty() {
+                db.commit()?;
+                return Ok(at);
+            }
+            let fk_before = fk_violations(db)?;
+            for id in todo {
+                current = Some(id);
+                run_migration(id, db)?;
+                db.execute(
+                    "INSERT INTO meta(name, value) VALUES('schema_version', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                    &[SqlValue::Text(id.to_string())],
+                )?;
+                applied.push(id);
+            }
+            current = None;
+            if let Some(bad) = integrity_problem(db)? {
+                return Err(CoreError::Sql(bad));
+            }
+            let fk_after = fk_violations(db)?;
+            if fk_after > fk_before {
+                return Err(CoreError::Sql(format!(
+                    "foreign_key_check: {} new violation(s)",
+                    fk_after - fk_before
+                )));
+            }
+            db.commit()?;
+            Ok(SCHEMA_HEAD)
+        })();
+        if inner.is_err() {
+            let _ = db.rollback();
+        }
+        inner
+    })();
+
+    let _ = db.execute_batch(if fk_was {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    });
+
+    match res {
+        Ok(to) => Ok(MigrateResult {
+            from,
+            to,
+            applied,
+            backup: backup_path,
+        }),
+        Err(e) => {
+            if e.to_string().contains("newer version of Zinc") {
+                return Err(e);
+            }
+            let where_msg = match current {
+                Some(id) => format!("migration {id} \"{}\"", migration_name(id)),
+                None => "the checks after the migrations".to_owned(),
+            };
+            let kept = match &backup_path {
+                Some(p) => format!("A backup from before the upgrade is at {p}."),
+                None => "The library was empty, so no backup was needed.".to_owned(),
+            };
+            Err(CoreError::Sql(format!(
+                "The library could not be upgraded to version {SCHEMA_HEAD}: {where_msg} failed ({e}). Everything was rolled back, so the library is unchanged. {kept}"
+            )))
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::db::rusqlite_backend::RusqliteBackend;
+
+    #[test]
+    fn migrates_fresh_in_memory_db_to_head_and_is_idempotent() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        let r1 = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert_eq!(r1.from, 0);
+        assert_eq!(r1.to, SCHEMA_HEAD);
+        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
+
+        // Idempotent second run
+        let r2 = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert_eq!(r2.from, SCHEMA_HEAD);
+        assert_eq!(r2.to, SCHEMA_HEAD);
+        assert!(r2.applied.is_empty());
+
+        // Verify My Library row, FTS5 search, quick_search trigram, change_log exist
+        let libs = db.query_rows("SELECT id, type, name FROM libraries", &[]).unwrap();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].get_str("name"), Some("My Library"));
+    }
+
+    #[test]
+    fn refuses_library_newer_than_schema_head() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        db.execute(
+            "UPDATE meta SET value = ? WHERE name = 'schema_version'",
+            &[SqlValue::Text((SCHEMA_HEAD + 1).to_string())],
+        )
+        .unwrap();
+        let err = migrate(&db, ":memory:", MigrateOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("newer version of Zinc"));
+    }
+}

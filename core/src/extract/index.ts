@@ -4,6 +4,7 @@
 import type { Database } from "bun:sqlite";
 import { extname } from "node:path";
 import { resolveStoredPath } from "../files/paths";
+import { nativeSlice } from "../native";
 import { indexItem, stripHtml } from "../search";
 import { ExtractError, extractPdfText } from "./pool";
 
@@ -49,12 +50,29 @@ export async function extractFulltext(db: Database, attachmentKey: string, opts:
 
 	let text: string;
 	let pages: number | undefined;
+	const native = nativeSlice("EXTRACT");
 	if (kind === "pdf") {
-		const res = await extractPdfText(await file.arrayBuffer());
-		text = res.text;
-		pages = res.pages;
+		if (native) {
+			try {
+				const bytes = new Uint8Array(await file.arrayBuffer());
+				const res = JSON.parse(native.extractPdfTextJson(bytes)) as { text: string; total_pages?: number; pages?: number };
+				text = res.text;
+				pages = res.total_pages ?? res.pages;
+			} catch (e) {
+				throw new ExtractError("corrupt", e instanceof Error ? e.message : String(e));
+			}
+		} else {
+			const res = await extractPdfText(await file.arrayBuffer());
+			text = res.text;
+			pages = res.pages;
+		}
 	} else {
-		text = stripHtml(await file.text());
+		if (native) {
+			const res = JSON.parse(native.extractHtmlTextJson(await file.text())) as { text: string };
+			text = res.text;
+		} else {
+			text = stripHtml(await file.text());
+		}
 	}
 	// NUL bytes break FTS tokenising and some SQLite tooling.
 	text = text

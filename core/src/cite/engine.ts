@@ -16,6 +16,7 @@ const FETCH_TIMEOUT_MS = 60_000;
 const INDEX_MAX_AGE_MS = 24 * 3600 * 1000;
 const INDEX_RETRY_MS = 3600 * 1000;
 const PREVIEW_CACHE_MAX = 300;
+const ENGINE_CACHE_MAX = 12;
 const STYLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/;
 const LOCALE_RE = /^[a-z]{2,3}(-[A-Z0-9]{2,4})?$/;
 
@@ -493,19 +494,81 @@ export interface FormatInput {
 	formats: CiteFormat[];
 }
 
-function newEngine(styleXml: string, locales: Map<string, string>, lang: string, items: ZoteroItemData[]) {
-	const csl = new Map(items.map((d) => [d.key, itemToCsl(d)]));
-	const sys = {
-		retrieveLocale: (l: string) => locales.get(l) ?? locales.get(l.split("-")[0]!) ?? locales.get("en-US") ?? false,
-		retrieveItem: (id: string) => csl.get(id),
+interface CachedEngine {
+	key: string;
+	styleXml: string;
+	localeSig: string;
+	engine: InstanceType<typeof CSL.Engine>;
+	items: Map<string, unknown>;
+	locales: Map<string, string>;
+}
+
+const engineCache = new Map<string, CachedEngine>();
+
+/** Drop all cached compiled CSL.Engine instances (e.g. in tests or to reclaim memory). */
+export function clearEngineCache(): void {
+	engineCache.clear();
+}
+
+function fingerprintLocales(locales: Map<string, string>): string {
+	return [...locales.entries()]
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([k, v]) => `${k}:${Bun.hash(v)}:${v.length}`)
+		.join("|");
+}
+
+/**
+ * Reuse a compiled CSL.Engine for identical (style XML, locale XMLs, lang) to skip citeproc-js's
+ * expensive XML parse (~600ms for APA). All formatting work using the returned holder is synchronous,
+ * so concurrent async callers cannot interleave on the same engine.
+ */
+function acquireEngine(styleXml: string, locales: Map<string, string>, lang: string, items: ZoteroItemData[]): CachedEngine {
+	const localeSig = fingerprintLocales(locales);
+	const key = `${lang}\0${localeSig}\0${Bun.hash(styleXml)}\0${styleXml.length}`;
+	const hit = engineCache.get(key);
+	if (hit && hit.styleXml === styleXml && hit.localeSig === localeSig) {
+		engineCache.delete(key);
+		engineCache.set(key, hit);
+		hit.locales = locales;
+		hit.items.clear();
+		for (const d of items) hit.items.set(d.key, itemToCsl(d));
+		hit.engine.restoreProcessorState([]);
+		return hit;
+	}
+	const itemMap = new Map<string, unknown>();
+	for (const d of items) itemMap.set(d.key, itemToCsl(d));
+	const holder: CachedEngine = {
+		key,
+		styleXml,
+		localeSig,
+		items: itemMap,
+		locales,
+		engine: null as unknown as InstanceType<typeof CSL.Engine>,
 	};
-	return new CSL.Engine(sys, styleXml, lang, false);
+	const sys = {
+		retrieveLocale: (l: string) =>
+			holder.locales.get(l) ?? holder.locales.get(l.split("-")[0]!) ?? holder.locales.get("en-US") ?? false,
+		retrieveItem: (id: string) => holder.items.get(id),
+	};
+	holder.engine = new CSL.Engine(sys, styleXml, lang, false);
+	if (engineCache.has(key)) engineCache.delete(key);
+	else if (engineCache.size >= ENGINE_CACHE_MAX) {
+		const oldest = engineCache.keys().next().value;
+		if (oldest !== undefined) engineCache.delete(oldest);
+	}
+	engineCache.set(key, holder);
+	return holder;
+}
+
+function evictEngine(holder: CachedEngine): void {
+	if (engineCache.get(holder.key) === holder) engineCache.delete(holder.key);
 }
 
 function runOnce(engine: InstanceType<typeof CSL.Engine>, items: ZoteroItemData[], mode: CiteMode, format: CiteFormat): string {
 	engine.setOutputFormat(format);
 	const ids = items.map((d) => d.key);
 	if (mode === "citation") {
+		engine.restoreProcessorState([]);
 		engine.updateItems(ids);
 		const note = engine.opt.xclass === "note";
 		const [, out] = engine.processCitationCluster(
@@ -545,9 +608,16 @@ export async function formatItems(store: StyleStore, input: FormatInput): Promis
 	const { xml, defaultLocale } = await store.resolveStyle(input.style);
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
 	const out: Record<CiteFormat, string | undefined> = { html: undefined, text: undefined, rtf: undefined };
-	const engine = newEngine(xml, locales, lang, input.items);
-	for (const f of input.formats) out[f] = runOnce(engine, input.items, input.mode, f);
-	return out;
+	const holder = acquireEngine(xml, locales, lang, input.items);
+	try {
+		for (const f of input.formats) out[f] = runOnce(holder.engine, input.items, input.mode, f);
+		return out;
+	} catch (e) {
+		if (!(e instanceof HttpError)) evictEngine(holder);
+		throw e;
+	} finally {
+		holder.items.clear();
+	}
 }
 
 export interface PreviewResult {
@@ -566,32 +636,35 @@ export async function previewItems(
 ): Promise<PreviewResult> {
 	const { xml, defaultLocale } = await store.resolveStyle(input.style, 0, "preview");
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
-	const csl = new Map(input.items.map((d) => [d.key, itemToCsl(d)]));
-	const sys = {
-		retrieveLocale: (l: string) => locales.get(l) ?? locales.get(l.split("-")[0]!) ?? locales.get("en-US") ?? false,
-		retrieveItem: (id: string) => csl.get(id),
-	};
-	const engine = new CSL.Engine(sys, xml, lang, false);
-	engine.setOutputFormat("html");
-	const ids = input.items.map((d) => d.key);
-	engine.updateItems(ids);
-	const note = engine.opt.xclass === "note";
-	const latest = new Map<string, string>();
-	const pre: [string, number][] = [];
-	for (let i = 0; i < ids.length; i++) {
-		const cid = `pv${i}`;
-		const ni = note ? i + 1 : 0;
-		const [, out] = engine.processCitationCluster(
-			{ citationID: cid, citationItems: [{ id: ids[i] }], properties: { noteIndex: ni } },
-			pre.slice(),
-			[],
-		);
-		for (const o of out) latest.set(o[2] as string, o[1]);
-		pre.push([cid, ni]);
+	const holder = acquireEngine(xml, locales, lang, input.items);
+	try {
+		const engine = holder.engine;
+		engine.setOutputFormat("html");
+		const ids = input.items.map((d) => d.key);
+		engine.updateItems(ids);
+		const note = engine.opt.xclass === "note";
+		const latest = new Map<string, string>();
+		const pre: [string, number][] = [];
+		for (let i = 0; i < ids.length; i++) {
+			const cid = `pv${i}`;
+			const ni = note ? i + 1 : 0;
+			const [, out] = engine.processCitationCluster(
+				{ citationID: cid, citationItems: [{ id: ids[i] }], properties: { noteIndex: ni } },
+				pre.slice(),
+				[],
+			);
+			for (const o of out) latest.set(o[2] as string, o[1]);
+			pre.push([cid, ni]);
+		}
+		const citations = ids.map((_, i) => latest.get(`pv${i}`) ?? "");
+		let bibliography = "";
+		const bib = engine.makeBibliography();
+		if (bib) bibliography = bib[0].bibstart + bib[1].join("") + bib[0].bibend;
+		return { note, citations, bibliography };
+	} catch (e) {
+		if (!(e instanceof HttpError)) evictEngine(holder);
+		throw e;
+	} finally {
+		holder.items.clear();
 	}
-	const citations = ids.map((_, i) => latest.get(`pv${i}`) ?? "");
-	let bibliography = "";
-	const bib = engine.makeBibliography();
-	if (bib) bibliography = bib[0].bibstart + bib[1].join("") + bib[0].bibend;
-	return { note, citations, bibliography };
 }

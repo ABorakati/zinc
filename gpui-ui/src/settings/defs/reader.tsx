@@ -1,6 +1,19 @@
 // Reader: defaults of the native PDF viewer, and of its reflowed "Reading view" (the article view of the web reader: the toolbar's
 // "Reading view" button; font, size, spacing, width and theme are also in the view's own "Aa" panel).
 import { Show } from "solid-js";
+import {
+	cancelModelDownload,
+	downloadLayoutModel,
+	installedModelSizeMB,
+	isModelInstalled,
+	LAYOUT_MODELS,
+	modelDownloadState,
+	modelInfo,
+	onnxCapabilities,
+	removeLayoutModel,
+	type LayoutEngineId,
+	type OnnxAccelerator,
+} from "../../reader/structure/models";
 import { cleanFamily } from "../../shell/schemes";
 import { Btn, Choice, TextField, Toggle } from "../controls";
 import {
@@ -239,11 +252,96 @@ registerSettings([
 		),
 	},
 	{
+		id: "reader.readingView.layoutEngine",
+		section: "reader",
+		group: "Reading view",
+		label: "Layout model",
+		description:
+			"ONNX model that analyses PDF page structure for Reading view. Optional visual models download on demand and fall back to Zotero built-in until downloaded.",
+		keywords: ["onnx", "model", "layout", "doclayout", "yolo", "docling", "heron", "reading mode", "vision", "ai"],
+		control: () => {
+			const cur = () => readingView.settings().layoutEngine;
+			const info = () => modelInfo(cur());
+			const dl = () => modelDownloadState();
+			const installed = () => {
+				void dl().revision;
+				return isModelInstalled(cur());
+			};
+			const sizeMB = () => {
+				void dl().revision;
+				return installedModelSizeMB(cur());
+			};
+			return (
+				<div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
+					<Choice<LayoutEngineId>
+						value={cur()}
+						onChange={(v) => readingView.set({ layoutEngine: v })}
+						width={260}
+						options={LAYOUT_MODELS.map((m) => ({ value: m.id, label: m.label, hint: m.hint }))}
+					/>
+					<Show when={!info().bundled}>
+						<div style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+							<Show
+								when={dl().downloading === cur()}
+								fallback={
+									<Show
+										when={installed()}
+										fallback={
+											<>
+												<div style={{ fontSize: 12, opacity: 0.72 }}>
+													{dl().error ? `Download failed: ${dl().error}` : `Not downloaded (~${info().approxMB} MB)`}
+												</div>
+												<Btn onClick={() => void downloadLayoutModel(cur())}>Download</Btn>
+											</>
+										}
+									>
+										<div style={{ fontSize: 12, opacity: 0.72 }}>Installed ({sizeMB()} MB)</div>
+										<Btn onClick={() => removeLayoutModel(cur())}>Remove</Btn>
+									</Show>
+								}
+							>
+								<div style={{ fontSize: 12, opacity: 0.72 }}>Downloading {dl().progressPct}%…</div>
+								<Btn onClick={cancelModelDownload}>Cancel</Btn>
+							</Show>
+						</div>
+					</Show>
+				</div>
+			);
+		},
+	},
+	{
+		id: "reader.readingView.onnxAccelerator",
+		section: "reader",
+		group: "Reading view",
+		label: "Hardware acceleration",
+		description:
+			"Where ONNX layout models run. Automatic uses CPU for small models and your platform GPU/NPU (DirectML on Windows, CoreML on Apple Silicon, WebGPU on Linux) for large vision models.",
+		keywords: ["onnx", "gpu", "npu", "cpu", "directml", "coreml", "webgpu", "hardware", "acceleration"],
+		control: () => {
+			const caps = onnxCapabilities();
+			const options: { value: OnnxAccelerator; label: string; hint?: string }[] = [
+				{ value: "auto", label: "Automatic", hint: "CPU for small models, GPU/NPU for visual models" },
+				...(caps.supportsGpu
+					? [{ value: "gpu" as const, label: caps.hardwareLabel, hint: "Prefer hardware acceleration with CPU fallback" }]
+					: []),
+				{ value: "cpu", label: "CPU only", hint: "Multi-threaded CPU execution" },
+			];
+			return (
+				<Choice<OnnxAccelerator>
+					value={readingView.settings().onnxAccelerator}
+					onChange={(v) => readingView.set({ onnxAccelerator: v })}
+					options={options}
+					width={260}
+				/>
+			);
+		},
+	},
+	{
 		id: "reader.readingView.reset",
 		section: "reader",
 		group: "Reading view",
 		label: "Restore reading view defaults",
-		description: "Font, size, spacing, width and theme (the choice above stays).",
+		description: "Font, size, spacing, width and theme (the choices above stay).",
 		keywords: ["reset"],
 		control: () => <Btn onClick={readingView.reset}>Restore defaults</Btn>,
 	},

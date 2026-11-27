@@ -21,6 +21,7 @@ on:
       - "gpui-ui/bun.lock"
       - "core/src/platform-dirs.ts"
       - "core/src/library-location.ts"
+      - "core/native/**"
   pull_request:
     paths:
       - ".github/workflows/macos.yml"
@@ -35,6 +36,7 @@ on:
       - "gpui-ui/bun.lock"
       - "core/src/platform-dirs.ts"
       - "core/src/library-location.ts"
+      - "core/native/**"
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -100,6 +102,20 @@ jobs:
           mkdir -p core/vendor/fulltext-wasm
           [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
 
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/native/target
+            gpui-ui/native/pdf/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock', 'gpui-ui/native/pdf/Cargo.lock', 'gpui-ui/native/pdf/src/**') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Build native zn_core addon
+        run: bun core/scripts/build-native.ts --fast
+
       - name: core typecheck
         working-directory: core
         run: bun check
@@ -115,15 +131,6 @@ jobs:
         run: bun test --timeout 30000
 
       # native/pdf: libzn_pdf.dylib, and the pinned PDFium build for macOS arm64 (sha256-checked by the script)
-      - name: Cache cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gpui-ui/native/pdf/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('gpui-ui/native/pdf/Cargo.lock', 'gpui-ui/native/pdf/src/**') }}
-          restore-keys: cargo-${{ runner.os }}-
       - name: Build native/pdf
         working-directory: gpui-ui/native/pdf
         run: cargo build --release

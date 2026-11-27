@@ -1,0 +1,22 @@
+[package]
+name = "zn-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust hayro PDF text extraction for Zinc."
+publish = false
+
+[features]
+default = ["pdf-hayro"]
+pdf-hayro = ["dep:hayro-interpret", "dep:hayro-syntax", "dep:kurbo"]
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true
+hayro-interpret = { workspace = true, optional = true }
+hayro-syntax = { workspace = true, optional = true }
+kurbo = { workspace = true, optional = true }
+
+[dev-dependencies]
+flate2.workspace = true

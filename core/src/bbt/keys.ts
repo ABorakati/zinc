@@ -12,6 +12,7 @@ import type { Database } from "bun:sqlite";
 import type { ZoteroItemData } from "../api-types";
 import * as repo from "../db";
 import { USER_LIBRARY } from "../libraries";
+import { nativeDbFor } from "../native";
 import schemaSql from "./schema.sql" with { type: "text" };
 import { compile, formatPostfix, FormulaError, generate, MARK, validPostfix, type Compiled, type FormulaConfig } from "./formula";
 import { getSettings } from "./settings";
@@ -211,6 +212,18 @@ const isReadonlyError = (e: unknown) =>
 /** Drain the dirty set (items written since the last call). Cheap when nothing changed. */
 export function flushDirty(db: Database): number {
 	if (cannotWrite(db)) return 0;
+	const ndb = nativeDbFor(db, "BBT");
+	if (ndb?.flushDirtyBbtKeys) {
+		const s = getSettings(db);
+		const fv = formulaVersion(s);
+		try {
+			return ndb.flushDirtyBbtKeys(JSON.stringify(s), fv);
+		} catch (e) {
+			if (isReadonlyError(e)) return 0;
+			if (/^__ZN_HTTP__:400:/.test(e instanceof Error ? e.message : String(e))) return 0;
+			throw e;
+		}
+	}
 	const dirty = db
 		.query("SELECT d.item_key FROM bbt_dirty d LEFT JOIN items i ON i.key = d.item_key ORDER BY i.date_added, i.rowid, d.item_key")
 		.all() as { item_key: string }[];
@@ -350,6 +363,10 @@ export function refreshKeys(db: Database, itemKeys?: string[]): number {
 	flushDirty(db);
 	const s = getSettings(db);
 	const fv = formulaVersion(s);
+	const ndb = !cannotWrite(db) ? nativeDbFor(db, "BBT") : null;
+	if (ndb?.refreshBbtKeys) {
+		return ndb.refreshBbtKeys(JSON.stringify(s), fv, itemKeys ? JSON.stringify(itemKeys) : null);
+	}
 	let n = 0;
 	db.transaction(() => {
 		let keys: string[];
@@ -427,6 +444,17 @@ export function previewFormula(
 export function backfillKeys(db: Database): number {
 	if (cannotWrite(db)) return 0;
 	flushDirty(db);
+	const ndb = nativeDbFor(db, "BBT");
+	if (ndb?.backfillBbtKeys) {
+		const s = getSettings(db);
+		const fv = formulaVersion(s);
+		try {
+			return ndb.backfillBbtKeys(JSON.stringify(s), fv);
+		} catch (e) {
+			if (!isReadonlyError(e)) throw e;
+			return 0;
+		}
+	}
 	const missing = (
 		db
 			.query(

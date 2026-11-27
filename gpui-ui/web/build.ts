@@ -213,6 +213,14 @@ if (db) cpSync(db, join(out, "library.sqlite"));
 cpSync(join(root, "node_modules", "@sqlite.org", "sqlite-wasm", "dist", "sqlite3.wasm"), join(out, "sqlite3.wasm"));
 // PDFium's (web/pdf.ts fetches it the first time a PDF is opened)
 cpSync(join(root, "node_modules", "@embedpdf", "pdfium", "dist", "pdfium.wasm"), join(out, "pdfium.wasm"));
+// Optional zn-core-wasm (core/scripts/build-native.ts --wasm): copied locally for MV3 extension & web builds when present
+const pkgWasmDir = join(root, "..", "core", "native", "pkg-wasm");
+const coreWasmBg = join(pkgWasmDir, "zn_core_wasm_bg.wasm");
+const coreWasmJs = join(pkgWasmDir, "zn_core_wasm.js");
+if (existsSync(coreWasmBg) && existsSync(coreWasmJs)) {
+	cpSync(coreWasmBg, join(out, "zn_core_wasm_bg.wasm"));
+	cpSync(coreWasmJs, join(out, "zn_core_wasm.js"));
+}
 // Zotero's document worker (layout analysis; web/structure-load.ts starts docworker/boot.js the first time a PDF is analysed).
 // Optional: without vendor/document-worker the reader works and says layout analysis is unavailable. The extension build leaves it
 // out unless --docworker is given (30 MB, and PDFs in the extension are phase 3: docs/design/web-connector-wasm.md).

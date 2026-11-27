@@ -11,6 +11,7 @@ import { normDoi, type ParsedItem } from "./common";
 import { parseCslJson } from "./csljson";
 import { parseEndnoteXml } from "./endnote";
 import { parseMods } from "./mods";
+import { nativeIo } from "./native";
 import { parseNbib } from "./pubmed";
 import { parseZoteroRdf } from "./rdf";
 import { parseRis } from "./ris";
@@ -39,6 +40,8 @@ export interface ImportResult {
 }
 
 export function detectFormat(text: string): ImportFormat | null {
+	const native = nativeIo();
+	if (native) return native.detectFormat(text) as ImportFormat | null;
 	const t = text.replace(/^﻿/, "").trimStart();
 	if (!t) return null;
 	if (t.startsWith("<")) {

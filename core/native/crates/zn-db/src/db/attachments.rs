@@ -1,0 +1,315 @@
+//! Attachment lookup, primary-attachment selection, stored-path resolution, and bounded file-existence cache (`core/src/db.ts`).
+
+use serde::{Deserialize, Serialize};
+
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+
+pub const RELATIVE_PREFIX: &str = "attachments:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRow {
+    pub item_key: String,
+    pub link_mode: String,
+    pub content_type: Option<String>,
+    pub path: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimaryAttachment {
+    pub key: String,
+    pub content_type: String,
+}
+
+pub fn content_rank(ct: Option<&str>) -> u8 {
+    match ct {
+        Some("application/pdf") => 0,
+        Some("application/epub+zip") => 1,
+        Some("text/html") | Some("application/xhtml+xml") => 2,
+        _ => 99,
+    }
+}
+
+pub fn pick_primary(children: &[(&str, Option<&str>)]) -> Option<PrimaryAttachment> {
+    let mut best: Option<PrimaryAttachment> = None;
+    let mut best_rank = 99u8;
+    for &(key, ct) in children {
+        let r = content_rank(ct);
+        if r < best_rank {
+            best_rank = r;
+            best = Some(PrimaryAttachment {
+                key: key.to_owned(),
+                content_type: ct.unwrap_or("").to_owned(),
+            });
+        }
+    }
+    best
+}
+
+/// Resolve a stored `attachments.path` (`attachments:<rel>` or literal path) against `base` without escaping `base`.
+pub fn resolve_stored_path_with_base(raw: Option<&str>, base: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|s| !s.is_empty())?;
+    let Some(rel_raw) = raw.strip_prefix(RELATIVE_PREFIX) else {
+        return Some(raw.to_owned());
+    };
+    let base = base.filter(|s| !s.is_empty())?;
+    let mut parts: Vec<&str> = Vec::new();
+    let norm_rel = rel_raw.replace('\\', "/");
+    for seg in norm_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let sep = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let base_trimmed = base.trim_end_matches(['/', '\\']);
+    if base_trimmed.is_empty() {
+        return Some(format!("{sep}{}", parts.join(&sep.to_string())));
+    }
+    Some(format!("{base_trimmed}{sep}{}", parts.join(&sep.to_string())))
+}
+
+pub fn get_attachment_with_base(
+    db: &dyn SqlBackend,
+    key: &str,
+    base_dir: Option<&str>,
+) -> CoreResult<Option<AttachmentRow>> {
+    let rows = db.query_rows(
+        "SELECT item_key, link_mode, content_type, path, url FROM attachments WHERE item_key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let raw_path = r.get_str("path");
+    Ok(Some(AttachmentRow {
+        item_key: r.get_str("item_key").unwrap_or(key).to_owned(),
+        link_mode: r.get_str("link_mode").unwrap_or("linked_url").to_owned(),
+        content_type: r.get_str("content_type").map(str::to_owned),
+        path: resolve_stored_path_with_base(raw_path, base_dir),
+        url: r.get_str("url").map(str::to_owned),
+    }))
+}
+
+pub fn get_attachment(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<AttachmentRow>> {
+    get_attachment_with_base(db, key, None)
+}
+
+pub fn require_attachment(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM items WHERE key = ? AND item_type = 'attachment'",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    if rows.is_empty() {
+        return Err(CoreError::http(404, "attachment not found"));
+    }
+    Ok(())
+}
+
+pub fn insert_attachment_row(
+    db: &dyn SqlBackend,
+    key: &str,
+    link_mode: &str,
+    content_type: Option<&str>,
+    path: Option<&str>,
+    url: Option<&str>,
+) -> CoreResult<()> {
+    db.execute(
+        "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, ?, ?, ?, ?)",
+        &[
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Text(link_mode.to_owned()),
+            content_type.map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null),
+            path.map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null),
+            url.map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_attachment_fields(
+    db: &dyn SqlBackend,
+    key: &str,
+    link_mode: Option<&str>,
+    content_type: Option<Option<&str>>,
+    url: Option<Option<&str>>,
+) -> CoreResult<()> {
+    if let Some(u) = url {
+        let v = u.filter(|s| !s.is_empty()).map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null);
+        db.execute(
+            "UPDATE attachments SET url = ? WHERE item_key = ?",
+            &[v, SqlValue::Text(key.to_owned())],
+        )?;
+    }
+    if let Some(ct) = content_type {
+        let v = ct.filter(|s| !s.is_empty()).map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null);
+        db.execute(
+            "UPDATE attachments SET content_type = ? WHERE item_key = ?",
+            &[v, SqlValue::Text(key.to_owned())],
+        )?;
+    }
+    if let Some(lm) = link_mode.filter(|s| !s.is_empty()) {
+        db.execute(
+            "UPDATE attachments SET link_mode = ? WHERE item_key = ?",
+            &[SqlValue::Text(lm.to_owned()), SqlValue::Text(key.to_owned())],
+        )?;
+    }
+    Ok(())
+}
+
+/// Portable file existence helper over `FsBackend`.
+pub fn file_exists_with(path: Option<&str>, fs: &dyn FsBackend) -> bool {
+    path.is_some_and(|p| !p.is_empty() && fs.exists(p))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_cache {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const FILE_CACHE_TTL: Duration = Duration::from_millis(5000);
+    const FILE_CACHE_MAX: usize = 5000;
+
+    struct Entry {
+        ok: bool,
+        at: Instant,
+    }
+
+    static FILE_CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+
+    fn cache() -> &'static Mutex<HashMap<String, Entry>> {
+        FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Cached filesystem existence check (5 s TTL, bounded to 5000 entries), matching `fileExists` in `core/src/db.ts`.
+    pub fn file_exists(path: Option<&str>) -> bool {
+        let Some(p) = path.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let now = Instant::now();
+        {
+            let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.get(p) {
+                if now.duration_since(hit.at) < FILE_CACHE_TTL {
+                    return hit.ok;
+                }
+            }
+        }
+        let ok = Path::new(p).exists();
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(p.to_owned(), Entry { ok, at: now });
+        if guard.len() > FILE_CACHE_MAX {
+            guard.retain(|_, e| now.duration_since(e.at) < FILE_CACHE_TTL);
+            if guard.len() > FILE_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        ok
+    }
+
+    pub fn file_cache_size() -> usize {
+        cache().lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn clear_file_cache() {
+        cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_cache::{clear_file_cache, file_cache_size, file_exists};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::db::rusqlite_backend::RusqliteBackend;
+
+    #[test]
+    fn pick_primary_prefers_pdf_then_epub_then_html() {
+        assert_eq!(
+            pick_primary(&[
+                ("A1", Some("text/html")),
+                ("A2", Some("application/epub+zip")),
+                ("A3", Some("application/pdf")),
+            ]),
+            Some(PrimaryAttachment {
+                key: "A3".into(),
+                content_type: "application/pdf".into(),
+            })
+        );
+        assert_eq!(
+            pick_primary(&[("A1", Some("text/plain"))]),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_stored_path_prevents_traversal() {
+        assert_eq!(
+            resolve_stored_path_with_base(Some("attachments:sub/file.pdf"), Some("/base/dir")),
+            Some("/base/dir/sub/file.pdf".into())
+        );
+        assert_eq!(
+            resolve_stored_path_with_base(Some("attachments:../secret.pdf"), Some("/base/dir")),
+            None
+        );
+        assert_eq!(
+            resolve_stored_path_with_base(Some("/abs/path.pdf"), Some("/base/dir")),
+            Some("/abs/path.pdf".into())
+        );
+        assert_eq!(
+            resolve_stored_path_with_base(Some("attachments:file.pdf"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn file_exists_cache_stays_bounded() {
+        clear_file_cache();
+        let tmp = std::env::temp_dir().join(format!("zn-att-cache-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, b"ok").unwrap();
+        let tmp_str = tmp.to_string_lossy().into_owned();
+
+        for i in 0..6000 {
+            assert!(!file_exists(Some(&format!("{tmp_str}-missing-{i}.pdf"))));
+        }
+        assert!(file_cache_size() <= 5000);
+        assert!(file_exists(Some(&tmp_str)));
+
+        let _ = std::fs::remove_file(&tmp);
+        clear_file_cache();
+    }
+
+    #[test]
+    fn require_attachment_and_get_attachment() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        assert!(matches!(
+            require_attachment(&db, "NOPE0001"),
+            Err(CoreError::Http { status: 404, .. })
+        ));
+        db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+             VALUES('ATT00001', 'attachment', 'p.pdf', '{}', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        insert_attachment_row(&db, "ATT00001", "imported_file", Some("application/pdf"), Some("attachments:a.pdf"), None)
+            .unwrap();
+        let row = get_attachment_with_base(&db, "ATT00001", Some("/vault")).unwrap().unwrap();
+        assert_eq!(row.path.as_deref(), Some("/vault/a.pdf"));
+    }
+}

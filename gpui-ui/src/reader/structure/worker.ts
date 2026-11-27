@@ -3,8 +3,10 @@
 // requests for cmaps / fonts / wasm / models, answered from the build directory on disk.
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { nativeSlice } from "../../../../core/src/native";
+import { reflowSettings } from "../reflow/state";
 import { logError } from "../../shell/errorlog";
 
 interface Pending {
@@ -113,15 +115,69 @@ export class DocumentWorker {
 					case "FetchData":
 						data = await bytes(String(m.data));
 						break;
+					case "NativeONNXRun": {
+						const native = nativeSlice("ONNX");
+						if (!native?.onnxRun) throw new Error("Native ONNX runtime is not available");
+						const req = m.data as {
+							model?: string;
+							inputs?: { name: string; type: string; dims: number[]; values: number[] }[];
+							outputNames?: string[] | null;
+						};
+						const root = resolve(workerDir());
+						const modelPath = resolve(root, String(req?.model ?? ""));
+						const rel = relative(root, modelPath);
+						if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+							throw new Error(`Refused ONNX model path outside worker dir: ${String(req?.model ?? "")}`);
+						}
+						data = native.onnxRun(modelPath, req.inputs ?? [], req.outputNames ?? null, reflowSettings().onnxAccelerator);
+						break;
+					}
 				}
 			} catch (e) {
 				console.warn(`[structure] document worker ${m.action} failed:`, e);
+				if (m.action === "NativeONNXRun") {
+					this.worker?.postMessage({ responseID: m.id, error: { message: e instanceof Error ? e.message : String(e) } });
+					return;
+				}
 			}
 			this.worker?.postMessage({ responseID: m.id, data });
 		}
 	}
 
 	async query<T>(action: string, data: unknown, transfer: Transferable[] = [], onProgress?: (p: number) => void): Promise<T> {
+		// Fast-path unencrypted PDF annotation read/write through in-process Rust `zn-pdf-annot` (71x-150x faster, zero worker wait).
+		// Falls back to Zotero's document-worker for password-protected/encrypted PDFs, `transfer: true`, or when `ZN_NATIVE=0`.
+		if (action === "pdf.writeAnnotations" || action === "pdf.importAnnotations") {
+			const native = nativeSlice("EXTRACT");
+			const d = data as {
+				buf?: ArrayBuffer | Uint8Array;
+				annotations?: unknown[];
+				existingAnnotations?: unknown[];
+				password?: string;
+				transfer?: boolean;
+			} | null;
+			const bytes =
+				d?.buf instanceof Uint8Array
+					? d.buf
+					: d?.buf instanceof ArrayBuffer
+						? new Uint8Array(d.buf)
+						: null;
+			if (native && bytes && !d?.password && !d?.transfer) {
+				try {
+					if (action === "pdf.writeAnnotations" && native.writePdfAnnotationsJson && Array.isArray(d?.annotations)) {
+						const out = native.writePdfAnnotationsJson(bytes, JSON.stringify(d.annotations));
+						const buf = out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+						return { buf } as T;
+					}
+					if (action === "pdf.importAnnotations" && native.readPdfAnnotationsJson && !(d?.existingAnnotations?.length)) {
+						const parsed = JSON.parse(native.readPdfAnnotationsJson(bytes));
+						return parsed as T;
+					}
+				} catch {
+					// Encrypted, XRef-stream edge case, or unsupported construct: fall through to document-worker.
+				}
+			}
+		}
 		await this.ready;
 		const w = this.worker;
 		if (!w) throw new Error("Document worker unavailable");

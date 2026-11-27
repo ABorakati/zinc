@@ -1,0 +1,13 @@
+[package]
+name = "zn-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bibliographic import, export, format detection, and XML/LaTeX helpers for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true

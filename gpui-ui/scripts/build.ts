@@ -168,7 +168,6 @@ const AOT_ROOT = `${EMBED}/${relative(repo, join(outDir, "stage")).split(sep).jo
 //   * the runtime import()/createRequire() of vendored code gets a literal specifier the bundler can follow.
 // Data (cmaps, fonts, wasm, models, translators text, schema.json) is read with fs from the package folder as before.
 const AOT_WORKERS = {
-	pdf: "../core/src/extract/pdf-worker.ts",
 	doc: "src/reader/structure/docworker-entry.ts",
 	translate: "../core/src/translate/worker.ts",
 } as const;
@@ -211,17 +210,7 @@ const staticRequires = (fn: string, kind: "translate/src" | "utilities", names: 
  * Where `bun fmt` may wrap the code differently as it changes, `from` is a regexp that allows any whitespace between the tokens.
  */
 const AOT_PATCHES: [string, string | RegExp, string][] = [
-	// PDF text extraction
-	[
-		abs("../core/src/extract/pool.ts"),
-		/this\.worker = new Worker\(\s*WORKER_ENTRY\.href,\s*docWorkerDir \?/,
-		`this.worker = new Worker(${JSON.stringify(embeddedPath(AOT_WORKERS.pdf))}, false ?`,
-	],
-	[
-		abs("../core/src/extract/pdf-worker.ts"),
-		"await import(workerPath);",
-		'// @ts-ignore: an untyped JS bundle\nawait import("../../../vendor/document-worker/build/worker.js");',
-	],
+	// PDF text extraction runs in-process via embedded Rust hayro (zn_core.node); no pdf-worker.ts entry needed in AOT.
 	// document structure (reading layout)
 	[
 		abs("src/reader/structure/worker.ts"),
@@ -259,13 +248,13 @@ const AOT_PATCHES: [string, string | RegExp, string][] = [
 	...((statSync(abs("../core/vendor/fulltext-wasm/fulltext.wasm"), { throwIfNoEntry: false })?.size
 		? [[abs("../core/src/fulltext/wasm.ts"), 'fulltext.wasm" with { type: "file" };', 'fulltext.wasm";']]
 		: []) as [string, string, string][]),
-	// The document worker's wasm (onnxruntime-web, pdf.js's openjpeg and jbig2) reaches it as bytes read from vendor/document-worker/build by
-	// the host (worker.ts FetchWasm/FetchData). Importing the same files here makes the build compile them; those bytes then match at run time.
-	// The files stay on disk (the host still reads them), so the package folder keeps its copy.
+	// The document worker's pdf.js wasm (openjpeg and jbig2) reaches it as bytes read from vendor/document-worker/build by
+	// the host (worker.ts FetchWasm). ONNX inference now runs natively in-process via Rust `ort` in zn_core.node, so
+	// ort-wasm-simd-threaded.wasm (12.86 MB WASM -> ~40-60 MB AOT machine code) no longer needs AOT compilation.
 	[
 		abs("src/reader/structure/docworker-entry.ts"),
 		"const g = globalThis as Record<string, unknown>;",
-		["onnx/ort-wasm-simd-threaded", "wasm/openjpeg", "wasm/jbig2"]
+		["wasm/openjpeg", "wasm/jbig2"]
 			.map(
 				(n) =>
 					`// @ts-ignore: a wasm file, imported only so the AOT build compiles it\nimport "../../../../vendor/document-worker/build/${n}.wasm";`,
@@ -323,6 +312,19 @@ const metaPlugin: Bun.BunPlugin = {
 					(_m, n: string) => (shimmed++, `import("../../core/src/${n}")`),
 				);
 				if (shimmed) console.log(`[zn-core-shim] src/core.ts: ${shimmed} variable import(dir + ...) -> literal`);
+			}
+			// core/src/native.ts loads zn_core.node via createRequire(dynamicPath); turn it into a static require so Bun embeds the
+			// native addon directly inside the single compiled executable (both bytecode and AOT).
+			if (path === abs("../core/src/native.ts") && existsSync(abs("../core/native/zn_core.node"))) {
+				const before = src;
+				src = src.replace(
+					/function loadAddon\(\): NativeCoreAddon \| null \{[\s\S]*?\n\}/,
+					() =>
+						`function loadAddon(): NativeCoreAddon | null {\n\ttry {\n\t\treturn require("../native/zn_core.node") as NativeCoreAddon;\n\t} catch {\n\t\treturn null;\n\t}\n}`,
+				);
+				if (src === before) throw new Error("[zn-native-shim] core/src/native.ts: loadAddon() pattern not found");
+				shimmed++;
+				console.log("[zn-native-shim] core/src/native.ts: static require(../native/zn_core.node)");
 			}
 			// src/prefetch.ts: the worker is started from a hard-coded embedded path ("<EMBED>/prefetch-worker.js", where the bytecode
 			// build puts its second entry point). In an AOT exe the relative forms (`"./x.ts"`, `new URL("./x.ts", import.meta.url)`) did not resolve at run time; the absolute embedded path does (the file is the second entry point).
@@ -393,8 +395,11 @@ const staged = stageAssets();
 const sizeMB = (p: string) => (statSync(p).size / 1048576).toFixed(1);
 
 const EXE = isWin ? ".exe" : "";
-if (!aotOnly) {
-	const zhwDir = join(repo, "plugin-host-wasmtime");
+const znCoreDir = join(repo, "core", "native");
+const znCoreNode = join(znCoreDir, "zn_core.node");
+const needZhw = !aotOnly;
+const needZnCore = !aotOnly || !existsSync(znCoreNode);
+if (needZhw || needZnCore) {
 	const home = process.env.USERPROFILE || process.env.HOME || "";
 	const rustupTcRoot = join(home, ".rustup", "toolchains");
 	const rustupStableBin = existsSync(rustupTcRoot)
@@ -428,27 +433,54 @@ if (!aotOnly) {
 			cargoEnv.RUSTC_WRAPPER = kacheRustcExe;
 		}
 	}
-	const tZhw = performance.now();
-	const rZhw = Bun.spawnSync([cargoCmd, "build", "--release"], {
-		cwd: zhwDir,
-		env: cargoEnv,
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	if (rZhw.exitCode !== 0) throw new Error(`zhw cargo build failed (exit ${rZhw.exitCode})`);
-	const zhwCands = [
-		join(zhwDir, "target", "release", `zhw${EXE}`),
-		process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "release", `zhw${EXE}`),
-		isWin ? "C:/dev/cache/cargo-target/release/zhw.exe" : undefined,
-	].filter(Boolean) as string[];
-	const builtZhw = zhwCands
-		.filter((p) => existsSync(p))
-		.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
-	if (!builtZhw) throw new Error(`zhw${EXE} not found after cargo build (tried ${zhwCands.join(", ")})`);
-	const outZhw = join(outDir, `zhw${EXE}`);
-	cpSync(builtZhw, outZhw);
-	if (!isWin) chmodSync(outZhw, 0o755);
-	console.log(`[zhw] ${relative(root, outZhw)}  ${sizeMB(outZhw)} MB  (${((performance.now() - tZhw) / 1000).toFixed(1)} s)`);
+	if (needZhw) {
+		const zhwDir = join(repo, "plugin-host-wasmtime");
+		const tZhw = performance.now();
+		const rZhw = Bun.spawnSync([cargoCmd, "build", "--release"], {
+			cwd: zhwDir,
+			env: cargoEnv,
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		if (rZhw.exitCode !== 0) throw new Error(`zhw cargo build failed (exit ${rZhw.exitCode})`);
+		const zhwCands = [
+			join(zhwDir, "target", "release", `zhw${EXE}`),
+			process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "release", `zhw${EXE}`),
+			isWin ? "C:/dev/cache/cargo-target/release/zhw.exe" : undefined,
+		].filter(Boolean) as string[];
+		const builtZhw = zhwCands
+			.filter((p) => existsSync(p))
+			.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+		if (!builtZhw) throw new Error(`zhw${EXE} not found after cargo build (tried ${zhwCands.join(", ")})`);
+		const outZhw = join(outDir, `zhw${EXE}`);
+		cpSync(builtZhw, outZhw);
+		if (!isWin) chmodSync(outZhw, 0o755);
+		console.log(`[zhw] ${relative(root, outZhw)}  ${sizeMB(outZhw)} MB  (${((performance.now() - tZhw) / 1000).toFixed(1)} s)`);
+	}
+	if (needZnCore && existsSync(join(znCoreDir, "Cargo.toml"))) {
+		const tCore = performance.now();
+		const rCore = Bun.spawnSync([cargoCmd, "build", "--release", "-p", "zn-core-napi"], {
+			cwd: znCoreDir,
+			env: cargoEnv,
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		if (rCore.exitCode !== 0) throw new Error(`zn_core cargo build failed (exit ${rCore.exitCode})`);
+		const libName = isWin ? "zn_core.dll" : process.platform === "darwin" ? "libzn_core.dylib" : "libzn_core.so";
+		const coreCands = [
+			join(znCoreDir, "target", "release", libName),
+			process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "release", libName),
+			isWin ? `C:/dev/cache/cargo-target/release/${libName}` : undefined,
+		].filter(Boolean) as string[];
+		const builtCore = coreCands
+			.filter((p) => existsSync(p))
+			.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+		if (!builtCore) throw new Error(`${libName} not found after cargo build (tried ${coreCands.join(", ")})`);
+		cpSync(builtCore, znCoreNode);
+		console.log(
+			`[zn_core] ${relative(root, znCoreNode)}  ${(statSync(znCoreNode).size / 1024).toFixed(1)} KB  (${((performance.now() - tCore) / 1000).toFixed(1)} s)`,
+		);
+	}
 }
 const compileTarget = `bun-${isWin ? "windows" : process.platform}-${process.arch}`; // bun-windows-x64, bun-linux-x64, bun-darwin-arm64
 

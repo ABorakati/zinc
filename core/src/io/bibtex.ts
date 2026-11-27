@@ -22,6 +22,7 @@ import {
 	type ParsedItem,
 } from "./common";
 import { fromLatex, toLatex } from "./latex";
+import { nativeIo } from "./native";
 
 // ================================================================ parsing
 
@@ -424,6 +425,8 @@ export function bibRecordToItem(r: BibRecord): ParsedItem | null {
 }
 
 export function parseBibtex(text: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseBibtexJson(text));
 	const { records, errors } = parseBibRecords(text);
 	const items: ParsedItem[] = [];
 	for (const r of records) {

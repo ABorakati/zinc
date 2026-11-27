@@ -1,0 +1,2505 @@
+//! Item listing, grouping, index position, detail, CRUD, and relations (`core/src/db.ts`).
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::db::attachments::{
+    insert_attachment_row, pick_primary, resolve_stored_path_with_base, update_attachment_fields,
+    PrimaryAttachment,
+};
+use crate::db::collections::collection_exists;
+use crate::db::keys::{derive_columns, generate_key, in_tx, is_valid_key, resolve_now_iso};
+use crate::db::libraries::{
+    assert_writable, item_uri, library_of_collection, library_of_item, USER_LIBRARY,
+};
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::schema::{canonical_field, convert_item_type, has_item_type};
+use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
+
+// ---------------------------------------------------------------- types
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTag {
+    pub tag: String,
+    #[serde(rename = "type")]
+    pub tag_type: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemSummary {
+    pub key: String,
+    pub item_type: String,
+    pub title: String,
+    pub creators_summary: String,
+    pub year: Option<i64>,
+    pub publication: Option<String>,
+    pub date_added: String,
+    pub primary_attachment: Option<PrimaryAttachment>,
+    pub attachment_count: i64,
+    pub note_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creators: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<ItemTag>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemList {
+    pub total: i64,
+    pub items: Vec<ItemSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemGroup {
+    pub value: Option<String>,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemGroups {
+    pub groups: Vec<ItemGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildSummary {
+    pub key: String,
+    pub item_type: String,
+    pub title: String,
+    pub content_type: Option<String>,
+    pub link_mode: Option<String>,
+    pub has_file: bool,
+    pub annotation_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedItem {
+    pub key: String,
+    pub item_type: String,
+    pub title: String,
+    pub creators_summary: String,
+    pub year: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemDetail {
+    pub data: Map<String, Value>,
+    pub children: Vec<ChildSummary>,
+    pub collections: Vec<String>,
+    pub tags: Vec<ItemTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related: Option<Vec<RelatedItem>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtraFilter {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub include_trash: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListOptions {
+    pub library: Option<i64>,
+    pub collection: Option<String>,
+    pub tag: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
+    pub then: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub unfiled: bool,
+    pub publications: bool,
+    pub trash: bool,
+    pub fields: Vec<String>,
+    pub include: Vec<String>,
+    pub qmode: Option<String>,
+    /// Optional compiled saved/advanced search predicate over alias `i`.
+    pub extra_filter: Option<ExtraFilter>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateItemOptions {
+    pub key: Option<String>,
+    pub now_iso: Option<String>,
+}
+
+// ---------------------------------------------------------------- SQL constants & sort/group specs
+
+const CREATOR_LAST: &str = "NULLIF(trim(json_extract(c.value, '$.lastName')), '')";
+const CREATOR_NAME: &str = "NULLIF(trim(json_extract(c.value, '$.name')), '')";
+const CREATOR_FIRST: &str = "NULLIF(trim(json_extract(c.value, '$.firstName')), '')";
+
+fn first_author_sql() -> String {
+    format!(
+        "COALESCE(
+            CASE WHEN json_extract(i.data, '$.creators[0].creatorType') = 'author'
+                THEN COALESCE(NULLIF(trim(json_extract(i.data, '$.creators[0].lastName')), ''), NULLIF(trim(json_extract(i.data, '$.creators[0].name')), ''), NULLIF(trim(json_extract(i.data, '$.creators[0].firstName')), '')) END,
+            (SELECT COALESCE({CREATOR_LAST}, {CREATOR_NAME}, {CREATOR_FIRST}) AS n FROM json_each(i.data, '$.creators') c WHERE json_extract(c.value, '$.creatorType') = 'author' AND n IS NOT NULL ORDER BY c.key LIMIT 1),
+            (SELECT COALESCE({CREATOR_LAST}, {CREATOR_NAME}, {CREATOR_FIRST}) AS n FROM json_each(i.data, '$.creators') c WHERE n IS NOT NULL ORDER BY c.key LIMIT 1))"
+    )
+}
+
+fn att_of(cond: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM items c JOIN attachments a ON a.item_key = c.key WHERE c.parent_key = i.key AND c.deleted = 0 AND {cond})
+          OR EXISTS (SELECT 1 FROM attachments a WHERE a.item_key = i.key AND {cond}))"
+    )
+}
+
+fn pdf_state_sql() -> String {
+    format!(
+        "CASE WHEN {} THEN 0 WHEN {} THEN 1 END",
+        att_of("a.content_type = 'application/pdf'"),
+        att_of("a.link_mode <> 'linked_url'")
+    )
+}
+
+struct SortSpec {
+    expr: String,
+    nulls_last: bool,
+}
+
+fn resolve_sort(sort: &str) -> Option<SortSpec> {
+    match sort {
+        "title" => Some(SortSpec {
+            expr: "i.title COLLATE NOCASE".into(),
+            nulls_last: false,
+        }),
+        "creator" => Some(SortSpec {
+            expr: "i.creators_summary COLLATE NOCASE".into(),
+            nulls_last: false,
+        }),
+        "year" => Some(SortSpec {
+            expr: "i.year".into(),
+            nulls_last: false,
+        }),
+        "dateAdded" => Some(SortSpec {
+            expr: "i.date_added".into(),
+            nulls_last: false,
+        }),
+        "itemType" => Some(SortSpec {
+            expr: "i.item_type COLLATE NOCASE".into(),
+            nulls_last: false,
+        }),
+        "dateModified" => Some(SortSpec {
+            expr: "i.date_modified".into(),
+            nulls_last: false,
+        }),
+        "publication" => Some(SortSpec {
+            expr: "i.publication COLLATE NOCASE".into(),
+            nulls_last: true,
+        }),
+        "firstAuthor" => Some(SortSpec {
+            expr: format!("{} COLLATE NOCASE", first_author_sql()),
+            nulls_last: true,
+        }),
+        "hasPdf" => Some(SortSpec {
+            expr: pdf_state_sql(),
+            nulls_last: true,
+        }),
+        "noteCount" => Some(SortSpec {
+            expr: "(SELECT count(*) FROM items c WHERE c.parent_key = i.key AND c.item_type = 'note' AND c.deleted = 0)".into(),
+            nulls_last: false,
+        }),
+        "citationKey" => Some(SortSpec {
+            expr: "COALESCE(NULLIF(json_extract(i.data, '$.citationKey'), ''), (SELECT k.key FROM bbt_keys k WHERE k.item_key = i.key)) COLLATE NOCASE".into(),
+            nulls_last: false,
+        }),
+        "attachmentCount" => Some(SortSpec {
+            expr: "(SELECT count(*) FROM items c WHERE c.parent_key = i.key AND c.item_type = 'attachment' AND c.deleted = 0)".into(),
+            nulls_last: false,
+        }),
+        _ => {
+            let field = canonical_field(sort)?;
+            Some(SortSpec {
+                expr: format!("NULLIF(json_extract(i.data, '$.{field}'), '') COLLATE NOCASE"),
+                nulls_last: true,
+            })
+        }
+    }
+}
+
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn has_quick_index(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_search'",
+        &[],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn has_index(db: &dyn SqlBackend, name: &str) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+        &[SqlValue::Text(name.to_owned())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+// ---------------------------------------------------------------- local quick-search helpers
+
+fn validate_qmode(mode: &str) -> CoreResult<&str> {
+    match mode {
+        "titleCreatorYear" | "fields" | "everything" => Ok(mode),
+        _ => Err(CoreError::http(400, format!("invalid qmode: {mode}"))),
+    }
+}
+
+fn is_prefilter_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+' | '&' | '@' | '#')
+}
+
+fn json_prefilter(v: &str, params: &mut Vec<SqlValue>) -> String {
+    let token = v
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty() && t.chars().all(is_prefilter_char))
+        .max_by_key(|t| t.len());
+    if let Some(tok) = token {
+        params.push(SqlValue::Text(format!("%{}%", like_escape(tok))));
+        "i.data LIKE ? ESCAPE '\\' AND ".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
+
+fn sanitize_fts_term(raw: &str) -> Option<String> {
+    let mut raw_clean = raw;
+    let mut prefix = false;
+    if let Some(stripped) = raw_clean.strip_suffix('*') {
+        if !stripped.is_empty() {
+            raw_clean = stripped;
+            prefix = true;
+        }
+    }
+    let words: Vec<&str> = raw_clean
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let joined = words.join(" ");
+    let _ = prefix;
+    // In quickSearchClause, mode="everything" forces trailing '*' on each term.
+    Some(format!("\"{joined}\"*"))
+}
+
+fn quick_search_extended(q: &str, everything: bool) -> (String, Vec<SqlValue>) {
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    for term in q.split_whitespace().take(16) {
+        let like = format!("%{}%", like_escape(term));
+        let pre_any = json_prefilter(term, &mut params);
+        params.push(SqlValue::Text(like.clone()));
+        let fields = format!(
+            "EXISTS (SELECT 1 FROM json_each(i.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND j.value LIKE ? ESCAPE '\\')"
+        );
+
+        let pre_cre = json_prefilter(term, &mut params);
+        for _ in 0..4 {
+            params.push(SqlValue::Text(like.clone()));
+        }
+        let creators = format!(
+            "({pre_cre}EXISTS (SELECT 1 FROM json_each(i.data, '$.creators') j WHERE json_extract(j.value, '$.lastName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.firstName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.name') LIKE ? ESCAPE '\\' OR trim(COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')) LIKE ? ESCAPE '\\'))"
+        );
+
+        params.push(SqlValue::Text(like));
+        let tags = "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? ESCAPE '\\')";
+
+        let mut part = format!("({pre_any}({fields} OR {creators} OR {tags}))");
+        if everything {
+            if let Some(m) = sanitize_fts_term(term) {
+                params.push(SqlValue::Text(m));
+                part = format!("({part} OR i.rowid IN (SELECT rowid FROM search WHERE search MATCH ?))");
+            }
+        }
+        parts.push(format!("COALESCE({part}, 0)"));
+    }
+    if parts.is_empty() {
+        ("1".to_owned(), params)
+    } else {
+        (parts.join(" AND "), params)
+    }
+}
+
+// ---------------------------------------------------------------- filter builder
+
+struct FilterSql {
+    where_sql: String,
+    from: String,
+    params: Vec<SqlValue>,
+    driver: bool,
+    unfiltered: bool,
+    expensive: bool,
+}
+
+fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql> {
+    let library = match opts.library {
+        Some(l) => l,
+        None => match opts.collection.as_deref() {
+            Some(c) if !c.is_empty() => library_of_collection(db, c)?.unwrap_or(USER_LIBRARY),
+            _ => USER_LIBRARY,
+        },
+    };
+    if library < 1 {
+        return Err(CoreError::http(400, "invalid library"));
+    }
+
+    let mut where_parts: Vec<String> = vec![
+        "i.parent_key IS NULL".into(),
+        "i.item_type <> 'annotation'".into(),
+        format!("i.deleted = {}", if opts.trash { 1 } else { 0 }),
+        format!("i.library_id = {library}"),
+    ];
+    let mut params: Vec<SqlValue> = Vec::new();
+    let mut driver = String::new();
+    let mut driver_params: Vec<SqlValue> = Vec::new();
+
+    if let Some(tag) = opts.tag.as_deref().filter(|s| !s.is_empty()) {
+        driver = "(SELECT item_key AS k FROM item_tags WHERE tag = ?)".into();
+        driver_params.push(SqlValue::Text(tag.to_owned()));
+    }
+    if let Some(coll) = opts.collection.as_deref().filter(|s| !s.is_empty()) {
+        if driver.is_empty() {
+            driver = "(SELECT item_key AS k FROM collection_items WHERE collection_key = ?)".into();
+            driver_params.push(SqlValue::Text(coll.to_owned()));
+        } else {
+            where_parts.push(
+                "EXISTS (SELECT 1 FROM collection_items ci WHERE ci.collection_key = ? AND ci.item_key = i.key)".into(),
+            );
+            params.push(SqlValue::Text(coll.to_owned()));
+        }
+    }
+    if opts.unfiled {
+        where_parts.push("NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_key = i.key)".into());
+    }
+    if opts.publications {
+        where_parts.push("i.item_type NOT IN ('note', 'attachment')".into());
+        where_parts.push("json_extract(i.data, '$.inPublications') = 1".into());
+    }
+    if let Some(ref mode) = opts.qmode {
+        validate_qmode(mode)?;
+    }
+    if let Some(ref ef) = opts.extra_filter {
+        if ef.include_trash {
+            where_parts[2] = "1".into();
+        }
+        where_parts.push(ef.sql.clone());
+        params.extend(ef.params.clone());
+    }
+    let q_nonempty = opts.q.as_deref().filter(|s| !s.trim().is_empty());
+    let extended_qmode = opts
+        .qmode
+        .as_deref()
+        .is_some_and(|m| m != "titleCreatorYear");
+    if let Some(q) = q_nonempty {
+        if extended_qmode {
+            let everything = opts.qmode.as_deref() == Some("everything");
+            let (sql, qparams) = quick_search_extended(q, everything);
+            where_parts.push(sql);
+            params.extend(qparams);
+        } else {
+            let trigram = has_quick_index(db)?;
+            for term in q.split_whitespace() {
+                if trigram && term.chars().count() >= 3 {
+                    where_parts.push(
+                        "i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".into(),
+                    );
+                    params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
+                    continue;
+                }
+                let like = format!("%{}%", like_escape(term));
+                where_parts.push(
+                    "(i.title LIKE ? ESCAPE '\\' OR i.creators_summary LIKE ? ESCAPE '\\' OR CAST(i.year AS TEXT) LIKE ? ESCAPE '\\' OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? ESCAPE '\\'))".into(),
+                );
+                for _ in 0..4 {
+                    params.push(SqlValue::Text(like.clone()));
+                }
+            }
+        }
+    }
+
+    let where_sql = where_parts.join(" AND ");
+    let unfiltered =
+        where_parts.len() == 4 && !opts.trash && driver.is_empty() && library == USER_LIBRARY;
+    let has_driver = !driver.is_empty();
+    let from = if has_driver {
+        format!("{driver} f CROSS JOIN items i ON i.key = f.k")
+    } else {
+        "items i".into()
+    };
+    let expensive = opts.extra_filter.is_some() || (q_nonempty.is_some() && extended_qmode);
+    let mut all_params = driver_params;
+    all_params.extend(params);
+
+    Ok(FilterSql {
+        where_sql,
+        from,
+        params: all_params,
+        driver: has_driver,
+        unfiltered,
+        expensive,
+    })
+}
+
+// ---------------------------------------------------------------- sorting & grouping
+
+const MAX_SORT_LEVELS: usize = 4;
+
+fn order_term(spec: &SortSpec, dir: &str) -> String {
+    if spec.nulls_last {
+        format!("({} IS NULL), {} {dir}", spec.expr, spec.expr)
+    } else {
+        format!("{} {dir}", spec.expr)
+    }
+}
+
+fn parse_then(then: Option<&str>) -> CoreResult<Vec<String>> {
+    let Some(then) = then.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let parts: Vec<&str> = then
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() > MAX_SORT_LEVELS - 1 {
+        return Err(CoreError::http(
+            400,
+            format!("too many sort levels (max {MAX_SORT_LEVELS})"),
+        ));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        let mut iter = p.split(':');
+        let key = iter.next().unwrap_or("");
+        let d = iter.next().unwrap_or("asc");
+        if iter.next().is_some() {
+            return Err(CoreError::http(400, format!("invalid then: {p}")));
+        }
+        let dir = d.to_ascii_lowercase();
+        if dir != "asc" && dir != "desc" {
+            return Err(CoreError::http(400, format!("invalid then: {p}")));
+        }
+        let Some(spec) = resolve_sort(key) else {
+            return Err(CoreError::http(400, format!("invalid then sort: {key}")));
+        };
+        out.push(order_term(&spec, &dir));
+    }
+    Ok(out)
+}
+
+fn list_order(opts: &ListOptions) -> CoreResult<(String, Vec<String>)> {
+    let sort_key = opts.sort.as_deref().unwrap_or("dateAdded");
+    let Some(sort_spec) = resolve_sort(sort_key) else {
+        return Err(CoreError::http(400, format!("invalid sort: {sort_key}")));
+    };
+    let extra_terms = parse_then(opts.then.as_deref())?;
+    let dir_raw = opts.dir.as_deref().unwrap_or("desc");
+    let dir = dir_raw.to_ascii_lowercase();
+    if dir != "asc" && dir != "desc" {
+        return Err(CoreError::http(400, format!("invalid dir: {dir_raw}")));
+    }
+    let mut terms = Vec::with_capacity(extra_terms.len() + 2);
+    terms.push(order_term(&sort_spec, &dir));
+    terms.extend(extra_terms.clone());
+    terms.push(format!("i.key {dir}"));
+    Ok((terms.join(", "), extra_terms))
+}
+
+struct GroupSpec {
+    expr: String,
+    nocase: bool,
+    nulls_last: bool,
+}
+
+fn group_spec(by: &str) -> Option<GroupSpec> {
+    match by {
+        "year" => Some(GroupSpec {
+            expr: "i.year".into(),
+            nocase: false,
+            nulls_last: false,
+        }),
+        "itemType" => Some(GroupSpec {
+            expr: "i.item_type".into(),
+            nocase: true,
+            nulls_last: false,
+        }),
+        "publication" => Some(GroupSpec {
+            expr: "i.publication".into(),
+            nocase: true,
+            nulls_last: true,
+        }),
+        "firstAuthor" => Some(GroupSpec {
+            expr: first_author_sql(),
+            nocase: true,
+            nulls_last: true,
+        }),
+        "dateAdded" => Some(GroupSpec {
+            expr: "substr(i.date_added, 1, 7)".into(),
+            nocase: false,
+            nulls_last: false,
+        }),
+        "dateModified" => Some(GroupSpec {
+            expr: "substr(i.date_modified, 1, 7)".into(),
+            nocase: false,
+            nulls_last: false,
+        }),
+        "hasPdf" => Some(GroupSpec {
+            expr: pdf_state_sql(),
+            nocase: false,
+            nulls_last: true,
+        }),
+        "language" => Some(GroupSpec {
+            expr: "NULLIF(json_extract(i.data, '$.language'), '')".into(),
+            nocase: true,
+            nulls_last: true,
+        }),
+        "publisher" => Some(GroupSpec {
+            expr: "NULLIF(json_extract(i.data, '$.publisher'), '')".into(),
+            nocase: true,
+            nulls_last: true,
+        }),
+        _ => None,
+    }
+}
+
+pub fn list_item_groups(
+    db: &dyn SqlBackend,
+    by: &str,
+    dir_in: Option<&str>,
+    opts: &ListOptions,
+) -> CoreResult<ItemGroups> {
+    let Some(g) = group_spec(by) else {
+        return Err(CoreError::http(400, format!("invalid by: {by}")));
+    };
+    let dir_raw = dir_in.unwrap_or("desc");
+    let dir = dir_raw.to_ascii_lowercase();
+    if dir != "asc" && dir != "desc" {
+        return Err(CoreError::http(400, format!("invalid dir: {dir_raw}")));
+    }
+    let f = build_filter(db, opts)?;
+    let key = if g.nocase { "gk COLLATE NOCASE" } else { "gk" };
+    let nulls_clause = if g.nulls_last { "(gk IS NULL), " } else { "" };
+    let sql = format!(
+        "SELECT MIN(gk) AS v, count(*) AS n FROM (SELECT {} AS gk FROM {} WHERE {})
+         GROUP BY {key} ORDER BY {nulls_clause}{key} {dir}",
+        g.expr, f.from, f.where_sql
+    );
+    let rows = db.query_rows(&sql, &f.params)?;
+    let groups = rows
+        .into_iter()
+        .map(|r| {
+            let value = match r.get("v") {
+                None | Some(SqlValue::Null) => None,
+                Some(SqlValue::Text(s)) => Some(s.clone()),
+                Some(SqlValue::Integer(n)) => Some(n.to_string()),
+                Some(SqlValue::Real(x)) => Some(x.to_string()),
+                Some(SqlValue::Blob(_)) => None,
+            };
+            ItemGroup {
+                value,
+                count: r.get_i64("n").unwrap_or(0),
+            }
+        })
+        .collect();
+    Ok(ItemGroups { groups })
+}
+
+/// 0-based position of `key` in the listing produced by `list_items` with the same options, or `-1`.
+pub fn item_index(db: &dyn SqlBackend, key: &str, opts: &ListOptions) -> CoreResult<i64> {
+    let (order_by, _) = list_order(opts)?;
+    let f = build_filter(db, opts)?;
+    let sql = format!(
+        "SELECT n FROM (SELECT i.key AS k, row_number() OVER (ORDER BY {order_by}) - 1 AS n FROM {} WHERE {})
+         WHERE k = ?",
+        f.from, f.where_sql
+    );
+    let mut params = f.params;
+    params.push(SqlValue::Text(key.to_owned()));
+    let rows = db.query_rows(&sql, &params)?;
+    Ok(rows.first().and_then(|r| r.get_i64("n")).unwrap_or(-1))
+}
+
+// ---------------------------------------------------------------- listing & formatting
+
+pub fn format_creator_initials(
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+    name: Option<&str>,
+) -> String {
+    if let Some(n) = name.filter(|s| !s.is_empty()) {
+        return n.trim().to_owned();
+    }
+    let last = last_name.unwrap_or("").trim();
+    let initials: String = first_name
+        .unwrap_or("")
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '.')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.chars().next())
+        .flat_map(|ch| ch.to_uppercase())
+        .collect();
+    match (last.is_empty(), initials.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => last.to_owned(),
+        (true, false) => initials,
+        (false, false) => format!("{last} {initials}"),
+    }
+}
+
+fn parse_creators_json(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .map(|v| {
+            format_creator_initials(
+                v.get("firstName").and_then(Value::as_str),
+                v.get("lastName").and_then(Value::as_str),
+                v.get("name").and_then(Value::as_str),
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn sql_value_to_field_json(v: Option<&SqlValue>) -> Value {
+    match v {
+        None | Some(SqlValue::Null) | Some(SqlValue::Blob(_)) => Value::Null,
+        Some(SqlValue::Text(s)) => {
+            if s.is_empty() {
+                Value::Null
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Some(SqlValue::Integer(n)) => Value::String(n.to_string()),
+        Some(SqlValue::Real(x)) => Value::String(x.to_string()),
+    }
+}
+
+fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<&str> = rows.iter().filter_map(|r| r.get_str("key")).collect();
+    let keys_json = serde_json::to_string(&keys)?;
+    let kid_rows = db.query_rows(
+        "SELECT i.parent_key AS parent, i.key, i.item_type, a.content_type
+         FROM json_each(?) j CROSS JOIN items i ON i.parent_key = j.value
+         LEFT JOIN attachments a ON a.item_key = i.key
+         WHERE i.deleted = 0 AND i.item_type IN ('attachment', 'note')
+         ORDER BY i.date_added, i.key",
+        &[SqlValue::Text(keys_json)],
+    )?;
+
+    struct Kid<'a> {
+        key: &'a str,
+        item_type: &'a str,
+        content_type: Option<&'a str>,
+    }
+    let mut by_parent: HashMap<&str, Vec<Kid<'_>>> = HashMap::new();
+    for kr in &kid_rows {
+        let Some(parent) = kr.get_str("parent") else {
+            continue;
+        };
+        let Some(k) = kr.get_str("key") else {
+            continue;
+        };
+        let it = kr.get_str("item_type").unwrap_or("");
+        let ct = kr.get_str("content_type");
+        by_parent.entry(parent).or_default().push(Kid {
+            key: k,
+            item_type: it,
+            content_type: ct,
+        });
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let key = r.get_str("key").unwrap_or("").to_owned();
+        let kids = by_parent.get(key.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let atts: Vec<(&str, Option<&str>)> = kids
+            .iter()
+            .filter(|c| c.item_type == "attachment")
+            .map(|c| (c.key, c.content_type))
+            .collect();
+        let attachment_count = atts.len() as i64;
+        let note_count = kids.len() as i64 - attachment_count;
+        out.push(ItemSummary {
+            key,
+            item_type: r.get_str("item_type").unwrap_or("").to_owned(),
+            title: r.get_str("title").unwrap_or("").to_owned(),
+            creators_summary: r.get_str("creators_summary").unwrap_or("").to_owned(),
+            year: r.get_i64("year"),
+            publication: r.get_str("publication").map(str::to_owned),
+            date_added: r.get_str("date_added").unwrap_or("").to_owned(),
+            primary_attachment: pick_primary(&atts),
+            attachment_count,
+            note_count,
+            fields: None,
+            creators: None,
+            tags: None,
+        });
+    }
+    Ok(out)
+}
+
+fn attach_creators(db: &dyn SqlBackend, items: &mut [ItemSummary]) -> CoreResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<&str> = items.iter().map(|it| it.key.as_str()).collect();
+    let rows = db.query_rows(
+        "SELECT i.key, json_extract(i.data, '$.creators') AS c FROM json_each(?) j CROSS JOIN items i ON i.key = j.value",
+        &[SqlValue::Text(serde_json::to_string(&keys)?)],
+    )?;
+    let by_key: HashMap<&str, Option<&str>> = rows
+        .iter()
+        .filter_map(|r| Some((r.get_str("key")?, r.get_str("c"))))
+        .collect();
+    for it in items {
+        let raw = by_key.get(it.key.as_str()).copied().flatten();
+        it.creators = Some(parse_creators_json(raw));
+    }
+    Ok(())
+}
+
+fn attach_tags(db: &dyn SqlBackend, items: &mut [ItemSummary]) -> CoreResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<&str> = items.iter().map(|it| it.key.as_str()).collect();
+    let rows = db.query_rows(
+        "SELECT t.item_key, t.tag, t.type FROM json_each(?) j JOIN item_tags t ON t.item_key = j.value ORDER BY t.tag COLLATE NOCASE",
+        &[SqlValue::Text(serde_json::to_string(&keys)?)],
+    )?;
+    let mut by_key: HashMap<String, Vec<ItemTag>> = HashMap::new();
+    for r in rows {
+        let Some(ik) = r.get_str("item_key") else {
+            continue;
+        };
+        let Some(tag) = r.get_str("tag") else {
+            continue;
+        };
+        by_key.entry(ik.to_owned()).or_default().push(ItemTag {
+            tag: tag.to_owned(),
+            tag_type: r.get_i64("type").unwrap_or(0),
+        });
+    }
+    for it in items {
+        it.tags = Some(by_key.remove(&it.key).unwrap_or_default());
+    }
+    Ok(())
+}
+
+fn attach_fields(
+    db: &dyn SqlBackend,
+    items: &mut [ItemSummary],
+    fields: &[&'static str],
+    with_creators: bool,
+) -> CoreResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let cols = fields
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            if f == "citationKey" {
+                format!(
+                    "COALESCE(NULLIF(json_extract(i.data, '$.citationKey'), ''), (SELECT k.key FROM bbt_keys k WHERE k.item_key = i.key)) AS f{i}"
+                )
+            } else {
+                format!("json_extract(i.data, '$.{f}') AS f{i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = if with_creators {
+        ", json_extract(i.data, '$.creators') AS _creators"
+    } else {
+        ""
+    };
+    let keys: Vec<&str> = items.iter().map(|it| it.key.as_str()).collect();
+    let sql = format!(
+        "SELECT i.key, {cols}{extra} FROM json_each(?) j CROSS JOIN items i ON i.key = j.value"
+    );
+    let rows = db.query_rows(&sql, &[SqlValue::Text(serde_json::to_string(&keys)?)])?;
+    let by_key: HashMap<&str, &SqlRow> = rows
+        .iter()
+        .filter_map(|r| Some((r.get_str("key")?, r)))
+        .collect();
+    for it in items {
+        let r = by_key.get(it.key.as_str()).copied();
+        let mut out = Map::new();
+        for (i, &f) in fields.iter().enumerate() {
+            let alias = format!("f{i}");
+            let v = r.and_then(|row| row.get(&alias));
+            out.insert(f.to_owned(), sql_value_to_field_json(v));
+        }
+        it.fields = Some(out);
+        if with_creators {
+            let raw = r.and_then(|row| row.get_str("_creators"));
+            it.creators = Some(parse_creators_json(raw));
+        }
+    }
+    Ok(())
+}
+
+pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemList> {
+    let (order_by, extra_terms) = list_order(opts)?;
+    let f = build_filter(db, opts)?;
+    let mut field_names: Vec<&'static str> = Vec::with_capacity(opts.fields.len());
+    for raw_field in &opts.fields {
+        let Some(c) = canonical_field(raw_field) else {
+            return Err(CoreError::http(400, format!("invalid field: {raw_field}")));
+        };
+        field_names.push(c);
+    }
+
+    let limit = opts.limit.unwrap_or(50).clamp(1, 1000);
+    let offset = opts.offset.unwrap_or(0).max(0);
+    let sort_key = opts.sort.as_deref().unwrap_or("dateAdded");
+    let dir = opts.dir.as_deref().unwrap_or("desc").to_ascii_lowercase();
+
+    let mut index_name: Option<&str> = None;
+    if extra_terms.is_empty() {
+        index_name = match sort_key {
+            "title" => Some("items_top_title"),
+            "creator" => Some("items_top_creator"),
+            "year" => Some("items_top_year"),
+            "dateAdded" => Some("items_top_added"),
+            _ => None,
+        };
+    } else if sort_key == "year" && extra_terms.len() == 1 {
+        let then_str = opts.then.as_deref().unwrap_or("").trim();
+        let mut parts = then_str.split(':');
+        let k = parts.next().unwrap_or("");
+        let d = parts.next().unwrap_or("asc").to_ascii_lowercase();
+        if k == "dateAdded" && d == dir && has_index(db, "items_top_year_added")? {
+            index_name = Some("items_top_year_added");
+        }
+    }
+
+    let from = if f.driver || !f.unfiltered || index_name.is_none() {
+        f.from.clone()
+    } else {
+        format!("items i INDEXED BY {}", index_name.unwrap())
+    };
+
+    let total: i64;
+    let rows: Vec<SqlRow>;
+    if f.expensive {
+        let sql = format!(
+            "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added, count(*) OVER () AS total
+             FROM {from} WHERE {}
+             ORDER BY {order_by} LIMIT ? OFFSET ?",
+            f.where_sql
+        );
+        let mut params = f.params.clone();
+        params.push(SqlValue::Integer(limit));
+        params.push(SqlValue::Integer(offset));
+        rows = db.query_rows(&sql, &params)?;
+        if let Some(first) = rows.first() {
+            total = first.get_i64("total").unwrap_or(0);
+        } else if offset > 0 {
+            let count_sql = format!("SELECT count(*) AS n FROM {from} WHERE {}", f.where_sql);
+            total = db
+                .query_rows(&count_sql, &f.params)?
+                .first()
+                .and_then(|r| r.get_i64("n"))
+                .unwrap_or(0);
+        } else {
+            total = 0;
+        }
+    } else {
+        let count_from =
+            if f.unfiltered && !f.driver && from == "items i" && has_index(db, "items_top_added")? {
+                "items i INDEXED BY items_top_added"
+            } else {
+                from.as_str()
+            };
+        let count_sql = format!("SELECT count(*) AS n FROM {count_from} WHERE {}", f.where_sql);
+        total = db
+            .query_rows(&count_sql, &f.params)?
+            .first()
+            .and_then(|r| r.get_i64("n"))
+            .unwrap_or(0);
+
+        let sql = format!(
+            "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added
+             FROM {from} WHERE {}
+             ORDER BY {order_by} LIMIT ? OFFSET ?",
+            f.where_sql
+        );
+        let mut params = f.params.clone();
+        params.push(SqlValue::Integer(limit));
+        params.push(SqlValue::Integer(offset));
+        rows = db.query_rows(&sql, &params)?;
+    }
+
+    let mut items = summarize(db, &rows)?;
+    let mut inc = HashSet::new();
+    for x in &opts.include {
+        if x != "creators" && x != "tags" {
+            return Err(CoreError::http(400, format!("invalid include: {x}")));
+        }
+        inc.insert(x.as_str());
+    }
+    if !field_names.is_empty() {
+        attach_fields(db, &mut items, &field_names, inc.contains("creators"))?;
+    } else if inc.contains("creators") {
+        attach_creators(db, &mut items)?;
+    }
+    if inc.contains("tags") {
+        attach_tags(db, &mut items)?;
+    }
+    Ok(ItemList { total, items })
+}
+
+// ---------------------------------------------------------------- item detail & related
+
+const RELATION: &str = "dc:relation";
+
+fn relation_uris(data: &Map<String, Value>) -> Vec<String> {
+    let Some(v) = data.get("relations").and_then(|r| r.get(RELATION)) else {
+        return Vec::new();
+    };
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Item key at the end of a Zotero item URI (`/items/<8 UPPERCASE ALNUM>`).
+fn uri_key(uri: &str) -> Option<&str> {
+    let idx = uri.rfind("/items/")?;
+    let k = &uri[idx + "/items/".len()..];
+    if k.len() == 8 && k.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9')) {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn resolve_related(db: &dyn SqlBackend, data: &Map<String, Value>) -> CoreResult<Vec<RelatedItem>> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for u in relation_uris(data) {
+        if let Some(k) = uri_key(&u) {
+            if seen.insert(k.to_owned()) {
+                keys.push(k.to_owned());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = db.query_rows(
+        "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year
+         FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.deleted = 0",
+        &[SqlValue::Text(serde_json::to_string(&keys)?)],
+    )?;
+    let by_key: HashMap<&str, &SqlRow> = rows
+        .iter()
+        .filter_map(|r| Some((r.get_str("key")?, r)))
+        .collect();
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(r) = by_key.get(k.as_str()) {
+            out.push(RelatedItem {
+                key: k,
+                item_type: r.get_str("item_type").unwrap_or("").to_owned(),
+                title: r.get_str("title").unwrap_or("").to_owned(),
+                creators_summary: r.get_str("creators_summary").unwrap_or("").to_owned(),
+                year: r.get_i64("year"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Portable `get_item_detail` accepting an optional base dir and `file_exists` predicate.
+pub fn get_item_detail_with(
+    db: &dyn SqlBackend,
+    key: &str,
+    base_dir: Option<&str>,
+    file_exists_fn: &dyn Fn(&str) -> bool,
+) -> CoreResult<Option<ItemDetail>> {
+    let rows = db.query_rows(
+        "SELECT data FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("data")) else {
+        return Ok(None);
+    };
+    let data: Map<String, Value> = serde_json::from_str(raw)?;
+
+    let kid_rows = db.query_rows(
+        "SELECT i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path,
+            (SELECT count(*) FROM annotations an WHERE an.attachment_key = i.key) AS ann_count
+         FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+         WHERE i.parent_key = ? AND i.item_type IN ('attachment', 'note') AND i.deleted = 0
+         ORDER BY i.date_added, i.key",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let children: Vec<ChildSummary> = kid_rows
+        .into_iter()
+        .map(|k| {
+            let item_type = k.get_str("item_type").unwrap_or("").to_owned();
+            let resolved = resolve_stored_path_with_base(k.get_str("path"), base_dir);
+            let has_file = item_type == "attachment"
+                && resolved.as_deref().is_some_and(file_exists_fn);
+            ChildSummary {
+                key: k.get_str("key").unwrap_or("").to_owned(),
+                item_type,
+                title: k.get_str("title").unwrap_or("").to_owned(),
+                content_type: k.get_str("content_type").map(str::to_owned),
+                link_mode: k.get_str("link_mode").map(str::to_owned),
+                has_file,
+                annotation_count: k.get_i64("ann_count").unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let coll_rows = db.query_rows(
+        "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let collections: Vec<String> = coll_rows
+        .into_iter()
+        .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
+        .collect();
+
+    let tag_rows = db.query_rows(
+        "SELECT tag, type FROM item_tags WHERE item_key = ? ORDER BY tag COLLATE NOCASE",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let tags: Vec<ItemTag> = tag_rows
+        .into_iter()
+        .filter_map(|r| {
+            Some(ItemTag {
+                tag: r.get_str("tag")?.to_owned(),
+                tag_type: r.get_i64("type").unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let related = resolve_related(db, &data)?;
+    Ok(Some(ItemDetail {
+        data,
+        children,
+        collections,
+        tags,
+        related: if related.is_empty() {
+            None
+        } else {
+            Some(related)
+        },
+    }))
+}
+
+pub fn get_item_detail_fs(
+    db: &dyn SqlBackend,
+    key: &str,
+    base_dir: Option<&str>,
+    fs: &dyn FsBackend,
+) -> CoreResult<Option<ItemDetail>> {
+    get_item_detail_with(db, key, base_dir, &|p| fs.exists(p))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn get_item_detail(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<ItemDetail>> {
+    use crate::db::attachments::file_exists;
+    get_item_detail_with(db, key, None, &|p| file_exists(Some(p)))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn get_item_detail(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<ItemDetail>> {
+    get_item_detail_with(db, key, None, &|_| false)
+}
+
+fn item_exists(db: &dyn SqlBackend, key: &str) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn set_relations(db: &dyn SqlBackend, key: &str, uris: &[String], now: &str) -> CoreResult<()> {
+    let rows = db.query_rows(
+        "SELECT data FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("data")) else {
+        return Err(CoreError::http(404, "item not found"));
+    };
+    let mut data: Map<String, Value> = serde_json::from_str(raw)?;
+    let mut relations = data
+        .get("relations")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if uris.is_empty() {
+        relations.remove(RELATION);
+    } else if uris.len() == 1 {
+        relations.insert(RELATION.into(), Value::String(uris[0].clone()));
+    } else {
+        relations.insert(
+            RELATION.into(),
+            Value::Array(uris.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    data.insert("relations".into(), Value::Object(relations));
+    data.insert("dateModified".into(), Value::String(now.to_owned()));
+    let encoded = serde_json::to_string(&data)?;
+    db.execute(
+        "UPDATE items SET data = ?, date_modified = ? WHERE key = ?",
+        &[
+            SqlValue::Text(encoded),
+            SqlValue::Text(now.to_owned()),
+            SqlValue::Text(key.to_owned()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn change_related_at(
+    db: &dyn SqlBackend,
+    key: &str,
+    others: &[String],
+    add: bool,
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    if !item_exists(db, key)? {
+        return Err(CoreError::http(404, "item not found"));
+    }
+    let lib = library_of_item(db, key)?.unwrap_or(USER_LIBRARY);
+    assert_writable(db, lib)?;
+    for k in others {
+        if k == key {
+            return Err(CoreError::http(400, "an item cannot be related to itself"));
+        }
+        if add && !item_exists(db, k)? {
+            return Err(CoreError::http(404, format!("item not found: {k}")));
+        }
+        if add && library_of_item(db, k)? != Some(lib) {
+            return Err(CoreError::http(400, format!("item {k} is in another library")));
+        }
+    }
+    let now = resolve_now_iso(db, now_iso);
+    in_tx(db, || {
+        let apply = |from: &str, to: &str| -> CoreResult<()> {
+            let rows = db.query_rows(
+                "SELECT data FROM items WHERE key = ?",
+                &[SqlValue::Text(from.to_owned())],
+            )?;
+            let Some(raw) = rows.first().and_then(|r| r.get_str("data")) else {
+                return Ok(());
+            };
+            let data: Map<String, Value> = serde_json::from_str(raw)?;
+            let uris = relation_uris(&data);
+            let has = uris.iter().any(|u| uri_key(u) == Some(to));
+            if add && !has {
+                let mut next = uris;
+                next.push(item_uri(db, lib, to)?);
+                set_relations(db, from, &next, &now)?;
+            } else if !add && has {
+                let next: Vec<String> = uris
+                    .into_iter()
+                    .filter(|u| uri_key(u) != Some(to))
+                    .collect();
+                set_relations(db, from, &next, &now)?;
+            }
+            Ok(())
+        };
+        for k in others {
+            apply(key, k)?;
+            if library_of_item(db, k)? == Some(lib) {
+                apply(k, key)?;
+            }
+        }
+        Ok(())
+    })?;
+    get_item_detail(db, key)?.ok_or_else(|| CoreError::Sql("item missing after relation update".into()))
+}
+
+/// Keys of items of the same library whose `dc:relation` names `key`.
+pub fn items_relating_to(db: &dyn SqlBackend, key: &str) -> CoreResult<Vec<String>> {
+    let lib = library_of_item(db, key)?.unwrap_or(USER_LIBRARY);
+    let rows = db.query_rows(
+        "SELECT key, data FROM items WHERE library_id = ? AND key <> ? AND instr(data, ?) > 0",
+        &[
+            SqlValue::Integer(lib),
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Text(format!("/items/{key}")),
+        ],
+    )?;
+    let mut out = Vec::new();
+    for r in rows {
+        let Some(k) = r.get_str("key") else {
+            continue;
+        };
+        let Some(raw) = r.get_str("data") else {
+            continue;
+        };
+        if let Ok(data) = serde_json::from_str::<Map<String, Value>>(raw) {
+            if relation_uris(&data).iter().any(|u| uri_key(u) == Some(key)) {
+                out.push(k.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn add_related_at(
+    db: &dyn SqlBackend,
+    key: &str,
+    others: &[String],
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    change_related_at(db, key, others, true, now_iso)
+}
+
+pub fn add_related(db: &dyn SqlBackend, key: &str, others: &[String]) -> CoreResult<ItemDetail> {
+    add_related_at(db, key, others, None)
+}
+
+pub fn remove_related_at(
+    db: &dyn SqlBackend,
+    key: &str,
+    others: &[String],
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    change_related_at(db, key, others, false, now_iso)
+}
+
+pub fn remove_related(db: &dyn SqlBackend, key: &str, others: &[String]) -> CoreResult<ItemDetail> {
+    remove_related_at(db, key, others, None)
+}
+
+// ---------------------------------------------------------------- create & patch item
+
+/// Validate incoming client item JSON shape (`core/src/db.ts` `assertItemShape`).
+pub fn assert_item_shape(d: &Map<String, Value>) -> CoreResult<()> {
+    for (k, v) in d {
+        match k.as_str() {
+            "tags" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(CoreError::http(
+                        400,
+                        "tags must be an array of strings or {tag, type} objects",
+                    ));
+                };
+                for t in arr {
+                    let ok = match t {
+                        Value::String(_) => true,
+                        Value::Object(obj) => {
+                            let tag_ok = obj.get("tag").is_none_or(Value::is_string);
+                            let type_ok = obj.get("type").is_none_or(Value::is_number);
+                            tag_ok && type_ok
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(CoreError::http(
+                            400,
+                            "tags must be an array of strings or {tag, type} objects",
+                        ));
+                    }
+                }
+            }
+            "collections" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(CoreError::http(400, "collections must be an array of strings"));
+                };
+                if arr.iter().any(|c| !c.is_string()) {
+                    return Err(CoreError::http(400, "collections must be an array of strings"));
+                }
+            }
+            "creators" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(CoreError::http(
+                        400,
+                        "creators must be an array of {creatorType, firstName, lastName} or {creatorType, name} objects",
+                    ));
+                };
+                for c in arr {
+                    let Some(obj) = c.as_object() else {
+                        return Err(CoreError::http(
+                            400,
+                            "creators must be an array of {creatorType, firstName, lastName} or {creatorType, name} objects",
+                        ));
+                    };
+                    let ct_ok = obj.get("creatorType").is_some_and(Value::is_string);
+                    let parts_ok = ["firstName", "lastName", "name"]
+                        .iter()
+                        .all(|f| obj.get(*f).is_none_or(Value::is_string));
+                    if !ct_ok || !parts_ok {
+                        return Err(CoreError::http(
+                            400,
+                            "creators must be an array of {creatorType, firstName, lastName} or {creatorType, name} objects",
+                        ));
+                    }
+                }
+            }
+            "relations" => {
+                let Some(obj) = v.as_object() else {
+                    return Err(CoreError::http(
+                        400,
+                        "relations must be an object of strings or string arrays",
+                    ));
+                };
+                let ok = obj.values().all(|x| {
+                    x.is_string() || x.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                });
+                if !ok {
+                    return Err(CoreError::http(
+                        400,
+                        "relations must be an object of strings or string arrays",
+                    ));
+                }
+            }
+            "deleted" | "inPublications" => {
+                if !v.is_number() && !v.is_boolean() {
+                    return Err(CoreError::http(400, format!("{k} must be a number or boolean")));
+                }
+            }
+            _ => {
+                if !(v.is_null() || v.is_string() || v.is_number() || v.is_boolean()) {
+                    return Err(CoreError::http(400, format!("{k} must be a string")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+pub fn create_item(
+    db: &dyn SqlBackend,
+    input: &Map<String, Value>,
+    library_id: Option<i64>,
+    opts: CreateItemOptions,
+) -> CoreResult<ItemDetail> {
+    assert_item_shape(input)?;
+    let item_type = input
+        .get("itemType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::http(400, "data.itemType is required"))?;
+    if !has_item_type(item_type) {
+        return Err(CoreError::http(400, format!("unknown itemType: {item_type}")));
+    }
+
+    let parent: Option<&str> = match input.get("parentItem") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => {
+            let rows = db.query_rows(
+                "SELECT parent_key FROM items WHERE key = ?",
+                &[SqlValue::Text(s.clone())],
+            )?;
+            let Some(p) = rows.first() else {
+                return Err(CoreError::http(404, "parent item not found"));
+            };
+            if p.get_str("parent_key").is_some_and(|pk| !pk.is_empty()) {
+                return Err(CoreError::http(400, "parent item must be a top-level item"));
+            }
+            if item_type != "note" && item_type != "attachment" {
+                return Err(CoreError::http(
+                    400,
+                    "only notes and attachments can have a parent",
+                ));
+            }
+            Some(s.as_str())
+        }
+        Some(_) => return Err(CoreError::http(400, "parentItem must be a string")),
+    };
+
+    let mut collections: Vec<String> = Vec::new();
+    if parent.is_none() {
+        if let Some(arr) = input.get("collections").and_then(Value::as_array) {
+            let mut seen = HashSet::new();
+            for v in arr {
+                if let Some(c) = v.as_str() {
+                    if seen.insert(c.to_owned()) {
+                        collections.push(c.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for c in &collections {
+        if !collection_exists(db, c)? {
+            return Err(CoreError::http(404, format!("collection not found: {c}")));
+        }
+    }
+
+    let lib = if let Some(p) = parent {
+        library_of_item(db, p)?
+            .ok_or_else(|| CoreError::http(404, "parent item not found"))?
+    } else if let Some(l) = library_id {
+        l
+    } else if let Some(first_coll) = collections.first() {
+        library_of_collection(db, first_coll)?
+            .ok_or_else(|| CoreError::http(404, format!("collection not found: {first_coll}")))?
+    } else {
+        USER_LIBRARY
+    };
+    if parent.is_some() && library_id.is_some_and(|l| l != lib) {
+        return Err(CoreError::http(400, "the parent item is in another library"));
+    }
+    for c in &collections {
+        if library_of_collection(db, c)? != Some(lib) {
+            return Err(CoreError::http(
+                400,
+                format!("collection {c} is in another library than the item"),
+            ));
+        }
+    }
+    assert_writable(db, lib)?;
+
+    let mut tags: Vec<(String, i64)> = Vec::new();
+    let mut seen_tags = HashSet::new();
+    if let Some(arr) = input.get("tags").and_then(Value::as_array) {
+        for t in arr {
+            let (raw_tag, ty) = match t {
+                Value::String(s) => (s.as_str(), 0i64),
+                Value::Object(o) => (
+                    o.get("tag").and_then(Value::as_str).unwrap_or(""),
+                    o.get("type").and_then(Value::as_i64).unwrap_or(0),
+                ),
+                _ => ("", 0),
+            };
+            let tag = raw_tag.trim();
+            if tag.is_empty() || !seen_tags.insert(tag.to_owned()) {
+                continue;
+            }
+            tags.push((tag.to_owned(), ty));
+        }
+    }
+
+    let mut key = if let Some(ref custom) = opts.key {
+        if !is_valid_key(custom) {
+            return Err(CoreError::http(400, "key must be 8 letters or digits"));
+        }
+        if item_exists(db, custom)? {
+            return Err(CoreError::http(409, format!("item key already used: {custom}")));
+        }
+        custom.clone()
+    } else {
+        generate_key()
+    };
+    while opts.key.is_none() && item_exists(db, &key)? {
+        key = generate_key();
+    }
+
+    let now = resolve_now_iso(db, opts.now_iso.as_deref());
+    let mut data = Map::new();
+    data.insert("key".into(), Value::String(key.clone()));
+    for (k, v) in input {
+        if matches!(
+            k.as_str(),
+            "key" | "dateAdded" | "dateModified" | "deleted" | "version" | "tags" | "collections" | "parentItem"
+        ) {
+            continue;
+        }
+        data.insert(k.clone(), v.clone());
+    }
+    data.insert("itemType".into(), Value::String(item_type.to_owned()));
+    data.insert("dateAdded".into(), Value::String(now.clone()));
+    data.insert("dateModified".into(), Value::String(now.clone()));
+    if let Some(p) = parent {
+        data.insert("parentItem".into(), Value::String(p.to_owned()));
+    }
+    let tags_json: Vec<Value> = tags
+        .iter()
+        .map(|(tag, ty)| {
+            if *ty != 0 {
+                json!({ "tag": tag, "type": ty })
+            } else {
+                json!({ "tag": tag })
+            }
+        })
+        .collect();
+    data.insert("tags".into(), Value::Array(tags_json));
+    data.insert(
+        "collections".into(),
+        Value::Array(collections.iter().cloned().map(Value::String).collect()),
+    );
+    if !data.get("relations").is_some_and(Value::is_object) {
+        data.insert("relations".into(), Value::Object(Map::new()));
+    }
+    if item_type == "attachment"
+        && data
+            .get("linkMode")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        data.insert("linkMode".into(), Value::String("linked_url".into()));
+    }
+
+    let cols = derive_columns(&data);
+    let data_json = serde_json::to_string(&data)?;
+
+    in_tx(db, || {
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(key.clone()),
+                SqlValue::Text(item_type.to_owned()),
+                parent
+                    .map(|p| SqlValue::Text(p.to_owned()))
+                    .unwrap_or(SqlValue::Null),
+                SqlValue::Text(cols.title),
+                SqlValue::Text(cols.creators_summary),
+                cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+                cols.publication
+                    .map(SqlValue::Text)
+                    .unwrap_or(SqlValue::Null),
+                SqlValue::Text(data_json),
+                SqlValue::Text(now.clone()),
+                SqlValue::Text(now.clone()),
+                SqlValue::Integer(lib),
+            ],
+        )?;
+        for (tag, ty) in &tags {
+            db.execute(
+                "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
+                &[
+                    SqlValue::Text(key.clone()),
+                    SqlValue::Text(tag.clone()),
+                    SqlValue::Integer(*ty),
+                ],
+            )?;
+        }
+        for c in &collections {
+            db.execute(
+                "INSERT INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                &[SqlValue::Text(c.clone()), SqlValue::Text(key.clone())],
+            )?;
+        }
+        if item_type == "attachment" {
+            let link_mode = data
+                .get("linkMode")
+                .and_then(Value::as_str)
+                .unwrap_or("linked_url");
+            let ct = data.get("contentType").and_then(Value::as_str);
+            let url = data.get("url").and_then(Value::as_str);
+            insert_attachment_row(db, &key, link_mode, ct, None, url)?;
+        }
+        Ok(())
+    })?;
+
+    get_item_detail(db, &key)?.ok_or_else(|| CoreError::Sql("created item missing".into()))
+}
+
+pub fn create_item_value(
+    db: &dyn SqlBackend,
+    input: &Value,
+    library_id: Option<i64>,
+    opts: CreateItemOptions,
+) -> CoreResult<ItemDetail> {
+    let Some(obj) = input.as_object() else {
+        return Err(CoreError::http(400, "data must be an object"));
+    };
+    create_item(db, obj, library_id, opts)
+}
+
+pub fn patch_item_at(
+    db: &dyn SqlBackend,
+    key: &str,
+    patch: &Map<String, Value>,
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    let mut patch_fields = Map::new();
+    let patch_type = patch.get("itemType");
+    for (k, v) in patch {
+        if k != "itemType" {
+            patch_fields.insert(k.clone(), v.clone());
+        }
+    }
+    assert_item_shape(&patch_fields)?;
+    if let Some(pt) = patch_type {
+        if !pt.is_string() {
+            return Err(CoreError::http(400, "itemType must be a string"));
+        }
+    }
+
+    let rows = db.query_rows(
+        "SELECT data, library_id FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "item not found"));
+    };
+    let lib = row.get_i64("library_id").unwrap_or(USER_LIBRARY);
+    assert_writable(db, lib)?;
+
+    let raw_data = row.get_str("data").unwrap_or("{}");
+    let mut data: Map<String, Value> = serde_json::from_str(raw_data)?;
+
+    let current_type = data.get("itemType").and_then(Value::as_str).unwrap_or("");
+    if let Some(Value::String(new_type)) = patch_type {
+        if new_type != current_type {
+            if !has_item_type(new_type) {
+                return Err(CoreError::http(400, format!("unknown item type: {new_type}")));
+            }
+            let (converted, _) = convert_item_type(&data, new_type)
+                .map_err(|e| CoreError::http(400, e.to_string()))?;
+            data = converted;
+        }
+    }
+
+    let now = resolve_now_iso(db, now_iso);
+    in_tx(db, || {
+        for (k, v) in patch {
+            if matches!(
+                k.as_str(),
+                "key" | "itemType" | "dateAdded" | "parentItem" | "version"
+            ) {
+                continue;
+            }
+            data.insert(k.clone(), v.clone());
+        }
+        data.insert("dateModified".into(), Value::String(now.clone()));
+
+        if let Some(tags_val) = patch.get("tags") {
+            db.execute(
+                "DELETE FROM item_tags WHERE item_key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )?;
+            let mut seen = HashSet::new();
+            let mut norm = Vec::new();
+            if let Some(arr) = tags_val.as_array() {
+                for t in arr {
+                    let (raw_tag, ty) = match t {
+                        Value::String(s) => (s.as_str(), 0i64),
+                        Value::Object(o) => (
+                            o.get("tag").and_then(Value::as_str).unwrap_or(""),
+                            o.get("type").and_then(Value::as_i64).unwrap_or(0),
+                        ),
+                        _ => ("", 0),
+                    };
+                    let tag = raw_tag.trim();
+                    if tag.is_empty() || !seen.insert(tag.to_owned()) {
+                        continue;
+                    }
+                    db.execute(
+                        "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
+                        &[
+                            SqlValue::Text(key.to_owned()),
+                            SqlValue::Text(tag.to_owned()),
+                            SqlValue::Integer(ty),
+                        ],
+                    )?;
+                    if ty != 0 {
+                        norm.push(json!({ "tag": tag, "type": ty }));
+                    } else {
+                        norm.push(json!({ "tag": tag }));
+                    }
+                }
+            }
+            data.insert("tags".into(), Value::Array(norm));
+        }
+
+        if let Some(colls_val) = patch.get("collections") {
+            db.execute(
+                "DELETE FROM collection_items WHERE item_key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )?;
+            let mut valid = Vec::new();
+            if let Some(arr) = colls_val.as_array() {
+                for v in arr {
+                    let Some(ck) = v.as_str() else {
+                        continue;
+                    };
+                    if !collection_exists(db, ck)? {
+                        continue;
+                    }
+                    if library_of_collection(db, ck)? != Some(lib) {
+                        return Err(CoreError::http(
+                            400,
+                            format!("collection {ck} is in another library than the item"),
+                        ));
+                    }
+                    db.execute(
+                        "INSERT OR IGNORE INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                        &[SqlValue::Text(ck.to_owned()), SqlValue::Text(key.to_owned())],
+                    )?;
+                    valid.push(Value::String(ck.to_owned()));
+                }
+            }
+            data.insert("collections".into(), Value::Array(valid));
+        }
+
+        if let Some(del_val) = patch.get("deleted") {
+            if is_truthy(Some(del_val)) {
+                data.insert("deleted".into(), Value::from(1));
+            } else {
+                data.remove("deleted");
+            }
+        }
+        if let Some(pub_val) = patch.get("inPublications") {
+            if is_truthy(Some(pub_val)) {
+                data.insert("inPublications".into(), Value::Bool(true));
+            } else {
+                data.remove("inPublications");
+            }
+        }
+
+        let cols = derive_columns(&data);
+        let item_type = data
+            .get("itemType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let deleted_flag = i64::from(is_truthy(data.get("deleted")));
+        let data_json = serde_json::to_string(&data)?;
+
+        db.execute(
+            "UPDATE items SET data = ?, item_type = ?, title = ?, creators_summary = ?, year = ?, publication = ?, date_modified = ?, deleted = ? WHERE key = ?",
+            &[
+                SqlValue::Text(data_json),
+                SqlValue::Text(item_type.clone()),
+                SqlValue::Text(cols.title),
+                SqlValue::Text(cols.creators_summary),
+                cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+                cols.publication
+                    .map(SqlValue::Text)
+                    .unwrap_or(SqlValue::Null),
+                SqlValue::Text(now.clone()),
+                SqlValue::Integer(deleted_flag),
+                SqlValue::Text(key.to_owned()),
+            ],
+        )?;
+
+        if item_type == "attachment" {
+            let opt_text = |k: &str| -> Option<Option<&str>> {
+                patch.get(k).map(|v| v.as_str().filter(|s| !s.is_empty()))
+            };
+            let lm = patch
+                .get("linkMode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            update_attachment_fields(db, key, lm, opt_text("contentType"), opt_text("url"))?;
+        }
+        Ok(())
+    })?;
+
+    get_item_detail(db, key)?.ok_or_else(|| CoreError::Sql("patched item missing".into()))
+}
+
+pub fn patch_item(
+    db: &dyn SqlBackend,
+    key: &str,
+    patch: &Map<String, Value>,
+) -> CoreResult<ItemDetail> {
+    patch_item_at(db, key, patch, None)
+}
+
+pub fn patch_item_value(
+    db: &dyn SqlBackend,
+    key: &str,
+    patch: &Value,
+) -> CoreResult<ItemDetail> {
+    let Some(obj) = patch.as_object() else {
+        return Err(CoreError::http(400, "data must be an object"));
+    };
+    patch_item(db, key, obj)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::db::collections::{add_items_to_collection, create_collection, CreateCollectionOptions};
+    use crate::db::libraries::{upsert_group_library, GroupInfo};
+    use crate::db::rusqlite_backend::RusqliteBackend;
+    use crate::db::tags::{add_tags, list_tags, remove_tags};
+
+    fn open_mem() -> RusqliteBackend {
+        RusqliteBackend::open_library(":memory:").unwrap()
+    }
+
+    fn http_status<T>(res: CoreResult<T>) -> Option<u16> {
+        match res {
+            Err(CoreError::Http { status, .. }) => Some(status),
+            _ => None,
+        }
+    }
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn create_with_key(db: &dyn SqlBackend, v: Value, key: &str) -> ItemDetail {
+        create_item(
+            db,
+            &obj(v),
+            None,
+            CreateItemOptions {
+                key: Some(key.into()),
+                now_iso: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn build_fixture() -> RusqliteBackend {
+        let db = open_mem();
+        create_collection(&db, "Radiology", None, None, CreateCollectionOptions { key: Some("COLLAAA1".into()) }).unwrap();
+        create_collection(&db, "Sub", Some("COLLAAA1"), None, CreateCollectionOptions { key: Some("COLLAAA2".into()) }).unwrap();
+
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Deep learning for radiology",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Ann", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Bob", "lastName": "Jones" }
+                ],
+                "date": "2020-05-01",
+                "abstractNote": "We study neural networks applied to chest imaging.",
+                "publicationTitle": "Journal of Medical AI",
+                "tags": [{ "tag": "ml" }, { "tag": "imaging" }],
+                "collections": ["COLLAAA1"]
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("AAAAAAA1".into()),
+                now_iso: Some("2024-03-01T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "note",
+                "note": "<p>Great <b>transformer</b> paper &amp; notes</p>",
+                "parentItem": "AAAAAAA1"
+            }),
+            "NOTE0001",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "attachment",
+                "title": "att ATT00001",
+                "contentType": "text/html",
+                "linkMode": "imported_file",
+                "parentItem": "AAAAAAA1"
+            }),
+            "ATT00001",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "attachment",
+                "title": "att ATT00002",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "parentItem": "AAAAAAA1"
+            }),
+            "ATT00002",
+        );
+
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "book",
+                "title": "Surgical anatomy",
+                "creators": [{ "creatorType": "author", "firstName": "Cara", "lastName": "Brown" }],
+                "date": "2018",
+                "tags": [{ "tag": "imaging" }]
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("BBBBBBB2".into()),
+                now_iso: Some("2024-02-01T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Trashed article about zebras"
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("CCCCCCC3".into()),
+                now_iso: Some("2024-01-15T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        patch_item(&db, "CCCCCCC3", &obj(json!({ "deleted": 1 }))).unwrap();
+
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Zebra genetics",
+                "creators": [
+                    { "creatorType": "author", "lastName": "Lee" },
+                    { "creatorType": "author", "lastName": "Kim" },
+                    { "creatorType": "author", "lastName": "Park" }
+                ],
+                "date": "March 2022"
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("DDDDDDD4".into()),
+                now_iso: Some("2024-04-01T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "attachment",
+                "title": "att ATT00003",
+                "contentType": "application/epub+zip",
+                "linkMode": "imported_file",
+                "parentItem": "DDDDDDD4"
+            }),
+            "ATT00003",
+        );
+        db
+    }
+
+    #[test]
+    fn patch_string_tags_and_attachment_fields_mirror_db_data_safety() {
+        let db = open_mem();
+        let art = create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "T",
+                "tags": [{ "tag": "x" }, { "tag": "y" }]
+            })),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let key = art.data["key"].as_str().unwrap().to_owned();
+
+        let out = patch_item(&db, &key, &obj(json!({ "tags": ["z", " w ", "z"] }))).unwrap();
+        let db_tags: Vec<String> = db
+            .query_rows(
+                "SELECT tag FROM item_tags WHERE item_key = ? ORDER BY tag",
+                &[SqlValue::Text(key.clone())],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("tag").unwrap().to_owned())
+            .collect();
+        assert_eq!(db_tags, vec!["w", "z"]);
+        assert_eq!(out.data["tags"], json!([{ "tag": "z" }, { "tag": "w" }]));
+
+        patch_item(
+            &db,
+            &key,
+            &obj(json!({ "tags": [{ "tag": "a", "type": 1 }, { "tag": "b" }, "c"] })),
+        )
+        .unwrap();
+        let typed_rows = db
+            .query_rows(
+                "SELECT tag, type FROM item_tags WHERE item_key = ? ORDER BY tag",
+                &[SqlValue::Text(key.clone())],
+            )
+            .unwrap();
+        assert_eq!(typed_rows.len(), 3);
+        assert_eq!(typed_rows[0].get_str("tag"), Some("a"));
+        assert_eq!(typed_rows[0].get_i64("type"), Some(1));
+        assert_eq!(typed_rows[1].get_str("tag"), Some("b"));
+        assert_eq!(typed_rows[1].get_i64("type"), Some(0));
+
+        patch_item(&db, &key, &obj(json!({ "tags": [] }))).unwrap();
+        assert!(db
+            .query_rows(
+                "SELECT tag FROM item_tags WHERE item_key = ?",
+                &[SqlValue::Text(key.clone())]
+            )
+            .unwrap()
+            .is_empty());
+
+        // Attachment field mirroring
+        let att = create_item(
+            &db,
+            &obj(json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "title": "p.pdf",
+                "contentType": "application/pdf"
+            })),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let att_key = att.data["key"].as_str().unwrap().to_owned();
+        db.execute(
+            "UPDATE attachments SET path = '/some/where.pdf' WHERE item_key = ?",
+            &[SqlValue::Text(att_key.clone())],
+        )
+        .unwrap();
+        patch_item(
+            &db,
+            &att_key,
+            &obj(json!({
+                "url": "https://example.org/x",
+                "contentType": "text/html",
+                "linkMode": "imported_url"
+            })),
+        )
+        .unwrap();
+        let r = db
+            .query_rows(
+                "SELECT link_mode, content_type, url, path FROM attachments WHERE item_key = ?",
+                &[SqlValue::Text(att_key.clone())],
+            )
+            .unwrap();
+        assert_eq!(r[0].get_str("link_mode"), Some("imported_url"));
+        assert_eq!(r[0].get_str("content_type"), Some("text/html"));
+        assert_eq!(r[0].get_str("url"), Some("https://example.org/x"));
+        assert_eq!(r[0].get_str("path"), Some("/some/where.pdf"));
+
+        patch_item(&db, &att_key, &obj(json!({ "url": "" }))).unwrap();
+        let r2 = db
+            .query_rows(
+                "SELECT url FROM attachments WHERE item_key = ?",
+                &[SqlValue::Text(att_key)],
+            )
+            .unwrap();
+        assert_eq!(r2[0].get_str("url"), None);
+    }
+
+    #[test]
+    fn item_index_matches_list_items_across_sorts_and_filters() {
+        let db = build_fixture();
+        let queries: Vec<ListOptions> = vec![
+            ListOptions::default(),
+            ListOptions { sort: Some("title".into()), dir: Some("asc".into()), ..Default::default() },
+            ListOptions { sort: Some("title".into()), dir: Some("desc".into()), ..Default::default() },
+            ListOptions { sort: Some("creator".into()), dir: Some("asc".into()), then: Some("year:desc".into()), ..Default::default() },
+            ListOptions { sort: Some("year".into()), dir: Some("desc".into()), ..Default::default() },
+            ListOptions { sort: Some("dateAdded".into()), dir: Some("asc".into()), ..Default::default() },
+            ListOptions { collection: Some("COLLAAA1".into()), ..Default::default() },
+            ListOptions { q: Some("a".into()), ..Default::default() },
+            ListOptions { unfiled: true, ..Default::default() },
+            ListOptions { trash: true, ..Default::default() },
+        ];
+        for mut q in queries {
+            q.limit = Some(1000);
+            let list = list_items(&db, &q).unwrap();
+            assert_eq!(list.items.len() as i64, list.total);
+            for (idx, it) in list.items.iter().enumerate() {
+                assert_eq!(item_index(&db, &it.key, &q).unwrap(), idx as i64);
+            }
+        }
+        let outside_opts = ListOptions {
+            collection: Some("COLLAAA1".into()),
+            ..Default::default()
+        };
+        assert_eq!(item_index(&db, "BBBBBBB2", &outside_opts).unwrap(), -1);
+        assert_eq!(item_index(&db, "ZZZZZZZZ", &ListOptions::default()).unwrap(), -1);
+        assert_eq!(
+            http_status(item_index(
+                &db,
+                "AAAAAAA1",
+                &ListOptions { sort: Some("nope".into()), ..Default::default() }
+            )),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn publications_filter_and_patch() {
+        let db = build_fixture();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Pub Beta",
+                "creators": [{ "creatorType": "author", "lastName": "Zed" }],
+                "date": "2020",
+                "inPublications": true
+            })),
+            None,
+            CreateItemOptions { key: Some("PPPPPPP1".into()), now_iso: Some("2024-06-01T00:00:00Z".into()) },
+        ).unwrap();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "book",
+                "title": "Pub Alpha",
+                "creators": [{ "creatorType": "author", "lastName": "Abel" }],
+                "date": "2018",
+                "inPublications": true
+            })),
+            None,
+            CreateItemOptions { key: Some("PPPPPPP2".into()), now_iso: Some("2024-06-02T00:00:00Z".into()) },
+        ).unwrap();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "note",
+                "note": "<p>standalone</p>",
+                "inPublications": true
+            })),
+            None,
+            CreateItemOptions { key: Some("PPPPPPP6".into()), now_iso: Some("2024-06-05T00:00:00Z".into()) },
+        ).unwrap();
+
+        let pubs = list_items(
+            &db,
+            &ListOptions {
+                publications: true,
+                sort: Some("title".into()),
+                dir: Some("asc".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pub_keys: Vec<&str> = pubs.items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(pub_keys, vec!["PPPPPPP2", "PPPPPPP1"]);
+        assert_eq!(pubs.total, 2);
+
+        let grp = list_item_groups(
+            &db,
+            "year",
+            Some("desc"),
+            &ListOptions { publications: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(
+            grp.groups,
+            vec![
+                ItemGroup { value: Some("2020".into()), count: 1 },
+                ItemGroup { value: Some("2018".into()), count: 1 },
+            ]
+        );
+
+        patch_item(&db, "BBBBBBB2", &obj(json!({ "inPublications": true }))).unwrap();
+        assert!(list_items(&db, &ListOptions { publications: true, ..Default::default() })
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.key == "BBBBBBB2"));
+        patch_item(&db, "BBBBBBB2", &obj(json!({ "inPublications": false }))).unwrap();
+        let detail = get_item_detail(&db, "BBBBBBB2").unwrap().unwrap();
+        assert!(!detail.data.contains_key("inPublications"));
+    }
+
+    #[test]
+    fn groups_and_card_view_creators_tags_fields() {
+        let db = build_fixture();
+        let res = list_items(
+            &db,
+            &ListOptions {
+                sort: Some("title".into()),
+                dir: Some("asc".into()),
+                include: vec!["creators".into(), "tags".into()],
+                fields: vec!["DOI".into(), "date".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = res.items.iter().find(|i| i.key == "AAAAAAA1").unwrap();
+        assert_eq!(a.creators.as_ref().unwrap(), &vec!["Smith A", "Jones B"]);
+        assert_eq!(
+            a.tags.as_ref().unwrap(),
+            &vec![
+                ItemTag { tag: "imaging".into(), tag_type: 0 },
+                ItemTag { tag: "ml".into(), tag_type: 0 },
+            ]
+        );
+        assert_eq!(a.fields.as_ref().unwrap()["date"], json!("2020-05-01"));
+        assert_eq!(a.fields.as_ref().unwrap()["DOI"], Value::Null);
+
+        assert_eq!(
+            format_creator_initials(Some("Émile"), Some("Zola"), None),
+            "Zola É"
+        );
+        assert_eq!(
+            format_creator_initials(Some("Jean-Pierre"), Some("Sartre"), None),
+            "Sartre JP"
+        );
+        assert_eq!(
+            format_creator_initials(None, None, Some("  Acme Inc ")),
+            "Acme Inc"
+        );
+
+        // Groups: firstAuthor, dateAdded, hasPdf
+        let fa = list_item_groups(&db, "firstAuthor", Some("asc"), &ListOptions::default()).unwrap();
+        assert_eq!(fa.groups.len(), 3);
+        let hp = list_item_groups(&db, "hasPdf", Some("asc"), &ListOptions::default()).unwrap();
+        assert_eq!(
+            hp.groups,
+            vec![
+                ItemGroup { value: Some("0".into()), count: 1 },
+                ItemGroup { value: Some("1".into()), count: 1 },
+                ItemGroup { value: None, count: 1 },
+            ]
+        );
+        assert_eq!(
+            http_status(list_item_groups(&db, "creator", None, &ListOptions::default())),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn group_library_isolation_readonly_and_related() {
+        let db = open_mem();
+        let g = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 100,
+                name: "Lab".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        create_item(&db, &obj(json!({ "itemType": "journalArticle", "title": "Mine", "tags": ["mine"] })), None, Default::default()).unwrap();
+        let coll = create_collection(&db, "Shared", None, Some(g.id), Default::default()).unwrap();
+        let theirs = create_item(
+            &db,
+            &obj(json!({ "itemType": "journalArticle", "title": "Theirs", "tags": ["theirs"], "collections": [coll.key] })),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let theirs_key = theirs.data["key"].as_str().unwrap().to_owned();
+        let theirs2 = create_item(
+            &db,
+            &obj(json!({ "itemType": "book", "title": "Theirs 2" })),
+            Some(g.id),
+            Default::default(),
+        )
+        .unwrap();
+        let theirs2_key = theirs2.data["key"].as_str().unwrap().to_owned();
+
+        assert_eq!(list_items(&db, &ListOptions::default()).unwrap().total, 1);
+        assert_eq!(
+            list_items(&db, &ListOptions { library: Some(g.id), ..Default::default() })
+                .unwrap()
+                .total,
+            2
+        );
+        assert_eq!(
+            list_tags(&db, g.id).unwrap().into_iter().map(|t| t.tag).collect::<Vec<_>>(),
+            vec!["theirs"]
+        );
+
+        // Two-way related items
+        let det = add_related(&db, &theirs_key, std::slice::from_ref(&theirs2_key)).unwrap();
+        assert_eq!(det.related.as_ref().unwrap().len(), 1);
+        assert_eq!(det.related.as_ref().unwrap()[0].key, theirs2_key);
+        assert_eq!(items_relating_to(&db, &theirs2_key).unwrap(), vec![theirs_key.clone()]);
+
+        let det2 = remove_related(&db, &theirs_key, std::slice::from_ref(&theirs2_key)).unwrap();
+        assert!(det2.related.is_none());
+        assert!(items_relating_to(&db, &theirs2_key).unwrap().is_empty());
+
+        // Read-only group rejects mutations
+        upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 100,
+                name: "Lab".into(),
+                editable: false,
+                files_editable: false,
+                version: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            http_status(create_item(&db, &obj(json!({ "itemType": "journalArticle", "title": "x" })), Some(g.id), Default::default())),
+            Some(403)
+        );
+        assert_eq!(
+            http_status(patch_item(&db, &theirs_key, &obj(json!({ "title": "y" })))),
+            Some(403)
+        );
+        assert_eq!(
+            http_status(add_items_to_collection(&db, &coll.key, std::slice::from_ref(&theirs2_key))),
+            Some(403)
+        );
+        assert_eq!(http_status(add_tags(&db, &theirs_key, &["x".into()])), Some(403));
+        assert_eq!(http_status(remove_tags(&db, &theirs_key, &["x".into()])), Some(403));
+
+        // Convert item type via patchItem
+        let mine_item = create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Convert Me",
+                "publicationTitle": "Nature",
+                "creators": [{ "creatorType": "author", "lastName": "Ada" }]
+            })),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let mk = mine_item.data["key"].as_str().unwrap().to_owned();
+        let converted = patch_item(&db, &mk, &obj(json!({ "itemType": "book" }))).unwrap();
+        assert_eq!(converted.data["itemType"], "book");
+        assert_eq!(converted.data["title"], "Convert Me");
+    }
+
+    #[test]
+    fn multi_level_sort_then_and_year_added_index() {
+        let db = build_fixture();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Beta",
+                "creators": [{ "creatorType": "author", "lastName": "Zed" }],
+                "date": "2020",
+                "publicationTitle": "alpha journal"
+            })),
+            None,
+            CreateItemOptions { key: Some("EEEEEEE5".into()), now_iso: Some("2024-05-01T00:00:00Z".into()) },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "alpha",
+                "creators": [{ "creatorType": "author", "lastName": "Zed" }],
+                "date": "2020",
+                "publicationTitle": "Alpha Journal"
+            })),
+            None,
+            CreateItemOptions { key: Some("FFFFFFF6".into()), now_iso: Some("2024-05-02T00:00:00Z".into()) },
+        )
+        .unwrap();
+
+        let asc = list_items(
+            &db,
+            &ListOptions {
+                sort: Some("creator".into()),
+                dir: Some("asc".into()),
+                then: Some("title".into()),
+                limit: Some(1000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let desc = list_items(
+            &db,
+            &ListOptions {
+                sort: Some("creator".into()),
+                dir: Some("asc".into()),
+                then: Some("title:desc".into()),
+                limit: Some(1000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pos = |l: &ItemList, k: &str| l.items.iter().position(|x| x.key == k).unwrap();
+        assert!(pos(&asc, "FFFFFFF6") < pos(&asc, "EEEEEEE5"));
+        assert!(pos(&desc, "EEEEEEE5") < pos(&desc, "FFFFFFF6"));
+
+        // Max 3 extra levels (4 total)
+        assert!(list_items(
+            &db,
+            &ListOptions {
+                then: Some("title,year,creator".into()),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            http_status(list_items(
+                &db,
+                &ListOptions {
+                    then: Some("title,year,creator,dateAdded".into()),
+                    ..Default::default()
+                }
+            )),
+            Some(400)
+        );
+        assert_eq!(
+            http_status(list_items(
+                &db,
+                &ListOptions {
+                    then: Some("title:sideways".into()),
+                    ..Default::default()
+                }
+            )),
+            Some(400)
+        );
+
+        // year + dateAdded same direction uses items_top_year_added
+        let year_added = list_items(
+            &db,
+            &ListOptions {
+                sort: Some("year".into()),
+                dir: Some("desc".into()),
+                then: Some("dateAdded:desc".into()),
+                limit: Some(1000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(year_added.total, 5);
+
+        // Case-insensitive publication grouping merges "alpha journal" and "Alpha Journal"
+        let pub_groups = list_item_groups(&db, "publication", Some("asc"), &ListOptions::default()).unwrap();
+        let alpha_groups: Vec<&ItemGroup> = pub_groups
+            .groups
+            .iter()
+            .filter(|g| g.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("alpha journal")))
+            .collect();
+        assert_eq!(alpha_groups.len(), 1);
+        assert_eq!(alpha_groups[0].count, 2);
+        assert_eq!(pub_groups.groups.last().unwrap().value, None);
+    }
+}

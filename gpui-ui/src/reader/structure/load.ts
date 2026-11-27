@@ -8,10 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inflateRawSync } from "node:zlib";
+import { nativeSlice } from "../../../../core/src/native";
 import { privateDir } from "../privateTemp";
+import { reflowSettings } from "../reflow/state";
 import { CONVERTER_VERSION, convertSdt, type Sdt } from "./convert";
 import { fingerprint, latestPerAttachment } from "./memo";
+import { isModelInstalled, modelFilePath, type LayoutEngineId } from "./models";
 import type { DocStructure } from "./types";
+import { buildVisionStructure } from "./vision";
 import { DocumentWorker, ROOT } from "./worker";
 
 const sdtDir = () => join(process.env.ZN_ROOT ?? ROOT, "vendor", "reader", "structured-document-text", "src");
@@ -56,8 +60,10 @@ const sourceHash = (key: string) =>
 	/^[0-9a-f]{32}$/.test(key) ? key : createHash("sha256").update(`zotero-next:${key}`).digest("hex").slice(0, 32);
 
 // `id`: the size and content fingerprint of the PDF (a rotated or page-deleted file keeps its key but not its structure)
-const fileOf = (dir: string, key: string, id: string, lib: PackLib) =>
-	join(dir, `${key}.${id}.c${CONVERTER_VERSION}.p${lib.packVersion}.s${lib.schemaVersion}.json`);
+const fileOf = (dir: string, key: string, id: string, lib: PackLib, engine: LayoutEngineId = "builtin") =>
+	engine === "builtin"
+		? join(dir, `${key}.${id}.c${CONVERTER_VERSION}.p${lib.packVersion}.s${lib.schemaVersion}.json`)
+		: join(dir, `${key}.${id}.e${engine}.v1.json`);
 
 function cacheRead(file: string | null): DocStructure | null {
 	if (!file) return null;
@@ -90,14 +96,37 @@ function usableWorker(): DocumentWorker {
 const remember = latestPerAttachment<DocStructure>();
 const listeners = new Map<string, Set<(pct: number) => void>>();
 
-async function build(key: string, pdf: Uint8Array, id: string): Promise<DocStructure> {
+function resolveActiveEngine(): LayoutEngineId {
+	const chosen = reflowSettings().layoutEngine;
+	if (chosen !== "builtin" && isModelInstalled(chosen) && nativeSlice("ONNX")?.onnxDetectLayoutJson) {
+		return chosen;
+	}
+	return "builtin";
+}
+
+async function build(key: string, pdf: Uint8Array, id: string, engine: LayoutEngineId): Promise<DocStructure> {
 	const emit = (pct: number) => {
 		for (const f of listeners.get(key) ?? []) f(pct);
 	};
 	emit(0);
-	const lib = await pack();
 	const dir = structureCacheDir();
-	const file = dir && fileOf(dir, key, id, lib);
+	if (engine !== "builtin") {
+		const file = dir && fileOf(dir, key, id, { open: null as never, packVersion: 1, schemaVersion: 1 }, engine);
+		const hit = cacheRead(file);
+		if (hit) {
+			emit(100);
+			return hit;
+		}
+		const modelPath = modelFilePath(engine);
+		if (modelPath) {
+			const doc = await buildVisionStructure(engine, modelPath, pdf, reflowSettings().onnxAccelerator, emit);
+			cacheWrite(key, dir, file, doc);
+			return doc;
+		}
+	}
+
+	const lib = await pack();
+	const file = dir && fileOf(dir, key, id, lib, "builtin");
 	const hit = cacheRead(file);
 	if (hit) {
 		emit(100);
@@ -105,9 +134,10 @@ async function build(key: string, pdf: Uint8Array, id: string): Promise<DocStruc
 	}
 
 	const buf = pdf.slice().buffer as ArrayBuffer; // the worker takes (detaches) its copy
+	const nativeONNX = !!nativeSlice("ONNX")?.onnxRun;
 	const result = await usableWorker().query<{ buf?: ArrayBuffer }>(
 		"getStructuredDocumentText",
-		{ buf, contentType: "application/pdf", sourceHash: sourceHash(key), reportProgress: true },
+		{ buf, contentType: "application/pdf", sourceHash: sourceHash(key), reportProgress: true, nativeONNX },
 		[buf],
 		(p) => emit(Math.max(0, Math.min(95, p <= 1 ? p * 95 : p))),
 	);
@@ -130,10 +160,12 @@ export function loadStructure(attachmentKey: string, pdfBytes: Uint8Array, onPro
 		if (!set) listeners.set(attachmentKey, (set = new Set()));
 		set.add(onProgress);
 	}
-	// the structure of the file as it is NOW: the same attachment with other bytes (rotated, pages deleted) is built again
+	// the structure of the file as it is NOW: the same attachment with other bytes (rotated, pages deleted) or a different model is built again
+	const engine = resolveActiveEngine();
 	const id = fingerprint(pdfBytes);
-	return remember(attachmentKey, id, () =>
-		build(attachmentKey, pdfBytes, id).finally(() => {
+	const memoId = engine === "builtin" ? id : `${id}:${engine}`;
+	return remember(attachmentKey, memoId, () =>
+		build(attachmentKey, pdfBytes, id, engine).finally(() => {
 			listeners.delete(attachmentKey);
 		}),
 	);

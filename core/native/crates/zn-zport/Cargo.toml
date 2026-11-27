@@ -1,0 +1,14 @@
+[package]
+name = "zn-zport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zotero local HTTP/RPC integration and Better BibTeX RPC endpoints for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+zn-bbt = { path = "../zn-bbt" }
+zn-db = { path = "../zn-db" }
+serde.workspace = true
+serde_json.workspace = true

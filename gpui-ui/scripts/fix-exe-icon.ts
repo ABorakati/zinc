@@ -52,7 +52,19 @@ export function fixExeIcon(exe: string): "fixed" | "already" | "skipped" {
 		full = groups.reduce((a, g) => (g.count > a.count ? g : a), groups[0]!);
 	if (!first || first === full || first.count >= full.count) return "already";
 	b.copy(b, first.de, full.de, full.de + 8); // OffsetToData (RVA) + Size; CodePage/Reserved stay
-	writeFileSync(exe, b);
+	for (let attempt = 0; ; attempt++) {
+		try {
+			writeFileSync(exe, b);
+			break;
+		} catch (e) {
+			const code = (e as NodeJS.ErrnoException)?.code;
+			if ((code === "EBUSY" || code === "EACCES") && attempt < 8) {
+				Bun.sleepSync(350 * (attempt + 1));
+				continue;
+			}
+			throw e;
+		}
+	}
 	return "fixed";
 }
 

@@ -1,0 +1,16 @@
+[package]
+name = "zn-connector-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone native messaging host for Chrome/Edge Zinc Connector."
+publish = false
+
+[[bin]]
+name = "zotero-next-host"
+path = "src/main.rs"
+
+[dependencies]
+zn-core = { path = "../zn-core" }
+serde.workspace = true
+serde_json.workspace = true

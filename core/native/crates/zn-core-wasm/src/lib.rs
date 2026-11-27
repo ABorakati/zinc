@@ -1,0 +1,491 @@
+use serde_json::Value;
+use wasm_bindgen::prelude::*;
+use zn_core::error::{CoreError, CoreResult};
+use zn_core::traits::{SqlBackend, SqlRow, SqlValue};
+
+// ---- JS SqlBackend bridge (no js-sys required) -------------------------------
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_query(handle: u32, sql: &str, params_json: &str) -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_exec(handle: u32, sql: &str, params_json: &str) -> Result<i32, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_exec_batch(handle: u32, sql: &str) -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_last_rowid(handle: u32) -> Result<i64, JsValue>;
+}
+
+fn js_err_string(v: JsValue) -> String {
+    if let Some(s) = v.as_string() {
+        return s;
+    }
+    if let Some(n) = v.as_f64() {
+        return n.to_string();
+    }
+    if let Some(b) = v.as_bool() {
+        return b.to_string();
+    }
+    if v.is_null() {
+        return "null".to_owned();
+    }
+    if v.is_undefined() {
+        return "undefined".to_owned();
+    }
+    format!("{v:?}")
+}
+
+fn to_js_error(err: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&err.to_string())
+}
+
+pub(crate) fn encode_params_json(params: &[SqlValue]) -> CoreResult<String> {
+    serde_json::to_string(params).map_err(|e| CoreError::Json(e.to_string()))
+}
+
+fn json_to_sql_value(val: Value) -> CoreResult<SqlValue> {
+    match val {
+        Value::Null => Ok(SqlValue::Null),
+        Value::Bool(b) => Ok(SqlValue::Integer(if b { 1 } else { 0 })),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(SqlValue::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(i64::try_from(u)
+                    .map(SqlValue::Integer)
+                    .unwrap_or_else(|_| SqlValue::Real(u as f64)))
+            } else if let Some(f) = n.as_f64() {
+                Ok(SqlValue::Real(f))
+            } else {
+                Err(CoreError::Sql("invalid numeric value in SQL row".to_owned()))
+            }
+        }
+        Value::String(s) => Ok(SqlValue::Text(s)),
+        Value::Array(arr) => {
+            let mut bytes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| CoreError::Sql("invalid byte in SQL blob array".to_owned()))?;
+                bytes.push(b);
+            }
+            Ok(SqlValue::Blob(bytes))
+        }
+        Value::Object(mut obj) => {
+            let blob_arr = obj
+                .remove("__blob__")
+                .or_else(|| obj.remove("data"))
+                .and_then(|v| match v {
+                    Value::Array(a) => Some(a),
+                    _ => None,
+                });
+            if let Some(arr) = blob_arr {
+                return json_to_sql_value(Value::Array(arr));
+            }
+            Err(CoreError::Sql("unsupported object value in SQL row".to_owned()))
+        }
+    }
+}
+
+fn decode_row_object(mut obj: serde_json::Map<String, Value>) -> CoreResult<SqlRow> {
+    let is_wrapped = obj.len() == 1
+        && obj.get("cols").is_some_and(|v| {
+            matches!(
+                v,
+                Value::Array(entries)
+                    if entries
+                        .iter()
+                        .all(|e| matches!(e, Value::Array(pair) if pair.len() == 2 && pair[0].is_string()))
+            )
+        });
+    if is_wrapped && let Some(Value::Array(entries)) = obj.remove("cols") {
+        let mut cols = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Value::Array(mut pair) = entry else {
+                unreachable!();
+            };
+            let val = pair.pop().unwrap();
+            let Value::String(name) = pair.pop().unwrap() else {
+                unreachable!();
+            };
+            cols.push((name, json_to_sql_value(val)?));
+        }
+        return Ok(SqlRow::from_pairs(cols));
+    }
+
+    let mut cols = Vec::with_capacity(obj.len());
+    for (name, val) in obj {
+        cols.push((name, json_to_sql_value(val)?));
+    }
+    Ok(SqlRow::from_pairs(cols))
+}
+
+pub(crate) fn decode_rows_json(raw: &str) -> CoreResult<Vec<SqlRow>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| CoreError::Sql(e.to_string()))?;
+    match val {
+        Value::Object(obj) => {
+            if let Some(err) = obj.get("error").and_then(Value::as_str) {
+                return Err(CoreError::Sql(err.to_owned()));
+            }
+            Err(CoreError::Sql(
+                "js_sql_query must return a JSON array of rows".to_owned(),
+            ))
+        }
+        Value::Array(arr) => {
+            let mut rows = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Value::Object(obj) = item else {
+                    return Err(CoreError::Sql("SQL row must be a JSON object".to_owned()));
+                };
+                rows.push(decode_row_object(obj)?);
+            }
+            Ok(rows)
+        }
+        _ => Err(CoreError::Sql(
+            "js_sql_query must return a JSON array of rows".to_owned(),
+        )),
+    }
+}
+
+pub(crate) fn parse_exec_batch_result(raw: &str) -> CoreResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+    {
+        if let Some(err) = obj.get("error").and_then(Value::as_str) {
+            return Err(CoreError::Sql(err.to_owned()));
+        }
+        if obj.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+    }
+    Err(CoreError::Sql(trimmed.to_owned()))
+}
+
+/// `SqlBackend` bridged to JS SQLite callbacks (`globalThis.js_sql_*`).
+pub struct JsSqlBackend {
+    handle: u32,
+}
+
+impl JsSqlBackend {
+    pub fn new(handle: u32) -> Self {
+        Self { handle }
+    }
+
+    pub fn handle(&self) -> u32 {
+        self.handle
+    }
+}
+
+impl SqlBackend for JsSqlBackend {
+    fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+        let params_json = encode_params_json(params)?;
+        let raw = js_sql_query(self.handle, sql, &params_json)
+            .map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        decode_rows_json(&raw)
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+        let params_json = encode_params_json(params)?;
+        let changed = js_sql_exec(self.handle, sql, &params_json)
+            .map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        if changed < 0 {
+            return Err(CoreError::Sql(format!(
+                "js_sql_exec failed with status {changed}"
+            )));
+        }
+        Ok(changed as usize)
+    }
+
+    fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+        let res = js_sql_exec_batch(self.handle, sql)
+            .map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        parse_exec_batch_result(&res)
+    }
+
+    fn last_insert_rowid(&self) -> CoreResult<i64> {
+        let id = js_sql_last_rowid(self.handle)
+            .map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        if id < 0 {
+            return Err(CoreError::Sql(format!(
+                "js_sql_last_rowid failed with status {id}"
+            )));
+        }
+        Ok(id)
+    }
+}
+
+// ---- Schema -----------------------------------------------------------------
+
+#[wasm_bindgen]
+pub fn schema_version() -> u32 {
+    zn_core::schema::schema_version()
+}
+
+#[wasm_bindgen]
+pub fn schema_json() -> String {
+    serde_json::to_string(zn_core::schema::get_schema()).unwrap_or_else(|_| "{}".to_owned())
+}
+
+// ---- Phase 1: IO importers, exporters, detection ----------------------------
+
+#[wasm_bindgen]
+pub fn parse_endnote_xml_json(xml: &str) -> String {
+    zn_core::io::endnote::parse_endnote_xml_json(xml)
+}
+
+#[wasm_bindgen]
+pub fn parse_mods_json(xml: &str) -> String {
+    zn_core::io::mods::parse_mods_json(xml)
+}
+
+#[wasm_bindgen]
+pub fn parse_nbib_json(text: &str) -> String {
+    zn_core::io::pubmed::parse_nbib_json(text)
+}
+
+#[wasm_bindgen]
+pub fn parse_ris_json(text: &str) -> String {
+    zn_core::io::ris::parse_ris_json(text)
+}
+
+#[wasm_bindgen]
+pub fn parse_zotero_rdf_json(xml: &str) -> String {
+    zn_core::io::rdf::parse_zotero_rdf_json(xml)
+}
+
+#[wasm_bindgen]
+pub fn parse_bibtex_json(text: &str) -> String {
+    zn_core::io::bibtex::parse_bibtex_json(text)
+}
+
+#[wasm_bindgen]
+pub fn parse_csl_json(text: &str) -> String {
+    zn_core::io::csljson::parse_csl_json(text)
+}
+
+#[wasm_bindgen]
+pub fn detect_format(text: &str) -> Option<String> {
+    zn_core::io::detect::detect_format(text).map(str::to_owned)
+}
+
+#[wasm_bindgen]
+pub fn to_latex(input: &str) -> String {
+    zn_core::io::export::to_latex(input)
+}
+
+#[wasm_bindgen]
+pub fn export_items_json(
+    format: &str,
+    items_json: &str,
+    opts_json: Option<String>,
+) -> Result<String, JsValue> {
+    zn_core::io::export::export_items_json(format, items_json, opts_json.as_deref())
+        .map_err(to_js_error)
+}
+
+// ---- Phase 1: Better BibTeX -------------------------------------------------
+
+#[wasm_bindgen]
+pub fn bbt_parse_formula_json(source: &str) -> String {
+    zn_core::bbt::formula::parse_formula_json(source)
+}
+
+#[wasm_bindgen]
+pub fn bbt_evaluate_formula_json(source: &str, item_json: &str, settings_json: &str) -> String {
+    zn_core::bbt::formula::evaluate_formula_json(source, item_json, settings_json)
+}
+
+#[wasm_bindgen]
+pub fn bbt_generate_citekey_json(item_json: &str, settings_json: &str) -> String {
+    zn_core::bbt::formula::generate_citekey_json(item_json, settings_json)
+}
+
+#[wasm_bindgen]
+pub fn bbt_export_json(format: &str, items_json: &str, settings_json: &str) -> String {
+    zn_core::bbt::export_bibtex::export_bbt_json(format, items_json, settings_json)
+}
+
+// ---- Phase 1: References, identifiers, venue, dates, version ----------------
+
+#[wasm_bindgen]
+pub fn parse_bibliography_json(text: &str) -> String {
+    zn_core::references::parse::parse_bibliography_json(text)
+}
+
+#[wasm_bindgen]
+pub fn parse_identifiers_json(text: &str) -> String {
+    zn_core::additems::identifiers::parse_identifiers_json(text)
+}
+
+#[wasm_bindgen]
+pub fn venue_of_json(data_json: &str, item_type: Option<String>) -> String {
+    zn_core::util::venue::venue_of_json(data_json, item_type.as_deref())
+}
+
+#[wasm_bindgen]
+pub fn preprint_server_json(data_json: &str) -> String {
+    zn_core::util::venue::preprint_server_json(data_json)
+}
+
+#[wasm_bindgen]
+pub fn zotero_str_to_multipart(input: &str, current_year: i32) -> String {
+    zn_core::zotero_db::date::str_to_multipart(input, current_year)
+}
+
+#[wasm_bindgen]
+pub fn compare_versions(a: &str, b: &str) -> Result<i32, JsValue> {
+    zn_core::util::version::compare_versions(a, b).map_err(to_js_error)
+}
+
+// ---- Phase 1: Pure-Rust hayro PDF & HTML text extraction --------------------
+
+#[wasm_bindgen]
+pub fn extract_pdf_text_json(
+    bytes: &[u8],
+    max_pages: Option<u32>,
+    max_chars: Option<u32>,
+) -> Result<String, JsValue> {
+    zn_core::extract::pdf_hayro::extract_pdf_text_json(
+        bytes,
+        max_pages.map(|n| n as usize),
+        max_chars.map(|n| n as usize),
+    )
+    .map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn extract_html_text_json(html: &str, max_chars: Option<u32>) -> String {
+    zn_core::extract::html::extract_html_text_json(html, max_chars.map(|n| n as usize))
+}
+
+// ---- Phase 2 & 3: Coarse DB / Search / API dispatch over JsSqlBackend -------
+
+#[wasm_bindgen]
+pub fn wasm_migrate(db_handle: u32) -> Result<String, JsValue> {
+    let db = JsSqlBackend::new(db_handle);
+    let res = zn_core::migrations::migrate(
+        &db,
+        ":memory:",
+        zn_core::migrations::MigrateOptions::default(),
+    )
+    .map_err(to_js_error)?;
+    serde_json::to_string(&res).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn wasm_route_api(db_handle: u32, req_json: &str) -> Result<Option<String>, JsValue> {
+    let req: zn_core::types::ApiRequest =
+        serde_json::from_str(req_json).map_err(to_js_error)?;
+    let db = JsSqlBackend::new(db_handle);
+    let Some(res) = zn_core::http::route_core_api(&db, &req) else {
+        return Ok(None);
+    };
+    serde_json::to_string(&res).map(Some).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn wasm_search_items(db_handle: u32, q: &str, opts_json: &str) -> Result<String, JsValue> {
+    let opts: zn_core::search::fts::SearchOpts = if opts_json.trim().is_empty() {
+        zn_core::search::fts::SearchOpts::default()
+    } else {
+        serde_json::from_str(opts_json).map_err(to_js_error)?
+    };
+    let db = JsSqlBackend::new(db_handle);
+    let res = zn_core::search::fts::search_items(&db, q, opts).map_err(to_js_error)?;
+    serde_json::to_string(&res).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn wasm_index_item(db_handle: u32, key: &str) -> Result<(), JsValue> {
+    let db = JsSqlBackend::new(db_handle);
+    zn_core::search::fts::index_item(&db, key).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn wasm_rebuild_search_index(db_handle: u32) -> Result<(), JsValue> {
+    let db = JsSqlBackend::new(db_handle);
+    zn_core::search::fts::rebuild_search_index(&db).map_err(to_js_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_sql_params_including_blobs() {
+        let params = vec![
+            SqlValue::Null,
+            SqlValue::Integer(-42),
+            SqlValue::Real(3.5),
+            SqlValue::Text("café".to_owned()),
+            SqlValue::Blob(vec![0, 127, 255]),
+        ];
+        let json = encode_params_json(&params).unwrap();
+        assert_eq!(json, r#"[null,-42,3.5,"café",[0,127,255]]"#);
+    }
+
+    #[test]
+    fn decodes_plain_and_sqlrow_formats() {
+        let plain = r#"[{"id":1,"name":"My Library","flag":true,"empty":null,"raw":[1,2,3]}]"#;
+        let rows = decode_rows_json(plain).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_i64("id"), Some(1));
+        assert_eq!(rows[0].get_str("name"), Some("My Library"));
+        assert_eq!(rows[0].get_i64("flag"), Some(1));
+        assert_eq!(rows[0].get("empty"), Some(&SqlValue::Null));
+        assert_eq!(rows[0].get_blob("raw"), Some(&[1u8, 2, 3][..]));
+
+        let wrapped = r#"[{"cols":[["id",7],["blob",{"__blob__":[9,8]}]]}]"#;
+        let rows2 = decode_rows_json(wrapped).unwrap();
+        assert_eq!(rows2[0].get_i64("id"), Some(7));
+        assert_eq!(rows2[0].get_blob("blob"), Some(&[9u8, 8][..]));
+
+        // A plain object with a non-SqlRow `cols` column must not be confused with SqlRow wrapper.
+        let literal_cols = r#"[{"cols":42}]"#;
+        let rows3 = decode_rows_json(literal_cols).unwrap();
+        assert_eq!(rows3[0].get_i64("cols"), Some(42));
+    }
+
+    #[test]
+    fn decodes_query_errors_and_exec_batch_results() {
+        let err = decode_rows_json(r#"{"error":"syntax error"}"#).unwrap_err();
+        assert!(err.to_string().contains("syntax error"));
+        assert!(decode_rows_json("not json").is_err());
+
+        assert!(parse_exec_batch_result("").is_ok());
+        assert!(parse_exec_batch_result(r#"{"ok":true}"#).is_ok());
+        assert!(parse_exec_batch_result(r#"{"error":"constraint failed"}"#).is_err());
+        assert!(parse_exec_batch_result("SQLITE_BUSY").is_err());
+    }
+
+    #[test]
+    fn coarse_phase1_exports_smoke_test() {
+        assert!(schema_version() >= 6);
+        assert_eq!(detect_format("@article{k, title={T}}").as_deref(), Some("bibtex"));
+        let bib = parse_bibtex_json("@article{a, title={Hello World}, year={2024}}");
+        assert!(bib.contains("Hello World"));
+        let html = extract_html_text_json("<p>Axolotl &amp; Quokka</p>", None);
+        let v: Value = serde_json::from_str(&html).unwrap();
+        assert_eq!(v["text"], "Axolotl & Quokka");
+        assert!(preprint_server_json(r#"{"url":"https://arxiv.org/abs/2401.00001"}"#).contains("arXiv"));
+    }
+
+    #[test]
+    fn pdf_extraction_smoke_and_rejects_garbage() {
+        let res = zn_core::extract::pdf_hayro::extract_pdf_text_json(b"not a pdf", None, None);
+        assert!(res.is_err());
+    }
+}

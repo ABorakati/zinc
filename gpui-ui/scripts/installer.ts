@@ -88,11 +88,11 @@ if (!flag("no-connector")) {
 	if (!flag("reuse-connector") || !existsSync(stagedExe) || !existsSync(join(connStage, "extension", "manifest.json"))) {
 		if (!existsSync(join(connDir, "scripts", "build-win.ts")))
 			throw new Error(`browser connector sources not found in ${connDir} (set ZN_CONNECTOR_DIR, or pass --no-connector)`);
-		// the same command as connector-host's `bun run build`, but straight into the staging folder: connector-host/dist/zotero-next-host.exe is
+		// build the native Rust connector host straight into the staging folder: connector-host/dist/zotero-next-host.exe is
 		// the exe a browser may be running right now (the dev registration points there), and a running exe cannot be overwritten
 		rmSync(connStage, { recursive: true, force: true });
 		mkdirSync(connStage, { recursive: true });
-		run(["bun", "build", "--compile", "src/main.ts", "--outfile", stagedExe], hostDir); // embeds core/src/connector
+		run(["bun", join(repo, "core", "scripts", "build-native.ts"), "--host-only", "--host-out", stagedExe], hostDir);
 		run(["bun", "run", "build"], connDir); // -> zotero-next-connector/build/manifestv3
 		for (const f of ["install.ps1", "uninstall.ps1"]) copyFileSync(join(hostDir, f), join(connStage, f));
 		copyFileSync(join(root, "installer", "connector-howto.html"), join(connStage, "connector-howto.html"));

@@ -1,0 +1,17 @@
+[package]
+name = "zn-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser connector, add-by-identifier, references, and fulltext harvesting for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+zn-io = { path = "../zn-io" }
+zn-db = { path = "../zn-db" }
+zn-search = { path = "../zn-search" }
+zn-ops = { path = "../zn-ops" }
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true

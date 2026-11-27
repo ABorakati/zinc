@@ -1,8 +1,11 @@
 // PubMed / MEDLINE (.nbib, "PubMed" format) import.
 import type { Creator, ZoteroItemData } from "../api-types";
 import { appendExtra, normalizeDate, setBase, type ParsedItem } from "./common";
+import { nativeIo } from "./native";
 
 export function parseNbib(text: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseNbibJson(text)) as { items: ParsedItem[]; errors: string[] };
 	const items: ParsedItem[] = [];
 	const errors: string[] = [];
 	const records: [string, string][][] = [];

@@ -5,6 +5,7 @@ import { basename, join, resolve } from "node:path";
 import type { ZoteroItemData } from "../api-types";
 import { HttpError } from "../db";
 import { resolveStoredPath } from "../files/paths";
+import { nativeDbFor, parseNativeHttpError } from "../native";
 import { BBT_FORMATS, exportBetterFormat, type BbtExportFormat } from "../bbt/export";
 import { exportBibtex, type ExportItem } from "./bibtex";
 import { htmlToText } from "./common";
@@ -166,10 +167,44 @@ const safeName = (s: string) =>
 export function exportItems(db: Database, req: ExportRequest): ExportResult {
 	const fmt = EXPORT_FORMATS[req.format];
 	if (!fmt) throw new HttpError(400, `unknown format: ${String(req.format)} (use bibtex, biblatex, ris, csljson, csv, rdf or mods)`);
+	const dir = req.dir ? resolve(req.dir) : undefined;
+	const nativeFormats = new Set(["bibtex", "biblatex", "ris", "csljson", "csv", "mods", "rdf"]);
+	const ndb = !(dir && req.format === "rdf") && nativeFormats.has(req.format) ? nativeDbFor(db, "DB") : null;
+	if (ndb) {
+		try {
+			const res = JSON.parse(
+				ndb.exportDbJson(
+					JSON.stringify({
+						format: req.format,
+						keys: req.keys,
+						collectionKey: req.collectionKey,
+						library: req.library,
+						includeNotes: !!req.includeNotes,
+					}),
+				),
+			) as { text: string; count: number };
+			if (dir) mkdirSync(dir, { recursive: true });
+			let base = "Exported Items";
+			if (req.collectionKey && !(req.keys && req.keys.length)) {
+				const c = db.query("SELECT name FROM collections WHERE key = ?").get(req.collectionKey) as { name: string } | null;
+				if (c) base = safeName(c.name);
+			} else if (!(req.keys && req.keys.length)) base = "My Library";
+			const filename = `${base}.${fmt.ext}`;
+			let path: string | undefined;
+			if (dir) {
+				path = join(dir, filename);
+				writeFileSync(path, res.text);
+			}
+			return { filename, contentType: fmt.contentType, text: res.text, count: res.count, path, files: 0 };
+		} catch (e) {
+			const http = parseNativeHttpError(e);
+			if (http) throw new HttpError(http.status, http.message);
+			throw e;
+		}
+	}
 	const items = gatherItems(db, req);
 	let text: string;
 	let files = 0;
-	const dir = req.dir ? resolve(req.dir) : undefined;
 	if (dir) mkdirSync(dir, { recursive: true });
 	switch (req.format) {
 		case "betterbibtex":

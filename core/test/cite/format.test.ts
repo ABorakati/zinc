@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { citeService, handleCiteApi } from "../../src/cite/api";
+import { StyleStore, clearEngineCache, formatItems, previewItems } from "../../src/cite/engine";
 import { openDb } from "../../src/db";
 import { insertItem, tempDir } from "../fixture";
 
@@ -197,6 +198,61 @@ describe("format", () => {
 		const a = await svc.format(db, { keys: ["JOURNAL1"], style: "vancouver-dep", format: "text" });
 		const b = await svc.format(db, { keys: ["JOURNAL1"], style: "vancouver", format: "text" });
 		expect(a.text).toBe(b.text);
+	});
+
+	test("cached engine resets state across items, item edits, and preview/format calls", async () => {
+		const store = new StyleStore(tempDir(), mockFetch);
+		const a = {
+			key: "ITEM0001",
+			itemType: "journalArticle",
+			title: "First Title",
+			creators: [{ creatorType: "author", firstName: "Jane", lastName: "Smith" }],
+			date: "2020",
+		};
+		const b = {
+			key: "ITEM0002",
+			itemType: "journalArticle",
+			title: "Second Title",
+			creators: [{ creatorType: "author", firstName: "Jane", lastName: "Smith" }],
+			date: "2020",
+		};
+		clearEngineCache();
+		const coldPreview = await previewItems(store, { items: [a, b], style: "apa" });
+		const warmPreview = await previewItems(store, { items: [a, b], style: "apa" });
+		expect(warmPreview).toEqual(coldPreview);
+		// Single item after disambiguated pair must NOT keep "2020a" suffix from previous call
+		const single = await formatItems(store, { items: [a], style: "apa", mode: "citation", formats: ["text", "html"] });
+		clearEngineCache();
+		const singleCold = await formatItems(store, { items: [a], style: "apa", mode: "citation", formats: ["text", "html"] });
+		expect(single).toEqual(singleCold);
+		expect(single.text).toBe("(Smith, 2020)");
+		// Editing an item with the same key must reflect the new metadata, not stale registry data
+		const aEdited = { ...a, title: "Updated Title", date: "2024" };
+		const edited = await formatItems(store, { items: [aEdited], style: "apa", mode: "bibliography", formats: ["text"] });
+		expect(edited.text).toContain("Updated Title");
+		expect(edited.text).toContain("(2024)");
+		expect(edited.text).not.toContain("First Title");
+	});
+
+	test("engine cache invalidates immediately when a style file changes on disk", async () => {
+		const d = tempDir();
+		const stylesDir = join(d, "styles");
+		mkdirSync(stylesDir, { recursive: true });
+		const makeStyle = (prefix: string) => `<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Editable</title><id>http://www.zotero.org/styles/editable</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text value="${prefix}"/><text variable="title"/></layout></citation>
+  <bibliography><layout><text value="${prefix}"/><text variable="title"/></layout></bibliography>
+</style>`;
+		writeFileSync(join(stylesDir, "editable.csl"), makeStyle("V1: "));
+		const store = new StyleStore(d, mockFetch);
+		const item = { key: "K1", itemType: "book", title: "Hello", date: "2020" };
+		clearEngineCache();
+		const r1 = await formatItems(store, { items: [item], style: "editable", mode: "citation", formats: ["text"] });
+		expect(r1.text).toBe("V1: Hello");
+		writeFileSync(join(stylesDir, "editable.csl"), makeStyle("V2: "));
+		const r2 = await formatItems(store, { items: [item], style: "editable", mode: "citation", formats: ["text"] });
+		expect(r2.text).toBe("V2: Hello");
 	});
 });
 

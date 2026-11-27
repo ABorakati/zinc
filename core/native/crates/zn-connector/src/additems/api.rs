@@ -1,0 +1,1245 @@
+//! Add-Items HTTP routes (`/api/add/*`) and attachment file/link/reparent helpers.
+//!
+//! Mirrors `core/src/additems/{api,files}.ts` over `SqlBackend`, `HttpBackend`, and `FsBackend`.
+
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::additems::sources::{
+    add_by_identifier, create_parent, retrieve_metadata, CreateParentRequest, RetrieveOptions,
+};
+use zn_db::db::attachments::insert_attachment_row;
+use zn_db::db::collections::collection_exists;
+use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions, ItemDetail};
+use zn_db::db::keys::{derive_columns, generate_key, in_tx, resolve_now_iso};
+use zn_db::db::libraries::{
+    assert_files_writable, assert_item_writable, assert_writable, library_of_collection,
+    library_of_item, resolve_library_str, USER_LIBRARY,
+};
+
+fn clear_file_cache() {
+    #[cfg(not(target_arch = "wasm32"))]
+    zn_db::db::attachments::clear_file_cache();
+}
+
+fn resolve_library_value(db: &dyn SqlBackend, v: &Value) -> CoreResult<i64> {
+    if let Some(s) = v.as_str() {
+        return resolve_library_str(db, Some(s));
+    }
+    if let Some(n) = v.as_i64() {
+        return resolve_library_str(db, Some(&n.to_string()));
+    }
+    Err(CoreError::http(400, "invalid library"))
+}
+use zn_db::db::tags::add_tags;
+use zn_base::error::{CoreError, CoreResult};
+use zn_db::files::replace::decode_base64;
+use zn_db::files::storage::{
+    copy_verified_with, own_storage_dir, storage_target_for_with, storage_view_with,
+    stored_form_for_new_link, FilesConfig, StorageView, TargetRequest,
+};
+use zn_base::http::{error_response, header, json_response};
+use crate::references::sources::{mailto_for, NetOptions};
+use zn_search::search::fts::index_item;
+use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
+use zn_base::types::{ApiRequest, ApiResponse};
+use zn_base::util::os_open::is_absolute as os_is_absolute;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::platform_dirs::join_path;
+
+// -----------------------------------------------------------------------------
+// Environment & file helpers (files.ts)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct AddFileEnv {
+    pub db_file: Option<String>,
+    pub base_dir: Option<String>,
+    pub own_storage_dir: Option<String>,
+    pub managed_dir: Option<String>,
+    pub storage_view: Option<StorageView>,
+    pub files_config: Option<FilesConfig>,
+    pub zotero_base: Option<String>,
+    pub now_iso: Option<String>,
+}
+
+impl AddFileEnv {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native(db_file: Option<&str>) -> Self {
+        let cfg = zn_db::files::storage::read_config(db_file);
+        let zotero_base = db_file.and_then(|f| {
+            zn_db::files::storage::db_file_of(Some(f))
+                .and_then(|df| zn_db::files::storage::configured_zotero_data_dir(df, None))
+        });
+        let base_dir = zn_db::files::storage::effective_base_dir(&cfg, zotero_base.as_deref());
+        let sv = storage_view_with(&cfg, db_file, None);
+        let own = own_storage_dir(db_file);
+        let managed = sv.dir.clone();
+        Self {
+            db_file: db_file.map(str::to_owned),
+            base_dir,
+            own_storage_dir: own,
+            managed_dir: managed,
+            storage_view: Some(sv),
+            files_config: Some(cfg),
+            zotero_base,
+            now_iso: None,
+        }
+    }
+}
+
+pub fn storage_root(db_file: Option<&str>) -> String {
+    if let Some(own) = own_storage_dir(db_file) {
+        return own;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        join_path(
+            &std::env::temp_dir().to_string_lossy(),
+            &["zotero-next-fulltext", "storage"],
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "zotero-next-fulltext/storage".to_owned()
+    }
+}
+
+fn extname(s: &str) -> &str {
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    match base.rfind('.') {
+        Some(i) if i > 0 => &base[i..],
+        _ => "",
+    }
+}
+
+fn path_basename(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
+pub fn guess_content_type(name: &str) -> &'static str {
+    match extname(name).to_ascii_lowercase().as_str() {
+        ".pdf" => "application/pdf",
+        ".epub" => "application/epub+zip",
+        ".html" | ".htm" => "text/html",
+        ".txt" => "text/plain",
+        ".md" => "text/markdown",
+        ".csv" => "text/csv",
+        ".json" => "application/json",
+        ".xml" => "text/xml",
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".svg" => "image/svg+xml",
+        ".doc" => "application/msword",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls" => "application/vnd.ms-excel",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".zip" => "application/zip",
+        ".mp4" => "video/mp4",
+        ".mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_reserved_device_name(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+pub fn safe_file_name(s: &str) -> String {
+    let mut stripped = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c as u32) <= 0x1f
+            || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            continue;
+        }
+        stripped.push(c);
+    }
+    let mut collapsed = String::with_capacity(stripped.len());
+    let mut in_ws = true;
+    for c in stripped.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                collapsed.push(' ');
+                in_ws = true;
+            }
+        } else {
+            collapsed.push(c);
+            in_ws = false;
+        }
+    }
+    let cleaned = collapsed
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        return "file".to_owned();
+    }
+    let safe = if is_reserved_device_name(cleaned) {
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_owned()
+    };
+    let char_count = safe.chars().count();
+    if char_count <= 120 {
+        return safe;
+    }
+    let ext = extname(&safe);
+    let ext_chars = ext.chars().count();
+    let keep = 120usize.saturating_sub(ext_chars);
+    let head: String = safe.chars().take(keep).collect();
+    format!("{head}{ext}")
+}
+
+fn is_abs_portable(path: &str) -> bool {
+    os_is_absolute("win32", path) || os_is_absolute("linux", path)
+}
+
+fn check_parent(db: &dyn SqlBackend, parent_key: &str) -> CoreResult<()> {
+    let rows = db.query_rows(
+        "SELECT parent_key, item_type FROM items WHERE key = ?",
+        &[SqlValue::Text(parent_key.to_owned())],
+    )?;
+    let Some(p) = rows.first() else {
+        return Err(CoreError::http(404, "parent item not found"));
+    };
+    let it = p.get_str("item_type").unwrap_or("");
+    if p.get_str("parent_key").is_some_and(|s| !s.is_empty())
+        || it == "attachment"
+        || it == "note"
+    {
+        return Err(CoreError::http(
+            400,
+            "parent item must be a regular top-level item",
+        ));
+    }
+    Ok(())
+}
+
+fn check_collection(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    if !collection_exists(db, key)? {
+        return Err(CoreError::http(404, format!("collection not found: {key}")));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddFileRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    #[serde(default)]
+    pub collection_key: Option<String>,
+    #[serde(default)]
+    pub library_id: Option<i64>,
+    #[serde(default)]
+    pub force_storage: Option<bool>,
+    #[serde(default)]
+    pub keep_name: Option<bool>,
+}
+
+pub fn add_file_with(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    req: &AddFileRequest,
+    bytes: Option<&[u8]>,
+    env: &AddFileEnv,
+) -> CoreResult<ItemDetail> {
+    let mode = req.mode.as_deref().unwrap_or("imported_file");
+    if mode != "imported_file" && mode != "linked_file" {
+        return Err(CoreError::http(
+            400,
+            "mode must be imported_file or linked_file",
+        ));
+    }
+    let parent_key = req.parent_key.as_deref().filter(|s| !s.is_empty());
+    if let Some(pk) = parent_key {
+        check_parent(db, pk)?;
+    }
+    let collection_key = if parent_key.is_some() {
+        None
+    } else {
+        req.collection_key.as_deref().filter(|s| !s.is_empty())
+    };
+    if let Some(ck) = collection_key {
+        check_collection(db, ck)?;
+    }
+
+    let lib = if let Some(pk) = parent_key {
+        library_of_item(db, pk)?.unwrap_or(USER_LIBRARY)
+    } else if let Some(ck) = collection_key {
+        library_of_collection(db, ck)?.unwrap_or(USER_LIBRARY)
+    } else {
+        req.library_id.unwrap_or(USER_LIBRARY)
+    };
+    if parent_key.is_none()
+        && collection_key.is_some()
+        && req.library_id.is_some_and(|l| l != lib)
+    {
+        return Err(CoreError::http(
+            400,
+            "the collection is in another library",
+        ));
+    }
+    assert_writable(db, lib)?;
+    assert_files_writable(db, lib)?;
+
+    let mut source: Option<&str> = None;
+    if let Some(ref p) = req.path {
+        if !is_abs_portable(p) {
+            return Err(CoreError::http(400, "path must be an absolute path"));
+        }
+        if !fs.exists(p) || fs.file_size(p).is_err() {
+            return Err(CoreError::http(404, "file not found"));
+        }
+        source = Some(p.as_str());
+    }
+    if mode == "linked_file" && source.is_none() {
+        return Err(CoreError::http(400, "linked_file requires a local path"));
+    }
+    if mode == "imported_file" && source.is_none() && bytes.is_none() && req.data_base64.is_none() {
+        return Err(CoreError::http(400, "dataBase64 or path is required"));
+    }
+
+    let raw_name = req
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| source.map(path_basename).filter(|s| !s.is_empty()))
+        .unwrap_or("file");
+    let name = safe_file_name(raw_name);
+    let content_type = req
+        .content_type
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+        .unwrap_or_else(|| guess_content_type(&name))
+        .split(';')
+        .next()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+
+    let mut key = generate_key();
+    while !db
+        .query_rows("SELECT 1 FROM items WHERE key = ?", &[SqlValue::Text(key.clone())])?
+        .is_empty()
+    {
+        key = generate_key();
+    }
+    let now = resolve_now_iso(db, env.now_iso.as_deref());
+
+    let cfg = env.files_config.clone().unwrap_or_default();
+    let sv = env.storage_view.clone().unwrap_or_else(|| {
+        storage_view_with(&cfg, env.db_file.as_deref(), None)
+    });
+    let own_dir = env
+        .own_storage_dir
+        .clone()
+        .or_else(|| own_storage_dir(env.db_file.as_deref()));
+
+    let stored: String;
+    let mut final_mode = mode.to_owned();
+    let db_path: String;
+    let mut title = name.clone();
+    let mut tag: Option<String> = None;
+    let mut extra_copy: Option<String> = None;
+
+    if mode == "imported_file" {
+        let target = storage_target_for_with(
+            db,
+            &sv,
+            own_dir.as_deref(),
+            &TargetRequest {
+                key: key.clone(),
+                name: name.clone(),
+                parent_key: parent_key.map(str::to_owned),
+                collection_key: req.collection_key.clone().filter(|s| !s.is_empty()),
+                force: req.force_storage == Some(true),
+                keep_name: req.keep_name == Some(true),
+            },
+            &|p| fs.exists(p),
+        )?;
+        final_mode = target.mode;
+        stored = target.path.clone();
+        if let Some(t) = target.title {
+            title = t;
+        }
+        tag = target.tag;
+
+        let store_res = (|| -> CoreResult<()> {
+            fs.create_dir_all(&target.dir)?;
+            if let Some(src) = source {
+                copy_verified_with(fs, src, &target.path)?;
+            } else if let Some(raw_bytes) = bytes {
+                fs.write_bytes(&target.path, raw_bytes)?;
+                if fs.file_size(&target.path)? != raw_bytes.len() as u64 {
+                    return Err(CoreError::Io(
+                        "the stored file is not the size it should be".to_owned(),
+                    ));
+                }
+            } else if let Some(ref b64) = req.data_base64 {
+                let decoded = decode_base64(b64)?;
+                fs.write_bytes(&target.path, &decoded)?;
+                if fs.file_size(&target.path)? != decoded.len() as u64 {
+                    return Err(CoreError::Io(
+                        "the stored file is not the size it should be".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = store_res {
+            let _ = fs.remove_file(&target.path);
+            return Err(CoreError::http(500, format!("could not store the file: {e}")));
+        }
+        if let Some(ref cp) = target.copy_to
+            && fs.create_dir_all(&cp.dir).is_ok()
+            && copy_verified_with(fs, &target.path, &cp.path).is_ok()
+        {
+            extra_copy = Some(cp.path.clone());
+        }
+        db_path = if final_mode == "linked_file" {
+            stored_form_for_new_link(&cfg, env.zotero_base.as_deref(), &stored)
+        } else {
+            stored.clone()
+        };
+    } else {
+        stored = source.unwrap().to_owned();
+        db_path = stored.clone();
+    }
+
+    let file_name = path_basename(&stored).to_owned();
+    let mut data = Map::new();
+    data.insert("key".into(), Value::String(key.clone()));
+    data.insert("itemType".into(), Value::String("attachment".into()));
+    data.insert("linkMode".into(), Value::String(final_mode.clone()));
+    data.insert("title".into(), Value::String(title));
+    data.insert("contentType".into(), Value::String(content_type.clone()));
+    data.insert("filename".into(), Value::String(file_name));
+    data.insert("tags".into(), Value::Array(Vec::new()));
+    data.insert("relations".into(), Value::Object(Map::new()));
+    data.insert(
+        "collections".into(),
+        Value::Array(
+            collection_key
+                .map(|c| vec![Value::String(c.to_owned())])
+                .unwrap_or_default(),
+        ),
+    );
+    data.insert("dateAdded".into(), Value::String(now.clone()));
+    data.insert("dateModified".into(), Value::String(now.clone()));
+    if let Some(pk) = parent_key {
+        data.insert("parentItem".into(), Value::String(pk.to_owned()));
+    }
+    if final_mode == "linked_file" {
+        data.insert("path".into(), Value::String(stored.clone()));
+    }
+
+    let cols = derive_columns(&data);
+    let data_json = serde_json::to_string(&data)?;
+
+    let tx_res = in_tx(db, || {
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'attachment', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(key.clone()),
+                parent_key
+                    .map(|p| SqlValue::Text(p.to_owned()))
+                    .unwrap_or(SqlValue::Null),
+                SqlValue::Text(cols.title),
+                SqlValue::Text(cols.creators_summary),
+                cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+                cols.publication
+                    .map(SqlValue::Text)
+                    .unwrap_or(SqlValue::Null),
+                SqlValue::Text(data_json),
+                SqlValue::Text(now.clone()),
+                SqlValue::Text(now.clone()),
+                SqlValue::Integer(lib),
+            ],
+        )?;
+        insert_attachment_row(
+            db,
+            &key,
+            &final_mode,
+            Some(&content_type),
+            Some(&db_path),
+            None,
+        )?;
+        if let Some(ck) = collection_key {
+            db.execute(
+                "INSERT INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                &[SqlValue::Text(ck.to_owned()), SqlValue::Text(key.clone())],
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(e) = tx_res {
+        if mode == "imported_file" {
+            let _ = fs.remove_file(&stored);
+        }
+        if let Some(ref ec) = extra_copy {
+            let _ = fs.remove_file(ec);
+        }
+        return Err(e);
+    }
+
+    if let Some(t) = tag {
+        let _ = add_tags(db, &key, &[t]);
+    }
+    clear_file_cache();
+    let _ = index_item(db, &key);
+    get_item_detail(db, &key)?.ok_or_else(|| CoreError::Sql("created attachment missing".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn add_file(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    req: &AddFileRequest,
+    bytes: Option<&[u8]>,
+) -> CoreResult<ItemDetail> {
+    let fs = zn_db::files::storage::NativeFs;
+    let env = AddFileEnv::native(db_file);
+    add_file_with(db, &fs, req, bytes, &env)
+}
+
+fn validate_link_url(raw: &str) -> CoreResult<()> {
+    let Some((scheme, rest)) = raw.split_once(':') else {
+        return Err(CoreError::http(400, "invalid url"));
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return Err(CoreError::http(400, "invalid url"));
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err(CoreError::http(400, "invalid url"));
+    }
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if lower_scheme == "javascript" || lower_scheme == "data" {
+        return Err(CoreError::http(400, "unsupported url scheme"));
+    }
+    if rest.is_empty() {
+        return Err(CoreError::http(400, "invalid url"));
+    }
+    if matches!(lower_scheme.as_str(), "http" | "https" | "ftp" | "file") {
+        let after_slashes = rest.strip_prefix("//").ok_or_else(|| CoreError::http(400, "invalid url"))?;
+        let host = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() && lower_scheme != "file" {
+            return Err(CoreError::http(400, "invalid url"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddLinkRequest {
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub collection_key: Option<String>,
+    #[serde(default)]
+    pub library_id: Option<i64>,
+}
+
+pub fn add_link(
+    db: &dyn SqlBackend,
+    req: &AddLinkRequest,
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    let raw = req.url.as_deref().map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return Err(CoreError::http(400, "url is required"));
+    }
+    validate_link_url(raw)?;
+    let parent_key = req.parent_key.as_deref().filter(|s| !s.is_empty());
+    if let Some(pk) = parent_key {
+        check_parent(db, pk)?;
+    }
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw);
+    let now = resolve_now_iso(db, now_iso);
+    let mut data = Map::new();
+    data.insert("itemType".into(), Value::String("attachment".into()));
+    data.insert("linkMode".into(), Value::String("linked_url".into()));
+    data.insert("title".into(), Value::String(title.to_owned()));
+    data.insert("url".into(), Value::String(raw.to_owned()));
+    data.insert("accessDate".into(), Value::String(now));
+    data.insert("contentType".into(), Value::String(String::new()));
+    if let Some(pk) = parent_key {
+        data.insert("parentItem".into(), Value::String(pk.to_owned()));
+    } else if let Some(ck) = req.collection_key.as_deref().filter(|s| !s.is_empty()) {
+        data.insert(
+            "collections".into(),
+            Value::Array(vec![Value::String(ck.to_owned())]),
+        );
+    }
+
+    let detail = create_item(
+        db,
+        &data,
+        if parent_key.is_some() {
+            None
+        } else {
+            req.library_id
+        },
+        CreateItemOptions {
+            key: None,
+            now_iso: now_iso.map(str::to_owned),
+        },
+    )?;
+    if let Some(k) = detail.data.get("key").and_then(Value::as_str) {
+        let _ = index_item(db, k);
+    }
+    Ok(detail)
+}
+
+/// Move a standalone attachment or note under a top-level parent item.
+pub fn reparent_item(
+    db: &dyn SqlBackend,
+    item_key: &str,
+    parent_key: &str,
+    now_iso: Option<&str>,
+) -> CoreResult<()> {
+    check_parent(db, parent_key)?;
+    let item_lib = library_of_item(db, item_key)?;
+    if let Some(il) = item_lib
+        && Some(il) != library_of_item(db, parent_key)?
+    {
+        return Err(CoreError::http(
+            400,
+            "the item and its new parent are in different libraries",
+        ));
+    }
+    assert_item_writable(db, item_key)?;
+    let rows = db.query_rows(
+        "SELECT data, parent_key, item_type FROM items WHERE key = ?",
+        &[SqlValue::Text(item_key.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(
+            404,
+            "standalone attachment or note not found",
+        ));
+    };
+    let it = row.get_str("item_type").unwrap_or("");
+    if it != "attachment" && it != "note" {
+        return Err(CoreError::http(
+            404,
+            "standalone attachment or note not found",
+        ));
+    }
+    if row.get_str("parent_key").is_some_and(|s| !s.is_empty()) {
+        return Err(CoreError::http(400, "the item already has a parent"));
+    }
+    let mut data: Map<String, Value> = row
+        .get_str("data")
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    data.insert("parentItem".into(), Value::String(parent_key.to_owned()));
+    data.insert("collections".into(), Value::Array(Vec::new()));
+    let modified = resolve_now_iso(db, now_iso);
+    data.insert("dateModified".into(), Value::String(modified.clone()));
+    let data_json = serde_json::to_string(&data)?;
+
+    in_tx(db, || {
+        db.execute(
+            "UPDATE items SET parent_key = ?, data = ?, date_modified = ? WHERE key = ?",
+            &[
+                SqlValue::Text(parent_key.to_owned()),
+                SqlValue::Text(data_json),
+                SqlValue::Text(modified),
+                SqlValue::Text(item_key.to_owned()),
+            ],
+        )?;
+        db.execute(
+            "DELETE FROM collection_items WHERE item_key = ?",
+            &[SqlValue::Text(item_key.to_owned())],
+        )?;
+        Ok(())
+    })?;
+    clear_file_cache();
+    let _ = index_item(db, parent_key);
+    let _ = index_item(db, item_key);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Multipart parser & HTTP API handler (api.ts)
+// -----------------------------------------------------------------------------
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| from + rel)
+}
+
+fn parse_multipart_form(content_type: &str, body: &[u8]) -> Option<Vec<MultipartPart>> {
+    let boundary = content_type
+        .split(';')
+        .skip(1)
+        .find_map(|param| {
+            let p = param.trim();
+            let (k, v) = p.split_once('=')?;
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                Some(v.trim().trim_matches('"').to_owned())
+            } else {
+                None
+            }
+        })?;
+    if boundary.is_empty() {
+        return None;
+    }
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut pos = find_bytes(body, &delim, 0)?;
+    loop {
+        pos += delim.len();
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let header_end = find_bytes(body, b"\r\n\r\n", pos)
+            .map(|i| (i, 4))
+            .or_else(|| find_bytes(body, b"\n\n", pos).map(|i| (i, 2)))?;
+        let headers_str = String::from_utf8_lossy(&body[pos..header_end.0]);
+        let data_start = header_end.0 + header_end.1;
+        let next_delim = find_bytes(body, &delim, data_start)?;
+        let mut data_end = next_delim;
+        if data_end >= 2 && &body[data_end - 2..data_end] == b"\r\n" {
+            data_end -= 2;
+        } else if data_end >= 1 && body[data_end - 1] == b'\n' {
+            data_end -= 1;
+        }
+
+        let mut name = String::new();
+        let mut filename = None;
+        let mut part_ct = None;
+        for line in headers_str.lines() {
+            if let Some((hk, hv)) = line.split_once(':') {
+                if hk.trim().eq_ignore_ascii_case("content-disposition") {
+                    for seg in hv.split(';') {
+                        let s = seg.trim();
+                        if let Some((pk, pv)) = s.split_once('=') {
+                            let pk_l = pk.trim().to_ascii_lowercase();
+                            let val = pv.trim().trim_matches('"').to_owned();
+                            if pk_l == "name" {
+                                name = val;
+                            } else if pk_l == "filename" {
+                                filename = Some(val);
+                            }
+                        }
+                    }
+                } else if hk.trim().eq_ignore_ascii_case("content-type") {
+                    part_ct = Some(hv.trim().to_owned());
+                }
+            }
+        }
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type: part_ct,
+            data: body[data_start..data_end].to_vec(),
+        });
+        pos = next_delim;
+    }
+    Some(parts)
+}
+
+fn read_json_object(req: &ApiRequest) -> CoreResult<Map<String, Value>> {
+    let val: Value = req
+        .body
+        .as_deref()
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .ok_or_else(|| CoreError::http(400, "invalid JSON body"))?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(CoreError::http(400, "body must be an object")),
+    }
+}
+
+pub fn handle_add_items_api(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    fs: &dyn FsBackend,
+    req: &ApiRequest,
+    env: &AddFileEnv,
+    net_opts: &NetOptions,
+    extract_hook: Option<&mut dyn FnMut(&dyn SqlBackend, &str) -> CoreResult<()>>,
+) -> Option<ApiResponse> {
+    if !req.path.starts_with("/api/add/") {
+        return None;
+    }
+    let route = req.path["/api/add/".len()..].trim_end_matches('/');
+    if !matches!(
+        route,
+        "identifier" | "file" | "link" | "retrieve-metadata" | "create-parent"
+    ) {
+        return Some(json_response(404, &json!({ "error": "not found" })));
+    }
+    if req.method.to_ascii_uppercase() != "POST" {
+        return Some(json_response(405, &json!({ "error": "method not allowed" })));
+    }
+
+    let mailto = mailto_for(env.db_file.as_deref(), Some(fs));
+    let res: CoreResult<ApiResponse> = (|| {
+        match route {
+            "identifier" => {
+                let b = read_json_object(req)?;
+                let text = b
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CoreError::http(400, "text is required"))?;
+                let coll = match b.get("collectionKey") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return Err(CoreError::http(400, "collectionKey must be a string"))
+                    }
+                };
+                let auto_tag = b.get("autoTag").and_then(Value::as_bool) != Some(false);
+                let lib = match b.get("library") {
+                    Some(v) if !v.is_null() => Some(resolve_library_value(db, v)?),
+                    _ => None,
+                };
+                let r = add_by_identifier(
+                    db,
+                    http,
+                    text,
+                    coll,
+                    auto_tag,
+                    lib,
+                    mailto.as_deref(),
+                    net_opts,
+                )?;
+                Ok(json_response(200, &r))
+            }
+            "create-parent" => {
+                let b = read_json_object(req)?;
+                let parsed: CreateParentRequest = serde_json::from_value(Value::Object(b))
+                    .map_err(|e| CoreError::http(400, e.to_string()))?;
+                let r = create_parent(
+                    db,
+                    http,
+                    &parsed,
+                    mailto.as_deref(),
+                    net_opts,
+                    env,
+                )?;
+                Ok(json_response(201, &r))
+            }
+            "link" => {
+                let b = read_json_object(req)?;
+                let lib = match b.get("library") {
+                    Some(v) if !v.is_null() => Some(resolve_library_value(db, v)?),
+                    _ => None,
+                };
+                let mut parsed: AddLinkRequest = serde_json::from_value(Value::Object(b))
+                    .map_err(|e| CoreError::http(400, e.to_string()))?;
+                if lib.is_some() {
+                    parsed.library_id = lib;
+                }
+                let d = add_link(db, &parsed, env.now_iso.as_deref())?;
+                Ok(json_response(201, &d))
+            }
+            "retrieve-metadata" => {
+                let b = read_json_object(req)?;
+                let Some(arr) = b.get("attachmentKeys").and_then(Value::as_array) else {
+                    return Err(CoreError::http(
+                        400,
+                        "attachmentKeys must be a non-empty array of strings",
+                    ));
+                };
+                let mut keys = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(s) = v.as_str() else {
+                        return Err(CoreError::http(
+                            400,
+                            "attachmentKeys must be a non-empty array of strings",
+                        ));
+                    };
+                    keys.push(s.to_owned());
+                }
+                let ropts = RetrieveOptions {
+                    rename: b.get("rename").and_then(Value::as_bool) != Some(false),
+                    auto_tag: b.get("autoTag").and_then(Value::as_bool) != Some(false),
+                    mailto: mailto.clone(),
+                    net: net_opts.clone(),
+                };
+                let r = retrieve_metadata(db, http, Some(fs), &keys, &ropts, env, extract_hook)?;
+                Ok(json_response(200, &r))
+            }
+            "file" => {
+                let ct_raw = header(req, "content-type").unwrap_or("");
+                let ct = ct_raw.to_ascii_lowercase();
+                if ct.starts_with("multipart/form-data") {
+                    let body = req.body.as_deref().unwrap_or(&[]);
+                    let parts = parse_multipart_form(ct_raw, body)
+                        .ok_or_else(|| CoreError::http(400, "invalid multipart form"))?;
+                    let str_field = |n: &str| -> Option<String> {
+                        parts
+                            .iter()
+                            .find(|p| p.name == n && p.filename.is_none())
+                            .and_then(|p| String::from_utf8(p.data.clone()).ok())
+                            .filter(|s| !s.is_empty())
+                    };
+                    let lib = match str_field("library") {
+                        Some(s) => Some(zn_db::db::libraries::resolve_library_str(
+                            db,
+                            Some(&s),
+                        )?),
+                        None => None,
+                    };
+                    let mut opts = AddFileRequest {
+                        mode: str_field("mode"),
+                        parent_key: str_field("parentKey"),
+                        collection_key: str_field("collectionKey"),
+                        path: str_field("path"),
+                        library_id: lib,
+                        ..Default::default()
+                    };
+                    if let Some(f) = parts.iter().find(|p| p.name == "file" && p.filename.is_some()) {
+                        opts.name = f.filename.clone();
+                        opts.content_type = f.content_type.clone();
+                        let d = add_file_with(db, fs, &opts, Some(&f.data), env)?;
+                        Ok(json_response(201, &d))
+                    } else {
+                        let d = add_file_with(db, fs, &opts, None, env)?;
+                        Ok(json_response(201, &d))
+                    }
+                } else {
+                    let b = read_json_object(req)?;
+                    let lib = match b.get("library") {
+                        Some(v) if !v.is_null() => Some(resolve_library_value(db, v)?),
+                        _ => None,
+                    };
+                    let mut parsed: AddFileRequest = serde_json::from_value(Value::Object(b))
+                        .map_err(|e| CoreError::http(400, e.to_string()))?;
+                    if lib.is_some() {
+                        parsed.library_id = lib;
+                    }
+                    let d = add_file_with(db, fs, &parsed, None, env)?;
+                    Ok(json_response(201, &d))
+                }
+            }
+            _ => unreachable!(),
+        }
+    })();
+
+    Some(match res {
+        Ok(r) => r,
+        Err(e) => error_response(&e),
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use zn_db::db::collections::{create_collection, CreateCollectionOptions};
+    use zn_db::db::items::create_item;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, HashMap};
+
+    struct MemFs {
+        files: RefCell<HashMap<String, Vec<u8>>>,
+    }
+    impl MemFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(HashMap::new()),
+            }
+        }
+        fn norm(p: &str) -> String {
+            p.replace('\\', "/")
+        }
+    }
+    impl FsBackend for MemFs {
+        fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.files
+                .borrow()
+                .get(&Self::norm(path))
+                .cloned()
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+        fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.files.borrow_mut().insert(Self::norm(path), data.to_vec());
+            Ok(())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.files.borrow().contains_key(&Self::norm(path))
+        }
+        fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.files.borrow_mut().remove(&Self::norm(path));
+            Ok(())
+        }
+        fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn read_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn file_size(&self, path: &str) -> CoreResult<u64> {
+            self.files
+                .borrow()
+                .get(&Self::norm(path))
+                .map(|b| b.len() as u64)
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+    }
+
+    struct EmptyHttp;
+    impl HttpBackend for EmptyHttp {
+        fn send(&self, _req: zn_base::traits::HttpRequest) -> CoreResult<zn_base::traits::HttpResponse> {
+            Ok(zn_base::traits::HttpResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn safe_file_name_and_mime() {
+        assert_eq!(safe_file_name("my:file?.bin"), "myfile.bin");
+        assert_eq!(safe_file_name("CON.pdf"), "_CON.pdf");
+        assert_eq!(safe_file_name("...   "), "file");
+        assert_eq!(guess_content_type("paper.PDF"), "application/pdf");
+        assert_eq!(guess_content_type("unknown.xyz"), "application/octet-stream");
+    }
+
+    #[test]
+    fn add_file_imported_linked_and_multipart() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_collection(
+            &db,
+            "Coll",
+            None,
+            None,
+            CreateCollectionOptions {
+                key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Parent" })
+                .as_object()
+                .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("PARENT01".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let fs = MemFs::new();
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+
+        let d = add_file_with(
+            &db,
+            &fs,
+            &AddFileRequest {
+                name: Some("my:file?.bin".into()),
+                data_base64: Some("AQID+g==".into()),
+                parent_key: Some("PARENT01".into()),
+                ..Default::default()
+            },
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(d.data["linkMode"], "imported_file");
+        assert_eq!(d.data["parentItem"], "PARENT01");
+        assert_eq!(d.data["filename"], "myfile.bin");
+        let k = d.data["key"].as_str().unwrap();
+        assert_eq!(
+            fs.read_bytes(&format!("/mem/storage/{k}/myfile.bin")).unwrap(),
+            vec![1, 2, 3, 250]
+        );
+
+        // Linked file
+        fs.write_bytes("/mem/paper.pdf", b"%PDF-1.4").unwrap();
+        let lnk = add_file_with(
+            &db,
+            &fs,
+            &AddFileRequest {
+                mode: Some("linked_file".into()),
+                path: Some("/mem/paper.pdf".into()),
+                collection_key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(lnk.data["linkMode"], "linked_file");
+        assert_eq!(lnk.data["path"], "/mem/paper.pdf");
+        assert_eq!(lnk.collections, vec!["COLLAAA1"]);
+
+        // Multipart route
+        let mp_body = concat!(
+            "--BOUND123\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"up.txt\"\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "\x09\x09\r\n",
+            "--BOUND123\r\n",
+            "Content-Disposition: form-data; name=\"collectionKey\"\r\n\r\n",
+            "COLLAAA1\r\n",
+            "--BOUND123--\r\n"
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".into(),
+            "multipart/form-data; boundary=BOUND123".into(),
+        );
+        let mp_req = ApiRequest {
+            method: "POST".into(),
+            path: "/api/add/file".into(),
+            query: BTreeMap::new(),
+            headers,
+            body: Some(mp_body.as_bytes().to_vec()),
+        };
+        let mp_res = handle_add_items_api(
+            &db,
+            &EmptyHttp,
+            &fs,
+            &mp_req,
+            &env,
+            &NetOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(mp_res.status, 201);
+        let mp_json: Value = serde_json::from_slice(&mp_res.body).unwrap();
+        assert_eq!(mp_json["data"]["contentType"], "text/plain");
+        assert_eq!(mp_json["collections"][0], "COLLAAA1");
+    }
+
+    #[test]
+    fn add_link_validation_and_route_errors() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let fs = MemFs::new();
+        let env = AddFileEnv::default();
+
+        let bad_js = add_link(
+            &db,
+            &AddLinkRequest {
+                url: Some("javascript:alert(1)".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(bad_js, CoreError::Http { status: 400, .. }));
+
+        let ok = add_link(
+            &db,
+            &AddLinkRequest {
+                url: Some("https://example.org/a".into()),
+                title: Some("Example".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.data["linkMode"], "linked_url");
+        assert_eq!(ok.data["title"], "Example");
+
+        let unknown_route = ApiRequest {
+            method: "POST".into(),
+            path: "/api/add/zzz".into(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: Some(b"{}".to_vec()),
+        };
+        assert_eq!(
+            handle_add_items_api(
+                &db,
+                &EmptyHttp,
+                &fs,
+                &unknown_route,
+                &env,
+                &NetOptions::default(),
+                None,
+            )
+            .unwrap()
+            .status,
+            404
+        );
+
+        let wrong_method = ApiRequest {
+            method: "GET".into(),
+            path: "/api/add/identifier".into(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        assert_eq!(
+            handle_add_items_api(
+                &db,
+                &EmptyHttp,
+                &fs,
+                &wrong_method,
+                &env,
+                &NetOptions::default(),
+                None,
+            )
+            .unwrap()
+            .status,
+            405
+        );
+    }
+}

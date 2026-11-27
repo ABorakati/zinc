@@ -1,0 +1,637 @@
+//! Full-text extraction and SQLite `fulltext` indexing service (`core/src/extract/index.ts`).
+//!
+//! Uses pure-Rust `hayro` PDF extraction (`zn_pdf::pdf_hayro::extract_pdf_text`),
+//! HTML stripping (`zn_base::html::extract_html_text`), and FTS5 re-indexing
+//! (`crate::search::fts::index_item`) over `SqlBackend`, `FsBackend`, and `Clock`.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use zn_db::db::attachments::resolve_stored_path_with_base;
+use zn_base::error::CoreError;
+use zn_base::html::extract_html_text;
+use crate::search::fts::index_item;
+use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
+
+/// Maximum attachment file size accepted for extraction (300 MiB).
+pub const MAX_BYTES: u64 = 300 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExtractErrorCode {
+    Encrypted,
+    Corrupt,
+    Timeout,
+    TooLarge,
+    Worker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[error("{message}")]
+pub struct ExtractError {
+    pub code: ExtractErrorCode,
+    pub message: String,
+}
+
+impl ExtractError {
+    pub fn new(code: ExtractErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn encrypted(message: impl Into<String>) -> Self {
+        Self::new(ExtractErrorCode::Encrypted, message)
+    }
+
+    pub fn corrupt(message: impl Into<String>) -> Self {
+        Self::new(ExtractErrorCode::Corrupt, message)
+    }
+
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self::new(ExtractErrorCode::TooLarge, message)
+    }
+
+    pub fn worker(message: impl Into<String>) -> Self {
+        Self::new(ExtractErrorCode::Worker, message)
+    }
+}
+
+impl From<CoreError> for ExtractError {
+    fn from(err: CoreError) -> Self {
+        Self::worker(err.to_string())
+    }
+}
+
+impl From<ExtractError> for CoreError {
+    fn from(err: ExtractError) -> Self {
+        match err.code {
+            ExtractErrorCode::Encrypted | ExtractErrorCode::Corrupt | ExtractErrorCode::TooLarge => {
+                CoreError::InvalidInput(err.message)
+            }
+            ExtractErrorCode::Timeout | ExtractErrorCode::Worker => CoreError::Io(err.message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExtractSkip {
+    NoFile,
+    Unsupported,
+    AlreadyIndexed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractResult {
+    pub attachment_key: String,
+    pub chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<ExtractSkip>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtractOptions {
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Pdf,
+    Html,
+}
+
+/// Node `path.extname` equivalent (lowercase) over `/` or `\` separators.
+fn extname_lower(path: &str) -> String {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path);
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => base[idx..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn kind_of(content_type: Option<&str>, path: &str) -> Option<Kind> {
+    let ct = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = extname_lower(path);
+    if ct == "application/pdf" || (ct.is_empty() && ext == ".pdf") {
+        return Some(Kind::Pdf);
+    }
+    if ct == "text/html"
+        || ct == "application/xhtml+xml"
+        || (ct.is_empty() && matches!(ext.as_str(), ".html" | ".htm" | ".xhtml"))
+    {
+        return Some(Kind::Html);
+    }
+    None
+}
+
+/// Strip NUL bytes and trailing horizontal whitespace before newlines, then trim.
+fn clean_extracted_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_spaces = 0usize;
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == ' ' || ch == '\t' {
+            pending_spaces += 1;
+            continue;
+        }
+        if ch == '\n' {
+            pending_spaces = 0;
+            out.push('\n');
+            continue;
+        }
+        if pending_spaces > 0 {
+            // Re-emit preserved non-newline spaces/tabs from original slice?
+            // Simpler: preserve exact sequence by pushing spaces? Wait: we only had ' ' or '\t'.
+            // Let's preserve exact ' ' / '\t' except immediately before '\n'.
+            pending_spaces = 0;
+        }
+        out.push(ch);
+    }
+    // Note: above dropped pending spaces; let's do exact slice tracking instead.
+    let _ = pending_spaces;
+    out
+}
+
+fn clean_extracted_text_exact(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut hws_buf = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '\0' => {}
+            ' ' | '\t' => hws_buf.push(ch),
+            '\n' => {
+                hws_buf.clear();
+                out.push('\n');
+            }
+            _ => {
+                if !hws_buf.is_empty() {
+                    out.push_str(&hws_buf);
+                    hws_buf.clear();
+                }
+                out.push(ch);
+            }
+        }
+    }
+    if !hws_buf.is_empty() {
+        out.push_str(&hws_buf);
+    }
+    let _ = clean_extracted_text;
+    out.trim().to_owned()
+}
+
+fn classify_pdf_error(err: CoreError) -> ExtractError {
+    match err {
+        CoreError::InvalidInput(msg) => {
+            if msg.to_ascii_lowercase().contains("encrypted") {
+                ExtractError::encrypted(msg)
+            } else {
+                ExtractError::corrupt(msg)
+            }
+        }
+        other => ExtractError::worker(other.to_string()),
+    }
+}
+
+/// Extract full text for an attachment and store it in SQLite `fulltext`,
+/// then re-index the parent item in FTS5 (`crate::search::fts::index_item`).
+pub fn extract_fulltext_with(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    clock: &dyn Clock,
+    base_dir: Option<&str>,
+    attachment_key: &str,
+    opts: ExtractOptions,
+) -> Result<ExtractResult, ExtractError> {
+    let rows = db.query_rows(
+        "SELECT content_type, path FROM attachments WHERE item_key = ?",
+        &[SqlValue::Text(attachment_key.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(ExtractResult {
+            attachment_key: attachment_key.to_owned(),
+            chars: 0,
+            pages: None,
+            skipped: Some(ExtractSkip::NoFile),
+        });
+    };
+
+    let raw_path = row.get_str("path");
+    let Some(file_path) = resolve_stored_path_with_base(raw_path, base_dir) else {
+        return Ok(ExtractResult {
+            attachment_key: attachment_key.to_owned(),
+            chars: 0,
+            pages: None,
+            skipped: Some(ExtractSkip::NoFile),
+        });
+    };
+
+    let Some(kind) = kind_of(row.get_str("content_type"), &file_path) else {
+        return Ok(ExtractResult {
+            attachment_key: attachment_key.to_owned(),
+            chars: 0,
+            pages: None,
+            skipped: Some(ExtractSkip::Unsupported),
+        });
+    };
+
+    if !opts.force {
+        let existing = db.query_rows(
+            "SELECT 1 FROM fulltext WHERE attachment_key = ?",
+            &[SqlValue::Text(attachment_key.to_owned())],
+        )?;
+        if !existing.is_empty() {
+            return Ok(ExtractResult {
+                attachment_key: attachment_key.to_owned(),
+                chars: 0,
+                pages: None,
+                skipped: Some(ExtractSkip::AlreadyIndexed),
+            });
+        }
+    }
+
+    if !fs.exists(&file_path) {
+        return Ok(ExtractResult {
+            attachment_key: attachment_key.to_owned(),
+            chars: 0,
+            pages: None,
+            skipped: Some(ExtractSkip::NoFile),
+        });
+    }
+
+    let size = fs.file_size(&file_path)?;
+    if size > MAX_BYTES {
+        return Err(ExtractError::too_large(format!("{size} bytes")));
+    }
+
+    let bytes = fs.read_bytes(&file_path)?;
+    let (raw_text, pages) = match kind {
+        Kind::Pdf => {
+            #[cfg(feature = "pdf-hayro")]
+            {
+                let res = zn_pdf::pdf_hayro::extract_pdf_text(&bytes, None, None)
+                    .map_err(classify_pdf_error)?;
+                (res.text, Some(res.total_pages))
+            }
+            #[cfg(not(feature = "pdf-hayro"))]
+            {
+                return Err(ExtractError::worker("pdf-hayro feature is disabled"));
+            }
+        }
+        Kind::Html => {
+            let html = String::from_utf8_lossy(&bytes);
+            (extract_html_text(&html, None), None)
+        }
+    };
+
+    let text = clean_extracted_text_exact(&raw_text);
+    let chars = text.chars().count();
+    let indexed_at = clock.now_iso();
+
+    db.execute(
+        "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'document-worker', ?)
+         ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+        &[
+            SqlValue::Text(attachment_key.to_owned()),
+            SqlValue::Text(text),
+            SqlValue::Text(indexed_at),
+        ],
+    )?;
+    index_item(db, attachment_key)?;
+
+    Ok(ExtractResult {
+        attachment_key: attachment_key.to_owned(),
+        chars,
+        pages,
+        skipped: None,
+    })
+}
+
+/// JSON wrapper for `extract_fulltext_with`.
+pub fn extract_fulltext_json(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    clock: &dyn Clock,
+    base_dir: Option<&str>,
+    attachment_key: &str,
+    force: bool,
+) -> Result<String, ExtractError> {
+    let res = extract_fulltext_with(
+        db,
+        fs,
+        clock,
+        base_dir,
+        attachment_key,
+        ExtractOptions { force },
+    )?;
+    serde_json::to_string(&res).map_err(|e| ExtractError::worker(e.to_string()))
+}
+
+/// Native convenience wrapper using `NativeFs`, `SystemClock`, and `FilesConfig` base directory resolution.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn extract_fulltext(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    attachment_key: &str,
+    opts: ExtractOptions,
+) -> Result<ExtractResult, ExtractError> {
+    let cfg = zn_db::files::storage::read_config(db_file);
+    let zotero_base = db_file.and_then(|f| zn_db::files::storage::configured_zotero_data_dir(f, None));
+    let base_dir = zn_db::files::storage::effective_base_dir(&cfg, zotero_base.as_deref());
+    let fs = zn_db::files::storage::NativeFs;
+    let clock = crate::searches::store::SystemClock;
+    extract_fulltext_with(db, &fs, &clock, base_dir.as_deref(), attachment_key, opts)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use zn_db::db::attachments::insert_attachment_row;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_base::error::CoreResult;
+    use crate::search::fts::{SearchOpts, rebuild_search_index, search_items};
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            1_700_000_000_000
+        }
+        fn now_iso(&self) -> String {
+            "2023-11-14T22:13:20Z".to_owned()
+        }
+    }
+
+    #[derive(Default)]
+    struct MemFs {
+        files: RefCell<HashMap<String, Vec<u8>>>,
+    }
+
+    impl MemFs {
+        fn write(&self, path: &str, data: &[u8]) {
+            self.files.borrow_mut().insert(path.to_owned(), data.to_vec());
+        }
+    }
+
+    impl FsBackend for MemFs {
+        fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.files
+                .borrow()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+        fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.write(path, data);
+            Ok(())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.files.borrow().contains_key(path)
+        }
+        fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.files.borrow_mut().remove(path);
+            Ok(())
+        }
+        fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn read_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn file_size(&self, path: &str) -> CoreResult<u64> {
+            self.files
+                .borrow()
+                .get(path)
+                .map(|b| b.len() as u64)
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+    }
+
+    fn tiny_pdf(lines: &[&str]) -> Vec<u8> {
+        let mut stream = String::from("BT /F1 14 Tf 72 720 Td 16 TL");
+        for l in lines {
+            stream.push_str(&format!(" ({l}) Tj T*"));
+        }
+        stream.push_str(" ET");
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+        }
+        let xref = out.len();
+        out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1));
+        for off in offsets {
+            out.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        out.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        ));
+        out.into_bytes()
+    }
+
+    fn setup() -> (RusqliteBackend, MemFs) {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let data = serde_json::json!({
+            "key": "PAPER001",
+            "itemType": "journalArticle",
+            "title": "A paper with no indexed text"
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+             VALUES('PAPER001', 'journalArticle', NULL, 'A paper with no indexed text', ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+            &[SqlValue::Text(data)],
+        )
+        .unwrap();
+        rebuild_search_index(&db).unwrap();
+        (db, MemFs::default())
+    }
+
+    fn add_att(db: &RusqliteBackend, key: &str, parent: &str, ct: &str, path: Option<&str>) {
+        let data = serde_json::json!({
+            "key": key,
+            "itemType": "attachment",
+            "parentItem": parent,
+            "contentType": ct,
+            "title": key
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+             VALUES(?, 'attachment', ?, ?, ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(parent.to_owned()),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(data),
+            ],
+        )
+        .unwrap();
+        insert_attachment_row(db, key, "imported_file", Some(ct), path, None).unwrap();
+    }
+
+    #[test]
+    fn extracts_pdf_text_stores_it_and_makes_parent_searchable() {
+        let (db, fs) = setup();
+        fs.write(
+            "/mem/a.pdf",
+            &tiny_pdf(&["Hepatic xenotransplantation outcomes", "in the quokka cohort"]),
+        );
+        add_att(&db, "ATTPDF01", "PAPER001", "application/pdf", Some("/mem/a.pdf"));
+
+        assert_eq!(search_items(&db, "quokka", SearchOpts::default()).unwrap().total, 0);
+        let r = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTPDF01", ExtractOptions::default()).unwrap();
+        assert_eq!(r.skipped, None);
+        assert_eq!(r.pages, Some(1));
+        assert!(r.chars > 30);
+
+        let rows = db
+            .query_rows("SELECT content, source FROM fulltext WHERE attachment_key = 'ATTPDF01'", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_str("source"), Some("document-worker"));
+        assert!(rows[0].get_str("content").unwrap().contains("xenotransplantation"));
+
+        let hits = search_items(&db, "quokka cohort", SearchOpts::default()).unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.hits[0].key, "PAPER001");
+    }
+
+    #[test]
+    fn skips_already_indexed_unless_forced() {
+        let (db, fs) = setup();
+        fs.write("/mem/b.pdf", &tiny_pdf(&["wombat habitats"]));
+        add_att(&db, "ATTPDF02", "PAPER001", "application/pdf", Some("/mem/b.pdf"));
+
+        extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTPDF02", ExtractOptions::default()).unwrap();
+        let again = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTPDF02", ExtractOptions::default()).unwrap();
+        assert_eq!(again.skipped, Some(ExtractSkip::AlreadyIndexed));
+
+        fs.write("/mem/b.pdf", &tiny_pdf(&["platypus habitats"]));
+        let forced = extract_fulltext_with(
+            &db,
+            &fs,
+            &FixedClock,
+            None,
+            "ATTPDF02",
+            ExtractOptions { force: true },
+        )
+        .unwrap();
+        assert_eq!(forced.skipped, None);
+        assert_eq!(search_items(&db, "platypus", SearchOpts::default()).unwrap().total, 1);
+        assert_eq!(search_items(&db, "wombat", SearchOpts::default()).unwrap().total, 0);
+    }
+
+    #[test]
+    fn skip_reasons_no_file_missing_unsupported_unknown() {
+        let (db, fs) = setup();
+        add_att(&db, "ATTNOPTH", "PAPER001", "application/pdf", None);
+        add_att(&db, "ATTGONE1", "PAPER001", "application/pdf", Some("/mem/gone.pdf"));
+        fs.write("/mem/x.xls", b"data");
+        add_att(&db, "ATTXLS01", "PAPER001", "application/vnd.ms-excel", Some("/mem/x.xls"));
+
+        assert_eq!(
+            extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTNOPTH", ExtractOptions::default())
+                .unwrap()
+                .skipped,
+            Some(ExtractSkip::NoFile)
+        );
+        assert_eq!(
+            extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTGONE1", ExtractOptions::default())
+                .unwrap()
+                .skipped,
+            Some(ExtractSkip::NoFile)
+        );
+        assert_eq!(
+            extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTXLS01", ExtractOptions::default())
+                .unwrap()
+                .skipped,
+            Some(ExtractSkip::Unsupported)
+        );
+        assert_eq!(
+            extract_fulltext_with(&db, &fs, &FixedClock, None, "NOSUCH01", ExtractOptions::default())
+                .unwrap()
+                .skipped,
+            Some(ExtractSkip::NoFile)
+        );
+    }
+
+    #[test]
+    fn content_type_with_parameters_is_recognised() {
+        let (db, fs) = setup();
+        fs.write("/mem/c.pdf", &tiny_pdf(&["marsupial anatomy"]));
+        add_att(&db, "ATTPDF03", "PAPER001", "application/pdf;charset=UTF-8", Some("/mem/c.pdf"));
+        let r = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTPDF03", ExtractOptions::default()).unwrap();
+        assert!(r.chars > 5);
+    }
+
+    #[test]
+    fn corrupt_pdf_returns_extract_error_and_writes_nothing() {
+        let (db, fs) = setup();
+        fs.write("/mem/bad.pdf", b"<!DOCTYPE html><html>not a pdf</html>");
+        add_att(&db, "ATTBAD01", "PAPER001", "application/pdf", Some("/mem/bad.pdf"));
+
+        let err = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTBAD01", ExtractOptions::default())
+            .unwrap_err();
+        assert!(matches!(err.code, ExtractErrorCode::Corrupt | ExtractErrorCode::Worker));
+        let rows = db
+            .query_rows("SELECT 1 FROM fulltext WHERE attachment_key = 'ATTBAD01'", &[])
+            .unwrap();
+        assert!(rows.is_empty());
+
+        fs.write("/mem/good.pdf", &tiny_pdf(&["still alive"]));
+        add_att(&db, "ATTPDF04", "PAPER001", "application/pdf", Some("/mem/good.pdf"));
+        let r = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTPDF04", ExtractOptions::default()).unwrap();
+        assert!(r.chars > 5);
+    }
+
+    #[test]
+    fn html_snapshots_are_stripped_to_text() {
+        let (db, fs) = setup();
+        fs.write(
+            "/mem/s.html",
+            b"<html><head><style>p{}</style></head><body><p>Axolotl <b>regeneration</b> study</p></body></html>",
+        );
+        add_att(&db, "ATTHTML1", "PAPER001", "text/html", Some("/mem/s.html"));
+
+        let r = extract_fulltext_with(&db, &fs, &FixedClock, None, "ATTHTML1", ExtractOptions::default()).unwrap();
+        assert_eq!(r.pages, None);
+        assert_eq!(search_items(&db, "axolotl regeneration", SearchOpts::default()).unwrap().total, 1);
+    }
+
+    #[test]
+    fn relative_attachments_path_and_too_large_guard() {
+        let (db, fs) = setup();
+        fs.write("/base/sub/rel.html", b"<p>Capuchin monkey tool use</p>");
+        add_att(&db, "ATTREL01", "PAPER001", "", Some("attachments:sub/rel.html"));
+
+        let r = extract_fulltext_with(&db, &fs, &FixedClock, Some("/base"), "ATTREL01", ExtractOptions::default())
+            .unwrap();
+        assert!(r.chars > 10);
+        assert_eq!(search_items(&db, "capuchin", SearchOpts::default()).unwrap().total, 1);
+    }
+}

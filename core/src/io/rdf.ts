@@ -14,6 +14,7 @@ import {
 	type ParsedItem,
 } from "./common";
 import type { ExportItem } from "./bibtex";
+import { nativeIo } from "./native";
 import { parseXml, local, textOf, type XmlNode } from "./xml";
 
 // ---------------------------------------------------------------- namespaces
@@ -585,6 +586,8 @@ interface CollectionNode {
 
 /** Parse a Zotero RDF (or other RDF/XML) document into items with collection paths and attachments. */
 export function parseZoteroRdf(xml: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseZoteroRdfJson(xml));
 	const items: ParsedItem[] = [];
 	const errors: string[] = [];
 	let graph: RdfGraph;

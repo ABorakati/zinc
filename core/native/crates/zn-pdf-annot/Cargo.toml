@@ -1,0 +1,13 @@
+[package]
+name = "zn-pdf-annot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust PDF annotation reader and incremental-update writer for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true

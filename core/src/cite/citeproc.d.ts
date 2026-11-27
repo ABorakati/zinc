@@ -19,6 +19,7 @@ declare module "citeproc" {
 		setOutputFormat(format: "html" | "text" | "rtf" | string): void;
 		updateItems(ids: string[]): void;
 		updateUncitedItems(ids: string[]): void;
+		restoreProcessorState(citations: unknown[]): unknown[];
 		makeBibliography(): [Record<string, unknown> & { bibstart: string; bibend: string }, string[]] | false;
 		processCitationCluster(
 			citation: { citationID?: string; citationItems: ClusterItem[]; properties: { noteIndex: number; unsorted?: boolean } },

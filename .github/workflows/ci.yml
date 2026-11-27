@@ -75,6 +75,25 @@ jobs:
           mkdir -p core/vendor/fulltext-wasm
           [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
 
+      - name: Cache cargo (core/native)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/native/target
+          key: cargo-core-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock', 'core/native/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: cargo-core-${{ runner.os }}-
+
+      - name: Rust workspace tests & wasm32 check
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo test --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
+          cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
+
+      - name: Build native zn_core addon
+        run: bun core/scripts/build-native.ts --fast
+
       - name: Typecheck (bun check)
         working-directory: core
         run: bun check
@@ -83,6 +102,12 @@ jobs:
       - name: Test
         working-directory: core
         run: bun test --timeout 30000
+
+      - name: Build and test connector-host (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          bun core/scripts/build-native.ts --host-only --fast
+          (cd connector-host && bun install --frozen-lockfile && bun test)
 
   # gpui-ui/ (native app: pure-logic tests only), word/sidebar and word/addin. Windows: the add-in is .NET Framework 4.8 + WinForms.
   windows-rest:

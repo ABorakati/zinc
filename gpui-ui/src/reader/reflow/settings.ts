@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { configDir } from "../../../../core/src/platform-dirs";
 import { cleanFamily } from "../../shell/schemes";
+import { LAYOUT_MODEL_IDS, type LayoutEngineId, type OnnxAccelerator } from "../structure/models";
 
 export type ThemeKind = "light" | "sepia" | "dark" | "custom";
 
@@ -38,6 +39,8 @@ export interface ReadingSettings {
 	theme: ThemeKind;
 	customBg: string; // #rrggbb, used when theme === "custom"
 	openByDefault: boolean; // open PDFs straight in the reading view
+	layoutEngine: LayoutEngineId; // ONNX document-layout engine for Reading view
+	onnxAccelerator: OnnxAccelerator; // auto | gpu (DirectML/CoreML/WebGPU) | cpu
 }
 
 export const DEFAULT_SETTINGS: ReadingSettings = {
@@ -49,6 +52,8 @@ export const DEFAULT_SETTINGS: ReadingSettings = {
 	theme: "light",
 	customBg: "#e6efe3",
 	openByDefault: false,
+	layoutEngine: "builtin",
+	onnxAccelerator: "auto",
 };
 
 export const LIMITS = {
@@ -73,6 +78,8 @@ export function sanitize(v: unknown): ReadingSettings {
 		theme: o.theme === "light" || o.theme === "sepia" || o.theme === "dark" || o.theme === "custom" ? o.theme : d.theme,
 		customBg: typeof o.customBg === "string" && parseHex(o.customBg) ? normaliseHex(o.customBg) : d.customBg,
 		openByDefault: typeof o.openByDefault === "boolean" ? o.openByDefault : d.openByDefault,
+		layoutEngine: typeof o.layoutEngine === "string" && LAYOUT_MODEL_IDS.has(o.layoutEngine) ? (o.layoutEngine as LayoutEngineId) : d.layoutEngine,
+		onnxAccelerator: o.onnxAccelerator === "auto" || o.onnxAccelerator === "gpu" || o.onnxAccelerator === "cpu" ? o.onnxAccelerator : d.onnxAccelerator,
 	};
 }
 

@@ -1,0 +1,22 @@
+[package]
+name = "zn-onnx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native cross-platform ONNX Runtime (ort) host engine, fast repair MLP, and vision layout runners for Zinc Reading Mode."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["webgpu"] }

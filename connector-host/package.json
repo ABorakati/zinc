@@ -5,7 +5,7 @@
 	"type": "module",
 	"description": "Native-messaging host that lets the Zinc Connector browser extension save into Zinc without any app running",
 	"scripts": {
-		"build": "bun build --compile src/main.ts --outfile dist/zotero-next-host.exe",
+		"build": "bun ../core/scripts/build-native.ts --host",
 		"test": "bun test",
 		"typecheck": "bun check"
 	},

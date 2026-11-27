@@ -1,0 +1,170 @@
+//! Coarse HTTP request/response router (`ApiRequest -> ApiResponse`) shared by `zn-core-napi` and `zn-core-wasm`.
+//! Keeps `/api/translate/*` and `/api/cite/*` in JS/Bun for upstream Zotero translators and `citeproc-js`.
+
+use serde_json::Value;
+
+pub use zn_base::http::*;
+
+use crate::error::CoreResult;
+use crate::traits::SqlBackend;
+use crate::types::{ApiRequest, ApiResponse};
+use crate::util::taskpane_cors::{apply_task_pane_cors, task_pane_origin, task_pane_preflight};
+
+/// Coarse router handling core library API endpoints directly over `SqlBackend`.
+/// Returns `None` for non-`/api` paths or routes handled by JS compatibility layers (`/api/translate/*`, `/api/cite/*`).
+pub fn route_core_api(db: &dyn SqlBackend, req: &ApiRequest) -> Option<ApiResponse> {
+    if !req.path.starts_with("/api/") && req.path != "/api" {
+        return None;
+    }
+    if is_js_compat_route(&req.path) {
+        return None;
+    }
+    if let Some(preflight) = task_pane_preflight(req) {
+        return Some(preflight);
+    }
+    if let Some(rejected) = api_request_rejected(req) {
+        return Some(rejected);
+    }
+
+    let origin = task_pane_origin(req);
+    let mut res = match dispatch_inner(db, req) {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(e) => error_response(&e),
+    };
+    apply_task_pane_cors(&mut res, origin.as_deref());
+    Some(res)
+}
+
+fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<ApiResponse>> {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    if method == "GET" && path == "/api/schema" {
+        return Ok(Some(json_response(200, crate::schema::get_schema())));
+    }
+    if method == "GET" && path == "/api/libraries" {
+        let libs = crate::db::libraries::list_libraries(db, false)?;
+        return Ok(Some(json_response(200, &libs)));
+    }
+    if method == "GET" && path == "/api/collections" {
+        let lib = query_int(req, "library")?.unwrap_or(crate::db::libraries::USER_LIBRARY);
+        let cols = crate::db::collections::list_collections(db, lib)?;
+        return Ok(Some(json_response(200, &cols)));
+    }
+    if method == "POST" && path == "/api/collections" {
+        let body = read_json_body(req)?;
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+        let parent_key = body.get("parentKey").and_then(Value::as_str);
+        let lib = body.get("libraryId").and_then(Value::as_i64);
+        let key = body.get("key").and_then(Value::as_str).map(str::to_owned);
+        let c = crate::db::collections::create_collection(
+            db,
+            name,
+            parent_key,
+            lib,
+            crate::db::collections::CreateCollectionOptions { key },
+        )?;
+        return Ok(Some(json_response(201, &c)));
+    }
+    if method == "GET" && path == "/api/tags" {
+        let lib = query_int(req, "library")?.unwrap_or(crate::db::libraries::USER_LIBRARY);
+        let tags = crate::db::tags::list_tags(db, lib)?;
+        return Ok(Some(json_response(200, &tags)));
+    }
+    if method == "GET" && path == "/api/searches" {
+        let list = crate::searches::store::list_saved_searches(db)?;
+        return Ok(Some(json_response(200, &list)));
+    }
+    if method == "GET" && path == "/api/changes" {
+        let since = query_int(req, "since")?.unwrap_or(0);
+        let limit = query_int(req, "limit")?.map(|n| n.clamp(1, 5000) as usize);
+        let lib = query_int(req, "library")?;
+        let page = crate::changes::read_changes_since(db, since, limit, lib)?;
+        return Ok(Some(json_response(200, &page)));
+    }
+    if method == "GET" && path == "/api/duplicates" {
+        let lib = query_int(req, "library")?.unwrap_or(crate::db::libraries::USER_LIBRARY);
+        let list = crate::duplicates::detect_duplicates(
+            db,
+            crate::duplicates::DetectOptions {
+                library: Some(lib),
+                ..Default::default()
+            },
+        )?;
+        return Ok(Some(json_response(200, &list)));
+    }
+    if method == "GET" && path == "/api/search" {
+        let q = req.query.get("q").map(String::as_str).unwrap_or("");
+        let limit = query_int(req, "limit")?.map(|n| n.clamp(1, 500));
+        let offset = query_int(req, "offset")?.map(|n| n.max(0));
+        let lib = query_int(req, "library")?.unwrap_or(crate::db::libraries::USER_LIBRARY);
+        let res = crate::search::fts::search_items(
+            db,
+            q,
+            crate::search::fts::SearchOpts {
+                limit,
+                offset,
+                library: Some(lib),
+                ..Default::default()
+            },
+        )?;
+        return Ok(Some(json_response(200, &res)));
+    }
+    Ok(None)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::db::rusqlite_backend::RusqliteBackend;
+
+    fn req(method: &str, path: &str) -> ApiRequest {
+        ApiRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn js_compat_routes_bypass_native_router() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        assert!(route_core_api(&db, &req("POST", "/api/translate/url")).is_none());
+        assert!(route_core_api(&db, &req("POST", "/api/cite/bibliography")).is_none());
+        assert!(route_core_api(&db, &req("GET", "/other")).is_none());
+    }
+
+    #[test]
+    fn rejects_non_loopback_host_and_csrf_content_type() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut r = req("GET", "/api/schema");
+        r.headers.insert("Host".into(), "evil.example.com".into());
+        assert_eq!(route_core_api(&db, &r).unwrap().status, 403);
+
+        let mut r2 = req("POST", "/api/collections");
+        r2.headers.insert("Content-Type".into(), "text/plain".into());
+        assert_eq!(route_core_api(&db, &r2).unwrap().status, 415);
+    }
+
+    #[test]
+    fn routes_schema_and_collections() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let res = route_core_api(&db, &req("GET", "/api/schema")).unwrap();
+        assert_eq!(res.status, 200);
+
+        let mut create = req("POST", "/api/collections");
+        create.body = Some(br#"{"name":"Reading List"}"#.to_vec());
+        let created = route_core_api(&db, &create).unwrap();
+        assert_eq!(created.status, 201);
+
+        let list = route_core_api(&db, &req("GET", "/api/collections")).unwrap();
+        assert_eq!(list.status, 200);
+        let parsed: Value = serde_json::from_slice(&list.body).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+}

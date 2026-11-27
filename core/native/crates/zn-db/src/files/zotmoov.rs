@@ -1,0 +1,1938 @@
+//! ZotMoov-style filename/subfolder pattern engine and organize commands
+//! (`core/src/files/{pattern,organize}.ts` and `baseNameFor` from `maintenance/rename-files.ts`).
+
+use std::collections::{BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
+
+use zn_base::error::{CoreError, CoreResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::files::storage::{MoveReport, own_storage_dir, planned_name, storage_view};
+use crate::files::storage::{
+    FilesConfig, MovePlan, RelocateOptions, StorageView, ext_allowed, is_inside,
+    now_iso_utc, plan_relocate, resolve_stored_path, safe_filename,
+    stored_form_for_new_link,
+};
+use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+
+pub const PATTERN_HELP: &str = "{%a} author, {%y} year, {%t} title, {%j} publication, {%T} item type, {%c} collection path, {%A} first letter of the author, {%b} citation key, {%I} author initials, {%p} publisher, {%v} volume, {%e} issue, {%Y}/{%M}/{%R} year/month/day added; use {%b | %a} for the first of several, and {-%M} to add text only when the value exists";
+
+pub const TOKENS: &str = "abIFAdDLlytTjpwsvefcYmrMRU";
+const LEGACY_TOKENS: &str = "aytjTF";
+const SEP: char = '\u{0001}';
+
+fn is_token(c: char) -> bool {
+    c.is_ascii() && TOKENS.as_bytes().contains(&(c as u8))
+}
+
+fn is_legacy_token(c: char) -> bool {
+    c.is_ascii() && LEGACY_TOKENS.as_bytes().contains(&(c as u8))
+}
+
+/// `None` when the pattern is acceptable, else an error message explaining why not.
+pub fn validate_pattern(p: &str) -> Option<String> {
+    if p.chars().count() > 200 {
+        return Some("the pattern is too long".to_owned());
+    }
+    let mut depth: i32 = 0;
+    for ch in p.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 || depth > 1 {
+            return Some("unfinished placeholder".to_owned());
+        }
+    }
+    if depth != 0 {
+        return Some("unfinished placeholder".to_owned());
+    }
+    let bytes = p.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'%' && bytes[i + 1].is_ascii_alphabetic() {
+            let tok = bytes[i + 1] as char;
+            if !is_token(tok) {
+                return Some(format!(
+                    "unknown placeholder %{tok}. Available: {PATTERN_HELP}"
+                ));
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let trimmed = p.trim();
+    let tb = trimmed.as_bytes();
+    let starts_abs = trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':');
+    if starts_abs {
+        return Some("the pattern must be relative to the storage folder".to_owned());
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatternMeta {
+    pub author: String,
+    pub year: String,
+    pub title: String,
+    pub publication: String,
+    pub item_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citekey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_initials: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_last_f: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_initials: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_abbrev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<String>,
+    /// Month of the item's own date, two digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month: Option<String>,
+    /// Day of the item's own date, two digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_month: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_day: Option<String>,
+    /// Collection names from the top collection down to the one the item is filed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_path: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatternOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undefined_str: Option<String>,
+    #[serde(default)]
+    pub strip_diacritics: bool,
+}
+
+fn is_windows_reserved_stem(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+pub fn strip_accents(s: &str) -> String {
+    s.nfd()
+        .filter(|&c| !('\u{0300}'..='\u{036f}').contains(&c))
+        .collect()
+}
+
+pub fn clean_segment(s: &str, max: usize) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for c in s.chars() {
+        let c = if (c as u32) <= 0x1f || c == '\x7f' {
+            ' '
+        } else {
+            c
+        };
+        if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            continue;
+        }
+        if c.is_whitespace() || c == '\u{feff}' {
+            if !in_ws {
+                cleaned.push(' ');
+                in_ws = true;
+            }
+        } else {
+            cleaned.push(c);
+            in_ws = false;
+        }
+    }
+    let mut out = cleaned
+        .trim()
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned();
+    if out.chars().count() > max {
+        let truncated: String = out.chars().take(max).collect();
+        out = truncated
+            .trim()
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+            .to_owned();
+    }
+    if is_windows_reserved_stem(&out) {
+        out = format!("_{out}");
+    }
+    out
+}
+
+/// Port of `sanitizeFileName` in `core/src/maintenance/rename-files.ts`.
+pub fn sanitize_file_name(s: &str, keep_dots: bool) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for c in s.chars() {
+        let c = if (c as u32) <= 0x1f || c == '\x7f' {
+            ' '
+        } else {
+            c
+        };
+        if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            continue;
+        }
+        if c.is_whitespace() || c == '\u{feff}' {
+            if !in_ws {
+                cleaned.push(' ');
+                in_ws = true;
+            }
+        } else {
+            cleaned.push(c);
+            in_ws = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    let mut out = if keep_dots {
+        trimmed.to_owned()
+    } else {
+        trimmed
+            .trim_matches(|c: char| c == '.' || c.is_whitespace())
+            .to_owned()
+    };
+    if is_windows_reserved_stem(&out) {
+        out = format!("_{out}");
+    }
+    out
+}
+
+fn truncate_word_boundary(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_owned();
+    }
+    let cut: String = s.chars().take(max).collect();
+    if let Some(sp) = cut.rfind(' ') {
+        let sp_chars = cut[..sp].chars().count();
+        if (sp_chars as f64) > (max as f64) * 0.6 {
+            return cut[..sp].trim().to_owned();
+        }
+    }
+    cut.trim().to_owned()
+}
+
+/// Base file name (no extension) from parent metadata; `None` when there is nothing useful.
+///
+/// Mirrors `baseNameFor` in `core/src/maintenance/rename-files.ts`.
+pub fn base_name_for(
+    creators_summary: Option<&str>,
+    year: Option<i64>,
+    title: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cs) = creators_summary
+        && !cs.is_empty()
+    {
+        let s = truncate_word_boundary(&sanitize_file_name(cs, true), 50);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    if let Some(y) = year
+        && y != 0
+    {
+        parts.push(y.to_string());
+    }
+    if let Some(t) = title
+        && !t.is_empty()
+    {
+        let s = truncate_word_boundary(&sanitize_file_name(t, true), 100);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    let name = sanitize_file_name(&parts.join(" - "), false);
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn first_upper_char(s: &str) -> String {
+    s.chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+fn raw_token(t: char, m: &PatternMeta, undef: &str) -> String {
+    match t {
+        'a' => m.author.clone(),
+        'b' => m.citekey.clone().unwrap_or_default(),
+        'I' => m
+            .author_initials
+            .as_deref()
+            .unwrap_or("")
+            .to_uppercase(),
+        'A' | 'F' => {
+            if m.author.is_empty() {
+                String::new()
+            } else {
+                first_upper_char(&m.author)
+            }
+        }
+        'd' => m.editor.clone().unwrap_or_default(),
+        'D' => m
+            .editor
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(first_upper_char)
+            .unwrap_or_default(),
+        'L' => m.editor_last_f.clone().unwrap_or_default(),
+        'l' => m.editor_initials.clone().unwrap_or_default(),
+        'y' => m.year.clone(),
+        't' => m.title.clone(),
+        'T' => m.item_type.clone(),
+        'j' => m.publication.clone(),
+        'p' => m.publisher.clone().unwrap_or_default(),
+        'w' => {
+            if !m.publication.is_empty() {
+                m.publication.clone()
+            } else {
+                m.publisher.clone().unwrap_or_default()
+            }
+        }
+        's' => m.journal_abbrev.clone().unwrap_or_default(),
+        'v' => m.volume.clone().unwrap_or_default(),
+        'e' => m.issue.clone().unwrap_or_default(),
+        'f' => m.pages.clone().unwrap_or_default(),
+        'c' => m
+            .collection_path
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|n| clean_segment(n, 80))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(&SEP.to_string()),
+        'Y' => m.added_year.clone().unwrap_or_default(),
+        'M' => m.added_month.clone().unwrap_or_default(),
+        'R' => m.added_day.clone().unwrap_or_default(),
+        'm' => m.month.clone().unwrap_or_default(),
+        'r' => m.day.clone().unwrap_or_default(),
+        'U' => undef.to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn legacy_fallback(t: char, m: &PatternMeta) -> String {
+    match t {
+        'a' => "Unknown author".to_owned(),
+        'y' => "undated".to_owned(),
+        't' => "Untitled".to_owned(),
+        'j' => "No publication".to_owned(),
+        'T' => {
+            if m.item_type.is_empty() {
+                "item".to_owned()
+            } else {
+                m.item_type.clone()
+            }
+        }
+        'F' => "?".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Replace `(%[a-zA-Z])([^|]*)\|/` -> `$1|` and `\|([^%]*)(%[a-zA-Z])/` -> `|$2`,
+/// matching `group()` in `pattern.ts`.
+fn normalize_group_pipes(inner: &str) -> String {
+    // Pass 1: (%[a-zA-Z])([^|]*)| -> $1|
+    let mut pass1 = String::with_capacity(inner.len());
+    let b = inner.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'%' && b[i + 1].is_ascii_alphabetic() {
+            let mut j = i + 2;
+            while j < b.len() && b[j] != b'|' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'|' {
+                pass1.push_str(&inner[i..i + 2]);
+                pass1.push('|');
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        pass1.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Pass 2: |([^%]*)(%[a-zA-Z]) -> |$2
+    let mut pass2 = String::with_capacity(pass1.len());
+    let b2 = pass1.as_bytes();
+    let mut k = 0;
+    while k < b2.len() {
+        if b2[k] == b'|' {
+            let mut m = k + 1;
+            while m < b2.len() && b2[m] != b'%' {
+                m += 1;
+            }
+            if m + 1 < b2.len() && b2[m] == b'%' && b2[m + 1].is_ascii_alphabetic() {
+                pass2.push('|');
+                pass2.push_str(&pass1[m..m + 2]);
+                k = m + 2;
+                continue;
+            }
+        }
+        let ch = pass1[k..].chars().next().unwrap();
+        pass2.push(ch);
+        k += ch.len_utf8();
+    }
+    pass2
+}
+
+fn eval_group(inner: &str, m: &PatternMeta, undef: &str) -> String {
+    let ib = inner.as_bytes();
+    if ib.len() == 2 && ib[0] == b'%' && ib[1].is_ascii_alphabetic() {
+        let tok = ib[1] as char;
+        if is_legacy_token(tok) {
+            let v = raw_token(tok, m, undef);
+            return if v.is_empty() {
+                legacy_fallback(tok, m)
+            } else {
+                v
+            };
+        }
+    }
+
+    let pre = normalize_group_pipes(inner);
+    let mut parts: Vec<&str> = Vec::new();
+    let pb = pre.as_bytes();
+    let mut last = 0;
+    let mut i = 0;
+    while i < pb.len() {
+        if pb[i] == b'|' {
+            if i > last {
+                parts.push(&pre[last..i]);
+            }
+            parts.push(&pre[i..i + 1]);
+            i += 1;
+            last = i;
+        } else if i + 1 < pb.len() && pb[i] == b'%' && pb[i + 1].is_ascii_alphabetic() {
+            if i > last {
+                parts.push(&pre[last..i]);
+            }
+            parts.push(&pre[i..i + 2]);
+            i += 2;
+            last = i;
+        } else {
+            let ch = pre[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    if last < pre.len() {
+        parts.push(&pre[last..]);
+    }
+
+    let optional = parts.contains(&"|");
+    let mut substituted = false;
+    let mut out = String::new();
+    for part in parts {
+        if optional && substituted && part.starts_with('%') {
+            continue;
+        }
+        if part.len() == 2
+            && part.as_bytes()[0] == b'%'
+            && part.as_bytes()[1].is_ascii_alphabetic()
+        {
+            let v = raw_token(part.as_bytes()[1] as char, m, undef);
+            if !v.is_empty() {
+                substituted = true;
+                out.push_str(&v);
+            } else if !optional {
+                return String::new();
+            }
+        } else if part != "|" {
+            out.push_str(part);
+        }
+    }
+    if substituted { out } else { String::new() }
+}
+
+fn split_top(p: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth: usize = 0;
+    for ch in p.chars() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 && (ch == '/' || ch == '\\') {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn replace_segment(seg: &str, m: &PatternMeta, undef: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let b = seg.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'{' {
+            if let Some(rel_close) = b[i + 1..].iter().position(|&c| c == b'}' || c == b'{')
+                && b[i + 1 + rel_close] == b'}'
+            {
+                let inner = &seg[i + 1..i + 1 + rel_close];
+                out.push_str(&eval_group(inner, m, undef));
+                i = i + 1 + rel_close + 1;
+                continue;
+            }
+        } else if i + 1 < b.len() && b[i] == b'%' && b[i + 1].is_ascii_alphabetic() {
+            let tok = b[i + 1] as char;
+            if is_token(tok) {
+                out.push_str(&raw_token(tok, m, undef));
+            } else {
+                out.push('%');
+                out.push(tok);
+            }
+            i += 2;
+            continue;
+        }
+        let ch = seg[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Folder names for a pattern such as `"{%a}/{%y}"`.
+pub fn expand_pattern(pattern: &str, meta: &PatternMeta, opts: &PatternOptions) -> Vec<String> {
+    let undef = opts.undefined_str.as_deref().unwrap_or("undefined");
+    let mut out = Vec::new();
+    for seg in split_top(pattern) {
+        let text = replace_segment(&seg, meta, undef);
+        for piece in text.split(SEP) {
+            let mut s = clean_segment(piece, 80);
+            if opts.strip_diacritics {
+                s = strip_accents(&s);
+            }
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+fn month_index(s: &str) -> Option<u32> {
+    let prefix: String = s.chars().take(3).collect::<String>().to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|&m| m == prefix)
+        .map(|i| (i + 1) as u32)
+}
+
+fn two_digits(n: u32) -> String {
+    format!("{n:02}")
+}
+
+fn is_ord_suffix(b: &[u8]) -> bool {
+    b.len() >= 2
+        && (b[..2].eq_ignore_ascii_case(b"st")
+            || b[..2].eq_ignore_ascii_case(b"nd")
+            || b[..2].eq_ignore_ascii_case(b"rd")
+            || b[..2].eq_ignore_ascii_case(b"th"))
+}
+
+/// Month and day (two digits, `""` when unknown) of a Zotero date string.
+pub fn month_day_of(date: Option<&str>) -> (String, String) {
+    let Some(date) = date else {
+        return (String::new(), String::new());
+    };
+    let b = date.as_bytes();
+
+    // 1. (?<!\d)(\d{4})-(\d{1,2})(?:-(\d{1,2}))?(?!\d)
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_digit()) {
+            let mut d = 0;
+            while i + d < b.len() && b[i + d].is_ascii_digit() {
+                d += 1;
+            }
+            if d == 4 && i + 4 < b.len() && b[i + 4] == b'-' {
+                let mut p = i + 5;
+                let m_start = p;
+                while p < b.len() && b[p].is_ascii_digit() && p - m_start < 2 {
+                    p += 1;
+                }
+                if p > m_start {
+                    let mut day_str = String::new();
+                    let mut end = p;
+                    let mut ok = p == b.len() || !b[p].is_ascii_digit();
+                    if p < b.len() && b[p] == b'-' {
+                        let d_start = p + 1;
+                        let mut q = d_start;
+                        while q < b.len() && b[q].is_ascii_digit() && q - d_start < 2 {
+                            q += 1;
+                        }
+                        if q > d_start && (q == b.len() || !b[q].is_ascii_digit()) {
+                            let dv: u32 = date[d_start..q].parse().unwrap_or(0);
+                            day_str = two_digits(dv);
+                            end = q;
+                            ok = true;
+                        } else if q > d_start {
+                            ok = false;
+                        }
+                    }
+                    if ok && (end == b.len() || !b[end].is_ascii_digit()) {
+                        let mv: u32 = date[m_start..p].parse().unwrap_or(0);
+                        return (two_digits(mv), day_str);
+                    }
+                }
+            }
+            i += d;
+        } else {
+            i += 1;
+        }
+    }
+
+    // 2. ([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+\d{4}
+    for pos in 0..b.len() {
+        if !b[pos].is_ascii_alphabetic() {
+            continue;
+        }
+        let mut p = pos;
+        while p < b.len() && b[p].is_ascii_alphabetic() && p - pos < 9 {
+            p += 1;
+        }
+        if (3..=9).contains(&(p - pos))
+            && let Some(mon) = month_index(&date[pos..p])
+        {
+            if p < b.len() && b[p] == b'.' {
+                p += 1;
+            }
+            let ws1 = p;
+            while p < b.len() && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p > ws1 {
+                let d_start = p;
+                while p < b.len() && b[p].is_ascii_digit() && p - d_start < 2 {
+                    p += 1;
+                }
+                if p > d_start {
+                    let day: u32 = date[d_start..p].parse().unwrap_or(0);
+                    if p + 2 <= b.len() && is_ord_suffix(&b[p..]) {
+                        p += 2;
+                    }
+                    if p < b.len() && b[p] == b',' {
+                        p += 1;
+                    }
+                    let ws2 = p;
+                    while p < b.len() && b[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p > ws2
+                        && p + 4 <= b.len()
+                        && b[p..p + 4].iter().all(u8::is_ascii_digit)
+                    {
+                        return (two_digits(mon), two_digits(day));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. (\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+\d{4}
+    for pos in 0..b.len() {
+        if !b[pos].is_ascii_digit() {
+            continue;
+        }
+        let mut p = pos;
+        while p < b.len() && b[p].is_ascii_digit() && p - pos < 2 {
+            p += 1;
+        }
+        let day: u32 = date[pos..p].parse().unwrap_or(0);
+        if p + 2 <= b.len() && is_ord_suffix(&b[p..]) {
+            p += 2;
+        }
+        let ws1 = p;
+        while p < b.len() && b[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p > ws1 {
+            let m_start = p;
+            while p < b.len() && b[p].is_ascii_alphabetic() && p - m_start < 9 {
+                p += 1;
+            }
+            if (3..=9).contains(&(p - m_start))
+                && let Some(mon) = month_index(&date[m_start..p])
+            {
+                if p < b.len() && b[p] == b'.' {
+                    p += 1;
+                }
+                if p < b.len() && b[p] == b',' {
+                    p += 1;
+                }
+                let ws2 = p;
+                while p < b.len() && b[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p > ws2
+                    && p + 4 <= b.len()
+                    && b[p..p + 4].iter().all(u8::is_ascii_digit)
+                {
+                    return (two_digits(mon), two_digits(day));
+                }
+            }
+        }
+    }
+
+    // 4. ([A-Za-z]{3,9})\.?,?\s+\d{4}
+    for pos in 0..b.len() {
+        if !b[pos].is_ascii_alphabetic() {
+            continue;
+        }
+        let mut p = pos;
+        while p < b.len() && b[p].is_ascii_alphabetic() && p - pos < 9 {
+            p += 1;
+        }
+        if (3..=9).contains(&(p - pos))
+            && let Some(mon) = month_index(&date[pos..p])
+        {
+            if p < b.len() && b[p] == b'.' {
+                p += 1;
+            }
+            if p < b.len() && b[p] == b',' {
+                p += 1;
+            }
+            let ws = p;
+            while p < b.len() && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p > ws
+                && p + 4 <= b.len()
+                && b[p..p + 4].iter().all(u8::is_ascii_digit)
+            {
+                return (two_digits(mon), String::new());
+            }
+        }
+    }
+
+    (String::new(), String::new())
+}
+
+fn collection_path_of(
+    db: &dyn SqlBackend,
+    item_key: &str,
+    preferred: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    let rows = db.query_rows(
+        "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+        &[SqlValue::Text(item_key.to_owned())],
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut start = rows[0].get_str("collection_key").unwrap_or("").to_owned();
+    if let Some(pref) = preferred
+        && rows.iter().any(|r| r.get_str("collection_key") == Some(pref))
+    {
+        start = pref.to_owned();
+    }
+    let mut names = Vec::new();
+    let mut cur = Some(start);
+    for _ in 0..10 {
+        let Some(ck) = cur else {
+            break;
+        };
+        let crows = db.query_rows(
+            "SELECT name, parent_key FROM collections WHERE key = ?",
+            &[SqlValue::Text(ck)],
+        )?;
+        let Some(c) = crows.first() else {
+            break;
+        };
+        let name = c.get_str("name").unwrap_or("").to_owned();
+        names.insert(0, name);
+        cur = c.get_str("parent_key").map(str::to_owned);
+    }
+    Ok(names)
+}
+
+fn extract_extra_citekey(extra: &str) -> Option<String> {
+    for line in extra.lines() {
+        if let Some(rest) = line.strip_prefix("Citation Key:") {
+            let trimmed = rest.trim_start();
+            let token = trimmed.split_whitespace().next().unwrap_or("");
+            if !token.is_empty() {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn meta_of_item(
+    db: &dyn SqlBackend,
+    item_key: Option<&str>,
+    collection_key: Option<&str>,
+) -> CoreResult<PatternMeta> {
+    let Some(key) = item_key.filter(|k| !k.is_empty()) else {
+        return Ok(PatternMeta::default());
+    };
+    let rows = db.query_rows(
+        "SELECT item_type, title, year, publication, data, date_added FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(PatternMeta::default());
+    };
+    let mut meta = PatternMeta {
+        author: String::new(),
+        year: row
+            .get_i64("year")
+            .filter(|&y| y != 0)
+            .map(|y| y.to_string())
+            .unwrap_or_default(),
+        title: row.get_str("title").unwrap_or("").to_owned(),
+        publication: row.get_str("publication").unwrap_or("").to_owned(),
+        item_type: row.get_str("item_type").unwrap_or("").to_owned(),
+        ..Default::default()
+    };
+
+    let data_val: Value = row
+        .get_str("data")
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    if let Some(d) = data_val.as_object() {
+        let creators = d
+            .get("creators")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let author = creators
+            .iter()
+            .find(|c| c.get("creatorType").and_then(Value::as_str) == Some("author"))
+            .or_else(|| creators.first());
+        if let Some(a) = author {
+            let first = a.get("firstName").and_then(Value::as_str).unwrap_or("");
+            let last = a.get("lastName").and_then(Value::as_str);
+            let name = a.get("name").and_then(Value::as_str);
+            meta.author = last
+                .filter(|s| !s.is_empty())
+                .or(name.filter(|s| !s.is_empty()))
+                .or(if first.is_empty() { None } else { Some(first) })
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let f_init = first.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            let l_init = last
+                .or(name)
+                .unwrap_or("")
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            meta.author_initials = Some(format!("{f_init}{l_init}"));
+        } else {
+            meta.author_initials = Some(String::new());
+        }
+
+        if let Some(e) = creators
+            .iter()
+            .find(|c| c.get("creatorType").and_then(Value::as_str) == Some("editor"))
+        {
+            let first = e.get("firstName").and_then(Value::as_str).unwrap_or("");
+            let last = e.get("lastName").and_then(Value::as_str);
+            let name = e.get("name").and_then(Value::as_str);
+            let ed = last
+                .filter(|s| !s.is_empty())
+                .or(name.filter(|s| !s.is_empty()))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let f_up = first_upper_char(first);
+            let l_up = first_upper_char(last.unwrap_or(""));
+            meta.editor_last_f = Some(format!("{ed}{f_up}"));
+            meta.editor_initials = Some(format!("{f_up}{l_up}"));
+            meta.editor = Some(ed);
+        }
+
+        let str_field = |k: &str| -> String {
+            d.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        meta.publisher = Some(str_field("publisher"));
+        meta.journal_abbrev = Some(str_field("journalAbbreviation"));
+        meta.volume = Some(str_field("volume"));
+        meta.issue = Some(str_field("issue"));
+        meta.pages = Some(str_field("pages"));
+        let ck = str_field("citationKey");
+        meta.citekey = Some(if !ck.is_empty() {
+            ck
+        } else {
+            extract_extra_citekey(&str_field("extra")).unwrap_or_default()
+        });
+        let (mo, day) = month_day_of(d.get("date").and_then(Value::as_str));
+        meta.month = Some(mo);
+        meta.day = Some(day);
+    }
+
+    if let Some(added) = row.get_str("date_added")
+        && added.len() >= 10
+        && added.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && added.as_bytes()[4] == b'-'
+        && added.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+        && added.as_bytes()[7] == b'-'
+        && added.as_bytes()[8..10].iter().all(u8::is_ascii_digit)
+    {
+        meta.added_year = Some(added[..4].to_owned());
+        meta.added_month = Some(added[5..7].to_owned());
+        meta.added_day = Some(added[8..10].to_owned());
+    }
+
+    meta.collection_path = Some(collection_path_of(db, key, collection_key)?);
+    Ok(meta)
+}
+
+// ---------------------------------------------------------------- organize commands
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrganizeAction {
+    Move,
+    Copy,
+    ToStored,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeRequest {
+    pub action: OrganizeAction,
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_key: Option<String>,
+}
+
+/// The attachment keys behind a selection: an attachment is itself, any other item stands for
+/// its (not trashed) attachments.
+pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<String>> {
+    let mut seen_in = HashSet::new();
+    let mut out = Vec::new();
+    let mut out_set = HashSet::new();
+    for k in keys {
+        if !seen_in.insert(k.clone()) {
+            continue;
+        }
+        let rows = db.query_rows(
+            "SELECT item_type FROM items WHERE key = ?",
+            &[SqlValue::Text(k.clone())],
+        )?;
+        let Some(row) = rows.first() else {
+            continue;
+        };
+        if row.get_str("item_type") == Some("attachment") {
+            if out_set.insert(k.clone()) {
+                out.push(k.clone());
+            }
+        } else {
+            let children = db.query_rows(
+                "SELECT key FROM items WHERE parent_key = ? AND item_type = 'attachment' AND deleted = 0 ORDER BY date_added, key",
+                &[SqlValue::Text(k.clone())],
+            )?;
+            for c in children {
+                if let Some(ck) = c.get_str("key")
+                    && out_set.insert(ck.to_owned())
+                {
+                    out.push(ck.to_owned());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Portable organize planner over `FsBackend`.
+pub fn plan_organize_with(
+    db: &dyn SqlBackend,
+    cfg: &FilesConfig,
+    own_dir: Option<&str>,
+    zotero_base: Option<&str>,
+    req: &OrganizeRequest,
+    exists: &dyn Fn(&str) -> bool,
+    is_dir: &dyn Fn(&str) -> bool,
+    is_online_only: &dyn Fn(&str) -> bool,
+    file_size: &dyn Fn(&str) -> u64,
+) -> CoreResult<MovePlan> {
+    let keys = attachment_keys_of(db, &req.keys)?;
+    if keys.is_empty() {
+        return Err(CoreError::http(
+            400,
+            "none of the selected items has an attachment",
+        ));
+    }
+    if let Some(d) = &req.dir {
+        if d.trim().is_empty() {
+            return Err(CoreError::http(400, "dir must be a folder path"));
+        }
+        if exists(d) && !is_dir(d) {
+            return Err(CoreError::http(400, "that path is a file, not a folder"));
+        }
+    }
+    let opts = RelocateOptions {
+        keys: Some(keys),
+        dir: req.dir.clone(),
+        collection_key: req.collection_key.clone(),
+        to_own: req.action == OrganizeAction::ToStored,
+        behavior: match req.action {
+            OrganizeAction::Copy => Some("copy".to_owned()),
+            OrganizeAction::Move => Some("move".to_owned()),
+            OrganizeAction::ToStored => None,
+        },
+        ..Default::default()
+    };
+    plan_relocate(
+        db,
+        cfg,
+        own_dir,
+        zotero_base,
+        &opts,
+        exists,
+        is_online_only,
+        file_size,
+    )
+    .map_err(|e| match e {
+        CoreError::Http { .. } => e,
+        other => CoreError::http(400, other.to_string()),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn plan_organize(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    req: &OrganizeRequest,
+) -> CoreResult<MovePlan> {
+    let cfg = crate::files::storage::read_config(db_file);
+    let own = own_storage_dir(db_file);
+    let z_base = crate::files::storage::zotero_base_pref(profiles_dir);
+    plan_organize_with(
+        db,
+        &cfg,
+        own.as_deref(),
+        z_base.as_deref(),
+        req,
+        &|p| std::path::Path::new(p).exists(),
+        &|p| std::path::Path::new(p).is_dir(),
+        &crate::files::storage::is_online_only,
+        &|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_organize(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    req: &OrganizeRequest,
+) -> CoreResult<MoveReport> {
+    let plan = plan_organize(db, db_file, profiles_dir, req)?;
+    crate::files::storage::run_move(db, db_file, profiles_dir, &plan, Default::default())
+}
+
+// ---------------------------------------------------------------- attach newest file
+
+const PARTIAL_EXTS: &[&str] = &[
+    "crdownload",
+    "part",
+    "partial",
+    "tmp",
+    "download",
+    "opdownload",
+    "filepart",
+];
+const JUNK_NAMES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewestFile {
+    pub path: String,
+    pub size: u64,
+    pub modified: String,
+}
+
+fn is_partial_download(name: &str) -> bool {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        PARTIAL_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    } else {
+        false
+    }
+}
+
+pub fn is_candidate_newest_file(name: &str, allowed_ext: &[String]) -> bool {
+    if name.starts_with('.') || name.starts_with("~$") {
+        return false;
+    }
+    if JUNK_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if is_partial_download(name) {
+        return false;
+    }
+    ext_allowed(name, allowed_ext)
+}
+
+#[derive(Debug, Clone)]
+pub struct DirFileCandidate {
+    pub path: String,
+    pub name: String,
+    pub is_file: bool,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub online_only: bool,
+}
+
+/// Pure selection of the newest regular file from directory candidates.
+pub fn select_newest_file(candidates: &[DirFileCandidate], allowed_ext: &[String]) -> Option<NewestFile> {
+    let mut best: Option<&DirFileCandidate> = None;
+    for c in candidates {
+        if !c.is_file || !is_candidate_newest_file(&c.name, allowed_ext) {
+            continue;
+        }
+        if c.size == 0 || c.online_only {
+            continue;
+        }
+        if best.is_none_or(|b| c.mtime_ms > b.mtime_ms) {
+            best = Some(c);
+        }
+    }
+    best.map(|b| NewestFile {
+        path: b.path.clone(),
+        size: b.size,
+        modified: crate::files::storage::ms_to_iso_utc(b.mtime_ms),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_newest_file(dir: &str, allowed_ext: &[String]) -> Option<NewestFile> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut cands = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_candidate_newest_file(&name, allowed_ext) {
+            continue;
+        }
+        let path = entry.path().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let size = meta.len();
+        if size == 0 || crate::files::storage::is_online_only(&path) {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        cands.push(DirFileCandidate {
+            path,
+            name,
+            is_file: true,
+            size,
+            mtime_ms,
+            online_only: false,
+        });
+    }
+    select_newest_file(&cands, allowed_ext)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachNewestRequest {
+    pub parent_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachNewestPreview {
+    pub source: String,
+    pub size: u64,
+    pub modified: String,
+    pub proposed_name: String,
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachNewestResult {
+    pub source: String,
+    pub size: u64,
+    pub modified: String,
+    pub proposed_name: String,
+    pub dir: String,
+    pub attachment_key: String,
+    pub link_mode: String,
+    pub stored_path: String,
+    pub title: String,
+    pub source_removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_regular_top_parent(db: &dyn SqlBackend, parent_key: &str) -> CoreResult<()> {
+    let rows = db.query_rows(
+        "SELECT item_type, parent_key FROM items WHERE key = ? AND deleted = 0",
+        &[SqlValue::Text(parent_key.to_owned())],
+    )?;
+    let Some(parent) = rows.first() else {
+        return Err(CoreError::http(404, "item not found"));
+    };
+    let item_type = parent.get_str("item_type").unwrap_or("");
+    let has_parent = parent.get_str("parent_key").is_some_and(|s| !s.is_empty());
+    if has_parent || item_type == "attachment" || item_type == "note" {
+        return Err(CoreError::http(400, "choose a regular top-level item"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn preview_attach_newest(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    parent_key: &str,
+) -> CoreResult<AttachNewestPreview> {
+    let cfg = crate::files::storage::read_config(db_file);
+    let s = storage_view(&cfg, db_file, profiles_dir);
+    let Some(attach_dir) = s.attach_dir.as_deref() else {
+        return Err(CoreError::http(
+            400,
+            "choose the folder to attach files from first (Settings > Files and folders)",
+        ));
+    };
+    let dir = crate::files::storage::resolve_path_native(attach_dir);
+    if !std::path::Path::new(&dir).is_dir() {
+        return Err(CoreError::http(404, format!("{dir} is not a folder")));
+    }
+    check_regular_top_parent(db, parent_key)?;
+    let Some(file) = find_newest_file(&dir, &s.allowed_ext) else {
+        let suffix = if s.allowed_ext.is_empty() {
+            String::new()
+        } else {
+            format!(" (allowed types: {})", s.allowed_ext.join(", "))
+        };
+        return Err(CoreError::http(
+            404,
+            format!("no file to attach in {dir}{suffix}"),
+        ));
+    };
+    let base = crate::files::storage::path_basename(&file.path).to_owned();
+    let p = planned_name(db, &s, &base, Some(parent_key))?;
+    Ok(AttachNewestPreview {
+        source: file.path,
+        size: file.size,
+        modified: file.modified,
+        proposed_name: p.name,
+        dir,
+    })
+}
+
+/// Portable implementation of `attachNewest` over `FsBackend` + callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_newest_with(
+    db: &dyn SqlBackend,
+    cfg: &FilesConfig,
+    own_dir: Option<&str>,
+    zotero_base: Option<&str>,
+    req: &AttachNewestRequest,
+    s: &StorageView,
+    preview: AttachNewestPreview,
+    is_locked: &dyn Fn(&str) -> bool,
+    fs: &dyn FsBackend,
+    copy_verified: &dyn Fn(&str, &str) -> CoreResult<()>,
+) -> CoreResult<AttachNewestResult> {
+    let source = preview.source.clone();
+    if is_locked(&source) {
+        return Err(CoreError::http(
+            409,
+            "the newest file is open in another program (is it still downloading?)",
+        ));
+    }
+    let ext = crate::files::storage::path_extname(&source);
+    let mut name = preview.proposed_name.clone();
+    let mut renamed = name != crate::files::storage::path_basename(&source);
+    if let Some(req_name) = req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let stem_in = if !ext.is_empty()
+            && req_name.len() >= ext.len()
+            && req_name[req_name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            &req_name[..req_name.len() - ext.len()]
+        } else {
+            req_name
+        };
+        let base = clean_segment(stem_in, 150);
+        if base.is_empty() {
+            return Err(CoreError::http(400, "that is not a usable file name"));
+        }
+        name = format!("{base}{ext}");
+        renamed = name != crate::files::storage::path_basename(&source);
+    }
+
+    let lib_rows = db.query_rows(
+        "SELECT library_id FROM items WHERE key = ?",
+        &[SqlValue::Text(req.parent_key.clone())],
+    )?;
+    let lib = lib_rows
+        .first()
+        .and_then(|r| r.get_i64("library_id"))
+        .unwrap_or(1);
+    crate::files::storage::assert_files_writable(db, lib)?;
+
+    let mut key = crate::files::storage::generate_key();
+    while !db
+        .query_rows(
+            "SELECT 1 FROM items WHERE key = ?",
+            &[SqlValue::Text(key.clone())],
+        )?
+        .is_empty()
+    {
+        key = crate::files::storage::generate_key();
+    }
+
+    let target = crate::files::storage::storage_target_for_with(
+        db,
+        s,
+        own_dir,
+        &crate::files::storage::TargetRequest {
+            key: key.clone(),
+            name: safe_filename(&name),
+            parent_key: Some(req.parent_key.clone()),
+            collection_key: None,
+            force: true,
+            keep_name: true,
+        },
+        &|p| fs.exists(p),
+    )?;
+
+    fs.create_dir_all(&target.dir)?;
+    copy_verified(&source, &target.path)?;
+
+    if let Some(copy_to) = &target.copy_to {
+        let _ = fs.create_dir_all(&copy_to.dir);
+        let _ = copy_verified(&target.path, &copy_to.path);
+    }
+
+    let final_mode = target.mode.clone();
+    let stored = target.path.clone();
+    let file_name = crate::files::storage::path_basename(&stored).to_owned();
+    let content_type = crate::files::storage::guess_content_type(&file_name);
+    let db_path = if final_mode == "linked_file" {
+        stored_form_for_new_link(cfg, zotero_base, &stored)
+    } else {
+        stored.clone()
+    };
+    let title = if renamed && s.rename_title && final_mode == "linked_file" {
+        file_name.clone()
+    } else {
+        target.title.clone().unwrap_or_else(|| file_name.clone())
+    };
+    let now = now_iso_utc();
+
+    let mut data = serde_json::Map::new();
+    data.insert("key".to_owned(), Value::String(key.clone()));
+    data.insert("itemType".to_owned(), Value::String("attachment".to_owned()));
+    data.insert("linkMode".to_owned(), Value::String(final_mode.clone()));
+    data.insert("title".to_owned(), Value::String(title.clone()));
+    data.insert(
+        "contentType".to_owned(),
+        Value::String(content_type.clone()),
+    );
+    data.insert("filename".to_owned(), Value::String(file_name.clone()));
+    data.insert("tags".to_owned(), Value::Array(Vec::new()));
+    data.insert("relations".to_owned(), Value::Object(Default::default()));
+    data.insert("collections".to_owned(), Value::Array(Vec::new()));
+    data.insert("dateAdded".to_owned(), Value::String(now.clone()));
+    data.insert("dateModified".to_owned(), Value::String(now.clone()));
+    data.insert(
+        "parentItem".to_owned(),
+        Value::String(req.parent_key.clone()),
+    );
+    if final_mode == "linked_file" {
+        data.insert("path".to_owned(), Value::String(stored.clone()));
+    }
+    let data_json = Value::Object(data).to_string();
+
+    db.begin_transaction()?;
+    let res = (|| -> CoreResult<()> {
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'attachment', ?, ?, '', NULL, NULL, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(key.clone()),
+                SqlValue::Text(req.parent_key.clone()),
+                SqlValue::Text(title.clone()),
+                SqlValue::Text(data_json),
+                SqlValue::Text(now.clone()),
+                SqlValue::Text(now),
+                SqlValue::Integer(lib),
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, ?, ?, ?, NULL)",
+            &[
+                SqlValue::Text(key.clone()),
+                SqlValue::Text(final_mode.clone()),
+                SqlValue::Text(content_type),
+                SqlValue::Text(db_path.clone()),
+            ],
+        )?;
+        if let Some(tag) = &target.tag {
+            crate::files::storage::add_tags(db, &key, std::slice::from_ref(tag))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = db.rollback();
+        let _ = fs.remove_file(&stored);
+        return Err(e);
+    }
+    db.commit()?;
+
+    let mut result = AttachNewestResult {
+        source: source.clone(),
+        size: preview.size,
+        modified: preview.modified,
+        proposed_name: name,
+        dir: preview.dir.clone(),
+        attachment_key: key,
+        link_mode: final_mode,
+        stored_path: stored,
+        title,
+        source_removed: false,
+        note: None,
+    };
+
+    let resolved = resolve_stored_path(cfg, zotero_base, Some(&db_path));
+    if let Some(s_dir) = &s.dir
+        && is_inside(&source, s_dir)
+    {
+        result.note = Some("the file already was in the storage folder".to_owned());
+        return Ok(result);
+    }
+    match resolved {
+        Some(ref copy_path) if fs.exists(copy_path) => {
+            if let Err(e) = fs.remove_file(&source) {
+                result.note = Some(format!("the original stays in {}: {e}", preview.dir));
+            } else {
+                result.source_removed = true;
+            }
+        }
+        _ => {
+            result.note = Some(format!(
+                "the original stays in {}: the stored copy could not be found",
+                preview.dir
+            ));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn attach_newest(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    req: &AttachNewestRequest,
+) -> CoreResult<AttachNewestResult> {
+    let cfg = crate::files::storage::read_config(db_file);
+    let s = storage_view(&cfg, db_file, profiles_dir);
+    let preview = preview_attach_newest(db, db_file, profiles_dir, &req.parent_key)?;
+    let own = own_storage_dir(db_file);
+    let z_base = crate::files::storage::zotero_base_pref(profiles_dir);
+    let fs = crate::files::storage::NativeFs;
+    attach_newest_with(
+        db,
+        &cfg,
+        own.as_deref(),
+        z_base.as_deref(),
+        req,
+        &s,
+        preview,
+        &crate::files::storage::is_file_locked,
+        &fs,
+        &crate::files::storage::copy_verified_sync,
+    )
+}
+
+/// Deduplicate and keep insertion order helper for extension sets if needed.
+#[allow(dead_code)]
+fn _unused_btreeset_marker() -> BTreeSet<String> {
+    BTreeSet::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::rusqlite_backend::RusqliteBackend;
+    use serde_json::json;
+
+    #[test]
+    fn pattern_validation() {
+        assert_eq!(validate_pattern("{%a}/{%y}"), None);
+        assert_eq!(validate_pattern(""), None);
+        assert!(
+            validate_pattern("{%z}")
+                .unwrap()
+                .contains("unknown placeholder")
+        );
+        assert!(validate_pattern("C:\\abs").unwrap().contains("relative"));
+        assert!(validate_pattern("/abs").unwrap().contains("relative"));
+        assert!(validate_pattern("{%y").unwrap().contains("unfinished"));
+        assert!(validate_pattern("%q").unwrap().contains("unknown placeholder"));
+        assert_eq!(validate_pattern("{%c}/{%b | %I}/{%Y}{-%M}"), None);
+    }
+
+    #[test]
+    fn pattern_expansion_and_sanitization() {
+        let meta = PatternMeta {
+            author: "Smith".to_owned(),
+            year: "2020".to_owned(),
+            title: "A: \"title\"/with*bad?chars".to_owned(),
+            publication: "J. Med".to_owned(),
+            item_type: "journalArticle".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_pattern("{%a}/{%y}", &meta, &PatternOptions::default()),
+            vec!["Smith", "2020"]
+        );
+        assert_eq!(
+            expand_pattern("{%F}\\{%a} {%y}", &meta, &PatternOptions::default()),
+            vec!["S", "Smith 2020"]
+        );
+        assert_eq!(
+            expand_pattern("{%t}", &meta, &PatternOptions::default()),
+            vec!["A titlewithbadchars"]
+        );
+        assert_eq!(
+            expand_pattern("../{%a}/..", &meta, &PatternOptions::default()),
+            vec!["Smith"]
+        );
+        assert_eq!(
+            expand_pattern(
+                "{%a}/{%y}",
+                &PatternMeta::default(),
+                &PatternOptions::default()
+            ),
+            vec!["Unknown author", "undated"]
+        );
+        let con_meta = PatternMeta {
+            author: "con".to_owned(),
+            ..meta.clone()
+        };
+        assert_eq!(
+            expand_pattern("{%a}", &con_meta, &PatternOptions::default()),
+            vec!["_con"]
+        );
+    }
+
+    #[test]
+    fn pattern_wildcards_groups_and_diacritics() {
+        let meta = PatternMeta {
+            author: "Smith".to_owned(),
+            year: "2020".to_owned(),
+            title: "Deep learning".to_owned(),
+            publication: "J Med AI".to_owned(),
+            item_type: "journalArticle".to_owned(),
+            citekey: Some("smith2020".to_owned()),
+            author_initials: Some("AS".to_owned()),
+            editor: Some("Lee".to_owned()),
+            editor_last_f: Some("LeeK".to_owned()),
+            editor_initials: Some("KL".to_owned()),
+            publisher: Some("Acme".to_owned()),
+            journal_abbrev: Some("JMAI".to_owned()),
+            volume: Some("7".to_owned()),
+            issue: Some("2".to_owned()),
+            pages: Some("10-20".to_owned()),
+            month: Some("05".to_owned()),
+            day: Some("01".to_owned()),
+            added_year: Some("2024".to_owned()),
+            added_month: Some("03".to_owned()),
+            added_day: Some("09".to_owned()),
+            collection_path: Some(vec!["Radiology".to_owned(), "Sub/Folder".to_owned()]),
+        };
+
+        assert_eq!(
+            expand_pattern("{%a}/{%y}/{%A}/{%b}/{%I}", &meta, &PatternOptions::default()),
+            vec!["Smith", "2020", "S", "smith2020", "AS"]
+        );
+        assert_eq!(
+            expand_pattern("{%d}/{%D}/{%L}/{%l}", &meta, &PatternOptions::default()),
+            vec!["Lee", "L", "LeeK", "KL"]
+        );
+        assert_eq!(
+            expand_pattern("{%p}/{%s}/{%v}/{%e}/{%f}", &meta, &PatternOptions::default()),
+            vec!["Acme", "JMAI", "7", "2", "10-20"]
+        );
+        assert_eq!(
+            expand_pattern("{%Y}-{%M}-{%R}", &meta, &PatternOptions::default()),
+            vec!["2024-03-09"]
+        );
+        assert_eq!(
+            expand_pattern("{%y}{-%m}{-%r}", &meta, &PatternOptions::default()),
+            vec!["2020-05-01"]
+        );
+        assert_eq!(
+            expand_pattern("{%c}", &meta, &PatternOptions::default()),
+            vec!["Radiology", "SubFolder"]
+        );
+        assert_eq!(
+            expand_pattern("{%c}/{%a}", &meta, &PatternOptions::default()),
+            vec!["Radiology", "SubFolder", "Smith"]
+        );
+
+        let bare = PatternMeta {
+            month: Some(String::new()),
+            day: Some(String::new()),
+            citekey: Some(String::new()),
+            ..meta.clone()
+        };
+        assert_eq!(
+            expand_pattern("{%y}{-%m}", &bare, &PatternOptions::default()),
+            vec!["2020"]
+        );
+        assert_eq!(
+            expand_pattern("{%b | %I}", &bare, &PatternOptions::default()),
+            vec!["AS"]
+        );
+        assert_eq!(
+            expand_pattern("{%b | %I}", &meta, &PatternOptions::default()),
+            vec!["smith2020"]
+        );
+        assert_eq!(
+            expand_pattern(
+                "{%v | %U}",
+                &PatternMeta {
+                    volume: Some(String::new()),
+                    ..meta.clone()
+                },
+                &PatternOptions {
+                    undefined_str: Some("none".to_owned()),
+                    strip_diacritics: false,
+                }
+            ),
+            vec!["none"]
+        );
+        assert_eq!(
+            expand_pattern("{vol. %v}", &meta, &PatternOptions::default()),
+            vec!["vol. 7"]
+        );
+        assert_eq!(
+            expand_pattern("%a - %y/%t", &meta, &PatternOptions::default()),
+            vec!["Smith - 2020", "Deep learning"]
+        );
+        assert_eq!(
+            expand_pattern(
+                "{%a}",
+                &PatternMeta {
+                    author: "Müller-Łukasiewicz".to_owned(),
+                    ..meta
+                },
+                &PatternOptions {
+                    undefined_str: None,
+                    strip_diacritics: true,
+                }
+            ),
+            vec!["Muller-Łukasiewicz"]
+        );
+    }
+
+    #[test]
+    fn month_day_parsing() {
+        assert_eq!(month_day_of(Some("2020-05-01")), ("05".into(), "01".into()));
+        assert_eq!(month_day_of(Some("May 2020")), ("05".into(), "".into()));
+        assert_eq!(month_day_of(Some("3 March 2022")), ("03".into(), "03".into()));
+        assert_eq!(month_day_of(Some("Dec 25, 2019")), ("12".into(), "25".into()));
+        assert_eq!(month_day_of(Some("2018")), ("".into(), "".into()));
+    }
+
+    #[test]
+    fn meta_of_item_reads_fields_and_collection_path() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let data = json!({
+            "key": "AAAAAAA1",
+            "itemType": "journalArticle",
+            "title": "Deep learning for radiology",
+            "creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Smith"}],
+            "date": "2020-05-01",
+            "volume": "12",
+            "publisher": "Acme",
+            "extra": "Citation Key: smith2020x"
+        });
+        db.execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES('AAAAAAA1', 'journalArticle', 'Deep learning for radiology', 'Smith', 2020, 'J Med', ?, '2024-03-09T00:00:00Z', '2024-03-09T00:00:00Z', 0, 1)",
+            &[SqlValue::Text(data.to_string())],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name, parent_key, library_id) VALUES('COLLAAA1', 'Radiology', NULL, 1)",
+            &[],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name, parent_key, library_id) VALUES('COLLAAA2', 'Sub', 'COLLAAA1', 1)",
+            &[],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO collection_items(collection_key, item_key) VALUES('COLLAAA1', 'AAAAAAA1'), ('COLLAAA2', 'AAAAAAA1')",
+            &[],
+        ).unwrap();
+
+        let m = meta_of_item(&db, Some("AAAAAAA1"), Some("COLLAAA2")).unwrap();
+        assert_eq!(m.author, "Smith");
+        assert_eq!(m.author_initials.as_deref(), Some("AS"));
+        assert_eq!(m.volume.as_deref(), Some("12"));
+        assert_eq!(m.publisher.as_deref(), Some("Acme"));
+        assert_eq!(m.citekey.as_deref(), Some("smith2020x"));
+        assert_eq!(m.month.as_deref(), Some("05"));
+        assert_eq!(m.day.as_deref(), Some("01"));
+        assert_eq!(m.added_year.as_deref(), Some("2024"));
+        assert_eq!(m.added_month.as_deref(), Some("03"));
+        assert_eq!(
+            m.collection_path.as_deref(),
+            Some(&["Radiology".to_owned(), "Sub".to_owned()][..])
+        );
+        let fallback = meta_of_item(&db, Some("AAAAAAA1"), Some("NOPE")).unwrap();
+        assert_eq!(fallback.collection_path.as_deref(), Some(&["Radiology".to_owned()][..]));
+        assert_eq!(meta_of_item(&db, None, None).unwrap().author, "");
+    }
+
+    #[test]
+    fn base_name_for_truncation_and_sanitization() {
+        assert_eq!(
+            base_name_for(Some("Smith and Jones"), Some(2020), Some("Deep learning for radiology")),
+            Some("Smith and Jones - 2020 - Deep learning for radiology".to_owned())
+        );
+        assert_eq!(base_name_for(None, None, None), None);
+        assert_eq!(sanitize_file_name("  CON  ", false), "_CON");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn organize_move_copy_to_stored_and_attach_newest() {
+        use crate::files::storage::{
+            StoragePatch, apply_zotmoov_preset, own_storage_dir, set_storage,
+        };
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static N: AtomicU64 = AtomicU64::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("zn-org-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        let dest = dir.join("Zotero Library").to_string_lossy().into_owned();
+        let downloads = dir.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        apply_zotmoov_preset(Some(&db_file), &dest).unwrap();
+        set_storage(
+            Some(&db_file),
+            &StoragePatch {
+                rename: Some(false),
+                add_tag: Some(false),
+                attach_dir: Some(Some(downloads.to_string_lossy().into_owned())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let pdata = json!({
+            "key": "AAAAAAA1",
+            "itemType": "journalArticle",
+            "title": "Deep learning for radiology",
+            "creators": [
+                {"creatorType": "author", "firstName": "Ada", "lastName": "Smith"},
+                {"creatorType": "author", "firstName": "Bo", "lastName": "Jones"}
+            ],
+            "date": "2020-05-01"
+        });
+        db.execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, year, data, date_added, date_modified)
+             VALUES('AAAAAAA1', 'journalArticle', 'Deep learning for radiology', 'Smith and Jones', 2020, ?, '2024-03-09T00:00:00Z', '2024-03-09T00:00:00Z')",
+            &[SqlValue::Text(pdata.to_string())],
+        ).unwrap();
+
+        let own = own_storage_dir(Some(&db_file)).unwrap();
+        let att_dir = PathBuf::from(&own).join("ATT00002");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let orig = att_dir.join("orig.pdf").to_string_lossy().into_owned();
+        std::fs::write(&orig, b"aaa").unwrap();
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+             VALUES('ATT00002', 'attachment', 'AAAAAAA1', 'orig.pdf', '{\"key\":\"ATT00002\",\"itemType\":\"attachment\",\"linkMode\":\"imported_file\"}', '2024-03-09T00:00:00Z', '2024-03-09T00:00:00Z')",
+            &[],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ATT00002', 'imported_file', 'application/pdf', ?)",
+            &[SqlValue::Text(orig)],
+        ).unwrap();
+
+        // Copy to another folder leaves attachment unchanged
+        let other = dir.join("Share").to_string_lossy().into_owned();
+        let copy_rep = run_organize(
+            &db,
+            Some(&db_file),
+            None,
+            &OrganizeRequest {
+                action: OrganizeAction::Copy,
+                keys: vec!["AAAAAAA1".to_owned()],
+                dir: Some(other.clone()),
+                collection_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(copy_rep.copied, 1);
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&other).join("orig.pdf")).unwrap(),
+            "aaa"
+        );
+
+        // Move to storage folder (rename + tag on)
+        set_storage(
+            Some(&db_file),
+            &StoragePatch {
+                rename: Some(true),
+                add_tag: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let move_rep = run_organize(
+            &db,
+            Some(&db_file),
+            None,
+            &OrganizeRequest {
+                action: OrganizeAction::Move,
+                keys: vec!["AAAAAAA1".to_owned()],
+                dir: None,
+                collection_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(move_rep.moved, 1);
+        let moved_path = PathBuf::from(&dest).join("Smith and Jones - 2020 - Deep learning for radiology.pdf");
+        assert!(moved_path.exists());
+
+        // Convert linked back to stored
+        let to_stored = run_organize(
+            &db,
+            Some(&db_file),
+            None,
+            &OrganizeRequest {
+                action: OrganizeAction::ToStored,
+                keys: vec!["AAAAAAA1".to_owned()],
+                dir: None,
+                collection_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(to_stored.moved, 1);
+        assert!(!moved_path.exists());
+        assert!(PathBuf::from(&own).join("ATT00002").join("Smith and Jones - 2020 - Deep learning for radiology.pdf").exists());
+
+        // find_newest_file + attach_newest ignores partial downloads and junk
+        std::fs::write(downloads.join("new.pdf"), b"downloaded").unwrap();
+        std::fs::write(downloads.join("newest.pdf.crdownload"), b"partial").unwrap();
+        std::fs::write(downloads.join("~$lock.docx"), b"lock").unwrap();
+        std::fs::write(downloads.join("Thumbs.db"), b"junk").unwrap();
+
+        let pv = preview_attach_newest(&db, Some(&db_file), None, "AAAAAAA1").unwrap();
+        assert_eq!(
+            pv.proposed_name,
+            "Smith and Jones - 2020 - Deep learning for radiology.pdf"
+        );
+        let att_res = attach_newest(
+            &db,
+            Some(&db_file),
+            None,
+            &AttachNewestRequest {
+                parent_key: "AAAAAAA1".to_owned(),
+                name: None,
+                preview: false,
+            },
+        )
+        .unwrap();
+        assert!(att_res.source_removed);
+        assert!(!downloads.join("new.pdf").exists());
+        assert!(PathBuf::from(&att_res.stored_path).exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

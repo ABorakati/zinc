@@ -1,0 +1,1912 @@
+//! Compiles saved/advanced search definitions into parameterised SQL predicates
+//! and imports Zotero saved searches.
+//!
+//! Exact Rust port of `core/src/searches/compile.ts` and `core/src/searches/zotero-import.ts`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::schema::canonical_field;
+use crate::search::query::sanitize_query;
+use crate::searches::types::{
+    DEFAULT_OPTIONS, MAX_CONDITIONS, MAX_VALUE_LEN, MatchMode, Operator, SearchCondition,
+    SearchDefinition, SearchOptions,
+};
+use zn_base::traits::{SqlBackend, SqlValue};
+
+const RAW_SCHEMA_JSON: &str = include_str!("../../../../../src/schema-data/schema.json");
+
+const ESC: &str = "ESCAPE '\\'";
+const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledSearch {
+    /// Boolean SQL expression over items alias `i`.
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub include_trash: bool,
+    /// True when there are no usable conditions (matches nothing).
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Text,
+    Creator,
+    Year,
+    Date,
+    Datetime,
+    ItemType,
+    Tag,
+    Collection,
+    Note,
+    FileType,
+    Fulltext,
+    Any,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldSpec {
+    pub kind: FieldKind,
+    pub field: String,
+    mapped_fields: Vec<String>,
+    is_title_with_base: bool,
+    year_fallback: bool,
+    col: &'static str,
+}
+
+impl FieldSpec {
+    fn expr(&self, alias: &str) -> String {
+        if self.is_title_with_base {
+            let mut parts = Vec::with_capacity(1 + self.mapped_fields.len() + 1);
+            parts.push(format!("NULLIF({alias}.title, '')"));
+            for f in &self.mapped_fields {
+                parts.push(json_field(alias, f));
+            }
+            parts.push("NULL".to_owned());
+            return format!("COALESCE({})", parts.join(", "));
+        }
+        if self.mapped_fields.len() == 1 {
+            json_field(alias, &self.mapped_fields[0])
+        } else {
+            let parts: Vec<String> = self
+                .mapped_fields
+                .iter()
+                .map(|f| json_field(alias, f))
+                .collect();
+            format!("COALESCE({})", parts.join(", "))
+        }
+    }
+}
+
+#[inline]
+fn json_field(alias: &str, field: &str) -> String {
+    format!("json_extract({alias}.data, '$.{field}')")
+}
+
+#[inline]
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+#[inline]
+fn is_js_ws(c: char) -> bool {
+    c.is_whitespace() || c == '\u{FEFF}'
+}
+
+const TEXT_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::BeginsWith,
+];
+const DATE_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsBefore,
+    Operator::IsAfter,
+    Operator::IsInTheLast,
+];
+const YEAR_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsBefore,
+    Operator::IsAfter,
+    Operator::Contains,
+    Operator::BeginsWith,
+];
+const ITEM_TYPE_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::Contains,
+    Operator::DoesNotContain,
+];
+const COLLECTION_OPS: &[Operator] = &[Operator::Is, Operator::IsNot];
+const NOTE_OPS: &[Operator] = &[Operator::Contains, Operator::DoesNotContain];
+const FILE_TYPE_OPS: &[Operator] = &[Operator::Is, Operator::IsNot];
+const FULLTEXT_OPS: &[Operator] = &[Operator::Contains, Operator::DoesNotContain];
+const TEXT_ON_DATE: &[Operator] = &[
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::BeginsWith,
+];
+
+fn ops_for_kind(kind: FieldKind) -> &'static [Operator] {
+    match kind {
+        FieldKind::Text | FieldKind::Creator | FieldKind::Tag | FieldKind::Any => TEXT_OPS,
+        FieldKind::Year => YEAR_OPS,
+        FieldKind::Date | FieldKind::Datetime => DATE_OPS,
+        FieldKind::ItemType => ITEM_TYPE_OPS,
+        FieldKind::Collection => COLLECTION_OPS,
+        FieldKind::Note => NOTE_OPS,
+        FieldKind::FileType => FILE_TYPE_OPS,
+        FieldKind::Fulltext => FULLTEXT_OPS,
+    }
+}
+
+fn allowed(kind: FieldKind, op: Operator) -> bool {
+    ops_for_kind(kind).contains(&op)
+        || (matches!(kind, FieldKind::Date | FieldKind::Datetime) && TEXT_ON_DATE.contains(&op))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSchemaSubset {
+    item_types: Vec<RawItemTypeSubset>,
+    meta: RawMetaSubset,
+}
+
+#[derive(Deserialize)]
+struct RawItemTypeSubset {
+    fields: Vec<RawFieldSubset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFieldSubset {
+    field: String,
+    #[serde(default)]
+    base_field: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaSubset {
+    fields: HashMap<String, RawMetaField>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaField {
+    #[serde(rename = "type")]
+    field_type: Option<String>,
+}
+
+struct SearchSchemaCache {
+    base_map: HashMap<String, Vec<String>>,
+    date_fields: HashSet<String>,
+}
+
+static SEARCH_SCHEMA: OnceLock<SearchSchemaCache> = OnceLock::new();
+
+fn search_schema() -> &'static SearchSchemaCache {
+    SEARCH_SCHEMA.get_or_init(|| {
+        let raw: RawSchemaSubset =
+            serde_json::from_str(RAW_SCHEMA_JSON).expect("embedded schema.json must be valid JSON");
+        let mut base_map: HashMap<String, Vec<String>> = HashMap::new();
+        for t in &raw.item_types {
+            for f in &t.fields {
+                let Some(bf) = &f.base_field else {
+                    continue;
+                };
+                let list = base_map.entry(bf.clone()).or_default();
+                if !list.contains(&f.field) {
+                    list.push(f.field.clone());
+                }
+            }
+        }
+        let mut date_fields: HashSet<String> = raw
+            .meta
+            .fields
+            .into_iter()
+            .filter(|(_, v)| v.field_type.as_deref() == Some("date"))
+            .map(|(k, _)| k)
+            .collect();
+        for (base, fields) in &base_map {
+            if date_fields.contains(base) {
+                for f in fields {
+                    date_fields.insert(f.clone());
+                }
+            }
+        }
+        SearchSchemaCache {
+            base_map,
+            date_fields,
+        }
+    })
+}
+
+fn simple_spec(kind: FieldKind, field: &str) -> FieldSpec {
+    FieldSpec {
+        kind,
+        field: field.to_owned(),
+        mapped_fields: Vec::new(),
+        is_title_with_base: false,
+        year_fallback: false,
+        col: "",
+    }
+}
+
+pub fn resolve_field(name: &str) -> CoreResult<FieldSpec> {
+    let n = js_trim(name);
+    let schema = search_schema();
+    match n.to_ascii_lowercase().as_str() {
+        "title" => {
+            let mapped = schema.base_map.get("title").cloned().unwrap_or_default();
+            return Ok(FieldSpec {
+                kind: FieldKind::Text,
+                field: "title".to_owned(),
+                mapped_fields: mapped,
+                is_title_with_base: true,
+                year_fallback: false,
+                col: "",
+            });
+        }
+        "creator" => return Ok(simple_spec(FieldKind::Creator, "creator")),
+        "year" => return Ok(simple_spec(FieldKind::Year, "year")),
+        "date" => {
+            return Ok(FieldSpec {
+                kind: FieldKind::Date,
+                field: "date".to_owned(),
+                mapped_fields: vec!["date".to_owned()],
+                is_title_with_base: false,
+                year_fallback: true,
+                col: "",
+            });
+        }
+        "dateadded" => {
+            return Ok(FieldSpec {
+                kind: FieldKind::Datetime,
+                field: "dateAdded".to_owned(),
+                mapped_fields: Vec::new(),
+                is_title_with_base: false,
+                year_fallback: false,
+                col: "date_added",
+            });
+        }
+        "datemodified" => {
+            return Ok(FieldSpec {
+                kind: FieldKind::Datetime,
+                field: "dateModified".to_owned(),
+                mapped_fields: Vec::new(),
+                is_title_with_base: false,
+                year_fallback: false,
+                col: "date_modified",
+            });
+        }
+        "itemtype" => return Ok(simple_spec(FieldKind::ItemType, "itemType")),
+        "tag" => return Ok(simple_spec(FieldKind::Tag, "tag")),
+        "collection" => return Ok(simple_spec(FieldKind::Collection, "collection")),
+        "note" => return Ok(simple_spec(FieldKind::Note, "note")),
+        "attachmentfiletype" => return Ok(simple_spec(FieldKind::FileType, "attachmentFileType")),
+        "fulltextcontent" => return Ok(simple_spec(FieldKind::Fulltext, "fulltextContent")),
+        "anyfield" => return Ok(simple_spec(FieldKind::Any, "anyField")),
+        _ => {}
+    }
+
+    let field = canonical_field(n)
+        .filter(|f| {
+            let mut bytes = f.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
+        .ok_or_else(|| CoreError::http(400, format!("unknown search field: {n}")))?;
+
+    let mut mapped = vec![field.to_owned()];
+    if let Some(extra) = schema.base_map.get(field) {
+        mapped.extend(extra.iter().cloned());
+    }
+    let kind = if field.ends_with("Date") || schema.date_fields.contains(field) {
+        FieldKind::Date
+    } else {
+        FieldKind::Text
+    };
+    Ok(FieldSpec {
+        kind,
+        field: field.to_owned(),
+        mapped_fields: mapped,
+        is_title_with_base: false,
+        year_fallback: false,
+        col: "",
+    })
+}
+
+/// Operators accepted for a field (for UIs and validation).
+pub fn operators_for(field: &str) -> CoreResult<&'static [Operator]> {
+    Ok(ops_for_kind(resolve_field(field)?.kind))
+}
+
+// ---------------------------------------------------------------- validation
+
+pub fn normalize_options(input: &Value) -> CoreResult<SearchOptions> {
+    let Some(o) = input.as_object() else {
+        return Ok(DEFAULT_OPTIONS);
+    };
+    let match_mode = match o.get("match") {
+        None => MatchMode::All,
+        Some(Value::String(s)) if s == "all" => MatchMode::All,
+        Some(Value::String(s)) if s == "any" => MatchMode::Any,
+        Some(_) => return Err(CoreError::http(400, "options.match must be 'all' or 'any'")),
+    };
+    let get_bool = |key: &str, default: bool| -> bool {
+        match o.get(key) {
+            None => default,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64() == Some(1) || n.as_f64() == Some(1.0),
+            Some(Value::String(s)) => s == "true",
+            _ => false,
+        }
+    };
+    Ok(SearchOptions {
+        match_mode,
+        include_parents_and_children: get_bool(
+            "includeParentsAndChildren",
+            DEFAULT_OPTIONS.include_parents_and_children,
+        ),
+        search_subcollections: get_bool(
+            "searchSubcollections",
+            DEFAULT_OPTIONS.search_subcollections,
+        ),
+        top_level_only: get_bool("topLevelOnly", DEFAULT_OPTIONS.top_level_only),
+        include_trash: get_bool("includeTrash", DEFAULT_OPTIONS.include_trash),
+    })
+}
+
+pub fn normalize_conditions(input: &Value) -> CoreResult<Vec<SearchCondition>> {
+    if input.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = input.as_array() else {
+        return Err(CoreError::http(400, "conditions must be an array"));
+    };
+    if arr.len() > MAX_CONDITIONS {
+        return Err(CoreError::http(
+            400,
+            format!("at most {MAX_CONDITIONS} conditions"),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, c) in arr.iter().enumerate() {
+        let num = idx + 1;
+        let Some(obj) = c.as_object() else {
+            return Err(CoreError::http(
+                400,
+                format!("condition {num} must be an object"),
+            ));
+        };
+        let field = match obj.get("field") {
+            Some(Value::String(s)) if !js_trim(s).is_empty() => s.as_str(),
+            _ => {
+                return Err(CoreError::http(
+                    400,
+                    format!("condition {num}: field is required"),
+                ));
+            }
+        };
+        let op_str = obj
+            .get("operator")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                let disp = obj
+                    .get("operator")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| "undefined".to_owned());
+                CoreError::http(400, format!("condition {num}: invalid operator {disp}"))
+            })?;
+        let op = Operator::parse(op_str).ok_or_else(|| {
+            CoreError::http(400, format!("condition {num}: invalid operator {op_str}"))
+        })?;
+        let raw_val = match obj.get("value") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(_) => {
+                return Err(CoreError::http(
+                    400,
+                    format!("condition {num}: value must be a string"),
+                ));
+            }
+        };
+        let v = js_trim(&raw_val).to_owned();
+        if v.chars().count() > MAX_VALUE_LEN {
+            return Err(CoreError::http(400, format!("condition {num}: value too long")));
+        }
+        let spec = resolve_field(field)?;
+        if !allowed(spec.kind, op) {
+            return Err(CoreError::http(
+                400,
+                format!(
+                    "condition {num}: operator {} is not valid for {}",
+                    op.as_str(),
+                    spec.field
+                ),
+            ));
+        }
+        out.push(SearchCondition {
+            field: spec.field,
+            operator: op,
+            value: v,
+        });
+    }
+    Ok(out)
+}
+
+pub fn normalize_search(input: &Value) -> CoreResult<SearchDefinition> {
+    let conds = input.get("conditions").unwrap_or(&Value::Null);
+    let opts = input.get("options").unwrap_or(&Value::Null);
+    Ok(SearchDefinition {
+        conditions: normalize_conditions(conds)?,
+        options: normalize_options(opts)?,
+    })
+}
+
+// ---------------------------------------------------------------- value helpers
+
+pub fn like_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+fn lookup_month(name: &str) -> Option<u32> {
+    if name.len() < 3 || !name.is_ascii() {
+        return None;
+    }
+    let prefix = name[..3].to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|&m| m == prefix)
+        .map(|i| (i + 1) as u32)
+}
+
+fn take_digits(s: &str, max: usize) -> (&str, &str) {
+    let mut count = 0usize;
+    let bytes = s.as_bytes();
+    while count < bytes.len() && count < max && bytes[count].is_ascii_digit() {
+        count += 1;
+    }
+    (&s[..count], &s[count..])
+}
+
+fn take_ascii_alpha(s: &str) -> (&str, &str) {
+    let mut count = 0usize;
+    let bytes = s.as_bytes();
+    while count < bytes.len() && bytes[count].is_ascii_alphabetic() {
+        count += 1;
+    }
+    (&s[..count], &s[count..])
+}
+
+fn skip_js_ws(s: &str) -> (usize, &str) {
+    let mut byte_idx = 0usize;
+    let mut count = 0usize;
+    for c in s.chars() {
+        if !is_js_ws(c) {
+            break;
+        }
+        byte_idx += c.len_utf8();
+        count += 1;
+    }
+    (count, &s[byte_idx..])
+}
+
+/// `"2020"`, `"2020-05"`, `"2020-05-01"`, `"May 2020"`, `"1 May 2020"`, `"May 1, 2020"` -> ISO prefix (`YYYY[-MM[-DD]]`).
+pub fn parse_date_value(v: &str) -> CoreResult<String> {
+    let s = js_trim(v);
+    let bad = || CoreError::http(400, format!("invalid date: {v}"));
+
+    let mut y: Option<u32> = None;
+    let mut m: Option<u32> = None;
+    let mut d: Option<u32> = None;
+
+    // Pattern 1: ^(\d{4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?(?:[T ].*)?$
+    if s.len() >= 4 && s.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        let yr: u32 = s[..4].parse().map_err(|_| bad())?;
+        let mut rest = &s[4..];
+        let mut ok = true;
+        if let Some(after_sep) = rest.strip_prefix(['-', '/', '.']) {
+            let (m_str, r2) = take_digits(after_sep, 2);
+            if m_str.is_empty() {
+                ok = false;
+            } else {
+                m = Some(m_str.parse().map_err(|_| bad())?);
+                rest = r2;
+                if let Some(after_sep2) = rest.strip_prefix(['-', '/', '.']) {
+                    let (d_str, r3) = take_digits(after_sep2, 2);
+                    if d_str.is_empty() {
+                        ok = false;
+                    } else {
+                        d = Some(d_str.parse().map_err(|_| bad())?);
+                        rest = r3;
+                    }
+                }
+            }
+        }
+        if ok && (rest.is_empty() || rest.starts_with(['T', ' '])) {
+            y = Some(yr);
+        } else {
+            m = None;
+            d = None;
+        }
+    }
+
+    if y.is_none() {
+        // Pattern 2: ^([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$
+        // Pattern 4: ^([A-Za-z]+)\.?,?\s+(\d{4})$
+        let (alpha, rest0) = take_ascii_alpha(s);
+        if !alpha.is_empty() {
+            let rest1 = rest0.strip_prefix('.').unwrap_or(rest0);
+            let (ws1, rest2) = skip_js_ws(rest1);
+            if ws1 > 0 {
+                let (d_str, rest3) = take_digits(rest2, 2);
+                if !d_str.is_empty() && !rest3.is_empty() {
+                    let rest4 = rest3.strip_prefix(',').unwrap_or(rest3);
+                    let (ws2, rest5) = skip_js_ws(rest4);
+                    if ws2 > 0
+                        && rest5.len() == 4
+                        && rest5.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        m = Some(lookup_month(alpha).ok_or_else(bad)?);
+                        d = Some(d_str.parse().map_err(|_| bad())?);
+                        y = Some(rest5.parse().map_err(|_| bad())?);
+                    }
+                }
+            }
+            if y.is_none() {
+                let rest1 = rest0.strip_prefix('.').unwrap_or(rest0);
+                let rest1b = rest1.strip_prefix(',').unwrap_or(rest1);
+                let (ws1, rest2) = skip_js_ws(rest1b);
+                if ws1 > 0
+                    && rest2.len() == 4
+                    && rest2.bytes().all(|b| b.is_ascii_digit())
+                {
+                    m = Some(lookup_month(alpha).ok_or_else(bad)?);
+                    d = None;
+                    y = Some(rest2.parse().map_err(|_| bad())?);
+                }
+            }
+        } else {
+            // Pattern 3: ^(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})$
+            let (d_str, rest0) = take_digits(s, 2);
+            if !d_str.is_empty() {
+                let (ws1, rest1) = skip_js_ws(rest0);
+                if ws1 > 0 {
+                    let (alpha, rest2) = take_ascii_alpha(rest1);
+                    if !alpha.is_empty() {
+                        let rest3 = rest2.strip_prefix('.').unwrap_or(rest2);
+                        let rest4 = rest3.strip_prefix(',').unwrap_or(rest3);
+                        let (ws2, rest5) = skip_js_ws(rest4);
+                        if ws2 > 0
+                            && rest5.len() == 4
+                            && rest5.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            d = Some(d_str.parse().map_err(|_| bad())?);
+                            m = Some(lookup_month(alpha).ok_or_else(bad)?);
+                            y = Some(rest5.parse().map_err(|_| bad())?);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let yr = y.ok_or_else(bad)?;
+    if let Some(mo) = m {
+        if !(1..=12).contains(&mo) {
+            return Err(bad());
+        }
+    }
+    if let Some(dy) = d {
+        if !(1..=31).contains(&dy) {
+            return Err(bad());
+        }
+    }
+
+    Ok(match (m, d) {
+        (None, _) => format!("{yr:04}"),
+        (Some(mo), None) => format!("{yr:04}-{mo:02}"),
+        (Some(mo), Some(dy)) => format!("{yr:04}-{mo:02}-{dy:02}"),
+    })
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Format Unix epoch milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_iso_utc_secs(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// `"<n> <unit>"` -> ISO UTC timestamp `n` units before `now_ms`.
+pub fn parse_in_the_last(v: &str, now_ms: i64) -> CoreResult<String> {
+    let bad = || CoreError::http(400, format!("invalid period (expected e.g. \"3 months\"): {v}"));
+    let s = js_trim(v);
+    let (num_str, rest) = take_digits(s, 4);
+    if num_str.is_empty() {
+        return Err(bad());
+    }
+    let n: i64 = num_str.parse().map_err(|_| bad())?;
+    let (_, unit_raw) = skip_js_ws(rest);
+    let unit = unit_raw.to_ascii_lowercase();
+    let unit_base = unit.strip_suffix('s').unwrap_or(&unit);
+    if !matches!(unit_base, "day" | "week" | "month" | "year") {
+        return Err(bad());
+    }
+
+    let secs = now_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+
+    let new_days = match unit_base {
+        "day" => days - n,
+        "week" => days - 7 * n,
+        "month" => {
+            let total_months = year * 12 + (month as i64 - 1) - n;
+            let new_year = total_months.div_euclid(12);
+            let new_month = (total_months.rem_euclid(12) + 1) as u32;
+            days_from_civil(new_year, new_month, 1) + (day as i64 - 1)
+        }
+        _ => days_from_civil(year - n, month, 1) + (day as i64 - 1),
+    };
+
+    let (y2, m2, d2) = civil_from_days(new_days);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    Ok(format!("{y2:04}-{m2:02}-{d2:02}T{hour:02}:{min:02}:{sec:02}Z"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn system_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- predicates
+
+struct Ctx<'a> {
+    db: Option<&'a dyn SqlBackend>,
+    opts: SearchOptions,
+    now_ms: i64,
+    ps: Vec<SqlValue>,
+}
+
+impl<'a> Ctx<'a> {
+    fn push_text(&mut self, s: impl Into<String>) -> &'static str {
+        self.ps.push(SqlValue::Text(s.into()));
+        "?"
+    }
+
+    fn push_int(&mut self, n: i64) -> &'static str {
+        self.ps.push(SqlValue::Integer(n));
+        "?"
+    }
+}
+
+fn text_match(c: &mut Ctx<'_>, expr: &str, op: Operator, v: &str) -> CoreResult<String> {
+    match op {
+        Operator::Is => {
+            let p = c.push_text(v);
+            Ok(format!("{expr} = {p} COLLATE NOCASE"))
+        }
+        Operator::Contains => {
+            let p = c.push_text(format!("%{}%", like_esc(v)));
+            Ok(format!("{expr} LIKE {p} {ESC}"))
+        }
+        Operator::BeginsWith => {
+            let p = c.push_text(format!("{}%", like_esc(v)));
+            Ok(format!("{expr} LIKE {p} {ESC}"))
+        }
+        _ => Err(CoreError::http(
+            400,
+            format!("operator {} is not a text operator", op.as_str()),
+        )),
+    }
+}
+
+fn is_prefilter_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+' | '&' | '@' | '#')
+}
+
+fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
+    let mut best: Option<&str> = None;
+    let mut best_len = 0usize;
+    for tok in v.split(|ch: char| is_js_ws(ch) || ch == ',') {
+        if tok.is_empty() || !tok.chars().all(is_prefilter_char) {
+            continue;
+        }
+        let u16_len: usize = tok.chars().map(char::len_utf16).sum();
+        if u16_len > best_len {
+            best = Some(tok);
+            best_len = u16_len;
+        }
+    }
+    match best {
+        Some(token) => {
+            let p = c.push_text(format!("%{}%", like_esc(token)));
+            format!("{a}.data LIKE {p} {ESC} AND ")
+        }
+        None => String::new(),
+    }
+}
+
+fn creator_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    const L: &str = "json_extract(j.value, '$.lastName')";
+    const F: &str = "json_extract(j.value, '$.firstName')";
+    const N: &str = "json_extract(j.value, '$.name')";
+    let fl = format!("trim(COALESCE({F}, '') || ' ' || COALESCE({L}, ''))");
+    let lf = format!("trim(COALESCE({L}, '') || ', ' || COALESCE({F}, ''))");
+    let mut exprs: Vec<&str> = vec![L, F, N, &fl];
+    if op == Operator::Is {
+        exprs.push(&lf);
+    }
+    let pre = json_prefilter(c, a, v);
+    let mut parts = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        parts.push(text_match(c, e, op, v)?);
+    }
+    Ok(format!(
+        "({pre}EXISTS (SELECT 1 FROM json_each({a}.data, '$.creators') j WHERE {}))",
+        parts.join(" OR ")
+    ))
+}
+
+fn is_valid_year_str(v: &str) -> bool {
+    let s = v.strip_prefix('-').unwrap_or(v);
+    (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn year_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    if op == Operator::Contains {
+        let p = c.push_text(format!("%{}%", like_esc(v)));
+        return Ok(format!("CAST({a}.year AS TEXT) LIKE {p} {ESC}"));
+    }
+    if op == Operator::BeginsWith {
+        let p = c.push_text(format!("{}%", like_esc(v)));
+        return Ok(format!("CAST({a}.year AS TEXT) LIKE {p} {ESC}"));
+    }
+    if !is_valid_year_str(v) {
+        return Err(CoreError::http(400, format!("year must be a number: {v}")));
+    }
+    let sym = match op {
+        Operator::Is => "=",
+        Operator::IsBefore => "<",
+        _ => ">",
+    };
+    let n: i64 = v
+        .parse()
+        .map_err(|_| CoreError::http(400, format!("year must be a number: {v}")))?;
+    let p = c.push_int(n);
+    Ok(format!("{a}.year {sym} {p}"))
+}
+
+fn norm_date(raw: &str, year_expr: Option<&str>) -> String {
+    let tail = match year_expr {
+        Some(ye) => format!("CAST({ye} AS TEXT)"),
+        None => format!("CASE WHEN {raw} GLOB '[0-9][0-9][0-9][0-9]' THEN {raw} END"),
+    };
+    format!(
+        "CASE WHEN {raw} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr({raw}, 1, 10) WHEN {raw} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]*' THEN substr({raw}, 1, 7) ELSE {tail} END"
+    )
+}
+
+fn date_compare(c: &mut Ctx<'_>, norm: &str, sym: &str, v: &str) -> String {
+    let len = v.len();
+    let p = c.push_text(v);
+    format!(
+        "(SELECT CASE WHEN n IS NULL THEN NULL ELSE substr(n, 1, min(length(n), {len})) {sym} substr({p}, 1, min(length(n), {len})) END FROM (SELECT {norm} AS n))"
+    )
+}
+
+fn date_pred(
+    c: &mut Ctx<'_>,
+    a: &str,
+    spec: &FieldSpec,
+    op: Operator,
+    v: &str,
+) -> CoreResult<String> {
+    let norm = if spec.kind == FieldKind::Datetime {
+        format!("{a}.{}", spec.col)
+    } else {
+        let year_expr = if spec.year_fallback {
+            Some(format!("{a}.year"))
+        } else {
+            None
+        };
+        norm_date(&spec.expr(a), year_expr.as_deref())
+    };
+    if op == Operator::IsInTheLast {
+        let cutoff = parse_in_the_last(v, c.now_ms)?;
+        if spec.kind == FieldKind::Datetime {
+            let p = c.push_text(cutoff);
+            return Ok(format!("{a}.{} >= {p}", spec.col));
+        }
+        return Ok(date_compare(c, &norm, ">=", &cutoff[..10]));
+    }
+    let sym = match op {
+        Operator::Is => "=",
+        Operator::IsBefore => "<",
+        _ => ">",
+    };
+    let parsed = parse_date_value(v)?;
+    Ok(date_compare(c, &norm, sym, &parsed))
+}
+
+fn tag_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    let m = text_match(c, "t.tag", op, v)?;
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = {a}.key AND {m})"
+    ))
+}
+
+fn any_field_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    let pre = json_prefilter(c, a, v);
+    let field_match = text_match(c, "j.value", op, v)?;
+    let fields = format!(
+        "EXISTS (SELECT 1 FROM json_each({a}.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND {field_match})"
+    );
+    let creators = creator_pred(c, a, op, v)?;
+    let tags = tag_pred(c, a, op, v)?;
+    Ok(format!("({pre}({fields} OR {creators} OR {tags}))"))
+}
+
+/// Shared helper for `quick.rs` (`fields` and `everything` modes).
+pub fn compile_any_field_contains(v: &str, params: &mut Vec<SqlValue>) -> CoreResult<String> {
+    let mut ctx = Ctx {
+        db: None,
+        opts: DEFAULT_OPTIONS,
+        now_ms: 0,
+        ps: std::mem::take(params),
+    };
+    let sql = any_field_pred(&mut ctx, "i", Operator::Contains, v)?;
+    *params = ctx.ps;
+    Ok(sql)
+}
+
+fn strip_zotero_lib_prefix(v: &str) -> &str {
+    let bytes = v.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'_' {
+        &v[i + 1..]
+    } else {
+        v
+    }
+}
+
+fn collection_pred(c: &mut Ctx<'_>, a: &str, v: &str) -> CoreResult<String> {
+    let db = c.db.ok_or_else(|| {
+        CoreError::InvalidInput("collection predicate requires a database connection".to_owned())
+    })?;
+    let stripped = strip_zotero_lib_prefix(v);
+    let mut roots: Vec<String> = db
+        .query_rows(
+            "SELECT key FROM collections WHERE key = ?",
+            &[SqlValue::Text(stripped.to_owned())],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_str("key").map(str::to_owned))
+        .collect();
+    if roots.is_empty() {
+        roots = db
+            .query_rows(
+                "SELECT key FROM collections WHERE name = ? COLLATE NOCASE",
+                &[SqlValue::Text(v.to_owned())],
+            )?
+            .into_iter()
+            .filter_map(|r| r.get_str("key").map(str::to_owned))
+            .collect();
+    }
+    let keys = if c.opts.search_subcollections && !roots.is_empty() {
+        let roots_json = serde_json::to_string(&roots)?;
+        db.query_rows(
+            "WITH RECURSIVE d(key) AS (
+                SELECT value FROM json_each(?) UNION SELECT cc.key FROM collections cc JOIN d ON cc.parent_key = d.key
+            ) SELECT key FROM d",
+            &[SqlValue::Text(roots_json)],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_str("key").map(str::to_owned))
+        .collect()
+    } else {
+        roots
+    };
+    if keys.is_empty() {
+        return Ok("0".to_owned());
+    }
+    let keys_json = serde_json::to_string(&keys)?;
+    let p = c.push_text(keys_json);
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_key = COALESCE({a}.parent_key, {a}.key) AND ci.collection_key IN (SELECT value FROM json_each({p})))"
+    ))
+}
+
+fn fts_pred(c: &mut Ctx<'_>, column: &str, v: &str) -> String {
+    let q = sanitize_query(v);
+    if q.is_empty() {
+        return "0".to_owned();
+    }
+    let p = c.push_text(format!("{{{column}}} : ({q})"));
+    format!("i.rowid IN (SELECT rowid FROM search WHERE search MATCH {p})")
+}
+
+fn note_pred(c: &mut Ctx<'_>, v: &str) -> String {
+    let fts = if c.opts.top_level_only {
+        String::new()
+    } else {
+        format!("{} OR ", fts_pred(c, "notes", v))
+    };
+    let p = c.push_text(format!("%{}%", like_esc(v)));
+    let standalone =
+        format!("(i.item_type = 'note' AND json_extract(i.data, '$.note') LIKE {p} {ESC})");
+    format!("({fts}{standalone})")
+}
+
+fn file_type_test(lower: &str) -> Option<&'static str> {
+    match lower {
+        "pdf" => Some("at.content_type = 'application/pdf'"),
+        "image" => Some("at.content_type LIKE 'image/%'"),
+        "snapshot" => Some("at.content_type IN ('text/html', 'application/xhtml+xml')"),
+        "audio" => Some("at.content_type LIKE 'audio/%'"),
+        "video" => Some("at.content_type LIKE 'video/%'"),
+        "epub" => Some("at.content_type = 'application/epub+zip'"),
+        "document" => Some(
+            "(at.content_type IN ('application/msword', 'application/rtf', 'text/plain', 'application/vnd.oasis.opendocument.text') OR at.content_type LIKE 'application/vnd.openxmlformats-officedocument.wordprocessingml%')",
+        ),
+        _ => None,
+    }
+}
+
+fn is_mime_pattern(v: &str) -> bool {
+    let Some((left, right)) = v.split_once('/') else {
+        return false;
+    };
+    if left.is_empty() || right.is_empty() || right.contains('/') {
+        return false;
+    }
+    left.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        && right
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'*' | b'-'))
+}
+
+fn file_type_pred(c: &mut Ctx<'_>, v: &str) -> CoreResult<String> {
+    let lower = v.to_ascii_lowercase();
+    let static_test = file_type_test(&lower);
+    let is_mime = static_test.is_none() && is_mime_pattern(v);
+    if static_test.is_none() && !is_mime {
+        return Err(CoreError::http(
+            400,
+            format!("unknown attachment file type: {v}"),
+        ));
+    }
+    let test1 = match static_test {
+        Some(t) => t.to_owned(),
+        None => {
+            let p = c.push_text(v);
+            format!("at.content_type = {p} COLLATE NOCASE")
+        }
+    };
+    let own = format!(
+        "(i.item_type = 'attachment' AND EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = i.key AND {test1}))"
+    );
+    if c.opts.top_level_only {
+        return Ok(own);
+    }
+    let trash = if c.opts.include_trash {
+        ""
+    } else {
+        "AND ch.deleted = 0 "
+    };
+    let test2 = match static_test {
+        Some(t) => t.to_owned(),
+        None => {
+            let p = c.push_text(v);
+            format!("at.content_type = {p} COLLATE NOCASE")
+        }
+    };
+    Ok(format!(
+        "({own} OR EXISTS (SELECT 1 FROM items ch JOIN attachments at ON at.item_key = ch.key WHERE ch.parent_key = i.key {trash}AND {test2}))"
+    ))
+}
+
+fn positive_op(op: Operator) -> (Operator, bool) {
+    match op {
+        Operator::IsNot => (Operator::Is, true),
+        Operator::DoesNotContain => (Operator::Contains, true),
+        other => (other, false),
+    }
+}
+
+fn predicate(
+    c: &mut Ctx<'_>,
+    spec: &FieldSpec,
+    op: Operator,
+    v: &str,
+    a: &str,
+) -> CoreResult<String> {
+    match spec.kind {
+        FieldKind::Text => text_match(c, &spec.expr(a), op, v),
+        FieldKind::Creator => creator_pred(c, a, op, v),
+        FieldKind::Year => year_pred(c, a, op, v),
+        FieldKind::Date | FieldKind::Datetime => {
+            if TEXT_ON_DATE.contains(&op) {
+                let expr = if spec.kind == FieldKind::Datetime {
+                    format!("{a}.{}", spec.col)
+                } else {
+                    spec.expr(a)
+                };
+                text_match(c, &expr, op, v)
+            } else {
+                date_pred(c, a, spec, op, v)
+            }
+        }
+        FieldKind::ItemType => text_match(c, &format!("{a}.item_type"), op, v),
+        FieldKind::Tag => tag_pred(c, a, op, v),
+        FieldKind::Collection => collection_pred(c, a, v),
+        FieldKind::Any => any_field_pred(c, a, op, v),
+        FieldKind::Note => Ok(note_pred(c, v)),
+        FieldKind::FileType => file_type_pred(c, v),
+        FieldKind::Fulltext => Ok(fts_pred(c, "fulltext", v)),
+    }
+}
+
+fn no_lift(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::Collection
+            | FieldKind::Creator
+            | FieldKind::Year
+            | FieldKind::Note
+            | FieldKind::FileType
+            | FieldKind::Fulltext
+    )
+}
+
+fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<String> {
+    let spec = resolve_field(&cond.field)?;
+    if !allowed(spec.kind, cond.operator) {
+        return Err(CoreError::http(
+            400,
+            format!(
+                "operator {} is not valid for {}",
+                cond.operator.as_str(),
+                spec.field
+            ),
+        ));
+    }
+    let (op, neg) = positive_op(cond.operator);
+    let own = predicate(c, &spec, op, &cond.value, "i")?;
+    if neg {
+        return Ok(format!("NOT COALESCE({own}, 0)"));
+    }
+    if c.opts.include_parents_and_children && !c.opts.top_level_only && !no_lift(spec.kind) {
+        let trash = if c.opts.include_trash {
+            ""
+        } else {
+            "AND ch.deleted = 0 "
+        };
+        let child = predicate(c, &spec, op, &cond.value, "ch")?;
+        return Ok(format!(
+            "(COALESCE({own}, 0) OR i.key IN (SELECT ch.parent_key FROM items ch WHERE ch.parent_key IS NOT NULL AND ch.item_type <> 'annotation' {trash}AND COALESCE({child}, 0)))"
+        ));
+    }
+    Ok(format!("COALESCE({own}, 0)"))
+}
+
+/// Compile a `SearchDefinition` at explicit UTC timestamp `now_ms` (wasm32-safe).
+pub fn compile_search(
+    db: &dyn SqlBackend,
+    def: &SearchDefinition,
+    now_ms: i64,
+) -> CoreResult<CompiledSearch> {
+    let val = serde_json::to_value(def)?;
+    let normalized = normalize_search(&val)?;
+    let conditions: Vec<SearchCondition> = normalized
+        .conditions
+        .into_iter()
+        .filter(|x| !x.value.is_empty())
+        .collect();
+    if conditions.is_empty() {
+        return Ok(CompiledSearch {
+            sql: "0".to_owned(),
+            params: Vec::new(),
+            include_trash: normalized.options.include_trash,
+            empty: true,
+        });
+    }
+    let mut c = Ctx {
+        db: Some(db),
+        opts: normalized.options,
+        now_ms,
+        ps: Vec::new(),
+    };
+    let mut clauses = Vec::with_capacity(conditions.len());
+    for cond in &conditions {
+        clauses.push(condition_clause(&mut c, cond)?);
+    }
+    let joiner = if c.opts.match_mode == MatchMode::Any {
+        " OR "
+    } else {
+        " AND "
+    };
+    Ok(CompiledSearch {
+        sql: format!("({})", clauses.join(joiner)),
+        params: c.ps,
+        include_trash: c.opts.include_trash,
+        empty: false,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compile_search_now(
+    db: &dyn SqlBackend,
+    def: &SearchDefinition,
+) -> CoreResult<CompiledSearch> {
+    compile_search(db, def, system_now_ms())
+}
+
+// ---------------------------------------------------------------- Zotero saved-search import
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroRawCondition {
+    pub condition: String,
+    pub operator: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroSavedSearch {
+    pub name: String,
+    pub conditions: Vec<SearchCondition>,
+    pub options: SearchOptions,
+    /// Conditions that could not be converted, with the reason.
+    pub skipped: Vec<String>,
+}
+
+fn map_zotero_operator(op: &str) -> Option<Operator> {
+    match op {
+        "is" => Some(Operator::Is),
+        "isNot" => Some(Operator::IsNot),
+        "contains" => Some(Operator::Contains),
+        "doesNotContain" => Some(Operator::DoesNotContain),
+        "beginsWith" => Some(Operator::BeginsWith),
+        "isLessThan" | "isBefore" => Some(Operator::IsBefore),
+        "isGreaterThan" | "isAfter" => Some(Operator::IsAfter),
+        "isInTheLast" => Some(Operator::IsInTheLast),
+        _ => None,
+    }
+}
+
+fn is_zotero_ignored(c: &str) -> bool {
+    matches!(
+        c,
+        "libraryID"
+            | "tempTable"
+            | "noChildren"
+            | "includeParentsAndChildren"
+            | "includeParents"
+            | "includeChildren"
+            | "recursive"
+            | "deleted"
+            | "joinMode"
+    )
+}
+
+fn truthy(v: &str) -> bool {
+    let t = js_trim(v);
+    t.eq_ignore_ascii_case("true") || t == "1"
+}
+
+/// Pure conversion of one Zotero search's raw condition rows.
+pub fn convert_conditions(name: &str, rows: &[ZoteroRawCondition]) -> ZoteroSavedSearch {
+    let mut options = DEFAULT_OPTIONS;
+    let mut conditions = Vec::new();
+    let mut skipped = Vec::new();
+
+    for r in rows {
+        let c = r.condition.as_str();
+        match c {
+            "joinMode" => {
+                options.match_mode = if r.operator == "any" {
+                    MatchMode::Any
+                } else {
+                    MatchMode::All
+                };
+            }
+            "noChildren" => {
+                options.top_level_only = truthy(&r.operator) || truthy(&r.value);
+            }
+            "includeParentsAndChildren" | "includeParents" | "includeChildren" => {
+                options.include_parents_and_children = truthy(&r.operator) || truthy(&r.value);
+            }
+            "recursive" => {
+                options.search_subcollections = truthy(&r.operator) || truthy(&r.value);
+            }
+            "deleted" => {
+                options.include_trash = truthy(&r.operator) || truthy(&r.value);
+            }
+            _ => {}
+        }
+        if is_zotero_ignored(c) {
+            continue;
+        }
+        let Some(op) = map_zotero_operator(&r.operator) else {
+            skipped.push(format!("{c} {} {}: unsupported operator", r.operator, r.value));
+            continue;
+        };
+        if c == "quicksearch-titleAndCreator" {
+            conditions.push(SearchCondition {
+                field: "title".to_owned(),
+                operator: Operator::Contains,
+                value: r.value.clone(),
+            });
+            conditions.push(SearchCondition {
+                field: "creator".to_owned(),
+                operator: Operator::Contains,
+                value: r.value.clone(),
+            });
+            options.match_mode = MatchMode::Any;
+            continue;
+        }
+        let field = if matches!(
+            c,
+            "anyField" | "quicksearch-fields" | "quicksearch-everything"
+        ) {
+            "anyField"
+        } else {
+            c
+        };
+        let single = serde_json::json!([{
+            "field": field,
+            "operator": op.as_str(),
+            "value": r.value,
+        }]);
+        match normalize_conditions(&single) {
+            Ok(mut norm) => conditions.append(&mut norm),
+            Err(e) => skipped.push(format!("{c} {} {}: {e}", r.operator, r.value)),
+        }
+    }
+
+    let opts_val = serde_json::to_value(options).unwrap_or(Value::Null);
+    let norm_opts = normalize_options(&opts_val).unwrap_or(options);
+    ZoteroSavedSearch {
+        name: name.to_owned(),
+        conditions,
+        options: norm_opts,
+        skipped,
+    }
+}
+
+/// Reads every saved search from a Zotero database handle.
+pub fn read_zotero_saved_searches(zdb: &dyn SqlBackend) -> CoreResult<Vec<ZoteroSavedSearch>> {
+    let searches = zdb.query_rows(
+        "SELECT savedSearchID AS id, savedSearchName AS name FROM savedSearches ORDER BY savedSearchName COLLATE NOCASE",
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(searches.len());
+    for s in searches {
+        let Some(id) = s.get_i64("id") else {
+            continue;
+        };
+        let name = s.get_str("name").unwrap_or("");
+        let cond_rows = zdb.query_rows(
+            "SELECT condition, operator, value FROM savedSearchConditions WHERE savedSearchID = ? ORDER BY searchConditionID",
+            &[SqlValue::Integer(id)],
+        )?;
+        let raw: Vec<ZoteroRawCondition> = cond_rows
+            .into_iter()
+            .map(|r| ZoteroRawCondition {
+                condition: r.get_str("condition").unwrap_or("").to_owned(),
+                operator: r.get_str("operator").unwrap_or("").to_owned(),
+                value: r.get_str("value").unwrap_or("").to_owned(),
+            })
+            .collect();
+        out.push(convert_conditions(name, &raw));
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use crate::search::fts::rebuild_search_index;
+    use zn_base::util::venue::venue_of_value;
+    use serde_json::json;
+
+    const NOW_MS: i64 = 1_775_000_000_000; // 2026-03-31T23:33:20Z
+
+    fn creator_name(c: &Value) -> &str {
+        for k in ["lastName", "name", "firstName"] {
+            if let Some(s) = c.get(k).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        ""
+    }
+
+    fn creators_summary(data: &Value) -> String {
+        let Some(arr) = data.get("creators").and_then(Value::as_array) else {
+            return String::new();
+        };
+        if arr.is_empty() {
+            return String::new();
+        }
+        let authors: Vec<&Value> = arr
+            .iter()
+            .filter(|c| c.get("creatorType").and_then(Value::as_str) == Some("author"))
+            .collect();
+        let list: Vec<&Value> = if authors.is_empty() {
+            arr.iter().collect()
+        } else {
+            authors
+        };
+        let names: Vec<&str> = list
+            .into_iter()
+            .map(creator_name)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match names.len() {
+            0 => String::new(),
+            1 => names[0].to_owned(),
+            2 => format!("{} and {}", names[0], names[1]),
+            _ => format!("{} et al.", names[0]),
+        }
+    }
+
+    fn parse_year(date: Option<&str>) -> Option<i64> {
+        let s = date?;
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len() {
+            if i + 4 <= bytes.len() && bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+                if prev_ok && next_ok {
+                    return s[i..i + 4].parse().ok();
+                }
+            }
+        }
+        None
+    }
+
+    fn strip_html_basic(html: &str) -> String {
+        zn_base::html::strip_html(html)
+    }
+
+    fn insert_item(db: &dyn SqlBackend, mut data: Value, parent: Option<&str>, deleted: i64) {
+        let key = data["key"].as_str().unwrap().to_owned();
+        let item_type = data["itemType"].as_str().unwrap().to_owned();
+        let mut title = data.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+        if title.is_empty() && item_type == "note" {
+            if let Some(note) = data.get("note").and_then(Value::as_str) {
+                title = strip_html_basic(note).chars().take(120).collect();
+            }
+        }
+        let cs = creators_summary(&data);
+        let year = parse_year(data.get("date").and_then(Value::as_str));
+        let publication = venue_of_value(&data, Some(&item_type));
+        let now = data
+            .get("dateAdded")
+            .and_then(Value::as_str)
+            .unwrap_or("2024-01-01T00:00:00Z")
+            .to_owned();
+        let dm = data
+            .get("dateModified")
+            .and_then(Value::as_str)
+            .unwrap_or(&now)
+            .to_owned();
+        data.as_object_mut().unwrap().insert("dateAdded".to_owned(), json!(now));
+        data.as_object_mut().unwrap().insert("dateModified".to_owned(), json!(dm));
+
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::Text(key.clone()),
+                SqlValue::Text(item_type),
+                parent.map(|s| SqlValue::Text(s.to_owned())).unwrap_or(SqlValue::Null),
+                SqlValue::Text(title),
+                SqlValue::Text(cs),
+                year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+                publication.map(SqlValue::Text).unwrap_or(SqlValue::Null),
+                SqlValue::Text(data.to_string()),
+                SqlValue::Text(now),
+                SqlValue::Text(dm),
+                SqlValue::Integer(deleted),
+            ],
+        )
+        .unwrap();
+
+        if let Some(tags) = data.get("tags").and_then(Value::as_array) {
+            for t in tags {
+                if let Some(tag) = t.get("tag").and_then(Value::as_str) {
+                    db.execute(
+                        "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, 0)",
+                        &[SqlValue::Text(key.clone()), SqlValue::Text(tag.to_owned())],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    fn insert_attachment(db: &dyn SqlBackend, key: &str, parent: &str, content_type: &str) {
+        insert_item(
+            db,
+            json!({
+                "key": key,
+                "itemType": "attachment",
+                "title": format!("att {key}"),
+                "contentType": content_type,
+                "linkMode": "imported_file",
+                "parentItem": parent,
+            }),
+            Some(parent),
+            0,
+        );
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'imported_file', ?, NULL)",
+            &[SqlValue::Text(key.to_owned()), SqlValue::Text(content_type.to_owned())],
+        )
+        .unwrap();
+    }
+
+    fn build_search_fixture() -> RusqliteBackend {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let days_ago_2 = format_iso_utc_secs(NOW_MS - 2 * 86_400_000);
+
+        insert_item(
+            &db,
+            json!({
+                "key": "AAAAAAA1",
+                "itemType": "journalArticle",
+                "title": "Deep learning for radiology",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Ann", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Bob", "lastName": "Jones" },
+                ],
+                "date": "2020-05-01",
+                "abstractNote": "We study neural networks applied to chest imaging.",
+                "publicationTitle": "Journal of Medical AI",
+                "tags": [{ "tag": "ml" }, { "tag": "imaging" }],
+                "collections": ["COLLAAA1"],
+                "dateAdded": "2024-03-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "NOTE0001",
+                "itemType": "note",
+                "note": "<p>Great <b>transformer</b> paper</p>",
+                "parentItem": "AAAAAAA1",
+            }),
+            Some("AAAAAAA1"),
+            0,
+        );
+        insert_attachment(&db, "ATT00001", "AAAAAAA1", "text/html");
+        insert_attachment(&db, "ATT00002", "AAAAAAA1", "application/pdf");
+        db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES('ATT00002', ?, 'zotero-cache', '2024-01-01T00:00:00Z')",
+            &[SqlValue::Text("convolutional segmentation of pulmonary nodules in lung scans".to_owned())],
+        )
+        .unwrap();
+        insert_item(
+            &db,
+            json!({
+                "key": "BBBBBBB2",
+                "itemType": "book",
+                "title": "Surgical anatomy",
+                "creators": [{ "creatorType": "author", "firstName": "Cara", "lastName": "Brown" }],
+                "date": "2018",
+                "tags": [{ "tag": "imaging" }],
+                "dateAdded": "2024-02-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "CCCCCCC3",
+                "itemType": "journalArticle",
+                "title": "Trashed article about zebras",
+                "dateAdded": "2024-01-15T00:00:00Z",
+            }),
+            None,
+            1,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "DDDDDDD4",
+                "itemType": "journalArticle",
+                "title": "Zebra genetics",
+                "creators": [
+                    { "creatorType": "author", "lastName": "Lee" },
+                    { "creatorType": "author", "lastName": "Kim" },
+                ],
+                "date": "March 2022",
+                "dateAdded": "2024-04-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "EEEEEEE5",
+                "itemType": "conferencePaper",
+                "title": "Paper on kidneys",
+                "proceedingsTitle": "Kidney Congress",
+                "DOI": "10.1/xyz",
+                "date": "2021-11-15",
+                "dateAdded": days_ago_2,
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "FFFFFFF6",
+                "itemType": "note",
+                "note": "<p>standalone zebra note</p>",
+                "dateAdded": "2023-06-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "GGGGGGG7",
+                "itemType": "journalArticle",
+                "title": "Obscure findings",
+                "date": "2019",
+                "dateAdded": "2023-01-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "NOTE0002",
+                "itemType": "note",
+                "note": "<p>rare keyword quokka</p>",
+                "parentItem": "GGGGGGG7",
+            }),
+            Some("GGGGGGG7"),
+            0,
+        );
+        db.execute("INSERT INTO collections(key, name) VALUES('COLLAAA1', 'Radiology')", &[])
+            .unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name, parent_key) VALUES('COLLAAA2', 'Sub', 'COLLAAA1')",
+            &[],
+        )
+        .unwrap();
+        db.execute("INSERT INTO collection_items VALUES('COLLAAA1', 'AAAAAAA1')", &[])
+            .unwrap();
+        db.execute("INSERT INTO collection_items VALUES('COLLAAA2', 'BBBBBBB2')", &[])
+            .unwrap();
+        rebuild_search_index(&db).unwrap();
+        db
+    }
+
+    fn cond(field: &str, operator: Operator, value: &str) -> SearchCondition {
+        SearchCondition {
+            field: field.to_owned(),
+            operator,
+            value: value.to_owned(),
+        }
+    }
+
+    fn k(nums: &[u8]) -> Vec<String> {
+        let mut out: Vec<String> = nums
+            .iter()
+            .map(|&x| {
+                let ch = (b'A' + x - 1) as char;
+                format!("{}{x}", ch.to_string().repeat(7))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn run_eval(db: &dyn SqlBackend, conditions: Vec<SearchCondition>, options: SearchOptions) -> Vec<String> {
+        let def = SearchDefinition { conditions, options };
+        let compiled = compile_search(db, &def, NOW_MS).unwrap();
+        let trash_sql = if compiled.include_trash { "1" } else { "i.deleted = 0" };
+        let sql = format!(
+            "SELECT i.key FROM items i WHERE i.parent_key IS NULL AND i.item_type <> 'annotation' AND {trash_sql} AND i.library_id = 1 AND ({}) ORDER BY i.key",
+            compiled.sql
+        );
+        db.query_rows(&sql, &compiled.params)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("key").unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn title_and_creator_operators() {
+        let db = build_search_fixture();
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "radiology")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Is, "SURGICAL ANATOMY")], DEFAULT_OPTIONS), k(&[2]));
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::BeginsWith, "zebra")], DEFAULT_OPTIONS), k(&[4]));
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::DoesNotContain, "zebra")], DEFAULT_OPTIONS), k(&[1, 2, 5, 7]));
+        assert!(run_eval(&db, vec![cond("title", Operator::IsNot, "Zebra genetics")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "100%")], DEFAULT_OPTIONS).is_empty());
+
+        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Contains, "smith")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Jones")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Ann Smith")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Smith, Ann")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("creator", Operator::BeginsWith, "Kim")], DEFAULT_OPTIONS), k(&[4]));
+        assert!(!run_eval(&db, vec![cond("creator", Operator::DoesNotContain, "Smith")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+    }
+
+    #[test]
+    fn year_date_and_datetime_operators() {
+        let db = build_search_fixture();
+        assert_eq!(run_eval(&db, vec![cond("year", Operator::Is, "2018")], DEFAULT_OPTIONS), k(&[2]));
+        assert_eq!(run_eval(&db, vec![cond("year", Operator::IsBefore, "2020")], DEFAULT_OPTIONS), k(&[2, 7]));
+        assert_eq!(run_eval(&db, vec![cond("year", Operator::IsAfter, "2020")], DEFAULT_OPTIONS), k(&[4, 5]));
+        assert_eq!(run_eval(&db, vec![cond("date", Operator::Is, "2020-05-01")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("date", Operator::Is, "2020")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsBefore, "2020-01-01")], DEFAULT_OPTIONS), k(&[2, 7]));
+        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsAfter, "2021-06")], DEFAULT_OPTIONS), k(&[4, 5]));
+        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsAfter, "May 2020")], DEFAULT_OPTIONS), k(&[4, 5]));
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("date", Operator::Is, "someday")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("year", Operator::Is, "abc")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsAfter, "2024-02-15")], DEFAULT_OPTIONS), k(&[1, 4, 5]));
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsBefore, "2024-02-15")], DEFAULT_OPTIONS), k(&[2, 6, 7]));
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::Is, "2024-03-01")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::Is, "2024-03")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsInTheLast, "7 days")], DEFAULT_OPTIONS), k(&[5]));
+        assert_eq!(run_eval(&db, vec![cond("dateModified", Operator::IsInTheLast, "1 year")], DEFAULT_OPTIONS), k(&[5]));
+        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsInTheLast, "10 years")], DEFAULT_OPTIONS).len(), 6);
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("dateAdded", Operator::IsInTheLast, "soon")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+
+        assert_eq!(parse_date_value("1 May 2020").unwrap(), "2020-05-01");
+        assert_eq!(parse_date_value("2020/5/3").unwrap(), "2020-05-03");
+        assert_eq!(parse_date_value("May 2020").unwrap(), "2020-05");
+        assert_eq!(parse_in_the_last("1 week", 1_704_672_000_000).unwrap(), "2024-01-01T00:00:00Z"); // 2024-01-08T00:00:00Z
+        assert_eq!(parse_in_the_last("2 months", 1_710_460_800_000).unwrap(), "2024-01-15T00:00:00Z"); // 2024-03-15T00:00:00Z
+    }
+
+    #[test]
+    fn schema_fields_tags_match_collections_notes_attachments_fulltext_anyfield_trash_and_lifting() {
+        let db = build_search_fixture();
+
+        // schema fields & base-field mapping
+        assert_eq!(run_eval(&db, vec![cond("publicationTitle", Operator::Contains, "kidney")], DEFAULT_OPTIONS), k(&[5]));
+        assert_eq!(run_eval(&db, vec![cond("publicationTitle", Operator::BeginsWith, "Journal of")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("DOI", Operator::Is, "10.1/xyz")], DEFAULT_OPTIONS), k(&[5]));
+        assert_eq!(run_eval(&db, vec![cond("doi", Operator::Contains, "xyz")], DEFAULT_OPTIONS), k(&[5]));
+        assert_eq!(run_eval(&db, vec![cond("abstractNote", Operator::Contains, "chest")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("itemType", Operator::Is, "book")], DEFAULT_OPTIONS), k(&[2]));
+        assert_eq!(run_eval(&db, vec![cond("itemType", Operator::IsNot, "journalArticle")], DEFAULT_OPTIONS), k(&[2, 5, 6]));
+
+        // tags
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Is, "ML")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Is, "imaging")], DEFAULT_OPTIONS), k(&[1, 2]));
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::IsNot, "imaging")], DEFAULT_OPTIONS), k(&[4, 5, 6, 7]));
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Contains, "mag")], DEFAULT_OPTIONS), k(&[1, 2]));
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::BeginsWith, "m")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("tag", Operator::DoesNotContain, "mag")], DEFAULT_OPTIONS), k(&[4, 5, 6, 7]));
+
+        // match all vs any
+        let cs = vec![cond("tag", Operator::Is, "imaging"), cond("year", Operator::Is, "2018")];
+        assert_eq!(run_eval(&db, cs.clone(), DEFAULT_OPTIONS), k(&[2]));
+        let any_opts = SearchOptions { match_mode: MatchMode::Any, ..DEFAULT_OPTIONS };
+        assert_eq!(run_eval(&db, cs, any_opts), k(&[1, 2]));
+        assert_eq!(
+            run_eval(&db, vec![cond("tag", Operator::Is, "imaging"), cond("creator", Operator::Contains, "kim")], any_opts),
+            k(&[1, 2, 4])
+        );
+
+        // collections & subcollections
+        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], DEFAULT_OPTIONS), k(&[1]));
+        let sub_opts = SearchOptions { search_subcollections: true, ..DEFAULT_OPTIONS };
+        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], sub_opts), k(&[1, 2]));
+        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "Radiology")], sub_opts), k(&[1, 2]));
+        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "0_COLLAAA2")], DEFAULT_OPTIONS), k(&[2]));
+        assert_eq!(run_eval(&db, vec![cond("collection", Operator::IsNot, "COLLAAA1")], sub_opts), k(&[4, 5, 6, 7]));
+        assert!(run_eval(&db, vec![cond("collection", Operator::Is, "NOPE")], DEFAULT_OPTIONS).is_empty());
+
+        // notes, attachments, fulltext
+        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "transformer")], DEFAULT_OPTIONS), k(&[1]));
+        let top_opts = SearchOptions { top_level_only: true, ..DEFAULT_OPTIONS };
+        assert!(run_eval(&db, vec![cond("note", Operator::Contains, "transformer")], top_opts).is_empty());
+        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "quokka")], DEFAULT_OPTIONS), k(&[7]));
+        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "standalone")], DEFAULT_OPTIONS), k(&[6]));
+        assert!(!run_eval(&db, vec![cond("note", Operator::DoesNotContain, "transformer")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "pdf")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "snapshot")], DEFAULT_OPTIONS), k(&[1]));
+        assert!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "audio")], DEFAULT_OPTIONS).is_empty());
+        assert!(!run_eval(&db, vec![cond("attachmentFileType", Operator::IsNot, "pdf")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "application/pdf")], DEFAULT_OPTIONS), k(&[1]));
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("attachmentFileType", Operator::Is, "bogus")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert_eq!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "pulmonary nodules")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "pulmon*")], DEFAULT_OPTIONS), k(&[1]));
+        assert!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "quokka")], DEFAULT_OPTIONS).is_empty());
+        assert!(!run_eval(&db, vec![cond("fulltextContent", Operator::DoesNotContain, "pulmonary")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+
+        // anyField
+        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Contains, "chest imaging")], DEFAULT_OPTIONS), k(&[1]));
+        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, "ml")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Contains, "jones")], DEFAULT_OPTIONS), k(&[1]));
+        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Is, "10.1/xyz")], DEFAULT_OPTIONS), k(&[5]));
+        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, "journalArticle")], DEFAULT_OPTIONS).is_empty());
+        assert!(!run_eval(&db, vec![cond("anyField", Operator::DoesNotContain, "chest")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+
+        // trash
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "zebras")], DEFAULT_OPTIONS).is_empty());
+        let trash_opts = SearchOptions { include_trash: true, ..DEFAULT_OPTIONS };
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "zebras")], trash_opts), k(&[3]));
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "zebra")], trash_opts), k(&[3, 4, 6]));
+
+        // includeParentsAndChildren
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], DEFAULT_OPTIONS).is_empty());
+        let lift_opts = SearchOptions { include_parents_and_children: true, ..DEFAULT_OPTIONS };
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], lift_opts), k(&[1]));
+        let lift_top = SearchOptions { include_parents_and_children: true, top_level_only: true, ..DEFAULT_OPTIONS };
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], lift_top).is_empty());
+        let split = vec![cond("title", Operator::Contains, "att ATT00002"), cond("tag", Operator::Is, "ml")];
+        assert_eq!(run_eval(&db, split.clone(), lift_opts), k(&[1]));
+        assert!(run_eval(&db, split, DEFAULT_OPTIONS).is_empty());
+
+        // blank conditions & empty
+        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "radiology"), cond("tag", Operator::Is, "   ")], DEFAULT_OPTIONS), k(&[1]));
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "")], DEFAULT_OPTIONS).is_empty());
+        assert!(compile_search(&db, &SearchDefinition::default(), NOW_MS).unwrap().empty);
+
+        // hostile input
+        let evil = "'); DROP TABLE items; --";
+        assert!(run_eval(&db, vec![cond("title", Operator::Contains, evil)], DEFAULT_OPTIONS).is_empty());
+        assert!(run_eval(&db, vec![cond("tag", Operator::Is, evil)], DEFAULT_OPTIONS).is_empty());
+        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, evil)], DEFAULT_OPTIONS).is_empty());
+        assert!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "\" OR \"\"=\"")], DEFAULT_OPTIONS).is_empty());
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("title') OR 1=1 --", Operator::Is, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("tag", Operator::IsBefore, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("creator", Operator::IsBefore, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+    }
+
+    #[test]
+    fn converts_and_reads_zotero_saved_searches() {
+        let rows = [
+            ("joinMode", "any", ""),
+            ("tag", "is", "imaging"),
+            ("title", "contains", "kidney"),
+            ("year", "isGreaterThan", "2019"),
+            ("dateAdded", "isInTheLast", "3 months"),
+            ("collection", "is", "0_ABCD2345"),
+            ("noChildren", "true", ""),
+            ("recursive", "true", ""),
+            ("savedSearch", "is", "XXXXXXXX"),
+            ("tag", "weirdOp", "x"),
+        ]
+        .into_iter()
+        .map(|(c, o, v)| ZoteroRawCondition {
+            condition: c.to_owned(),
+            operator: o.to_owned(),
+            value: v.to_owned(),
+        })
+        .collect::<Vec<_>>();
+
+        let s = convert_conditions("Recent imaging", &rows);
+        assert_eq!(
+            s.options,
+            SearchOptions {
+                match_mode: MatchMode::Any,
+                include_parents_and_children: false,
+                search_subcollections: true,
+                top_level_only: true,
+                include_trash: false,
+            }
+        );
+        let formatted: Vec<String> = s
+            .conditions
+            .iter()
+            .map(|c| format!("{} {} {}", c.field, c.operator.as_str(), c.value))
+            .collect();
+        assert_eq!(
+            formatted,
+            vec![
+                "tag is imaging",
+                "title contains kidney",
+                "year isAfter 2019",
+                "dateAdded isInTheLast 3 months",
+                "collection is 0_ABCD2345",
+            ]
+        );
+        assert_eq!(s.skipped.len(), 2);
+
+        let z = RusqliteBackend::open_in_memory().unwrap();
+        z.execute_batch(
+            "CREATE TABLE savedSearches (savedSearchID INTEGER PRIMARY KEY, savedSearchName TEXT); \
+             CREATE TABLE savedSearchConditions (savedSearchID INT, searchConditionID INT, condition TEXT, operator TEXT, value TEXT); \
+             INSERT INTO savedSearches VALUES (1, 'Zebras'), (2, 'Empty'); \
+             INSERT INTO savedSearchConditions VALUES (1, 1, 'title', 'contains', 'zebra'), (1, 2, 'creator', 'is', 'Lee'), (2, 1, 'libraryID', 'is', '1');",
+        )
+        .unwrap();
+        let found = read_zotero_saved_searches(&z).unwrap();
+        let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Empty", "Zebras"]);
+        assert_eq!(found[1].conditions.len(), 2);
+    }
+}
+

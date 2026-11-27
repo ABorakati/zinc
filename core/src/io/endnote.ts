@@ -1,6 +1,7 @@
 // EndNote XML import (File > Export > XML).
 import type { Creator, ZoteroItemData } from "../api-types";
 import { appendExtra, creatorTypeFor, normalizeDate, setBase, setFirst, splitKeywords, textToNoteHtml, type ParsedItem } from "./common";
+import { nativeIo } from "./native";
 import { parseXml, path as find, textOf as txt, type XmlNode } from "./xml";
 
 const TYPES: Record<string, string> = {
@@ -133,6 +134,8 @@ function recordToItem(rec: XmlNode): ParsedItem | null {
 }
 
 export function parseEndnoteXml(text: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseEndnoteXmlJson(text)) as { items: ParsedItem[]; errors: string[] };
 	const items: ParsedItem[] = [];
 	const errors: string[] = [];
 	let root: XmlNode;

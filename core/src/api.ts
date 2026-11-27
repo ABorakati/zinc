@@ -45,6 +45,7 @@ import { handleSyncApi } from "./sync/api";
 import { logError } from "./log";
 import { handleWebSyncApi } from "./websync/api";
 import { listLibraries, resolveLibrary, USER_LIBRARY } from "./libraries";
+import { nativeDbFor, nativeSlice, parseNativeHttpError } from "./native";
 import { pendingCount } from "./sync/build";
 import { indexItem, search } from "./search";
 import { itemsByUri } from "./items-by-uri";
@@ -54,6 +55,19 @@ function json(body: unknown, status = 200): Response {
 		status,
 		headers: { "Content-Type": "application/json; charset=utf-8" },
 	});
+}
+
+function rawJson(body: string, status = 200): Response {
+	return new Response(body, {
+		status,
+		headers: { "Content-Type": "application/json; charset=utf-8" },
+	});
+}
+
+function rethrowNative(err: unknown): never {
+	const http = parseNativeHttpError(err);
+	if (http) throw new HttpError(http.status, http.message);
+	throw err;
 }
 
 /** The explicit "open anyway" flag of an open-external request: {"confirm": true} in the body, or ?confirm=1. */
@@ -188,7 +202,18 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 
 	if (a === "collections") {
 		if (n === 1) {
-			if (m === "GET") return json(repo.listCollections(db, libParam(url.searchParams) ?? USER_LIBRARY));
+			if (m === "GET") {
+				const lib = libParam(url.searchParams) ?? USER_LIBRARY;
+				const ndb = nativeDbFor(db, "API");
+				if (ndb) {
+					try {
+						return rawJson(ndb.listCollectionsJson(lib));
+					} catch (e) {
+						rethrowNative(e);
+					}
+				}
+				return json(repo.listCollections(db, lib));
+			}
 			if (m === "POST") {
 				const body = await readBody(req);
 				if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "body must be an object");
@@ -246,51 +271,67 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 			}
 			if (m !== "GET") return methodNotAllowed();
 			const p = url.searchParams;
-			return json(
-				repo.listItems(db, {
-					library: libParam(p),
-					collection: p.get("collection") || undefined,
-					tag: p.get("tag") || undefined,
-					q: p.get("q") || undefined,
-					sort: p.get("sort") || undefined,
-					dir: p.get("dir") || undefined,
-					then: p.get("then") || undefined,
-					limit: intParam(p.get("limit")),
-					offset: intParam(p.get("offset")),
-					search: p.get("search") || undefined,
-					qmode: p.get("qmode") || undefined,
-					unfiled: p.get("unfiled") === "1",
-					publications: p.get("publications") === "1",
-					trash: p.get("trash") === "1",
-					fields: p
-						.get("fields")
-						?.split(",")
-						.map((f) => f.trim())
-						.filter(Boolean),
-					include: p
-						.get("include")
-						?.split(",")
-						.map((f) => f.trim())
-						.filter(Boolean),
-				}),
-			);
+			const listOpts = {
+				library: libParam(p),
+				collection: p.get("collection") || undefined,
+				tag: p.get("tag") || undefined,
+				q: p.get("q") || undefined,
+				sort: p.get("sort") || undefined,
+				dir: p.get("dir") || undefined,
+				then: p.get("then") || undefined,
+				limit: intParam(p.get("limit")),
+				offset: intParam(p.get("offset")),
+				search: p.get("search") || undefined,
+				qmode: p.get("qmode") || undefined,
+				unfiled: p.get("unfiled") === "1",
+				publications: p.get("publications") === "1",
+				trash: p.get("trash") === "1",
+				fields: p
+					.get("fields")
+					?.split(",")
+					.map((f) => f.trim())
+					.filter(Boolean),
+				include: p
+					.get("include")
+					?.split(",")
+					.map((f) => f.trim())
+					.filter(Boolean),
+			};
+			const ndb = nativeDbFor(db, "API");
+			if (ndb) {
+				try {
+					return rawJson(ndb.listItemsJson(JSON.stringify(listOpts)));
+				} catch (e) {
+					rethrowNative(e);
+				}
+			}
+			return json(repo.listItems(db, listOpts));
 		}
 		if (n === 2 && b === "groups") {
 			if (m !== "GET") return methodNotAllowed();
 			const p = url.searchParams;
-			return json(
-				repo.listItemGroups(db, p.get("by") ?? "", p.get("dir") || undefined, {
-					library: libParam(p),
-					collection: p.get("collection") || undefined,
-					tag: p.get("tag") || undefined,
-					q: p.get("q") || undefined,
-					search: p.get("search") || undefined,
-					qmode: p.get("qmode") || undefined,
-					unfiled: p.get("unfiled") === "1",
-					publications: p.get("publications") === "1",
-					trash: p.get("trash") === "1",
-				}),
-			);
+			const by = p.get("by") ?? "";
+			const dir = p.get("dir") || undefined;
+			const grpOpts = {
+				library: libParam(p),
+				collection: p.get("collection") || undefined,
+				tag: p.get("tag") || undefined,
+				q: p.get("q") || undefined,
+				search: p.get("search") || undefined,
+				qmode: p.get("qmode") || undefined,
+				unfiled: p.get("unfiled") === "1",
+				publications: p.get("publications") === "1",
+				trash: p.get("trash") === "1",
+			};
+			const ndb = nativeDbFor(db, "API");
+			if (ndb) {
+				try {
+					return rawJson(ndb.listItemGroupsJson(by, dir ?? null, JSON.stringify(grpOpts)));
+				} catch (e) {
+					rethrowNative(e);
+				}
+			}
+			return json(repo.listItemGroups(db, by, dir, grpOpts));
 		}
 		// GET /items/index?key=K&<the list's query>: K's position in that listing, -1 when it is not in it
 		if (n === 2 && b === "index") {
@@ -298,25 +339,42 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 			const p = url.searchParams;
 			const key = p.get("key");
 			if (!key || !/^[A-Za-z0-9]{1,32}$/.test(key)) throw new HttpError(400, "key is required");
-			return json({
-				index: repo.itemIndex(db, key, {
-					library: libParam(p),
-					collection: p.get("collection") || undefined,
-					tag: p.get("tag") || undefined,
-					q: p.get("q") || undefined,
-					sort: p.get("sort") || undefined,
-					dir: p.get("dir") || undefined,
-					then: p.get("then") || undefined,
-					search: p.get("search") || undefined,
-					qmode: p.get("qmode") || undefined,
-					unfiled: p.get("unfiled") === "1",
-					publications: p.get("publications") === "1",
-					trash: p.get("trash") === "1",
-				}),
-			});
+			const idxOpts = {
+				library: libParam(p),
+				collection: p.get("collection") || undefined,
+				tag: p.get("tag") || undefined,
+				q: p.get("q") || undefined,
+				sort: p.get("sort") || undefined,
+				dir: p.get("dir") || undefined,
+				then: p.get("then") || undefined,
+				search: p.get("search") || undefined,
+				qmode: p.get("qmode") || undefined,
+				unfiled: p.get("unfiled") === "1",
+				publications: p.get("publications") === "1",
+				trash: p.get("trash") === "1",
+			};
+			const ndb = nativeDbFor(db, "API");
+			if (ndb) {
+				try {
+					return json({ index: ndb.itemIndex(key, JSON.stringify(idxOpts)) });
+				} catch (e) {
+					rethrowNative(e);
+				}
+			}
+			return json({ index: repo.itemIndex(db, key, idxOpts) });
 		}
 		if (n === 2) {
 			if (m === "GET") {
+				const ndb = nativeDbFor(db, "API");
+				if (ndb) {
+					try {
+						const d = ndb.getItemDetailJson(b);
+						if (!d) throw new HttpError(404, "item not found");
+						return rawJson(d);
+					} catch (e) {
+						rethrowNative(e);
+					}
+				}
 				const d = repo.getItemDetail(db, b);
 				if (!d) throw new HttpError(404, "item not found");
 				return json(d);
@@ -352,6 +410,8 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 
 	if (a === "schema" && n === 1) {
 		if (m !== "GET") return methodNotAllowed();
+		const native = nativeSlice("API");
+		if (native?.getSchemaJson) return rawJson(native.getSchemaJson());
 		return json(getSchema());
 	}
 
@@ -363,7 +423,16 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 
 	if (a === "tags" && n === 1) {
 		if (m !== "GET") return methodNotAllowed();
-		return json(repo.listTags(db, libParam(url.searchParams) ?? USER_LIBRARY));
+		const lib = libParam(url.searchParams) ?? USER_LIBRARY;
+		const ndb = nativeDbFor(db, "API");
+		if (ndb) {
+			try {
+				return rawJson(ndb.listTagsJson(lib));
+			} catch (e) {
+				rethrowNative(e);
+			}
+		}
+		return json(repo.listTags(db, lib));
 	}
 
 	if (a === "tag-colors" && n === 1) {
@@ -422,9 +491,19 @@ async function route(req: Request, url: URL, db: Database, parts: string[]): Pro
 	if (a === "search" && n === 1) {
 		if (m !== "GET") return methodNotAllowed();
 		const p = url.searchParams;
-		return json(
-			search(db, p.get("q") ?? "", { limit: intParam(p.get("limit")), offset: intParam(p.get("offset")), library: libParam(p) }),
-		);
+		const q = p.get("q") ?? "";
+		const limit = intParam(p.get("limit"));
+		const offset = intParam(p.get("offset"));
+		const lib = libParam(p);
+		const ndb = nativeDbFor(db, "API");
+		if (ndb) {
+			try {
+				return rawJson(ndb.searchJson(q, limit ?? null, offset ?? null, lib ?? null));
+			} catch (e) {
+				rethrowNative(e);
+			}
+		}
+		return json(search(db, q, { limit, offset, library: lib }));
 	}
 
 	return null;

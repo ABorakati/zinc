@@ -1,0 +1,384 @@
+//! The per-user standard folders of the operating system (`core/src/platform-dirs.ts`):
+//!
+//! - `config` / `data`:
+//!   - Windows: `%APPDATA%` (`<home>\AppData\Roaming`) for both
+//!   - macOS:   `~/Library/Application Support` for both
+//!   - Linux:   `$XDG_CONFIG_HOME` (`~/.config`) for settings, `$XDG_DATA_HOME` (`~/.local/share`) for data
+//! - `local data`: Windows `%LOCALAPPDATA%` (`<home>\AppData\Local`); macOS and Linux: same as data.
+//!
+//! An explicit `APPDATA` (and `LOCALAPPDATA` for local data) wins on every platform.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirInput {
+    /// Default: host platform (`"win32"`, `"darwin"`, `"linux"`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Default: process environment on native targets, empty on wasm32.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// The user's home folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// Replaces the config and data folders outright.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_data: Option<String>,
+}
+
+pub fn join_path(base: &str, segs: &[&str]) -> String {
+    let mut p = PathBuf::from(base);
+    for s in segs {
+        p.push(s);
+    }
+    p.to_string_lossy().into_owned()
+}
+
+pub fn platform_of(o: &DirInput) -> &str {
+    if let Some(p) = o.platform.as_deref()
+        && !p.is_empty()
+    {
+        return p;
+    }
+    if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+pub fn env_get(o: &DirInput, key: &str) -> Option<String> {
+    if let Some(env) = &o.env {
+        return env.get(key).filter(|v| !v.is_empty()).cloned();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var(key).ok().filter(|v| !v.is_empty())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+fn non_empty(v: Option<&str>) -> Option<String> {
+    v.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn os_homedir() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if cfg!(target_os = "windows") {
+            if let Some(up) = std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()) {
+                return up;
+            }
+            if let (Some(hd), Some(hp)) = (
+                std::env::var("HOMEDRIVE").ok().filter(|v| !v.is_empty()),
+                std::env::var("HOMEPATH").ok().filter(|v| !v.is_empty()),
+            ) {
+                return format!("{hd}{hp}");
+            }
+            std::env::var("HOME").unwrap_or_default()
+        } else {
+            std::env::var("HOME").unwrap_or_default()
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        String::new()
+    }
+}
+
+pub fn home_dir(o: &DirInput) -> String {
+    if let Some(h) = non_empty(o.home.as_deref()) {
+        return h;
+    }
+    let key = if platform_of(o) == "win32" {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    };
+    env_get(o, key).unwrap_or_else(os_homedir)
+}
+
+/// Where small settings and state files go.
+pub fn config_dir(o: &DirInput) -> String {
+    if let Some(explicit) = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA")) {
+        return explicit;
+    }
+    let home = home_dir(o);
+    match platform_of(o) {
+        "win32" => join_path(&home, &["AppData", "Roaming"]),
+        "darwin" => join_path(&home, &["Library", "Application Support"]),
+        _ => env_get(o, "XDG_CONFIG_HOME").unwrap_or_else(|| join_path(&home, &[".config"])),
+    }
+}
+
+fn data_dir_inner(o: &DirInput, allow_appdata: bool) -> String {
+    if allow_appdata
+        && let Some(explicit) = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA"))
+    {
+        return explicit;
+    }
+    let home = home_dir(o);
+    match platform_of(o) {
+        "win32" => join_path(&home, &["AppData", "Roaming"]),
+        "darwin" => join_path(&home, &["Library", "Application Support"]),
+        _ => env_get(o, "XDG_DATA_HOME").unwrap_or_else(|| join_path(&home, &[".local", "share"])),
+    }
+}
+
+/// Where user data (the default library) goes.
+pub fn data_dir(o: &DirInput) -> String {
+    data_dir_inner(o, true)
+}
+
+/// Machine-local data that must not roam (updates, helper binaries).
+pub fn local_data_dir(o: &DirInput) -> String {
+    if let Some(explicit) = env_get(o, "LOCALAPPDATA") {
+        return explicit;
+    }
+    if platform_of(o) == "win32" {
+        return join_path(&home_dir(o), &["AppData", "Local"]);
+    }
+    data_dir_inner(o, false)
+}
+
+/// The folder that holds Zotero's profile folders (each with a `prefs.js`).
+pub fn zotero_profiles_dir(o: &DirInput) -> String {
+    let platform = platform_of(o);
+    let explicit = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA"));
+    if platform == "win32" {
+        let base = explicit.unwrap_or_else(|| join_path(&home_dir(o), &["AppData", "Roaming"]));
+        return join_path(&base, &["Zotero", "Zotero", "Profiles"]);
+    }
+    if let Some(exp) = explicit {
+        return join_path(&exp, &["Zotero", "Zotero", "Profiles"]);
+    }
+    if platform == "darwin" {
+        return join_path(
+            &home_dir(o),
+            &["Library", "Application Support", "Zotero", "Profiles"],
+        );
+    }
+    join_path(&home_dir(o), &[".zotero", "zotero"])
+}
+
+/// Places Mendeley Desktop may keep its data, most likely first.
+pub fn mendeley_data_dirs(o: &DirInput) -> Vec<String> {
+    let platform = platform_of(o);
+    let mut dirs = Vec::new();
+    let local = env_get(o, "LOCALAPPDATA").or_else(|| {
+        if platform == "win32" {
+            Some(join_path(&home_dir(o), &["AppData", "Local"]))
+        } else {
+            None
+        }
+    });
+    if let Some(loc) = local {
+        dirs.push(join_path(&loc, &["Mendeley Ltd", "Mendeley Desktop"]));
+        dirs.push(join_path(&loc, &["Mendeley Ltd.", "Mendeley Desktop"]));
+    }
+    if platform == "darwin" {
+        dirs.push(join_path(
+            &home_dir(o),
+            &["Library", "Application Support", "Mendeley Desktop"],
+        ));
+    } else if platform != "win32" {
+        let base = env_get(o, "XDG_DATA_HOME")
+            .unwrap_or_else(|| join_path(&home_dir(o), &[".local", "share"]));
+        dirs.push(join_path(
+            &base,
+            &["data", "Mendeley Ltd.", "Mendeley Desktop"],
+        ));
+    }
+    dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_input(platform: &str, env: &[(&str, &str)], home: Option<&str>, app_data: Option<&str>) -> DirInput {
+        let mut map = BTreeMap::new();
+        for (k, v) in env {
+            map.insert((*k).to_string(), (*v).to_string());
+        }
+        DirInput {
+            platform: Some(platform.to_string()),
+            env: Some(map),
+            home: home.map(str::to_string),
+            app_data: app_data.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn config_dir_per_platform_and_overrides() {
+        let win = dir_input("win32", &[], Some("H"), None);
+        let mac = dir_input("darwin", &[], Some("H"), None);
+        let lin = dir_input("linux", &[], Some("H"), None);
+
+        assert_eq!(config_dir(&win), join_path("H", &["AppData", "Roaming"]));
+        assert_eq!(config_dir(&mac), join_path("H", &["Library", "Application Support"]));
+        assert_eq!(config_dir(&lin), join_path("H", &[".config"]));
+        assert_eq!(
+            config_dir(&dir_input("linux", &[("XDG_CONFIG_HOME", "X")], Some("H"), None)),
+            "X"
+        );
+        assert_eq!(
+            config_dir(&dir_input("linux", &[("XDG_CONFIG_HOME", "")], Some("H"), None)),
+            join_path("H", &[".config"])
+        );
+
+        for p in ["win32", "darwin", "linux"] {
+            assert_eq!(
+                config_dir(&dir_input(
+                    p,
+                    &[("APPDATA", "A"), ("XDG_CONFIG_HOME", "X")],
+                    Some("H"),
+                    None
+                )),
+                "A"
+            );
+        }
+        assert_eq!(
+            config_dir(&dir_input("linux", &[("APPDATA", "A")], Some("H"), Some("O"))),
+            "O"
+        );
+    }
+
+    #[test]
+    fn data_dir_per_platform_and_overrides() {
+        let win = dir_input("win32", &[], Some("H"), None);
+        let mac = dir_input("darwin", &[], Some("H"), None);
+        let lin = dir_input("linux", &[], Some("H"), None);
+
+        assert_eq!(data_dir(&win), config_dir(&win));
+        assert_eq!(data_dir(&mac), config_dir(&mac));
+        assert_eq!(data_dir(&lin), join_path("H", &[".local", "share"]));
+        assert_eq!(
+            data_dir(&dir_input(
+                "linux",
+                &[("XDG_DATA_HOME", "D"), ("XDG_CONFIG_HOME", "C")],
+                Some("H"),
+                None
+            )),
+            "D"
+        );
+        assert_eq!(
+            data_dir(&dir_input(
+                "linux",
+                &[("APPDATA", "A"), ("XDG_DATA_HOME", "D")],
+                Some("H"),
+                None
+            )),
+            "A"
+        );
+    }
+
+    #[test]
+    fn home_dir_precedence() {
+        assert_eq!(
+            home_dir(&dir_input("win32", &[("USERPROFILE", "U"), ("HOME", "X")], None, None)),
+            "U"
+        );
+        assert_eq!(
+            home_dir(&dir_input("linux", &[("USERPROFILE", "U"), ("HOME", "X")], None, None)),
+            "X"
+        );
+        assert_eq!(
+            home_dir(&dir_input("linux", &[("HOME", "X")], Some("G"), None)),
+            "G"
+        );
+    }
+
+    #[test]
+    fn local_data_dir_per_platform() {
+        let win = dir_input("win32", &[], Some("H"), None);
+        let mac = dir_input("darwin", &[], Some("H"), None);
+        let lin = dir_input("linux", &[], Some("H"), None);
+
+        assert_eq!(local_data_dir(&win), join_path("H", &["AppData", "Local"]));
+        assert_eq!(
+            local_data_dir(&dir_input("linux", &[("LOCALAPPDATA", "L")], Some("H"), None)),
+            "L"
+        );
+        assert_eq!(
+            local_data_dir(&mac),
+            join_path("H", &["Library", "Application Support"])
+        );
+        assert_eq!(local_data_dir(&lin), join_path("H", &[".local", "share"]));
+        assert_eq!(
+            local_data_dir(&dir_input("linux", &[("XDG_DATA_HOME", "D")], Some("H"), None)),
+            "D"
+        );
+        assert_eq!(
+            local_data_dir(&dir_input("linux", &[("APPDATA", "A")], Some("H"), None)),
+            join_path("H", &[".local", "share"])
+        );
+    }
+
+    #[test]
+    fn zotero_profiles_dir_per_platform() {
+        let win = dir_input("win32", &[], Some("H"), None);
+        let mac = dir_input("darwin", &[], Some("H"), None);
+
+        assert_eq!(
+            zotero_profiles_dir(&win),
+            join_path("H", &["AppData", "Roaming", "Zotero", "Zotero", "Profiles"])
+        );
+        assert_eq!(
+            zotero_profiles_dir(&dir_input("win32", &[("APPDATA", "A")], Some("H"), None)),
+            join_path("A", &["Zotero", "Zotero", "Profiles"])
+        );
+        assert_eq!(
+            zotero_profiles_dir(&mac),
+            join_path("H", &["Library", "Application Support", "Zotero", "Profiles"])
+        );
+        assert_eq!(
+            zotero_profiles_dir(&dir_input("linux", &[("XDG_CONFIG_HOME", "X")], Some("H"), None)),
+            join_path("H", &[".zotero", "zotero"])
+        );
+        assert_eq!(
+            zotero_profiles_dir(&dir_input("linux", &[("APPDATA", "A")], Some("H"), None)),
+            join_path("A", &["Zotero", "Zotero", "Profiles"])
+        );
+    }
+
+    #[test]
+    fn mendeley_data_dirs_per_platform() {
+        let win = dir_input("win32", &[], Some("H"), None);
+        let mac = dir_input("darwin", &[], Some("H"), None);
+        let lin = dir_input("linux", &[], Some("H"), None);
+
+        assert_eq!(
+            mendeley_data_dirs(&win),
+            vec![
+                join_path("H", &["AppData", "Local", "Mendeley Ltd", "Mendeley Desktop"]),
+                join_path("H", &["AppData", "Local", "Mendeley Ltd.", "Mendeley Desktop"]),
+            ]
+        );
+        assert_eq!(
+            mendeley_data_dirs(&dir_input("win32", &[("LOCALAPPDATA", "L")], Some("H"), None))[0],
+            join_path("L", &["Mendeley Ltd", "Mendeley Desktop"])
+        );
+        assert_eq!(
+            mendeley_data_dirs(&mac),
+            vec![join_path("H", &["Library", "Application Support", "Mendeley Desktop"])]
+        );
+        assert_eq!(
+            mendeley_data_dirs(&lin),
+            vec![join_path("H", &[".local", "share", "data", "Mendeley Ltd.", "Mendeley Desktop"])]
+        );
+        assert_eq!(
+            mendeley_data_dirs(&dir_input("linux", &[("XDG_DATA_HOME", "D")], Some("H"), None)),
+            vec![join_path("D", &["data", "Mendeley Ltd.", "Mendeley Desktop"])]
+        );
+    }
+}

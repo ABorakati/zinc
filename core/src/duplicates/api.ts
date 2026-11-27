@@ -8,6 +8,7 @@ import type { Database } from "bun:sqlite";
 import { HttpError } from "../db";
 import { detectDuplicates, ensureDuplicatesSchema } from "./detect";
 import { resolveLibrary } from "../libraries";
+import { nativeDbFor, parseNativeHttpError } from "../native";
 import { getDuplicateSetDetails, markNotDuplicates, mergeDuplicateItems } from "./merge";
 
 function json(body: unknown, status = 200): Response {
@@ -49,10 +50,24 @@ export async function handleDuplicatesApi(req: Request, db: Database): Promise<R
 		if (parts.length === 0) {
 			if (m === "GET") {
 				const includeSummary = url.searchParams.get("summary") === "1";
+				const library = url.searchParams.has("library") ? resolveLibrary(db, url.searchParams.get("library")) : undefined;
+				const ndb = nativeDbFor(db, "API");
+				if (ndb) {
+					try {
+						return new Response(ndb.detectDuplicatesJson(includeSummary, library ?? null), {
+							status: 200,
+							headers: { "Content-Type": "application/json; charset=utf-8" },
+						});
+					} catch (e) {
+						const http = parseNativeHttpError(e);
+						if (http) throw new HttpError(http.status, http.message);
+						throw e;
+					}
+				}
 				return json(
 					detectDuplicates(db, {
 						includeSummary,
-						library: url.searchParams.has("library") ? resolveLibrary(db, url.searchParams.get("library")) : undefined,
+						library,
 					}),
 				);
 			}

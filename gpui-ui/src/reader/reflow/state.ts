@@ -11,5 +11,11 @@ export function setReflowSettings(patch: Partial<ReadingSettings>): void {
 	setSettingsSig(next);
 	saveSettings(next);
 }
-/** Typography and theme back to the defaults; "open by default" is a separate choice and survives. */
-export const resetReflowSettings = (): void => setReflowSettings({ ...DEFAULT_SETTINGS, openByDefault: settings().openByDefault });
+/** Typography and theme back to the defaults; "open by default" and layout model choices survive. */
+export const resetReflowSettings = (): void =>
+	setReflowSettings({
+		...DEFAULT_SETTINGS,
+		openByDefault: settings().openByDefault,
+		layoutEngine: settings().layoutEngine,
+		onnxAccelerator: settings().onnxAccelerator,
+	});

@@ -1,0 +1,15 @@
+[package]
+name = "zn-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Change log, batch operations, duplicate detection/merging, and library maintenance for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+zn-db = { path = "../zn-db" }
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true

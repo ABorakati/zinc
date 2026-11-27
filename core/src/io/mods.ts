@@ -3,6 +3,7 @@ import type { Creator, ZoteroItemData } from "../api-types";
 import { getSchema } from "../schema-data";
 import { creatorTypeFor, getBase, normalizeDate, setBase, setFirst, textToNoteHtml, type ParsedItem } from "./common";
 import { children, descendants, local, parseXml, path, textOf, type XmlNode } from "./xml";
+import { nativeIo } from "./native";
 import type { ExportItem } from "./bibtex";
 
 const KNOWN_TYPES = new Set(getSchema().itemTypes.map((t) => t.itemType));
@@ -531,6 +532,8 @@ function applyOrigin(origin: XmlNode, data: Record<string, unknown>, itemType: s
 }
 
 export function parseMods(xml: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseModsJson(xml)) as { items: ParsedItem[]; errors: string[] };
 	const items: ParsedItem[] = [];
 	const errors: string[] = [];
 	let root: XmlNode;

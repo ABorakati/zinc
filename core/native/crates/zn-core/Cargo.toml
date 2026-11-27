@@ -1,0 +1,28 @@
+[package]
+name = "zn-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Zinc core facade library (native + wasm32)."
+publish = false
+
+[features]
+default = ["pdf-hayro"]
+pdf-hayro = ["zn-pdf/pdf-hayro", "zn-search/pdf-hayro"]
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+zn-io = { path = "../zn-io" }
+zn-bbt = { path = "../zn-bbt" }
+zn-pdf = { path = "../zn-pdf", default-features = false }
+zn-db = { path = "../zn-db" }
+zn-search = { path = "../zn-search", default-features = false }
+zn-ops = { path = "../zn-ops" }
+zn-sync = { path = "../zn-sync" }
+zn-zport = { path = "../zn-zport" }
+zn-connector = { path = "../zn-connector" }
+zn-mcp = { path = "../zn-mcp" }
+zn-pdf-annot = { path = "../zn-pdf-annot" }
+zn-notes = { path = "../zn-notes" }
+serde.workspace = true
+serde_json.workspace = true

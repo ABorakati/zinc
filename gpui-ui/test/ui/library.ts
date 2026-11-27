@@ -1,8 +1,11 @@
 // The made-up library every UI scenario starts from. Nothing in it comes from a real library; the names say what each item is for.
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as repo from "../../../core/src/db";
 import { addFile, hooks } from "../../../core/src/additems/files";
 import { upsertGroupLibrary } from "../../../core/src/libraries";
+import { nativeSlice } from "../../../core/src/native";
+import { parseBibliography } from "../../../core/src/references/parse";
 import { rebuildSearchIndex } from "../../../core/src/search";
 
 /** The titles scenarios look for. */
@@ -64,6 +67,29 @@ export function makeLibrary(root: string, items: number): string {
 		keepName: true,
 	});
 	hooks.afterImport = afterImport;
+	// Seed reference_cache with the offline-parsed bibliography of demo-article.pdf so fast in-process hayro extraction
+	// never triggers external Crossref enrichment lookups against the offline UI test network fence, while keeping all
+	// real references available to the reader citation card and References tab scenarios.
+	const nativeExtract = nativeSlice("EXTRACT");
+	if (nativeExtract) {
+		const pdfBytes = readFileSync(join(import.meta.dir, "..", "..", "web", "demo-article.pdf"));
+		const extracted = JSON.parse(nativeExtract.extractPdfTextJson(pdfBytes)) as { text?: string };
+		const parsedRefs = extracted.text
+			? parseBibliography(extracted.text).map((e) => ({
+					raw: e.raw,
+					...(e.doi ? { doi: e.doi, url: `https://doi.org/${e.doi}` } : {}),
+					...(e.title ? { title: e.title } : {}),
+					...(e.authors ? { authors: e.authors } : {}),
+					...(e.year ? { year: e.year } : {}),
+				}))
+			: [];
+		db.exec("CREATE TABLE IF NOT EXISTS reference_cache(item_key TEXT PRIMARY KEY, data TEXT, fetched_at TEXT)");
+		db.query("INSERT OR REPLACE INTO reference_cache(item_key, data, fetched_at) VALUES(?, ?, ?)").run(
+			article,
+			JSON.stringify({ source: parsedRefs.length ? "pdf" : "none", references: parsedRefs }),
+			new Date().toISOString(),
+		);
+	}
 	repo.addItemsToCollection(db, methods, [article]);
 
 	const authors = add({

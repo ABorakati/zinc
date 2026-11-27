@@ -2,6 +2,7 @@
 // extra copy of the file in the native worker) and render the page, then cut the region out as BGRA pixels for <img>.setImagePixels.
 // Renders are queued two at a time and the crops are cached (small LRU). A document that nothing has asked a crop of for a while is
 // closed (its native copy of the file and its crops go), whoever the callers are: they come and go with their views and never say so.
+import { nativeSlice } from "../../../../core/src/native";
 import type { ReaderContext } from "../plugins";
 import { PdfDoc } from "../pdf";
 import type { PdfRect } from "./types";
@@ -139,6 +140,15 @@ export function renderRegion(ctx: ReaderContext, page: number, rect: PdfRect, wi
 					cw = Math.max(1, Math.min(r.width - cx, Math.ceil((x2 - x1) * sx)));
 				const cy = Math.floor((ph - y2) * sy),
 					ch = Math.max(1, Math.min(r.height - cy, Math.ceil((y2 - y1) * sy)));
+				const native = nativeSlice("ONNX");
+				if (native?.cropAndTrimBgra) {
+					const cropped = native.cropAndTrimBgra(r.pixels, r.width, r.height, cx, cy, cw, ch, trim, 6);
+					return {
+						width: cropped.width,
+						height: cropped.height,
+						pixels: new Uint8Array(cropped.pixels.buffer, cropped.pixels.byteOffset, cropped.pixels.byteLength),
+					};
+				}
 				const out = new Uint8Array(cw * ch * 4);
 				for (let row = 0; row < ch; row++) {
 					const from = ((cy + row) * r.width + cx) * 4;

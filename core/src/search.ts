@@ -135,8 +135,10 @@ function matchedInAll(db: Database, rowids: number[], match: string): Map<number
 	const hl = (col: number) => `highlight(search, ${col}, '\u0001', '\u0002')`;
 	const rows = db
 		.query(
-			`SELECT rowid, ${[0, 1, 2, 3, 4, 5, 6].map(hl).join(", ")} FROM search
-			 WHERE search MATCH ? AND rowid IN (SELECT value FROM json_each(?))`,
+			`SELECT s.rowid, ${[0, 1, 2, 3, 4, 5, 6].map(hl).join(", ")}
+			 FROM json_each(?2) j
+			 CROSS JOIN search s ON s.rowid = j.value
+			 WHERE search MATCH ?1`,
 		)
 		.values(match, JSON.stringify(rowids)) as [number, ...string[]][];
 	const out = new Map<number, SearchHit["matchedIn"]>(rowids.map((r) => [r, []]));
@@ -163,14 +165,14 @@ export function search(db: Database, q: string, opts: { limit?: number; offset?:
 	const total = (
 		db
 			.query(
-				"SELECT count(*) AS n FROM search s JOIN items i ON i.rowid = s.rowid WHERE search MATCH ? AND i.deleted = 0 AND i.library_id = ?",
+				"SELECT count(*) AS n FROM search s CROSS JOIN items i ON i.rowid = s.rowid WHERE search MATCH ? AND i.deleted = 0 AND i.library_id = ?",
 			)
 			.get(match, library) as { n: number }
 	).n;
 	const ranked = db
 		.query(
 			`SELECT s.rowid AS rowid, bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank
-			 FROM search s JOIN items i ON i.rowid = s.rowid
+			 FROM search s CROSS JOIN items i ON i.rowid = s.rowid
 			 WHERE search MATCH ? AND i.deleted = 0 AND i.library_id = ?
 			 ORDER BY rank LIMIT ? OFFSET ?`,
 		)
@@ -181,8 +183,10 @@ export function search(db: Database, q: string, opts: { limit?: number; offset?:
 					.query(
 						`SELECT s.rowid AS rowid, i.key, i.title, i.creators_summary, i.year,
 								snippet(search, -1, '<mark>', '</mark>', '…', 16) AS snippet
-							 FROM search s JOIN items i ON i.rowid = s.rowid
-							 WHERE search MATCH ?1 AND s.rowid IN (SELECT value FROM json_each(?2))`,
+							 FROM json_each(?2) j
+							 CROSS JOIN search s ON s.rowid = j.value
+							 JOIN items i ON i.rowid = s.rowid
+							 WHERE search MATCH ?1`,
 					)
 					.all(match, JSON.stringify(ranked.map((r) => r.rowid))) as {
 					rowid: number;

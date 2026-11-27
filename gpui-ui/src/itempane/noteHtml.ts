@@ -9,6 +9,7 @@ import { marked } from "marked";
 import TurndownService from "turndown";
 // @ts-expect-error no types for the GFM plugin
 import { gfm } from "turndown-plugin-gfm";
+import { nativeSlice } from "../../../core/src/native";
 import { decodeEntities } from "./util";
 
 type El = { t: string; a: Record<string, string>; c: N[] };
@@ -50,6 +51,8 @@ function parse(html: string): N[] {
 
 let td: TurndownService | undefined;
 export function htmlToMarkdown(html: string): string {
+	const native = nativeSlice("PURE");
+	if (native?.htmlToMarkdown) return native.htmlToMarkdown(html);
 	if (!td) {
 		td = new TurndownService({
 			headingStyle: "atx",
@@ -67,6 +70,8 @@ export function htmlToMarkdown(html: string): string {
 }
 
 export function markdownToHtml(md: string): string {
+	const native = nativeSlice("PURE");
+	if (native?.markdownToHtml) return native.markdownToHtml(md);
 	const html = (marked.parse(md, { async: false, gfm: true, breaks: true }) as string).trim();
 	// like Zotero's editor, keep quotes literal in text (marked writes &quot; / &#39;); tags and their attributes are left alone
 	return html.replace(/(<[^>]*>)|&quot;|&#39;/g, (m, tag: string | undefined) => (tag ? tag : m === "&quot;" ? '"' : "'"));

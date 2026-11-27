@@ -16,6 +16,7 @@ import {
 	type ParsedItem,
 } from "./common";
 import type { ExportItem } from "./bibtex";
+import { nativeIo } from "./native";
 
 const TY_TO_TYPE: Record<string, string> = {
 	JOUR: "journalArticle",
@@ -251,6 +252,8 @@ export function risRecordToItem(r: RisRecord): ParsedItem | null {
 }
 
 export function parseRis(text: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseRisJson(text)) as { items: ParsedItem[]; errors: string[] };
 	const items: ParsedItem[] = [];
 	const errors: string[] = [];
 	const recs = parseRisRecords(text);

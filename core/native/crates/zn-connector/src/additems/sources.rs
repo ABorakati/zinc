@@ -1,0 +1,2391 @@
+//! Add-by-identifier metadata sources, `addByIdentifier`, `createParent`, and `retrieveMetadata`.
+//!
+//! Mirrors `core/src/additems/{sources,add,parent,retrieve}.ts` over `SqlBackend`, `HttpBackend`, and `FsBackend`.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::additems::api::{reparent_item, AddFileEnv};
+use crate::additems::identifiers::{find_arxiv_id, normalize_isbn, parse_identifiers, IdKind, ParsedId};
+use zn_db::db::collections::add_items_to_collection;
+use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions, ItemDetail};
+use zn_db::db::keys::resolve_now_iso;
+use zn_db::db::libraries::{
+    assert_files_writable, assert_writable, library_of_collection, library_of_item, USER_LIBRARY,
+};
+use zn_base::error::{CoreError, CoreResult};
+use zn_search::extract::pdf_hayro::extract_pdf_text;
+use zn_db::files::storage::resolve_stored_path_with_base;
+use zn_ops::maintenance::{rename_files_with_fs, RenameOptions, RenameStatus};
+use crate::references::ids::{item_doi, normalize_doi};
+use crate::references::sources::{
+    compact_map, crossref_query, crossref_work, encode_uri_component, get_json, http_get_bytes,
+    strip_markup, with_mailto, NetOptions,
+};
+use zn_search::search::fts::index_item;
+use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
+
+const EUTILS: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
+const HEAD_CHARS: usize = 20_000;
+
+// -----------------------------------------------------------------------------
+// API & internal types
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddFailed {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddExisting {
+    pub id: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddByIdentifierResult {
+    pub added: Vec<ItemDetail>,
+    pub failed: Vec<AddFailed>,
+    pub existing: Vec<AddExisting>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateParentRequest {
+    #[serde(default)]
+    pub item_key: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub item_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateParentResult {
+    pub parent: ItemDetail,
+    pub item: ItemDetail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetrieveStatus {
+    Retrieved,
+    Existing,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetrieveVia {
+    Doi,
+    Arxiv,
+    Title,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrieveResult {
+    pub attachment_key: String,
+    pub status: RetrieveStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<RetrieveVia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrieveOptions {
+    #[serde(default = "default_true")]
+    pub rename: bool,
+    #[serde(default = "default_true")]
+    pub auto_tag: bool,
+    #[serde(skip)]
+    pub mailto: Option<String>,
+    #[serde(skip)]
+    pub net: NetOptions,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RetrieveOptions {
+    fn default() -> Self {
+        Self {
+            rename: true,
+            auto_tag: true,
+            mailto: None,
+            net: NetOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrieveResponse {
+    pub results: Vec<RetrieveResult>,
+    pub items: Vec<ItemDetail>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KnownIdentifiers {
+    pub doi: HashMap<String, String>,
+    pub pmid: HashMap<String, String>,
+    pub pmcid: HashMap<String, String>,
+    pub isbn: HashMap<String, String>,
+    pub arxiv: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemIdentifiers {
+    pub doi: Option<String>,
+    pub pmid: Option<String>,
+    pub pmcid: Option<String>,
+    pub isbns: Vec<String>,
+    pub arxiv: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// XML & entity helpers (sources.ts)
+// -----------------------------------------------------------------------------
+
+fn code_point_char(n: u32) -> char {
+    char::from_u32(n).unwrap_or('\u{FFFD}')
+}
+
+pub fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let b = s.as_bytes();
+    while i < b.len() {
+        if b[i] == b'&' {
+            if let Some(rel_semi) = s[i..].find(';') {
+                let ent = &s[i + 1..i + rel_semi];
+                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    if !hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            out.push(code_point_char(cp));
+                            i += rel_semi + 1;
+                            continue;
+                        }
+                    }
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    if !dec.is_empty() && dec.bytes().all(|c| c.is_ascii_digit()) {
+                        if let Ok(cp) = dec.parse::<u32>() {
+                            out.push(code_point_char(cp));
+                            i += rel_semi + 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    let named = match ent {
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "amp" => Some('&'),
+                        _ => None,
+                    };
+                    if let Some(ch) = named {
+                        out.push(ch);
+                        i += rel_semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_xml_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            rest = &after[close + 1..];
+        } else {
+            out.push('<');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse_ws_trim(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn find_tag_spans<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find(&open_pat) {
+        let start = pos + rel;
+        let after_name = start + open_pat.len();
+        if after_name >= xml.len() {
+            break;
+        }
+        let next_b = xml.as_bytes()[after_name];
+        if next_b != b'>' && !next_b.is_ascii_whitespace() {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        let gt_pos = after_name + rel_gt;
+        let attrs = &xml[after_name..gt_pos];
+        let inner_start = gt_pos + 1;
+        let Some(rel_close) = xml[inner_start..].find(&close_pat) else {
+            break;
+        };
+        let close_pos = inner_start + rel_close;
+        out.push((attrs, &xml[inner_start..close_pos]));
+        pos = close_pos + close_pat.len();
+    }
+    out
+}
+
+/// Raw inner XML blocks of every `<tag ...>...</tag>`.
+pub fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
+    find_tag_spans(xml, tag)
+        .into_iter()
+        .map(|(_, inner)| inner.to_owned())
+        .collect()
+}
+
+/// Text of every `<tag ...>...</tag>` (tags stripped, entities decoded, whitespace collapsed).
+pub fn xml_all(xml: &str, tag: &str) -> Vec<String> {
+    find_tag_spans(xml, tag)
+        .into_iter()
+        .map(|(_, inner)| collapse_ws_trim(&decode_entities(&strip_xml_tags(inner))))
+        .collect()
+}
+
+pub fn xml_one(xml: &str, tag: &str) -> Option<String> {
+    xml_all(xml, tag).into_iter().next().filter(|s| !s.is_empty())
+}
+
+fn extract_attr_ci(attrs: &str, attr_name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{}=\"", attr_name.to_ascii_lowercase());
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let idx = from + rel;
+        let prev_ok = idx == 0
+            || attrs[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if prev_ok {
+            let val_start = idx + needle.len();
+            if let Some(end_rel) = attrs[val_start..].find('"') {
+                return Some(attrs[val_start..val_start + end_rel].to_owned());
+            }
+        }
+        from = idx + needle.len();
+    }
+    None
+}
+
+fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open_pat = format!("<{}", tag.to_ascii_lowercase());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(&open_pat) {
+        let start = pos + rel;
+        let after = start + open_pat.len();
+        if after < xml.len() && xml.as_bytes()[after].is_ascii_whitespace() {
+            if let Some(gt_rel) = xml[after..].find('>') {
+                let attrs = &xml[after..after + gt_rel];
+                if let Some(v) = extract_attr_ci(attrs, attr) {
+                    return Some(v);
+                }
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+fn split_name(full: &str) -> Value {
+    let t = full.trim();
+    if let Some((last, first)) = t.split_once(',') {
+        return serde_json::json!({
+            "creatorType": "author",
+            "firstName": first.trim(),
+            "lastName": last.trim(),
+        });
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() < 2 {
+        return serde_json::json!({
+            "creatorType": "author",
+            "name": t,
+        });
+    }
+    serde_json::json!({
+        "creatorType": "author",
+        "firstName": parts[..parts.len() - 1].join(" "),
+        "lastName": parts[parts.len() - 1],
+    })
+}
+
+fn month_code(m: &str) -> Option<&'static str> {
+    if !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) {
+        return match m.parse::<u32>().ok()? {
+            1 => Some("01"),
+            2 => Some("02"),
+            3 => Some("03"),
+            4 => Some("04"),
+            5 => Some("05"),
+            6 => Some("06"),
+            7 => Some("07"),
+            8 => Some("08"),
+            9 => Some("09"),
+            10 => Some("10"),
+            11 => Some("11"),
+            12 => Some("12"),
+            _ => None,
+        };
+    }
+    let prefix: String = m.chars().take(3).collect::<String>().to_ascii_lowercase();
+    match prefix.as_str() {
+        "jan" => Some("01"),
+        "feb" => Some("02"),
+        "mar" => Some("03"),
+        "apr" => Some("04"),
+        "may" => Some("05"),
+        "jun" => Some("06"),
+        "jul" => Some("07"),
+        "aug" => Some("08"),
+        "sep" => Some("09"),
+        "oct" => Some("10"),
+        "nov" => Some("11"),
+        "dec" => Some("12"),
+        _ => None,
+    }
+}
+
+fn pubmed_date(article: &str) -> Option<String> {
+    let d = xml_blocks(article, "PubDate").into_iter().next()?;
+    if let Some(y) = xml_one(&d, "Year") {
+        let mm = xml_one(&d, "Month").and_then(|m| month_code(&m));
+        let day = xml_one(&d, "Day");
+        let mut parts = vec![y];
+        if let Some(m) = mm {
+            parts.push(m.to_owned());
+            if let Some(dy) = day {
+                if dy.len() == 1 {
+                    parts.push(format!("0{dy}"));
+                } else {
+                    parts.push(dy);
+                }
+            }
+        }
+        return Some(parts.join("-"));
+    }
+    let medline = xml_one(&d, "MedlineDate")?;
+    let b = medline.as_bytes();
+    for i in 0..=b.len().saturating_sub(4) {
+        if b[i..i + 4].iter().all(u8::is_ascii_digit) {
+            return Some(medline[i..i + 4].to_owned());
+        }
+    }
+    None
+}
+
+pub fn pubmed_to_item(article: &str) -> Map<String, Value> {
+    let med = xml_blocks(article, "MedlineCitation")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| article.to_owned());
+    let pmid = xml_one(&med, "PMID");
+    let art = xml_blocks(&med, "Article")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| med.clone());
+
+    let mut creators = Vec::new();
+    for a in xml_blocks(&art, "Author") {
+        let last = xml_one(&a, "LastName");
+        let first = xml_one(&a, "ForeName").or_else(|| xml_one(&a, "Initials"));
+        let coll = xml_one(&a, "CollectiveName");
+        if let Some(l) = last {
+            creators.push(serde_json::json!({
+                "creatorType": "author",
+                "firstName": first.unwrap_or_default(),
+                "lastName": l,
+            }));
+        } else if let Some(c) = coll {
+            creators.push(serde_json::json!({
+                "creatorType": "author",
+                "name": c,
+            }));
+        }
+    }
+
+    let mut abstract_parts = Vec::new();
+    for (attrs, inner) in find_tag_spans(&art, "AbstractText") {
+        let label = extract_attr_ci(attrs, "Label");
+        let text = collapse_ws_trim(&decode_entities(&strip_xml_tags(inner)));
+        if !text.is_empty() {
+            if let Some(lbl) = label {
+                abstract_parts.push(format!("{}: {text}", decode_entities(&lbl)));
+            } else {
+                abstract_parts.push(text);
+            }
+        }
+    }
+
+    let ids = xml_blocks(article, "PubmedData")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let doi_raw = find_tag_spans(&ids, "ArticleId")
+        .into_iter()
+        .find(|(attrs, _)| extract_attr_ci(attrs, "IdType").as_deref() == Some("doi"))
+        .map(|(_, inner)| inner.trim().to_owned())
+        .or_else(|| {
+            find_tag_spans(&art, "ELocationId")
+                .into_iter()
+                .find(|(attrs, _)| extract_attr_ci(attrs, "EIdType").as_deref() == Some("doi"))
+                .map(|(_, inner)| inner.trim().to_owned())
+        });
+    let doi = doi_raw.as_deref().and_then(normalize_doi);
+    let pmcid = find_tag_spans(&ids, "ArticleId")
+        .into_iter()
+        .find(|(attrs, _)| extract_attr_ci(attrs, "IdType").as_deref() == Some("pmc"))
+        .map(|(_, inner)| inner.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let journal = xml_blocks(&art, "Journal")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let issn = xml_one(&journal, "ISSN");
+    let extra_lines = [
+        pmid.as_ref().map(|p| format!("PMID: {p}")),
+        pmcid.as_ref().map(|p| format!("PMCID: {p}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let mut tags = Vec::new();
+    let mut seen_tags = HashSet::new();
+    for raw_tag in xml_all(&med, "DescriptorName")
+        .into_iter()
+        .chain(xml_all(&med, "Keyword"))
+    {
+        let t = raw_tag.trim();
+        if !t.is_empty() && seen_tags.insert(t.to_lowercase()) {
+            tags.push(serde_json::json!({ "tag": t, "type": 1 }));
+        }
+    }
+
+    let title = strip_markup(xml_one(&art, "ArticleTitle").as_deref().unwrap_or(""));
+    let title = title.strip_suffix('.').unwrap_or(&title).to_owned();
+
+    let mut out = Map::new();
+    out.insert("itemType".into(), Value::String("journalArticle".into()));
+    out.insert("title".into(), Value::String(title));
+    if !creators.is_empty() {
+        out.insert("creators".into(), Value::Array(creators));
+    }
+    if !abstract_parts.is_empty() {
+        out.insert(
+            "abstractNote".into(),
+            Value::String(abstract_parts.join("\n\n")),
+        );
+    }
+    if let Some(pt) = xml_one(&journal, "Title") {
+        out.insert("publicationTitle".into(), Value::String(pt));
+    }
+    if let Some(iso) = xml_one(&med, "ISOAbbreviation").or_else(|| xml_one(&journal, "ISOAbbreviation")) {
+        out.insert("journalAbbreviation".into(), Value::String(iso));
+    }
+    if let Some(v) = xml_one(&journal, "Volume") {
+        out.insert("volume".into(), Value::String(v));
+    }
+    if let Some(i) = xml_one(&journal, "Issue") {
+        out.insert("issue".into(), Value::String(i));
+    }
+    if let Some(p) = xml_one(&art, "MedlinePgn") {
+        out.insert("pages".into(), Value::String(p));
+    }
+    if let Some(d) = pubmed_date(&art) {
+        out.insert("date".into(), Value::String(d));
+    }
+    if let Some(d) = doi {
+        out.insert("DOI".into(), Value::String(d));
+    }
+    if let Some(i) = issn {
+        out.insert("ISSN".into(), Value::String(i));
+    }
+    if let Some(l) = xml_one(&art, "Language") {
+        out.insert("language".into(), Value::String(l));
+    }
+    if let Some(p) = pmid {
+        out.insert(
+            "url".into(),
+            Value::String(format!("https://pubmed.ncbi.nlm.nih.gov/{p}/")),
+        );
+    }
+    if !extra_lines.is_empty() {
+        out.insert("extra".into(), Value::String(extra_lines));
+    }
+    if !tags.is_empty() {
+        out.insert("tags".into(), Value::Array(tags));
+    }
+    compact_map(out)
+}
+
+pub fn fetch_pubmed(
+    http: &dyn HttpBackend,
+    pmid: &str,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let url = with_mailto(
+        &format!(
+            "{EUTILS}/efetch.fcgi?db=pubmed&id={}&retmode=xml",
+            encode_uri_component(pmid)
+        ),
+        mailto,
+    );
+    let Some(bytes) = http_get_bytes(http, &url, "application/xml, text/xml, */*", opts)? else {
+        return Ok(None);
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    let art = xml_blocks(&xml, "PubmedArticle")
+        .into_iter()
+        .next()
+        .or_else(|| xml_blocks(&xml, "PubmedBookArticle").into_iter().next());
+    let Some(art) = art else {
+        return Ok(None);
+    };
+    let item = pubmed_to_item(&art);
+    if item
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Ok(Some(item))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn europe_pmc_to_item(r: &Value) -> Map<String, Value> {
+    let creators: Vec<Value> = r
+        .get("authorList")
+        .and_then(|al| al.get("author"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|a| {
+                    if let Some(last) = a.get("lastName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        let first = a
+                            .get("firstName")
+                            .or_else(|| a.get("initials"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        serde_json::json!({
+                            "creatorType": "author",
+                            "firstName": first,
+                            "lastName": last,
+                        })
+                    } else if let Some(coll) = a.get("collectiveName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        serde_json::json!({
+                            "creatorType": "author",
+                            "name": coll,
+                        })
+                    } else {
+                        split_name(a.get("fullName").and_then(Value::as_str).unwrap_or(""))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let j = r.get("journalInfo");
+    let doi = r.get("doi").and_then(Value::as_str).and_then(normalize_doi);
+    let pmid = r.get("pmid").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let pmcid = r.get("pmcid").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let extra = [
+        pmid.map(|p| format!("PMID: {p}")),
+        pmcid.map(|p| format!("PMCID: {p}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let tags: Vec<Value> = r
+        .get("keywordList")
+        .and_then(|kl| kl.get("keyword"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|k| match k {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        Some(serde_json::json!({ "tag": s.trim(), "type": 1 }))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let title_raw = r.get("title").and_then(Value::as_str).unwrap_or("");
+    let title = strip_markup(title_raw);
+    let title = title.strip_suffix('.').unwrap_or(&title).to_owned();
+
+    let mut out = Map::new();
+    out.insert("itemType".into(), Value::String("journalArticle".into()));
+    out.insert("title".into(), Value::String(title));
+    if !creators.is_empty() {
+        out.insert("creators".into(), Value::Array(creators));
+    }
+    if let Some(abs) = r.get("abstractText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("abstractNote".into(), Value::String(strip_markup(abs)));
+    }
+    if let Some(pt) = j
+        .and_then(|x| x.get("journal"))
+        .and_then(|x| x.get("title"))
+        .and_then(Value::as_str)
+    {
+        out.insert("publicationTitle".into(), Value::String(pt.to_owned()));
+    }
+    if let Some(iso) = j
+        .and_then(|x| x.get("journal"))
+        .and_then(|x| x.get("isoabbreviation"))
+        .and_then(Value::as_str)
+    {
+        out.insert("journalAbbreviation".into(), Value::String(iso.to_owned()));
+    }
+    if let Some(v) = j.and_then(|x| x.get("volume")) {
+        if let Some(s) = v.as_str() {
+            out.insert("volume".into(), Value::String(s.to_owned()));
+        } else if let Some(n) = v.as_i64() {
+            out.insert("volume".into(), Value::String(n.to_string()));
+        }
+    }
+    if let Some(i) = j.and_then(|x| x.get("issue")) {
+        if let Some(s) = i.as_str() {
+            out.insert("issue".into(), Value::String(s.to_owned()));
+        } else if let Some(n) = i.as_i64() {
+            out.insert("issue".into(), Value::String(n.to_string()));
+        }
+    }
+    if let Some(p) = r.get("pageInfo").and_then(Value::as_str) {
+        out.insert("pages".into(), Value::String(p.to_owned()));
+    }
+    let date = r
+        .get("firstPublicationDate")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            j.and_then(|x| x.get("yearOfPublication"))
+                .and_then(Value::as_i64)
+                .map(|y| y.to_string())
+        })
+        .or_else(|| {
+            r.get("pubYear").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => n.as_i64().map(|y| y.to_string()),
+                _ => None,
+            })
+        });
+    if let Some(d) = date {
+        out.insert("date".into(), Value::String(d));
+    }
+    if let Some(ref d) = doi {
+        out.insert("DOI".into(), Value::String(d.clone()));
+    }
+    if let Some(issn) = j
+        .and_then(|x| x.get("journal"))
+        .and_then(|x| x.get("issn"))
+        .and_then(Value::as_str)
+    {
+        out.insert("ISSN".into(), Value::String(issn.to_owned()));
+    }
+    let url = pmcid
+        .map(|p| format!("https://www.ncbi.nlm.nih.gov/pmc/articles/{p}/"))
+        .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+    if let Some(u) = url {
+        out.insert("url".into(), Value::String(u));
+    }
+    if !extra.is_empty() {
+        out.insert("extra".into(), Value::String(extra));
+    }
+    if !tags.is_empty() {
+        out.insert("tags".into(), Value::Array(tags));
+    }
+    compact_map(out)
+}
+
+pub fn fetch_pmc(
+    http: &dyn HttpBackend,
+    pmcid: &str,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let q = encode_uri_component(&format!("PMCID:{pmcid}"));
+    let url = format!(
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={q}&format=json&resultType=core&pageSize=1"
+    );
+    let Some(res) = get_json(http, &url, opts)? else {
+        return Ok(None);
+    };
+    let Some(r) = res
+        .get("resultList")
+        .and_then(|rl| rl.get("result"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(None);
+    };
+    if r.get("title")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Ok(None);
+    }
+    Ok(Some(europe_pmc_to_item(r)))
+}
+
+pub fn arxiv_to_item(entry: &str, id: &str) -> Map<String, Value> {
+    let creators: Vec<Value> = xml_blocks(entry, "author")
+        .into_iter()
+        .map(|a| split_name(xml_one(&a, "name").as_deref().unwrap_or("")))
+        .filter(|c| {
+            c.get("name").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || c.get("lastName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .collect();
+    let doi = xml_one(entry, "arxiv:doi")
+        .as_deref()
+        .and_then(normalize_doi);
+    let published = xml_one(entry, "published")
+        .map(|s| s.chars().take(10).collect::<String>());
+    let category = xml_attr(entry, "arxiv:primary_category", "term")
+        .or_else(|| xml_attr(entry, "category", "term"));
+    let journal_ref = xml_one(entry, "arxiv:journal_ref");
+    let extra = [
+        Some(format!(
+            "arXiv:{id}{}",
+            category
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default()
+        )),
+        journal_ref.map(|j| format!("Journal reference: {j}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let mut tags = Vec::new();
+    let lower = entry.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<category") {
+        let start = pos + rel;
+        let after = start + 9;
+        if after < entry.len() && entry.as_bytes()[after].is_ascii_whitespace() {
+            if let Some(gt_rel) = entry[after..].find('>') {
+                let attrs = &entry[after..after + gt_rel];
+                if let Some(term) = extract_attr_ci(attrs, "term") {
+                    let t = term.trim();
+                    if !t.is_empty() {
+                        tags.push(serde_json::json!({ "tag": t, "type": 1 }));
+                    }
+                }
+            }
+        }
+        pos = after;
+    }
+
+    let mut out = Map::new();
+    out.insert("itemType".into(), Value::String("preprint".into()));
+    if let Some(t) = xml_one(entry, "title") {
+        out.insert("title".into(), Value::String(t));
+    }
+    if !creators.is_empty() {
+        out.insert("creators".into(), Value::Array(creators));
+    }
+    if let Some(s) = xml_one(entry, "summary") {
+        out.insert("abstractNote".into(), Value::String(s));
+    }
+    if let Some(d) = published {
+        out.insert("date".into(), Value::String(d));
+    }
+    out.insert("repository".into(), Value::String("arXiv".into()));
+    out.insert("archiveID".into(), Value::String(format!("arXiv:{id}")));
+    out.insert(
+        "DOI".into(),
+        Value::String(doi.unwrap_or_else(|| format!("10.48550/arXiv.{id}"))),
+    );
+    out.insert(
+        "url".into(),
+        Value::String(format!("https://arxiv.org/abs/{id}")),
+    );
+    out.insert("extra".into(), Value::String(extra));
+    if !tags.is_empty() {
+        out.insert("tags".into(), Value::Array(tags));
+    }
+    compact_map(out)
+}
+
+pub fn fetch_arxiv(
+    http: &dyn HttpBackend,
+    id: &str,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let url = format!(
+        "https://export.arxiv.org/api/query?id_list={}&max_results=1",
+        encode_uri_component(id)
+    );
+    let Some(bytes) = http_get_bytes(http, &url, "application/atom+xml, application/xml", opts)? else {
+        return Ok(None);
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    let Some(entry) = xml_blocks(&xml, "entry").into_iter().next() else {
+        return Ok(None);
+    };
+    let Some(title) = xml_one(&entry, "title") else {
+        return Ok(None);
+    };
+    if title.eq_ignore_ascii_case("error") || entry.contains("api/errors") {
+        return Ok(None);
+    }
+    Ok(Some(arxiv_to_item(&entry, id)))
+}
+
+pub fn open_library_to_item(b: &Value, isbn: &str) -> Map<String, Value> {
+    let creators: Vec<Value> = b
+        .get("authors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|a| split_name(a.get("name").and_then(Value::as_str).unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default();
+    let title = match (
+        b.get("title").and_then(Value::as_str),
+        b.get("subtitle").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) {
+        (Some(t), Some(sub)) => Some(format!("{t}: {sub}")),
+        (Some(t), None) => Some(t.to_owned()),
+        _ => None,
+    };
+    let tags: Vec<Value> = b
+        .get("subjects")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| match s {
+                    Value::String(st) if !st.trim().is_empty() => {
+                        Some(serde_json::json!({ "tag": st.trim(), "type": 1 }))
+                    }
+                    Value::Object(o) => o
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(|x| serde_json::json!({ "tag": x, "type": 1 })),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = Map::new();
+    out.insert("itemType".into(), Value::String("book".into()));
+    if let Some(t) = title {
+        out.insert("title".into(), Value::String(t));
+    }
+    if !creators.is_empty() {
+        out.insert("creators".into(), Value::Array(creators));
+    }
+    if let Some(d) = b.get("publish_date").and_then(Value::as_str) {
+        out.insert("date".into(), Value::String(d.to_owned()));
+    }
+    if let Some(p) = b
+        .get("publishers")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("name"))
+        .and_then(Value::as_str)
+    {
+        out.insert("publisher".into(), Value::String(p.to_owned()));
+    }
+    if let Some(p) = b
+        .get("publish_places")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("name"))
+        .and_then(Value::as_str)
+    {
+        out.insert("place".into(), Value::String(p.to_owned()));
+    }
+    if let Some(n) = b.get("number_of_pages").and_then(Value::as_i64)
+        && n != 0
+    {
+        out.insert("numPages".into(), Value::String(n.to_string()));
+    }
+    out.insert("ISBN".into(), Value::String(isbn.to_owned()));
+    if let Some(u) = b.get("url").and_then(Value::as_str) {
+        out.insert("url".into(), Value::String(u.to_owned()));
+    }
+    if !tags.is_empty() {
+        out.insert("tags".into(), Value::Array(tags));
+    }
+    compact_map(out)
+}
+
+pub fn google_books_to_item(v: &Value, isbn: &str) -> Map<String, Value> {
+    let creators: Vec<Value> = v
+        .get("authors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(split_name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let title = match (
+        v.get("title").and_then(Value::as_str),
+        v.get("subtitle").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) {
+        (Some(t), Some(sub)) => Some(format!("{t}: {sub}")),
+        (Some(t), None) => Some(t.to_owned()),
+        _ => None,
+    };
+    let tags: Vec<Value> = v
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| serde_json::json!({ "tag": s, "type": 1 }))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = Map::new();
+    out.insert("itemType".into(), Value::String("book".into()));
+    if let Some(t) = title {
+        out.insert("title".into(), Value::String(t));
+    }
+    if !creators.is_empty() {
+        out.insert("creators".into(), Value::Array(creators));
+    }
+    if let Some(d) = v.get("publishedDate").and_then(Value::as_str) {
+        out.insert("date".into(), Value::String(d.to_owned()));
+    }
+    if let Some(p) = v.get("publisher").and_then(Value::as_str) {
+        out.insert("publisher".into(), Value::String(p.to_owned()));
+    }
+    if let Some(n) = v.get("pageCount").and_then(Value::as_i64)
+        && n != 0
+    {
+        out.insert("numPages".into(), Value::String(n.to_string()));
+    }
+    if let Some(desc) = v.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("abstractNote".into(), Value::String(strip_markup(desc)));
+    }
+    if let Some(lang) = v.get("language").and_then(Value::as_str) {
+        out.insert("language".into(), Value::String(lang.to_owned()));
+    }
+    out.insert("ISBN".into(), Value::String(isbn.to_owned()));
+    if let Some(u) = v
+        .get("canonicalVolumeLink")
+        .or_else(|| v.get("infoLink"))
+        .and_then(Value::as_str)
+    {
+        out.insert("url".into(), Value::String(u.to_owned()));
+    }
+    if !tags.is_empty() {
+        out.insert("tags".into(), Value::Array(tags));
+    }
+    compact_map(out)
+}
+
+pub fn fetch_isbn(
+    http: &dyn HttpBackend,
+    isbn: &str,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let ol_url = format!(
+        "https://openlibrary.org/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data"
+    );
+    if let Ok(Some(res)) = get_json(http, &ol_url, opts)
+        && let Some(b) = res.get(format!("ISBN:{isbn}"))
+        && b.get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(Some(open_library_to_item(b, isbn)));
+    }
+    let gb_url = format!("https://www.googleapis.com/books/v1/volumes?q=isbn:{isbn}&maxResults=1");
+    let Some(g) = get_json(http, &gb_url, opts)? else {
+        return Ok(None);
+    };
+    let Some(v) = g
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("volumeInfo"))
+    else {
+        return Ok(None);
+    };
+    if v.get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Ok(Some(google_books_to_item(v, isbn)))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn fetch_doi(
+    http: &dyn HttpBackend,
+    doi: &str,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let lower = doi.to_ascii_lowercase();
+    if let Some(arx_id) = lower.strip_prefix("10.48550/arxiv.") {
+        let orig_tail = &doi["10.48550/arxiv.".len()..];
+        if !arx_id.is_empty()
+            && let Ok(Some(item)) = fetch_arxiv(http, orig_tail, opts)
+        {
+            return Ok(Some(item));
+        }
+    }
+    let Some(m) = crossref_work(http, doi, mailto, opts)? else {
+        return Ok(None);
+    };
+    let item = crate::references::sources::crossref_to_item(&m, doi);
+    if item
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Ok(Some(item))
+    } else {
+        Ok(None)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// add.ts
+// -----------------------------------------------------------------------------
+
+fn match_labelled_digits_line(text: &str, label: &str) -> Option<String> {
+    for line in text.split(['\n', '\r']) {
+        let trimmed = line.trim_start();
+        if trimmed.len() >= label.len()
+            && trimmed[..label.len()].eq_ignore_ascii_case(label)
+        {
+            let rest = trimmed[label.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+fn match_labelled_pmcid_line(text: &str) -> Option<String> {
+    for line in text.split(['\n', '\r']) {
+        let trimmed = line.trim_start();
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("pmcid:") {
+            let rest = trimmed[6..].trim_start();
+            if rest.len() >= 4 && rest[..3].eq_ignore_ascii_case("pmc") {
+                let digits: String = rest[3..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    return Some(format!("PMC{digits}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_pmid_in_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let idx = lower.find("pubmed.ncbi.nlm.nih.gov/")?;
+    let start = idx + "pubmed.ncbi.nlm.nih.gov/".len();
+    let digits: String = url[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+fn find_pmcid_in_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("pmc") {
+        let idx = from + rel;
+        let prev_ok = idx == 0
+            || url[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if prev_ok {
+            let digits: String = url[idx + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                let end = idx + 3 + digits.len();
+                let next_ok = end == url.len()
+                    || url[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if next_ok {
+                    return Some(format!("PMC{digits}"));
+                }
+            }
+        }
+        from = idx + 3;
+    }
+    None
+}
+
+pub fn identifiers_of(data: &Map<String, Value>) -> ItemIdentifiers {
+    let extra = data.get("extra").and_then(Value::as_str).unwrap_or("");
+    let url = data.get("url").and_then(Value::as_str).unwrap_or("");
+    let doi = item_doi(data);
+    let pmid = match_labelled_digits_line(extra, "PMID:").or_else(|| find_pmid_in_url(url));
+    let pmcid = match_labelled_pmcid_line(extra).or_else(|| find_pmcid_in_url(url));
+    let isbns = data
+        .get("ISBN")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .filter_map(normalize_isbn)
+                .collect()
+        })
+        .unwrap_or_default();
+    let archive = data.get("archiveID").and_then(Value::as_str).unwrap_or("");
+    let mut arxiv = find_arxiv_id(archive)
+        .or_else(|| find_arxiv_id(extra))
+        .or_else(|| find_arxiv_id(url));
+    if arxiv.is_none()
+        && let Some(ref d) = doi
+        && d.to_ascii_lowercase().starts_with("10.48550/arxiv.")
+    {
+        arxiv = Some(d["10.48550/arxiv.".len()..].to_owned());
+    }
+    ItemIdentifiers {
+        doi,
+        pmid,
+        pmcid,
+        isbns,
+        arxiv,
+    }
+}
+
+fn set_if_new(m: &mut HashMap<String, String>, k: Option<&str>, key: &str) {
+    if let Some(k) = k
+        && !k.is_empty()
+    {
+        m.entry(k.to_owned()).or_insert_with(|| key.to_owned());
+    }
+}
+
+fn register_known(known: &mut KnownIdentifiers, key: &str, data: &Map<String, Value>) {
+    let ids = identifiers_of(data);
+    set_if_new(&mut known.doi, ids.doi.as_deref(), key);
+    set_if_new(&mut known.pmid, ids.pmid.as_deref(), key);
+    set_if_new(&mut known.pmcid, ids.pmcid.as_deref(), key);
+    for isbn in &ids.isbns {
+        set_if_new(&mut known.isbn, Some(isbn.as_str()), key);
+    }
+    set_if_new(&mut known.arxiv, ids.arxiv.as_deref(), key);
+}
+
+fn find_existing(known: &KnownIdentifiers, data: &Map<String, Value>) -> Option<String> {
+    let ids = identifiers_of(data);
+    ids.doi
+        .as_deref()
+        .and_then(|d| known.doi.get(d))
+        .or_else(|| ids.pmid.as_deref().and_then(|p| known.pmid.get(p)))
+        .or_else(|| ids.pmcid.as_deref().and_then(|p| known.pmcid.get(p)))
+        .or_else(|| ids.isbns.iter().find_map(|i| known.isbn.get(i)))
+        .or_else(|| ids.arxiv.as_deref().and_then(|a| known.arxiv.get(a)))
+        .cloned()
+}
+
+fn known_for(known: &KnownIdentifiers, p: &ParsedId) -> Option<String> {
+    match p.kind {
+        IdKind::Doi => known.doi.get(&p.id).cloned(),
+        IdKind::Pmid => known.pmid.get(&p.id).cloned(),
+        IdKind::Pmcid => known.pmcid.get(&p.id).cloned(),
+        IdKind::Isbn => known.isbn.get(&p.id).cloned(),
+        IdKind::Arxiv => known.arxiv.get(&p.id).cloned(),
+    }
+}
+
+pub fn load_known(db: &dyn SqlBackend, library_id: i64) -> CoreResult<KnownIdentifiers> {
+    let mut k = KnownIdentifiers::default();
+    let rows = db.query_rows(
+        "SELECT key, data FROM items
+         WHERE parent_key IS NULL AND deleted = 0 AND library_id = ? AND item_type NOT IN ('attachment','note','annotation')",
+        &[SqlValue::Integer(library_id)],
+    )?;
+    for r in rows {
+        let Some(key) = r.get_str("key") else {
+            continue;
+        };
+        let Some(raw) = r.get_str("data") else {
+            continue;
+        };
+        if let Ok(data) = serde_json::from_str::<Map<String, Value>>(raw) {
+            register_known(&mut k, key, &data);
+        }
+    }
+    Ok(k)
+}
+
+pub fn fetch_by_identifier(
+    http: &dyn HttpBackend,
+    p: &ParsedId,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<Option<Map<String, Value>>> {
+    match p.kind {
+        IdKind::Doi => fetch_doi(http, &p.id, mailto, opts),
+        IdKind::Pmid => fetch_pubmed(http, &p.id, mailto, opts),
+        IdKind::Pmcid => fetch_pmc(http, &p.id, opts),
+        IdKind::Arxiv => fetch_arxiv(http, &p.id, opts),
+        IdKind::Isbn => fetch_isbn(http, &p.id, opts),
+    }
+}
+
+fn kind_label(k: IdKind) -> &'static str {
+    match k {
+        IdKind::Doi => "DOI",
+        IdKind::Pmid => "PMID",
+        IdKind::Pmcid => "PMCID",
+        IdKind::Arxiv => "arXiv ID",
+        IdKind::Isbn => "ISBN",
+    }
+}
+
+pub enum AddOneOutcome {
+    Added(ItemDetail),
+    Existing(String),
+}
+
+pub fn add_one(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    p: &ParsedId,
+    known: &mut KnownIdentifiers,
+    collection_key: Option<&str>,
+    auto_tag: bool,
+    library_id: Option<i64>,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<AddOneOutcome> {
+    if let Some(have) = known_for(known, p) {
+        return Ok(AddOneOutcome::Existing(have));
+    }
+    let Some(mut data) = fetch_by_identifier(http, p, mailto, opts)? else {
+        return Err(CoreError::InvalidInput(format!(
+            "no record found for this {}",
+            kind_label(p.kind)
+        )));
+    };
+    if let Some(dup) = find_existing(known, &data) {
+        return Ok(AddOneOutcome::Existing(dup));
+    }
+    if let Some(ck) = collection_key
+        && !ck.is_empty()
+    {
+        data.insert(
+            "collections".into(),
+            Value::Array(vec![Value::String(ck.to_owned())]),
+        );
+    }
+    if !auto_tag {
+        data.remove("tags");
+    }
+    let detail = create_item(db, &data, library_id, CreateItemOptions::default())?;
+    let key = detail
+        .data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let _ = index_item(db, &key);
+    register_known(known, &key, &detail.data);
+    Ok(AddOneOutcome::Added(detail))
+}
+
+pub fn add_by_identifier(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    text: &str,
+    collection_key: Option<&str>,
+    auto_tag: bool,
+    library_id: Option<i64>,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<AddByIdentifierResult> {
+    if text.trim().is_empty() {
+        return Err(CoreError::http(400, "text is required"));
+    }
+    let parsed = parse_identifiers(text);
+    let mut result = AddByIdentifierResult {
+        added: Vec::new(),
+        failed: parsed
+            .unknown
+            .iter()
+            .map(|id| AddFailed {
+                id: id.clone(),
+                error: "not a recognised identifier (DOI, PMID, PMCID, arXiv ID or ISBN)"
+                    .to_owned(),
+            })
+            .collect(),
+        existing: Vec::new(),
+    };
+    if parsed.ids.is_empty() && parsed.unknown.is_empty() {
+        return Err(CoreError::http(400, "no identifiers found"));
+    }
+    let lib = match library_id {
+        Some(l) => l,
+        None => match collection_key.filter(|s| !s.is_empty()) {
+            Some(ck) => library_of_collection(db, ck)?.unwrap_or(USER_LIBRARY),
+            None => USER_LIBRARY,
+        },
+    };
+    assert_writable(db, lib)?;
+    let mut known = load_known(db, lib)?;
+    for p in parsed.ids {
+        match add_one(
+            db,
+            http,
+            &p,
+            &mut known,
+            collection_key.filter(|s| !s.is_empty()),
+            auto_tag,
+            Some(lib),
+            mailto,
+            opts,
+        ) {
+            Ok(AddOneOutcome::Added(d)) => result.added.push(d),
+            Ok(AddOneOutcome::Existing(k)) => result.existing.push(AddExisting { id: p.raw, key: k }),
+            Err(e) => result.failed.push(AddFailed {
+                id: p.raw,
+                error: match e {
+                    CoreError::InvalidInput(m) => m,
+                    other => other.to_string(),
+                },
+            }),
+        }
+    }
+    Ok(result)
+}
+
+// -----------------------------------------------------------------------------
+// parent.ts
+// -----------------------------------------------------------------------------
+
+pub fn create_parent(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    req: &CreateParentRequest,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+    env: &AddFileEnv,
+) -> CoreResult<CreateParentResult> {
+    if req.item_key.is_empty() {
+        return Err(CoreError::http(400, "itemKey is required"));
+    }
+    let rows = db.query_rows(
+        "SELECT item_type, parent_key FROM items WHERE key = ?",
+        &[SqlValue::Text(req.item_key.clone())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "item not found"));
+    };
+    let item_type = row.get_str("item_type").unwrap_or("");
+    if item_type != "attachment" && item_type != "note" {
+        return Err(CoreError::http(
+            400,
+            "only a standalone attachment or note can get a parent item",
+        ));
+    }
+    if row.get_str("parent_key").is_some_and(|s| !s.is_empty()) {
+        return Err(CoreError::http(400, "the item already has a parent"));
+    }
+
+    let collections: Vec<String> = db
+        .query_rows(
+            "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+            &[SqlValue::Text(req.item_key.clone())],
+        )?
+        .into_iter()
+        .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
+        .collect();
+
+    let lib = library_of_item(db, &req.item_key)?.unwrap_or(USER_LIBRARY);
+    assert_writable(db, lib)?;
+
+    let text = req.text.as_deref().map(str::trim).unwrap_or("");
+    let parent_key = if !text.is_empty() {
+        let parsed = parse_identifiers(text);
+        if parsed.ids.is_empty() {
+            let msg = if let Some(u) = parsed.unknown.first() {
+                format!("{u} is not a recognised identifier (DOI, PMID, PMCID, arXiv ID or ISBN)")
+            } else {
+                "no identifier found".to_owned()
+            };
+            return Err(CoreError::http(400, msg));
+        }
+        if parsed.ids.len() > 1 {
+            return Err(CoreError::http(400, "enter one identifier"));
+        }
+        let mut known = load_known(db, lib)?;
+        let outcome = add_one(
+            db,
+            http,
+            &parsed.ids[0],
+            &mut known,
+            collections.first().map(String::as_str),
+            true,
+            Some(lib),
+            mailto,
+            opts,
+        )
+        .map_err(|e| match e {
+            CoreError::InvalidInput(m) => CoreError::http(404, m),
+            other => other,
+        })?;
+        match outcome {
+            AddOneOutcome::Added(d) => {
+                let pk = d
+                    .data
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                for c in collections.iter().skip(1) {
+                    add_items_to_collection(db, c, &[pk.clone()])?;
+                }
+                pk
+            }
+            AddOneOutcome::Existing(pk) => {
+                for c in &collections {
+                    add_items_to_collection(db, c, &[pk.clone()])?;
+                }
+                pk
+            }
+        }
+    } else {
+        let pt = req.item_type.as_deref().unwrap_or("");
+        if pt.is_empty() {
+            return Err(CoreError::http(
+                400,
+                "itemType is required when no identifier is given",
+            ));
+        }
+        if matches!(pt, "attachment" | "note" | "annotation") {
+            return Err(CoreError::http(
+                400,
+                format!("a {pt} cannot be a parent item"),
+            ));
+        }
+        let mut data = Map::new();
+        data.insert("itemType".into(), Value::String(pt.to_owned()));
+        data.insert(
+            "collections".into(),
+            Value::Array(collections.iter().cloned().map(Value::String).collect()),
+        );
+        let detail = create_item(db, &data, Some(lib), CreateItemOptions::default())?;
+        let pk = detail
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _ = index_item(db, &pk);
+        pk
+    };
+
+    reparent_item(db, &req.item_key, &parent_key, env.now_iso.as_deref())?;
+    let parent = get_item_detail(db, &parent_key)?
+        .ok_or_else(|| CoreError::Sql("parent item missing".into()))?;
+    let item = get_item_detail(db, &req.item_key)?
+        .ok_or_else(|| CoreError::Sql("child item missing".into()))?;
+    Ok(CreateParentResult { parent, item })
+}
+
+// -----------------------------------------------------------------------------
+// retrieve.ts
+// -----------------------------------------------------------------------------
+
+pub fn doi_candidates(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut labelled = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i + 8 <= b.len() {
+        if b[i] == b'1' && b[i + 1] == b'0' && b[i + 2] == b'.' {
+            let mut j = i + 3;
+            let mut digits = 0usize;
+            while j < b.len() && digits < 9 && b[j].is_ascii_digit() {
+                digits += 1;
+                j += 1;
+            }
+            if digits >= 4 && j < b.len() && b[j] == b'/' {
+                let mut end = j + 1;
+                while end < b.len() {
+                    let ch = text[end..].chars().next().unwrap();
+                    if ch.is_whitespace() || matches!(ch, '"' | '<' | '>') {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                if end > j + 1 {
+                    let raw_cand = &text[i..end];
+                    if let Some(doi) = normalize_doi(raw_cand)
+                        && !out.contains(&doi)
+                        && !labelled.contains(&doi)
+                    {
+                        let before_start = text[..i]
+                            .char_indices()
+                            .rev()
+                            .nth(19)
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(0);
+                        let before = text[before_start..i].to_ascii_lowercase();
+                        if before.contains("doi") {
+                            labelled.push(doi);
+                        } else {
+                            out.push(doi);
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+    labelled.extend(out);
+    labelled.truncate(4);
+    labelled
+}
+
+fn is_noise_title_line(l: &str) -> bool {
+    let lower = l.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || l.contains('©')
+    {
+        return true;
+    }
+    // ^\W*\d+\W*$
+    let non_ws: Vec<char> = l.chars().collect();
+    if non_ws.iter().any(|c| c.is_ascii_digit())
+        && non_ws
+            .iter()
+            .all(|c| c.is_ascii_digit() || !(c.is_ascii_alphanumeric() || *c == '_'))
+    {
+        return true;
+    }
+    // ^(abstract|keywords?|introduction)\b
+    for kw in ["abstract", "keywords", "keyword", "introduction"] {
+        if let Some(after) = lower.strip_prefix(kw) {
+            if after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn title_guess(text: &str) -> String {
+    let head: String = text.chars().take(3000).collect();
+    let lines: Vec<String> = head
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .map(collapse_ws_trim)
+        .filter(|l| l.chars().count() >= 15 && !is_noise_title_line(l))
+        .take(3)
+        .collect();
+    lines.join(" ").chars().take(300).collect()
+}
+
+pub fn retrieve_one(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    fs: Option<&dyn FsBackend>,
+    attachment_key: &str,
+    known: Option<&mut KnownIdentifiers>,
+    opts: &RetrieveOptions,
+    env: &AddFileEnv,
+    extract_hook: Option<&mut dyn FnMut(&dyn SqlBackend, &str) -> CoreResult<()>>,
+) -> (RetrieveResult, Option<ItemDetail>) {
+    let fail = |err: String| -> (RetrieveResult, Option<ItemDetail>) {
+        (
+            RetrieveResult {
+                attachment_key: attachment_key.to_owned(),
+                status: RetrieveStatus::Failed,
+                item_key: None,
+                via: None,
+                renamed: None,
+                error: Some(err),
+            },
+            None,
+        )
+    };
+
+    let Ok(rows) = db.query_rows(
+        "SELECT i.parent_key, i.deleted, a.content_type, a.path FROM items i JOIN attachments a ON a.item_key = i.key WHERE i.key = ?",
+        &[SqlValue::Text(attachment_key.to_owned())],
+    ) else {
+        return fail("database error".to_owned());
+    };
+    let Some(row) = rows.first() else {
+        return fail("attachment not found".to_owned());
+    };
+    if row.get_str("parent_key").is_some_and(|s| !s.is_empty()) {
+        return fail("the attachment already has a parent item".to_owned());
+    }
+    let ct = row.get_str("content_type").unwrap_or("");
+    let path = row.get_str("path").unwrap_or("");
+    let is_pdf = ct.to_ascii_lowercase().contains("pdf")
+        || path.to_ascii_lowercase().ends_with(".pdf");
+    if !is_pdf {
+        return fail("not a PDF".to_owned());
+    }
+    if path.is_empty() {
+        return fail("the attachment has no file".to_owned());
+    }
+
+    let lib = library_of_item(db, attachment_key)
+        .ok()
+        .flatten()
+        .unwrap_or(USER_LIBRARY);
+    if let Err(e) = assert_writable(db, lib).and_then(|_| assert_files_writable(db, lib)) {
+        return fail(match e {
+            CoreError::Http { message, .. } => message,
+            other => other.to_string(),
+        });
+    }
+
+    let mut owned_known;
+    let known_ref = match known {
+        Some(k) => k,
+        None => match load_known(db, lib) {
+            Ok(k) => {
+                owned_known = k;
+                &mut owned_known
+            }
+            Err(e) => return fail(e.to_string()),
+        },
+    };
+
+    let existing_ft = db
+        .query_rows(
+            "SELECT content FROM fulltext WHERE attachment_key = ?",
+            &[SqlValue::Text(attachment_key.to_owned())],
+        )
+        .ok()
+        .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)));
+
+    let full_content = if let Some(c) = existing_ft {
+        c
+    } else if let Some(hook) = extract_hook {
+        if let Err(e) = hook(db, attachment_key) {
+            return fail(format!("could not read the PDF text: {e}"));
+        }
+        db.query_rows(
+            "SELECT content FROM fulltext WHERE attachment_key = ?",
+            &[SqlValue::Text(attachment_key.to_owned())],
+        )
+        .ok()
+        .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)))
+        .unwrap_or_default()
+    } else if let Some(fs) = fs {
+        let Some(resolved) = resolve_stored_path_with_base(Some(path), env.base_dir.as_deref()) else {
+            return fail("could not read the PDF text: attachment path unresolved".to_owned());
+        };
+        let bytes = match fs.read_bytes(&resolved) {
+            Ok(b) => b,
+            Err(e) => return fail(format!("could not read the PDF text: {e}")),
+        };
+        let extracted = match extract_pdf_text(&bytes, None, None) {
+            Ok(res) => res,
+            Err(e) => return fail(format!("could not read the PDF text: {e}")),
+        };
+        let now = resolve_now_iso(db, env.now_iso.as_deref());
+        let _ = db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf-hayro', ?)
+             ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+            &[
+                SqlValue::Text(attachment_key.to_owned()),
+                SqlValue::Text(extracted.text.clone()),
+                SqlValue::Text(now),
+            ],
+        );
+        extracted.text
+    } else {
+        return fail("could not read the PDF text: no filesystem backend".to_owned());
+    };
+
+    let head: String = full_content.chars().take(HEAD_CHARS).collect();
+    if head.trim().is_empty() {
+        return fail("the PDF has no text layer (scanned?)".to_owned());
+    }
+
+    let colls: Vec<String> = db
+        .query_rows(
+            "SELECT collection_key FROM collection_items WHERE item_key = ?",
+            &[SqlValue::Text(attachment_key.to_owned())],
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
+        .collect();
+
+    let mut candidates: Vec<(ParsedId, RetrieveVia)> = doi_candidates(&head)
+        .into_iter()
+        .map(|doi| {
+            (
+                ParsedId {
+                    kind: IdKind::Doi,
+                    id: doi.clone(),
+                    raw: doi,
+                },
+                RetrieveVia::Doi,
+            )
+        })
+        .collect();
+    if let Some(arx) = find_arxiv_id(&head) {
+        candidates.push((
+            ParsedId {
+                kind: IdKind::Arxiv,
+                id: arx.clone(),
+                raw: arx,
+            },
+            RetrieveVia::Arxiv,
+        ));
+    }
+
+    let guess = title_guess(&head);
+    let mut last_error = "no DOI, arXiv ID or matching title found in the PDF".to_owned();
+
+    let try_id = |known_ref: &mut KnownIdentifiers,
+                  p: &ParsedId,
+                  via: RetrieveVia|
+     -> CoreResult<(RetrieveResult, Option<ItemDetail>)> {
+        let outcome = add_one(
+            db,
+            http,
+            p,
+            known_ref,
+            colls.first().map(String::as_str),
+            opts.auto_tag,
+            Some(lib),
+            opts.mailto.as_deref(),
+            &opts.net,
+        )?;
+        let (status, parent_key) = match outcome {
+            AddOneOutcome::Added(d) => {
+                let pk = d
+                    .data
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (RetrieveStatus::Retrieved, pk)
+            }
+            AddOneOutcome::Existing(pk) => (RetrieveStatus::Existing, pk),
+        };
+        reparent_item(db, attachment_key, &parent_key, env.now_iso.as_deref())?;
+        if status == RetrieveStatus::Retrieved {
+            for c in colls.iter().skip(1) {
+                add_items_to_collection(db, c, &[parent_key.clone()])?;
+            }
+        }
+        let mut renamed = None;
+        if opts.rename
+            && let Some(fs) = fs
+        {
+            let ropts = RenameOptions {
+                own_storage_dir: env.own_storage_dir.as_deref(),
+                managed_dir: env.managed_dir.as_deref(),
+                base_dir: env.base_dir.as_deref(),
+                now_iso: env.now_iso.as_deref(),
+            };
+            if let Ok(r) = rename_files_with_fs(db, fs, &[attachment_key.to_owned()], &ropts)
+                && r.first().is_some_and(|x| x.status == RenameStatus::Renamed)
+            {
+                renamed = Some(true);
+            }
+        }
+        let detail = get_item_detail(db, &parent_key).ok().flatten();
+        Ok((
+            RetrieveResult {
+                attachment_key: attachment_key.to_owned(),
+                status,
+                item_key: Some(parent_key),
+                via: Some(via),
+                renamed,
+                error: None,
+            },
+            detail,
+        ))
+    };
+
+    for (pid, via) in &candidates {
+        match try_id(known_ref, pid, *via) {
+            Ok(res) => return res,
+            Err(CoreError::Http { message, .. }) => return fail(message),
+            Err(e) => {
+                last_error = match e {
+                    CoreError::InvalidInput(m) => m,
+                    other => other.to_string(),
+                };
+            }
+        }
+    }
+
+    if !guess.is_empty() {
+        match crossref_query(http, &guess, opts.mailto.as_deref(), &opts.net) {
+            Ok(Some(hit)) => {
+                if let Some(ref doi) = hit.doi {
+                    let pid = ParsedId {
+                        kind: IdKind::Doi,
+                        id: doi.clone(),
+                        raw: doi.clone(),
+                    };
+                    match try_id(known_ref, &pid, RetrieveVia::Title) {
+                        Ok(res) => return res,
+                        Err(e) => {
+                            last_error = match e {
+                                CoreError::InvalidInput(m) => m,
+                                other => other.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                last_error = e.to_string();
+            }
+        }
+    }
+
+    fail(last_error)
+}
+
+pub fn retrieve_metadata(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    fs: Option<&dyn FsBackend>,
+    attachment_keys: &[String],
+    opts: &RetrieveOptions,
+    env: &AddFileEnv,
+    mut extract_hook: Option<&mut dyn FnMut(&dyn SqlBackend, &str) -> CoreResult<()>>,
+) -> CoreResult<RetrieveResponse> {
+    if attachment_keys.is_empty() {
+        return Err(CoreError::http(
+            400,
+            "attachmentKeys must be a non-empty array of strings",
+        ));
+    }
+    let mut known_by_lib: HashMap<i64, KnownIdentifiers> = HashMap::new();
+    let mut results = Vec::with_capacity(attachment_keys.len());
+    let mut items: Vec<ItemDetail> = Vec::new();
+    let mut seen_item_keys: HashSet<String> = HashSet::new();
+
+    for key in attachment_keys {
+        let lib = library_of_item(db, key)?.unwrap_or(USER_LIBRARY);
+        if !known_by_lib.contains_key(&lib) {
+            known_by_lib.insert(lib, load_known(db, lib)?);
+        }
+        let known = known_by_lib.get_mut(&lib).unwrap();
+        let hook_reborrow = extract_hook
+            .as_deref_mut()
+            .map(|f| f as &mut dyn FnMut(&dyn SqlBackend, &str) -> CoreResult<()>);
+        let (res, item) = retrieve_one(db, http, fs, key, Some(known), opts, env, hook_reborrow);
+        results.push(res);
+        if let Some(it) = item
+            && let Some(ik) = it.data.get("key").and_then(Value::as_str)
+            && seen_item_keys.insert(ik.to_owned())
+        {
+            items.push(it);
+        }
+    }
+
+    Ok(RetrieveResponse { results, items })
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::additems::api::{add_file_with, AddFileRequest};
+    use zn_db::db::collections::{create_collection, CreateCollectionOptions};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_base::traits::HttpResponse;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    const PUBMED_XML: &str = r#"<?xml version="1.0"?><PubmedArticleSet><PubmedArticle><MedlineCitation><PMID Version="1">31452104</PMID>
+<Article><Journal><ISSN>1469-0705</ISSN><JournalIssue><Volume>55</Volume><Issue>2</Issue><PubDate><Year>2020</Year><Month>Feb</Month></PubDate></JournalIssue><Title>Ultrasound in obstetrics &amp; gynecology</Title><ISOAbbreviation>Ultrasound Obstet Gynecol</ISOAbbreviation></Journal>
+<ArticleTitle>Fetal growth: a <i>new</i> chart.</ArticleTitle><Pagination><MedlinePgn>150-160</MedlinePgn></Pagination>
+<Abstract><AbstractText Label="OBJECTIVE">To build a chart.</AbstractText><AbstractText Label="METHODS">We measured.</AbstractText></Abstract>
+<AuthorList><Author><LastName>Doe</LastName><ForeName>John</ForeName></Author><Author><CollectiveName>The Fetal Group</CollectiveName></Author></AuthorList><Language>eng</Language></Article></MedlineCitation>
+<PubmedData><ArticleIdList><ArticleId IdType="pubmed">31452104</ArticleId><ArticleId IdType="doi">10.1002/UOG.20123</ArticleId><ArticleId IdType="pmc">PMC7000001</ArticleId></ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"#;
+
+    const ARXIV_XML: &str = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1706.03762v7</id><published>2017-06-12T17:57:34Z</published>
+<title>Attention Is
+ All You Need</title><summary>The dominant sequence transduction models.</summary><author><name>Ashish Vaswani</name></author><author><name>Noam Shazeer</name></author>
+<arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.CL" scheme="x"/></entry></feed>"#;
+
+    struct MemFs {
+        files: RefCell<HashMap<String, Vec<u8>>>,
+    }
+
+    impl MemFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(HashMap::new()),
+            }
+        }
+        fn norm(p: &str) -> String {
+            p.replace('\\', "/")
+        }
+    }
+
+    impl FsBackend for MemFs {
+        fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.files
+                .borrow()
+                .get(&Self::norm(path))
+                .cloned()
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+        fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.files.borrow_mut().insert(Self::norm(path), data.to_vec());
+            Ok(())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.files.borrow().contains_key(&Self::norm(path))
+        }
+        fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.files.borrow_mut().remove(&Self::norm(path));
+            Ok(())
+        }
+        fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn read_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn file_size(&self, path: &str) -> CoreResult<u64> {
+            self.files
+                .borrow()
+                .get(&Self::norm(path))
+                .map(|b| b.len() as u64)
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+    }
+
+    struct MockHttp {
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl MockHttp {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpBackend for MockHttp {
+        fn send(&self, req: zn_base::traits::HttpRequest) -> CoreResult<zn_base::traits::HttpResponse> {
+            self.calls.borrow_mut().push(req.url.clone());
+            let ok_json = |v: Value| {
+                Ok(zn_base::traits::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&v).unwrap(),
+                })
+            };
+            let ok_xml = |s: &str| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: s.as_bytes().to_vec(),
+                })
+            };
+            if req.url.contains("api.crossref.org/works/10.1136/bmj-2023-078378") {
+                ok_json(json!({
+                    "message": {
+                        "type": "journal-article",
+                        "title": ["Outcomes after liver transplantation"],
+                        "author": [
+                            { "given": "Jane", "family": "Smith" },
+                            { "given": "Raj", "family": "Patel" }
+                        ],
+                        "container-title": ["BMJ"],
+                        "issued": { "date-parts": [[2023, 11, 2]] },
+                        "volume": "383",
+                        "page": "e078378",
+                        "URL": "https://doi.org/10.1136/bmj-2023-078378"
+                    }
+                }))
+            } else if req.url.contains("api.crossref.org/works/10.1000/pmc.1") {
+                ok_json(json!({ "message": { "type": "journal-article", "title": ["Wrong"] } }))
+            } else if req.url.contains("eutils.ncbi.nlm.nih.gov") && req.url.contains("id=31452104") {
+                ok_xml(PUBMED_XML)
+            } else if req.url.contains("europepmc") && req.url.contains("PMCID%3APMC1234567") {
+                ok_json(json!({
+                    "resultList": {
+                        "result": [{
+                            "title": "A PMC paper.",
+                            "pmid": "111",
+                            "pmcid": "PMC1234567",
+                            "doi": "10.1000/pmc.1",
+                            "authorList": { "author": [{ "firstName": "Ann", "lastName": "Lee" }] },
+                            "journalInfo": { "volume": "5", "issue": "1", "yearOfPublication": 2021, "journal": { "title": "Gut" } },
+                            "abstractText": "Abstract here"
+                        }]
+                    }
+                }))
+            } else if req.url.contains("export.arxiv.org") && req.url.contains("id_list=1706.03762") {
+                ok_xml(ARXIV_XML)
+            } else if req.url.contains("openlibrary.org") && req.url.contains("9780134685991") {
+                ok_json(json!({
+                    "ISBN:9780134685991": {
+                        "title": "Effective Java",
+                        "authors": [{ "name": "Joshua Bloch" }],
+                        "publishers": [{ "name": "Addison-Wesley" }],
+                        "publish_date": "2018",
+                        "number_of_pages": 412,
+                        "publish_places": [{ "name": "Boston" }]
+                    }
+                }))
+            } else if req.url.contains("googleapis.com") && req.url.contains("9780306406157") {
+                ok_json(json!({
+                    "items": [{
+                        "volumeInfo": {
+                            "title": "Gb Book",
+                            "subtitle": "Sub",
+                            "authors": ["Zed Quill"],
+                            "publisher": "P",
+                            "publishedDate": "1999-01-01"
+                        }
+                    }]
+                }))
+            } else if req.url.contains("query.bibliographic") && req.url.contains("Outcomes") {
+                ok_json(json!({
+                    "message": {
+                        "items": [{
+                            "DOI": "10.1136/bmj-2023-078378",
+                            "title": ["Outcomes after liver transplantation"],
+                            "issued": { "date-parts": [[2023]] }
+                        }]
+                    }
+                }))
+            } else {
+                Ok(HttpResponse {
+                    status: 404,
+                    headers: BTreeMap::new(),
+                    body: b"not found".to_vec(),
+                })
+            }
+        }
+    }
+
+    fn setup() -> RusqliteBackend {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_collection(
+            &db,
+            "Coll",
+            None,
+            None,
+            CreateCollectionOptions {
+                key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn add_by_identifier_all_sources_and_dedup() {
+        let db = setup();
+        let http = MockHttp::new();
+        let opts = NetOptions {
+            backoff_ms: 0,
+            retries: 0,
+            ..Default::default()
+        };
+        let r = add_by_identifier(
+            &db,
+            &http,
+            "10.1136/bmj-2023-078378\n31452104\nPMC1234567\narXiv:1706.03762\n9780134685991\n0306406152",
+            Some("COLLAAA1"),
+            true,
+            None,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert!(r.failed.is_empty());
+        assert_eq!(r.added.len(), 6);
+        assert_eq!(r.added[0].data["title"], "Outcomes after liver transplantation");
+        assert_eq!(r.added[0].collections, vec!["COLLAAA1"]);
+        assert_eq!(r.added[1].data["title"], "Fetal growth: a new chart");
+        assert_eq!(r.added[1].data["DOI"], "10.1002/uog.20123");
+        assert_eq!(r.added[1].data["date"], "2020-02");
+        assert_eq!(
+            r.added[1].data["abstractNote"],
+            "OBJECTIVE: To build a chart.\n\nMETHODS: We measured."
+        );
+        assert_eq!(r.added[2].data["title"], "A PMC paper");
+        assert_eq!(r.added[3].data["itemType"], "preprint");
+        assert_eq!(r.added[3].data["title"], "Attention Is All You Need");
+        assert_eq!(r.added[4].data["itemType"], "book");
+        assert_eq!(r.added[4].data["ISBN"], "9780134685991");
+        assert_eq!(r.added[5].data["title"], "Gb Book: Sub");
+
+        // Second call hits known cache without touching HTTP
+        let before = http.calls.borrow().len();
+        let r2 = add_by_identifier(
+            &db,
+            &http,
+            "10.1136/bmj-2023-078378 31452104 9780134685991",
+            None,
+            true,
+            None,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert!(r2.added.is_empty());
+        assert_eq!(r2.existing.len(), 3);
+        assert_eq!(http.calls.borrow().len(), before);
+    }
+
+    #[test]
+    fn create_parent_by_id_and_manual() {
+        let db = setup();
+        let http = MockHttp::new();
+        let fs = MemFs::new();
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+        let pdf = add_file_with(
+            &db,
+            &fs,
+            &AddFileRequest {
+                name: Some("scan.pdf".into()),
+                content_type: Some("application/pdf".into()),
+                data_base64: Some("JVBERi0xLjQK".into()),
+                collection_key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+            None,
+            &env,
+        )
+        .unwrap();
+        let pk = pdf.data["key"].as_str().unwrap().to_owned();
+
+        let res = create_parent(
+            &db,
+            &http,
+            &CreateParentRequest {
+                item_key: pk.clone(),
+                text: Some("10.1136/bmj-2023-078378".into()),
+                item_type: None,
+            },
+            None,
+            &NetOptions::default(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(res.parent.collections, vec!["COLLAAA1"]);
+        assert!(res.item.collections.is_empty());
+        assert_eq!(
+            res.item.data["parentItem"].as_str(),
+            res.parent.data["key"].as_str()
+        );
+        assert_eq!(res.parent.children.len(), 1);
+    }
+
+    #[test]
+    fn retrieve_metadata_doi_arxiv_title_and_rename() {
+        let db = setup();
+        let http = MockHttp::new();
+        let fs = MemFs::new();
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+        let import_pdf = |name: &str| {
+            add_file_with(
+                &db,
+                &fs,
+                &AddFileRequest {
+                    name: Some(name.into()),
+                    content_type: Some("application/pdf".into()),
+                    data_base64: Some("JVBERi0xLjQK".into()),
+                    collection_key: Some("COLLAAA1".into()),
+                    ..Default::default()
+                },
+                None,
+                &env,
+            )
+            .unwrap()
+            .data["key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a = import_pdf("scan1.pdf");
+        let b = import_pdf("scan2.pdf");
+        let c = import_pdf("scan3.pdf");
+
+        let mut hook = |d: &dyn SqlBackend, k: &str| -> CoreResult<()> {
+            let txt = if k == a {
+                "Outcomes after liver transplantation\ndoi: 10.1136/bmj-2023-078378"
+            } else if k == b {
+                "Attention Is All You Need\narXiv:1706.03762v7 [cs.CL] 12 Jun 2017"
+            } else {
+                "Outcomes after liver transplantation\nJane Smith and Raj Patel\nDepartment of Surgery"
+            };
+            d.execute(
+                "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'test', '2024')",
+                &[SqlValue::Text(k.to_owned()), SqlValue::Text(txt.to_owned())],
+            )?;
+            Ok(())
+        };
+
+        let r1 = retrieve_metadata(
+            &db,
+            &http,
+            Some(&fs),
+            &[a.clone()],
+            &RetrieveOptions::default(),
+            &env,
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(r1.results[0].status, RetrieveStatus::Retrieved);
+        assert_eq!(r1.results[0].via, Some(RetrieveVia::Doi));
+        assert_eq!(r1.results[0].renamed, Some(true));
+        let new_path = db
+            .query_rows(
+                "SELECT path FROM attachments WHERE item_key = ?",
+                &[SqlValue::Text(a.clone())],
+            )
+            .unwrap()[0]
+            .get_str("path")
+            .unwrap()
+            .to_owned();
+        assert!(new_path.ends_with("Smith and Patel - 2023 - Outcomes after liver transplantation.pdf"));
+        assert!(fs.exists(&new_path));
+
+        let r2 = retrieve_metadata(
+            &db,
+            &http,
+            Some(&fs),
+            &[b.clone()],
+            &RetrieveOptions::default(),
+            &env,
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(r2.results[0].status, RetrieveStatus::Retrieved);
+        assert_eq!(r2.results[0].via, Some(RetrieveVia::Arxiv));
+
+        let r3 = retrieve_metadata(
+            &db,
+            &http,
+            Some(&fs),
+            &[c.clone()],
+            &RetrieveOptions::default(),
+            &env,
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(r3.results[0].status, RetrieveStatus::Existing);
+        assert_eq!(r3.results[0].via, Some(RetrieveVia::Title));
+    }
+
+    #[test]
+    fn xml_and_utf8_safety() {
+        for s in ["", "\0", "🦀 café 日本語", "<Author><LastName>Müller</LastName></Author>"] {
+            let _ = decode_entities(s);
+            let _ = xml_all(s, "Author");
+            let _ = doi_candidates(s);
+            let _ = title_guess(s);
+        }
+    }
+}

@@ -3,6 +3,7 @@ import type { Creator, ZoteroItemData } from "../api-types";
 import { itemToCsl } from "../cite/csl";
 import type { ExportItem } from "./bibtex";
 import { citationKeys } from "./bibtex";
+import { nativeIo } from "./native";
 import {
 	appendExtra,
 	creatorTypeFor,
@@ -169,6 +170,8 @@ export function cslToItem(c: Record<string, any>): ParsedItem | null {
 }
 
 export function parseCslJson(text: string): { items: ParsedItem[]; errors: string[] } {
+	const native = nativeIo();
+	if (native) return JSON.parse(native.parseCslJson(text));
 	const errors: string[] = [];
 	let json: unknown;
 	try {
