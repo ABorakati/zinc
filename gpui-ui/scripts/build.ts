@@ -84,6 +84,12 @@ const best = arg("best", "bytecode")!; // which variant is copied to out/zotero-
 // `<canary>/bun scripts/build.ts --aot-only`. Windows, Linux and macOS all build it.
 // --explain[=report] adds compile.aotExplain (default report "text": the slow-path list). --aot-trim adds compile.trim.
 const aotOnly = process.argv.includes("--aot-only");
+const bunFullVersion = (Bun as { version_with_sha?: string }).version_with_sha ?? Bun.version;
+if (aotOnly && !bunFullVersion.includes("canary")) {
+	throw new Error(
+		`--aot-only requires the Bun canary (running ${bunFullVersion}); use --aot --variant aot so build.ts dispatches to scripts/_bun-canary.ts.`,
+	);
+}
 const wantAot = aotOnly || process.argv.includes("--aot");
 const AOT: Variant = { id: "aot", bytecode: false, minify: false, aot: true };
 const wanted = arg("variant");
@@ -486,7 +492,17 @@ const compileTarget = `bun-${isWin ? "windows" : process.platform}-${process.arc
 
 for (const v of todo) {
 	const outfile = join(outDir, `zotero-next-gpui-${v.id}${EXE}`);
-	rmSync(outfile, { force: true });
+	if (existsSync(outfile)) {
+		try {
+			rmSync(outfile, { force: true });
+		} catch {
+			// On Windows a running exe cannot be unlinked, only renamed aside.
+			const stale = join(stage, `stale-${v.id}-${Date.now()}${EXE}`);
+			mkdirSync(stage, { recursive: true });
+			const { renameSync } = await import("node:fs");
+			renameSync(outfile, stale);
+		}
+	}
 	const t0 = performance.now();
 	currentAot = !!v.aot;
 	const result = await Bun.build({

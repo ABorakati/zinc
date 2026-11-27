@@ -55,7 +55,9 @@ try {
 	ui.steps.push(`started in ${Math.round(performance.now() - t0)} ms`);
 	await chosen.run(ui);
 	await ui.settle(300);
+	const assetErrors = ui.backend.assetErrors?.() ?? [];
 	if (violations.length) failure = `reached outside the test: ${[...new Set(violations)].join("; ")}`;
+	else if (assetErrors.length) failure = `missing bundled UI assets:\n${assetErrors.slice(0, 4).join("\n")}`;
 	else if (errors.length) failure = `the app logged ${errors.length} error(s):\n${errors.slice(0, 4).join("\n")}`;
 } catch (e) {
 	failure = e instanceof Error ? e.message : String(e);

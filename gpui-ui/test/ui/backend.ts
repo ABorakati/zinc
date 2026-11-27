@@ -60,6 +60,8 @@ export interface Backend {
 	/** The app's clipboard (in memory in both modes: never the machine's). */
 	clipboard(): Promise<string>;
 	setClipboard(text: string): Promise<void>;
+	/** Fatal bundled-asset errors captured from a packaged app's stderr (missing fonts or icons). */
+	assetErrors?(): string[];
 
 	close(): Promise<void>;
 }
@@ -203,6 +205,8 @@ export class RemoteBackend implements Backend {
 	private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 	private buffer = "";
 	private stderr = "";
+	private stderrLineBuf = "";
+	private readonly loggedAssetErrors: string[] = [];
 	private exited: string | undefined;
 	private readonly watchdog: ReturnType<typeof setInterval>;
 
@@ -225,7 +229,22 @@ export class RemoteBackend implements Backend {
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => this.feed(chunk));
 		child.stderr.setEncoding("utf8");
-		child.stderr.on("data", (chunk: string) => void (this.stderr = (this.stderr + chunk).slice(-4000)));
+		child.stderr.on("data", (chunk: string) => {
+			this.stderr = (this.stderr + chunk).slice(-4000);
+			this.stderrLineBuf += chunk;
+			let nl: number;
+			while ((nl = this.stderrLineBuf.indexOf("\n")) >= 0) {
+				const line = this.stderrLineBuf.slice(0, nl).trim();
+				this.stderrLineBuf = this.stderrLineBuf.slice(nl + 1);
+				if (
+					line.includes("[fonts] could not register") ||
+					line.includes("[fonts] no GPUIX renderer appeared") ||
+					line.includes("[icons] icon assets missing")
+				) {
+					this.loggedAssetErrors.push(line);
+				}
+			}
+		});
 		child.on("exit", (code) => this.gone(`the app exited (code ${code}). Its stderr ended: ${this.stderr.trim().split("\n").slice(-6).join("\n")}`));
 		child.on("error", (e) => this.gone(`the app could not be run: ${e.message}`));
 		child.stdin.on("error", () => {});
@@ -383,6 +402,19 @@ export class RemoteBackend implements Backend {
 	}
 	async setClipboard(text: string): Promise<void> {
 		await this.request("zn.setClipboard", { args: [text] });
+	}
+	assetErrors(): string[] {
+		const tail = this.stderrLineBuf.trim();
+		if (
+			tail &&
+			(tail.includes("[fonts] could not register") ||
+				tail.includes("[fonts] no GPUIX renderer appeared") ||
+				tail.includes("[icons] icon assets missing")) &&
+			!this.loggedAssetErrors.includes(tail)
+		) {
+			this.loggedAssetErrors.push(tail);
+		}
+		return [...this.loggedAssetErrors];
 	}
 
 	async close(): Promise<void> {

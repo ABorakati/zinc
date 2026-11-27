@@ -39,6 +39,7 @@ function load(name: string): string | null {
 
 const markup = new Map<string, string>();
 
+let loggedIconDirMissing = false;
 /** The full <svg> markup for an icon (cached per name + strokeWidth). Unknown names fall back to circle-help. */
 export function iconSvg(name: string, strokeWidth = 2): string {
 	const key = `${name}|${strokeWidth}`;
@@ -48,7 +49,14 @@ export function iconSvg(name: string, strokeWidth = 2): string {
 	let body = load(n);
 	if (body === null) {
 		missing.add(name);
-		body = load(FALLBACK) ?? "";
+		body = load(FALLBACK);
+		if (body === null) {
+			if (!loggedIconDirMissing) {
+				loggedIconDirMissing = true;
+				console.error(`[icons] icon assets missing at ${iconDir.href} (could not load "${n}" or fallback "${FALLBACK}")`);
+			}
+			body = "";
+		}
 	}
 	s =
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="${strokeWidth}" ` +
