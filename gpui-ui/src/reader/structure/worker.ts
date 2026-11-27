@@ -117,7 +117,7 @@ export class DocumentWorker {
 						break;
 					case "NativeONNXRun": {
 						const native = nativeSlice("ONNX");
-						if (!native?.onnxRun) throw new Error("Native ONNX runtime is not available");
+						if (!native?.onnxRunAsync && !native?.onnxRun) throw new Error("Native ONNX runtime is not available");
 						const req = m.data as {
 							model?: string;
 							inputs?: { name: string; type: string; dims: number[]; values: number[] }[];
@@ -129,7 +129,10 @@ export class DocumentWorker {
 						if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
 							throw new Error(`Refused ONNX model path outside worker dir: ${String(req?.model ?? "")}`);
 						}
-						data = native.onnxRun(modelPath, req.inputs ?? [], req.outputNames ?? null, reflowSettings().onnxAccelerator);
+						const acc = reflowSettings().onnxAccelerator;
+						data = native.onnxRunAsync
+							? await native.onnxRunAsync(modelPath, req.inputs ?? [], req.outputNames ?? null, acc)
+							: native.onnxRun!(modelPath, req.inputs ?? [], req.outputNames ?? null, acc);
 						break;
 					}
 				}

@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 use napi::bindgen_prelude::{Buffer, Error, Result};
+#[cfg(feature = "onnx-ort")]
+use napi::bindgen_prelude::{AsyncTask, Env, Task};
 use napi_derive::napi;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1040,13 +1042,7 @@ pub struct OnnxRunOutput {
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
-pub fn onnx_run(
-    model_path: String,
-    inputs: Vec<OnnxTensorInput>,
-    output_names: Option<Vec<String>>,
-    accelerator: Option<String>,
-) -> Result<OnnxRunOutput> {
+fn parse_onnx_inputs(inputs: Vec<OnnxTensorInput>) -> Result<Vec<zn_onnx::OnnxInput>> {
     let mut parsed_inputs = Vec::with_capacity(inputs.len());
     for inp in inputs {
         let data = match inp.r#type.as_str() {
@@ -1066,15 +1062,11 @@ pub fn onnx_run(
             data,
         });
     }
-    let mode = zn_onnx::AcceleratorMode::parse(accelerator.as_deref());
-    let out_map = zn_onnx::run_model_with_accelerator(
-        std::path::Path::new(&model_path),
-        parsed_inputs,
-        output_names.as_deref(),
-        mode,
-    )
-    .map_err(map_core_err)?;
+    Ok(parsed_inputs)
+}
 
+#[cfg(feature = "onnx-ort")]
+fn build_onnx_outputs(out_map: HashMap<String, zn_onnx::OnnxOutput>) -> OnnxRunOutput {
     let mut outputs = HashMap::with_capacity(out_map.len());
     for (name, tensor) in out_map {
         let values = match tensor.data {
@@ -1092,7 +1084,75 @@ pub fn onnx_run(
             },
         );
     }
-    Ok(OnnxRunOutput { outputs })
+    OnnxRunOutput { outputs }
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi]
+pub fn onnx_run(
+    model_path: String,
+    inputs: Vec<OnnxTensorInput>,
+    output_names: Option<Vec<String>>,
+    accelerator: Option<String>,
+) -> Result<OnnxRunOutput> {
+    let parsed_inputs = parse_onnx_inputs(inputs)?;
+    let mode = zn_onnx::AcceleratorMode::parse(accelerator.as_deref());
+    let out_map = zn_onnx::run_model_with_accelerator(
+        std::path::Path::new(&model_path),
+        parsed_inputs,
+        output_names.as_deref(),
+        mode,
+    )
+    .map_err(map_core_err)?;
+    Ok(build_onnx_outputs(out_map))
+}
+
+#[cfg(feature = "onnx-ort")]
+pub struct OnnxRunTask {
+    model_path: String,
+    inputs: Vec<zn_onnx::OnnxInput>,
+    output_names: Option<Vec<String>>,
+    mode: zn_onnx::AcceleratorMode,
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi]
+impl Task for OnnxRunTask {
+    type Output = HashMap<String, zn_onnx::OnnxOutput>;
+    type JsValue = OnnxRunOutput;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let inputs = std::mem::take(&mut self.inputs);
+        zn_onnx::run_model_with_accelerator(
+            std::path::Path::new(&self.model_path),
+            inputs,
+            self.output_names.as_deref(),
+            self.mode,
+        )
+        .map_err(map_core_err)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(build_onnx_outputs(output))
+    }
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi]
+pub fn onnx_run_async(
+    model_path: String,
+    inputs: Vec<OnnxTensorInput>,
+    output_names: Option<Vec<String>>,
+    accelerator: Option<String>,
+) -> Result<AsyncTask<OnnxRunTask>> {
+    let parsed_inputs = parse_onnx_inputs(inputs)?;
+    let mode = zn_onnx::AcceleratorMode::parse(accelerator.as_deref());
+    Ok(AsyncTask::new(OnnxRunTask {
+        model_path,
+        inputs: parsed_inputs,
+        output_names,
+        mode,
+    }))
 }
 
 #[cfg(feature = "onnx-ort")]
@@ -1129,6 +1189,74 @@ pub fn onnx_detect_layout_json(
     )
     .map_err(map_core_err)?;
     serde_json::to_string(&regions).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[cfg(feature = "onnx-ort")]
+pub struct OnnxDetectLayoutTask {
+    engine: String,
+    model_path: String,
+    bgra_pixels: Vec<u8>,
+    img_w: u32,
+    img_h: u32,
+    page_w: f64,
+    page_h: f64,
+    conf_threshold: f32,
+    mode: zn_onnx::AcceleratorMode,
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi]
+impl Task for OnnxDetectLayoutTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let regions = zn_onnx::vision::detect_layout(
+            &self.engine,
+            std::path::Path::new(&self.model_path),
+            &self.bgra_pixels,
+            self.img_w,
+            self.img_h,
+            self.page_w,
+            self.page_h,
+            self.conf_threshold,
+            self.mode,
+        )
+        .map_err(map_core_err)?;
+        serde_json::to_string(&regions).map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn onnx_detect_layout_async(
+    engine: String,
+    model_path: String,
+    bgra_pixels: Buffer,
+    img_w: u32,
+    img_h: u32,
+    page_w: f64,
+    page_h: f64,
+    conf_threshold: Option<f64>,
+    accelerator: Option<String>,
+) -> AsyncTask<OnnxDetectLayoutTask> {
+    let mode = zn_onnx::AcceleratorMode::parse(accelerator.as_deref());
+    AsyncTask::new(OnnxDetectLayoutTask {
+        engine,
+        model_path,
+        bgra_pixels: bgra_pixels.as_ref().to_vec(),
+        img_w,
+        img_h,
+        page_w,
+        page_h,
+        conf_threshold: conf_threshold.unwrap_or(0.25) as f32,
+        mode,
+    })
 }
 
 #[cfg(feature = "onnx-ort")]

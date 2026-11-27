@@ -71,6 +71,12 @@ export interface NativeCoreAddon {
 		outputNames?: string[] | null,
 		accelerator?: string | null,
 	): OnnxRunResult;
+	onnxRunAsync?(
+		modelPath: string,
+		inputs: { name: string; type: string; dims: number[]; values: number[] }[],
+		outputNames?: string[] | null,
+		accelerator?: string | null,
+	): Promise<OnnxRunResult>;
 	onnxCapabilitiesJson?(): string;
 	onnxDetectLayoutJson?(
 		engine: string,
@@ -83,6 +89,17 @@ export interface NativeCoreAddon {
 		confThreshold?: number | null,
 		accelerator?: string | null,
 	): string;
+	onnxDetectLayoutAsync?(
+		engine: string,
+		modelPath: string,
+		bgraPixels: Buffer | Uint8Array,
+		imgW: number,
+		imgH: number,
+		pageW: number,
+		pageH: number,
+		confThreshold?: number | null,
+		accelerator?: string | null,
+	): Promise<string>;
 	onnxReleaseSessions?(): void;
 	cropAndTrimBgra?(
 		bgraPixels: Buffer | Uint8Array,

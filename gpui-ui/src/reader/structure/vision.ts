@@ -123,11 +123,20 @@ export async function buildVisionStructure(
 	onProgress?: (pct: number) => void,
 ): Promise<DocStructure> {
 	const native = nativeSlice("ONNX");
-	if (!native?.onnxDetectLayoutJson) throw new Error("Native ONNX vision runtime is not available");
+	if (!native?.onnxDetectLayoutAsync && !native?.onnxDetectLayoutJson) {
+		throw new Error("Native ONNX vision runtime is not available");
+	}
 
 	const info = modelInfo(engine);
 	const confThreshold = info.confThreshold ?? 0.25;
 	const doc = PdfDoc.openBytes(pdfBytes);
+
+	let nextPrepared: ReturnType<typeof preparePage> | null = null;
+	const preparePage = (p: number) => {
+		const [pw, ph] = doc.sizes[p] ?? [612, 792];
+		const scale = Math.min(2.0, Math.max(1.0, 1100 / Math.max(pw, ph, 1)));
+		return Promise.all([doc.textLayerAsync(p), doc.renderAsync(p, scale)]);
+	};
 
 	try {
 		const pageCount = doc.pageCount;
@@ -141,28 +150,41 @@ export async function buildVisionStructure(
 		let inReferences = false;
 		let hasTitle = false;
 
+		nextPrepared = pageCount > 0 ? preparePage(0) : null;
 		for (let p = 0; p < pageCount; p++) {
 			onProgress?.(Math.min(95, Math.round((p / Math.max(1, pageCount)) * 95)));
-			const layer = doc.textLayer(p);
+			const current = nextPrepared!;
+			nextPrepared = p + 1 < pageCount ? preparePage(p + 1) : null;
+			const [layer, rendered] = await current;
 			const pageW = layer.pw || 612;
 			const pageH = layer.ph || 792;
 			const words = layer.words;
-			// Target ~1024-1200px long side for crisp vision detection without wasting RAM
-			const scale = Math.min(2.0, Math.max(1.0, 1100 / Math.max(pageW, pageH, 1)));
-			const rendered = doc.renderSync(p, scale);
+			if (!rendered) continue;
 			let regions: DetectedRegion[];
 			try {
-				const raw = native.onnxDetectLayoutJson(
-					engine,
-					modelPath,
-					rendered.pixels,
-					rendered.width,
-					rendered.height,
-					pageW,
-					pageH,
-					confThreshold,
-					accelerator,
-				);
+				const raw = native.onnxDetectLayoutAsync
+					? await native.onnxDetectLayoutAsync(
+							engine,
+							modelPath,
+							rendered.pixels,
+							rendered.width,
+							rendered.height,
+							pageW,
+							pageH,
+							confThreshold,
+							accelerator,
+						)
+					: native.onnxDetectLayoutJson!(
+							engine,
+							modelPath,
+							rendered.pixels,
+							rendered.width,
+							rendered.height,
+							pageW,
+							pageH,
+							confThreshold,
+							accelerator,
+						);
 				regions = (JSON.parse(raw) as DetectedRegion[]).map((r) => ({
 					...r,
 					kind: VALID_KINDS.has(r.kind) ? r.kind : "other",
@@ -272,6 +294,14 @@ export async function buildVisionStructure(
 		onProgress?.(100);
 		return { blocks, figures, tables, references, outline };
 	} finally {
+		if (nextPrepared) {
+			try {
+				const [, r] = await nextPrepared;
+				r?.release();
+			} catch {
+				/* ignore */
+			}
+		}
 		doc.close();
 	}
 }
