@@ -242,6 +242,7 @@ export interface DuplicateSet {
 }
 export interface CiteSettings {
 	quickCopy: { style: string; locale?: string; mode: "bibliography" | "citation"; format: string };
+	engine?: "citeproc" | "hayagriva";
 }
 export interface CiteResult {
 	text?: string;

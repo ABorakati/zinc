@@ -278,12 +278,22 @@ describe("HTTP routes", () => {
 	test("settings round trip and validation", async () => {
 		// handler uses the service registered for this db; make sure it is the dir-bound one
 		const s0 = await call("GET", "/api/cite/settings");
-		expect(s0.json).toEqual({ quickCopy: { style: "vancouver", locale: "", mode: "bibliography", format: "html" } });
+		expect(s0.json).toEqual({
+			quickCopy: { style: "vancouver", locale: "", mode: "bibliography", format: "html" },
+			engine: "citeproc",
+		});
 		const s1 = await call("PUT", "/api/cite/settings", { quickCopy: { style: "apa", mode: "citation" } });
 		expect(s1.json.quickCopy).toEqual({ style: "apa", locale: "", mode: "citation", format: "html" });
+		expect(s1.json.engine).toBe("citeproc");
 		expect((await call("GET", "/api/cite/settings")).json.quickCopy.style).toBe("apa");
 		expect((await call("PUT", "/api/cite/settings", { quickCopy: { mode: "bogus" } })).status).toBe(400);
-		await call("PUT", "/api/cite/settings", { quickCopy: { style: "vancouver", mode: "bibliography" } });
+		const s2 = await call("PUT", "/api/cite/settings", { engine: "hayagriva" });
+		expect(s2.status).toBe(200);
+		expect(s2.json.engine).toBe("hayagriva");
+		expect((await call("GET", "/api/cite/settings")).json.engine).toBe("hayagriva");
+		expect((await call("PUT", "/api/cite/settings", { engine: "bogus" })).status).toBe(400);
+		expect((await call("GET", "/api/cite/settings")).json.engine).toBe("hayagriva");
+		await call("PUT", "/api/cite/settings", { quickCopy: { style: "vancouver", mode: "bibliography" }, engine: "citeproc" });
 	});
 
 	test("format + styles routes", async () => {

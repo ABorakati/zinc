@@ -4,8 +4,9 @@ import { join } from "node:path";
 import CSL from "citeproc";
 import type { ZoteroItemData } from "../api-types";
 import { HttpError } from "../db";
+import { nativeSlice, parseNativeHttpError } from "../native";
 import { itemToCsl } from "./csl";
-import { type CiteFormat, type CiteMode, type CiteStyleInfo, DEFAULT_STYLES } from "./types";
+import { type CiteEngine, type CiteFormat, type CiteMode, type CiteStyleInfo, DEFAULT_STYLES } from "./types";
 
 export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -492,6 +493,7 @@ export interface FormatInput {
 	locale?: string;
 	mode: CiteMode;
 	formats: CiteFormat[];
+	engine?: CiteEngine;
 }
 
 interface CachedEngine {
@@ -505,9 +507,14 @@ interface CachedEngine {
 
 const engineCache = new Map<string, CachedEngine>();
 
-/** Drop all cached compiled CSL.Engine instances (e.g. in tests or to reclaim memory). */
+export function isHayagrivaAvailable(): boolean {
+	return Boolean(nativeSlice("CITE")?.hayagrivaFormatJson);
+}
+
+/** Drop all cached compiled citation engines (both citeproc-js and Hayagriva). */
 export function clearEngineCache(): void {
 	engineCache.clear();
+	nativeSlice("CITE")?.hayagrivaClearCache?.();
 }
 
 function fingerprintLocales(locales: Map<string, string>): string {
@@ -607,6 +614,34 @@ async function prepareLocales(store: StyleStore, requested: string | undefined, 
 export async function formatItems(store: StyleStore, input: FormatInput): Promise<Record<CiteFormat, string | undefined>> {
 	const { xml, defaultLocale } = await store.resolveStyle(input.style);
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
+	if ((input.engine ?? "citeproc") === "hayagriva") {
+		const native = nativeSlice("CITE");
+		if (!native?.hayagrivaFormatJson) {
+			throw new HttpError(
+				501,
+				"Hayagriva native citation backend is not available (build zn_core.node or switch citation engine to citeproc)",
+			);
+		}
+		const cslItems = input.items.map((d) => itemToCsl(d));
+		try {
+			const raw = native.hayagrivaFormatJson(
+				JSON.stringify({
+					styleXml: xml,
+					locales: Object.fromEntries(locales),
+					lang,
+					items: cslItems,
+					mode: input.mode,
+					formats: input.formats,
+				}),
+			);
+			const parsed = JSON.parse(raw) as Partial<Record<CiteFormat, string>>;
+			return { html: parsed.html, text: parsed.text, rtf: parsed.rtf };
+		} catch (e) {
+			const parsed = parseNativeHttpError(e);
+			if (parsed) throw new HttpError(parsed.status, parsed.message);
+			throw e;
+		}
+	}
 	const out: Record<CiteFormat, string | undefined> = { html: undefined, text: undefined, rtf: undefined };
 	const holder = acquireEngine(xml, locales, lang, input.items);
 	try {
@@ -632,10 +667,35 @@ export interface PreviewResult {
  */
 export async function previewItems(
 	store: StyleStore,
-	input: { items: ZoteroItemData[]; style: string; locale?: string },
+	input: { items: ZoteroItemData[]; style: string; locale?: string; engine?: CiteEngine },
 ): Promise<PreviewResult> {
 	const { xml, defaultLocale } = await store.resolveStyle(input.style, 0, "preview");
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
+	if ((input.engine ?? "citeproc") === "hayagriva") {
+		const native = nativeSlice("CITE");
+		if (!native?.hayagrivaPreviewJson) {
+			throw new HttpError(
+				501,
+				"Hayagriva native citation backend is not available (build zn_core.node or switch citation engine to citeproc)",
+			);
+		}
+		const cslItems = input.items.map((d) => itemToCsl(d));
+		try {
+			const raw = native.hayagrivaPreviewJson(
+				JSON.stringify({
+					styleXml: xml,
+					locales: Object.fromEntries(locales),
+					lang,
+					items: cslItems,
+				}),
+			);
+			return JSON.parse(raw) as PreviewResult;
+		} catch (e) {
+			const parsed = parseNativeHttpError(e);
+			if (parsed) throw new HttpError(parsed.status, parsed.message);
+			throw e;
+		}
+	}
 	const holder = acquireEngine(xml, locales, lang, input.items);
 	try {
 		const engine = holder.engine;

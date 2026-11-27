@@ -2,9 +2,11 @@
 // document's citations in order. Shared by the Word add-in sidebar and the core's word-processor integration endpoints.
 // Same engine and same Zotero item -> CSL-JSON conversion as ./engine.
 import CSL from "citeproc";
-import { itemToCsl } from "./csl";
 import type { ZoteroItemData } from "../api-types";
+import { nativeSlice, parseNativeHttpError } from "../native";
+import { itemToCsl } from "./csl";
 import { type CslItem, type Run, htmlToRuns, runsToPlain, runsToRtf } from "./docfields";
+import type { CiteEngine } from "./types";
 
 /** The two host calls the engine needs (styles and locales come from the add-in; it reads data\styles and caches downloads). */
 export interface StyleSource {
@@ -165,9 +167,10 @@ export class CslFormatter {
 		readonly style: ResolvedStyle,
 		readonly lang: string,
 		private locales: Map<string, string>,
+		readonly engine: CiteEngine = "citeproc",
 	) {}
 
-	static async create(src: StyleSource, styleId: string, locale?: string): Promise<CslFormatter> {
+	static async create(src: StyleSource, styleId: string, locale?: string, engine: CiteEngine = "citeproc"): Promise<CslFormatter> {
 		const style = await resolveStyle(src, styleId);
 		if (locale && !LOCALE_RE.test(locale)) throw new Error(`invalid locale: ${locale}`);
 		const lang = effectiveLocale(locale, style);
@@ -177,7 +180,7 @@ export class CslFormatter {
 			if (t) locales.set(l, t);
 		}
 		if (!locales.has("en-US")) throw new Error("the en-US CSL locale could not be loaded");
-		return new CslFormatter(style, lang, locales);
+		return new CslFormatter(style, lang, locales, engine);
 	}
 
 	/**
@@ -192,6 +195,7 @@ export class CslFormatter {
 		wantBibliography = true,
 		edits: BibliographyEdits = {},
 	): FormatResult {
+		if (this.engine === "hayagriva") return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
 		const engine = this.newEngine((id) => items.get(id));
 		const latest = new Map<string, string>();
 		const pre: [string, number][] = [];
@@ -230,6 +234,7 @@ export class CslFormatter {
 		wantBibliography = true,
 		edits: BibliographyEdits = {},
 	): FormatResult {
+		if (this.engine === "hayagriva") return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
 		const itemSig = new Map<string, string>();
 		for (const [id, it] of items) itemSig.set(id, JSON.stringify(it));
 		const sig = new Map<string, string>();
@@ -344,41 +349,103 @@ export class CslFormatter {
 		return engine;
 	}
 
+	private formatWithHayagriva(
+		citations: DocCitation[],
+		items: Map<string, CslItem>,
+		uncited: string[],
+		wantBibliography: boolean,
+		edits: BibliographyEdits,
+	): FormatResult {
+		const fn = nativeSlice("CITE")?.hayagrivaFormatDocJson;
+		if (!fn) {
+			throw new Error(
+				"Hayagriva native citation backend is not available (build zn_core.node or switch citation engine to citeproc)",
+			);
+		}
+		const req = {
+			styleXml: this.style.xml,
+			locales: Object.fromEntries(this.locales),
+			lang: this.lang,
+			citations: citations
+				.map((c) => ({
+					citationID: c.citationID,
+					noteIndex: c.noteIndex,
+					unsorted: c.unsorted,
+					items: c.items.filter((i) => items.has(i.id)),
+				}))
+				.filter((c) => c.items.length > 0),
+			items: Object.fromEntries(items),
+			uncited: uncited.filter((id) => items.has(id)),
+			wantBibliography: wantBibliography && this.style.hasBibliography,
+		};
+		let raw: string;
+		try {
+			raw = fn(JSON.stringify(req));
+		} catch (e) {
+			const parsed = parseNativeHttpError(e);
+			if (parsed) throw new Error(parsed.message);
+			throw e;
+		}
+		const res = JSON.parse(raw) as {
+			citations: Record<string, string>;
+			bibliography: { entries: { ids: string[]; html: string }[]; params: Record<string, unknown> } | null;
+		};
+		const out = new Map<string, CitationOut>();
+		for (const [cid, html] of Object.entries(res.citations)) out.set(cid, citationOut(html));
+		const bibliography =
+			wantBibliography && this.style.hasBibliography && res.bibliography
+				? buildBibliography(res.bibliography.entries, res.bibliography.params ?? {}, edits)
+				: null;
+		return { citations: out, bibliography };
+	}
+
 	/** The bibliography of everything the engine has cited plus its uncited items, with the bibliography editor's edits. */
 	private bibliography(engine: CiteprocEngine, edits: BibliographyEdits): BibliographyOut | null {
 		if (!this.style.hasBibliography) return null;
 		const bib = engine.makeBibliography();
 		if (!bib) return null;
 		const [params, entries] = bib;
-		const omitted = new Set([...(edits.omitted ?? [])].map(String));
 		const entryIds = ((params as { entry_ids?: unknown }).entry_ids ?? []) as unknown[];
-		const runs: Run[] = [];
-		const plain: string[] = [];
-		const all: BibEntry[] = [];
-		entries.forEach((e, i) => {
-			const defaultRuns = htmlToRuns(e);
-			const ids = ((entryIds[i] ?? []) as unknown[]).map(String);
-			// like Zotero: a custom text only applies to an entry of a single item
-			const customRuns = ids.length === 1 ? edits.custom?.get(ids[0]!) : undefined;
-			const isOmitted = ids.length > 0 && ids.every((id) => omitted.has(id));
-			all.push({ ids, runs: customRuns ?? defaultRuns, defaultRuns, omitted: isOmitted, custom: !!customRuns });
-		});
-		for (const en of all) {
-			if (en.omitted) continue;
-			if (runs.length) runs.push({ t: "\r" });
-			runs.push(...en.runs);
-			plain.push(runsToPlain(en.runs));
-		}
-		return {
-			runs: mergeRuns(runs),
-			entries: plain,
-			all,
-			hanging: !!params.hangingindent,
-			secondFieldAlign: !!params["second-field-align"],
-			entrySpacing: Number(params.entryspacing ?? 1),
-			styleFormat: bibliographyStyleFormat(params as Record<string, unknown>),
-		};
+		const rawEntries = entries.map((html, i) => ({
+			ids: ((entryIds[i] ?? []) as unknown[]).map(String),
+			html,
+		}));
+		return buildBibliography(rawEntries, params as Record<string, unknown>, edits);
 	}
+}
+
+function buildBibliography(
+	rawEntries: { ids: string[]; html: string }[],
+	params: Record<string, unknown>,
+	edits: BibliographyEdits,
+): BibliographyOut {
+	const omitted = new Set([...(edits.omitted ?? [])].map(String));
+	const runs: Run[] = [];
+	const plain: string[] = [];
+	const all: BibEntry[] = [];
+	for (const { ids, html } of rawEntries) {
+		const defaultRuns = htmlToRuns(html);
+		const strIds = ids.map(String);
+		// like Zotero: a custom text only applies to an entry of a single item
+		const customRuns = strIds.length === 1 ? edits.custom?.get(strIds[0]!) : undefined;
+		const isOmitted = strIds.length > 0 && strIds.every((id) => omitted.has(id));
+		all.push({ ids: strIds, runs: customRuns ?? defaultRuns, defaultRuns, omitted: isOmitted, custom: !!customRuns });
+	}
+	for (const en of all) {
+		if (en.omitted) continue;
+		if (runs.length) runs.push({ t: "\r" });
+		runs.push(...en.runs);
+		plain.push(runsToPlain(en.runs));
+	}
+	return {
+		runs: mergeRuns(runs),
+		entries: plain,
+		all,
+		hanging: !!params.hangingindent,
+		secondFieldAlign: !!params["second-field-align"],
+		entrySpacing: Number(params.entryspacing ?? 1),
+		styleFormat: bibliographyStyleFormat(params),
+	};
 }
 
 type CiteprocEngine = InstanceType<typeof CSL.Engine>;

@@ -1,5 +1,6 @@
 pub use zn_base::{error, schema, traits, types, util};
 pub use zn_bbt as bbt;
+pub use zn_cite as cite;
 pub use zn_connector::{additems, connector, fulltext, references};
 pub use zn_db::{db, files, migrations};
 pub use zn_io as io;

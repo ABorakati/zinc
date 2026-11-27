@@ -14,6 +14,7 @@ pdf-hayro = ["zn-pdf/pdf-hayro", "zn-search/pdf-hayro"]
 zn-base = { path = "../zn-base" }
 zn-io = { path = "../zn-io" }
 zn-bbt = { path = "../zn-bbt" }
+zn-cite = { path = "../zn-cite" }
 zn-pdf = { path = "../zn-pdf", default-features = false }
 zn-db = { path = "../zn-db" }
 zn-search = { path = "../zn-search", default-features = false }

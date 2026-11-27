@@ -1,6 +1,7 @@
 // Client for /api/cite/* (contract: core/src/cite/types.ts).
 import { createSignal } from "solid-js";
 import type {
+	CiteEngine,
 	CiteFormat,
 	CiteFormatResult,
 	CiteMode,
@@ -10,7 +11,7 @@ import type {
 } from "../../../../core/src/cite/types";
 import { call, callRaw, get } from "../http";
 
-export type { CiteFormat, CiteFormatResult, CiteMode, CiteSettings, CiteStyleInfo, CiteStylePreview };
+export type { CiteEngine, CiteFormat, CiteFormatResult, CiteMode, CiteSettings, CiteStyleInfo, CiteStylePreview };
 
 /** Bumped whenever styles are installed/removed or the Quick Copy settings change, so other views can refresh. */
 export const [citeRev, setCiteRev] = createSignal(0);
@@ -75,7 +76,13 @@ export const citeApi = {
 	format: (b: { keys: string[]; style?: string; locale?: string; mode?: CiteMode; format?: CiteFormat | CiteFormat[] }) =>
 		call<CiteFormatResult>("POST", "/api/cite/format", b),
 	settings: () => get<CiteSettings>("/api/cite/settings"),
-	putSettings: (quickCopy: Partial<CiteSettings["quickCopy"]>) => call<CiteSettings>("PUT", "/api/cite/settings", { quickCopy }),
+	putSettings: (quickCopy?: Partial<CiteSettings["quickCopy"]>, engine?: CiteEngine) =>
+		call<CiteSettings>("PUT", "/api/cite/settings", {
+			...(quickCopy ? { quickCopy } : {}),
+			...(engine ? { engine } : {}),
+		}),
+	putCiteSettings: (patch: { quickCopy?: Partial<CiteSettings["quickCopy"]>; engine?: CiteEngine }) =>
+		call<CiteSettings>("PUT", "/api/cite/settings", patch),
 };
 
 export const LOCALES: [string, string][] = [

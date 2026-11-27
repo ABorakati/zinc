@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type NativeSlice = "IO" | "BBT" | "PURE" | "EXTRACT" | "DB" | "API" | "ONNX";
+export type NativeSlice = "IO" | "BBT" | "PURE" | "EXTRACT" | "DB" | "API" | "ONNX" | "CITE";
 
 export interface OnnxTensorPayload {
 	name?: string;
@@ -109,6 +109,10 @@ export interface NativeCoreAddon {
 	htmlToMarkdown?(html: string): string;
 	markdownToHtml?(md: string): string;
 	batchHtmlToMarkdownJson?(htmlsJson: string): string;
+	hayagrivaFormatJson?(reqJson: string): string;
+	hayagrivaPreviewJson?(reqJson: string): string;
+	hayagrivaFormatDocJson?(reqJson: string): string;
+	hayagrivaClearCache?(): void;
 	NativeDb?: {
 		open(path: string): NativeDbHandle;
 	};

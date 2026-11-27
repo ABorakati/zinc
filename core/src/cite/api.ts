@@ -6,6 +6,7 @@ import type { ZoteroItemData } from "../api-types";
 import { HttpError } from "../db";
 import { type FetchFn, StyleStore, formatItems, previewItems } from "./engine";
 import {
+	type CiteEngine,
 	type CiteFormat,
 	type CiteFormatRequest,
 	type CiteFormatResult,
@@ -19,6 +20,7 @@ import {
 const MAX_KEYS = 5000;
 const MODES: CiteMode[] = ["bibliography", "citation"];
 const FORMATS: CiteFormat[] = ["html", "text", "rtf"];
+const ENGINES: CiteEngine[] = ["citeproc", "hayagriva"];
 
 export interface CiteService {
 	store: StyleStore;
@@ -26,7 +28,7 @@ export interface CiteService {
 	getSettings(): CiteSettings;
 	putSettings(patch: unknown): CiteSettings;
 	format(db: Database, req: CiteFormatRequest): Promise<CiteFormatResult>;
-	preview(db: Database, style: string, keys: string[], locale?: string): Promise<CiteStylePreview>;
+	preview(db: Database, style: string, keys: string[], locale?: string, engine?: CiteEngine): Promise<CiteStylePreview>;
 }
 
 const services = new WeakMap<Database, CiteService>();
@@ -50,7 +52,7 @@ export function citeService(db: Database, opts: { dir?: string; fetch?: FetchFn 
 			return next;
 		},
 		format: (d, req) => formatRequest(d, svc, req),
-		preview: (d, style, keys, locale) => previewRequest(d, svc, style, keys, locale),
+		preview: (d, style, keys, locale, engine) => previewRequest(d, svc, style, keys, locale, engine),
 	};
 	services.set(db, svc);
 	return svc;
@@ -63,14 +65,20 @@ function loadSettings(file: string): CiteSettings {
 			raw = JSON.parse(readFileSync(file, "utf8"));
 		} catch {}
 	}
-	return mergeSettings({ quickCopy: { ...DEFAULT_SETTINGS.quickCopy } }, raw, false);
+	return mergeSettings({ quickCopy: { ...DEFAULT_SETTINGS.quickCopy }, engine: DEFAULT_SETTINGS.engine }, raw, false);
 }
 
 function mergeSettings(base: CiteSettings, patch: unknown, strict = true): CiteSettings {
 	const qc: QuickCopySettings = { ...base.quickCopy };
-	const p = (patch as { quickCopy?: Record<string, unknown> } | null)?.quickCopy;
-	if (strict && patch !== null && typeof patch === "object" && !p && Object.keys(patch).length) {
-		throw new HttpError(400, "expected {quickCopy: {...}}");
+	let engine: CiteEngine = base.engine;
+	const obj = patch !== null && typeof patch === "object" ? (patch as Record<string, unknown>) : null;
+	const p = obj?.quickCopy as Record<string, unknown> | undefined;
+	if (strict && obj && !p && obj.engine === undefined && Object.keys(obj).length) {
+		throw new HttpError(400, "expected {quickCopy?: {...}, engine?: 'citeproc' | 'hayagriva'}");
+	}
+	if (obj?.engine !== undefined) {
+		if (ENGINES.includes(obj.engine as CiteEngine)) engine = obj.engine as CiteEngine;
+		else if (strict) throw new HttpError(400, "invalid engine");
 	}
 	if (p && typeof p === "object") {
 		const bad = (f: string) => {
@@ -93,7 +101,7 @@ function mergeSettings(base: CiteSettings, patch: unknown, strict = true): CiteS
 			else bad("format");
 		}
 	}
-	return { quickCopy: qc };
+	return { quickCopy: qc, engine };
 }
 
 /** Top-level item data for each key, in order; children resolve to their parent; duplicates, missing and trashed dropped. */
@@ -119,11 +127,14 @@ async function formatRequest(db: Database, svc: CiteService, req: CiteFormatRequ
 		throw new HttpError(400, "keys must be an array of strings");
 	if (req.keys.length === 0) throw new HttpError(400, "keys must not be empty");
 	if (req.keys.length > MAX_KEYS) throw new HttpError(400, `at most ${MAX_KEYS} items per request`);
-	const qc = svc.getSettings().quickCopy;
+	const settings = svc.getSettings();
+	const qc = settings.quickCopy;
 	const mode = req.mode ?? "bibliography";
 	if (!MODES.includes(mode)) throw new HttpError(400, "mode must be 'bibliography' or 'citation'");
 	const formats = Array.isArray(req.format) ? req.format : [req.format ?? "html"];
 	if (formats.length === 0 || formats.some((f) => !FORMATS.includes(f))) throw new HttpError(400, "format must be html, text or rtf");
+	if (req.engine !== undefined && !ENGINES.includes(req.engine)) throw new HttpError(400, "engine must be 'citeproc' or 'hayagriva'");
+	const engine = req.engine ?? settings.engine;
 	const items = loadItems(db, req.keys);
 	if (items.length === 0) throw new HttpError(404, "none of the items exist (or they are notes / in the trash)");
 	const res = await formatItems(svc.store, {
@@ -132,14 +143,23 @@ async function formatRequest(db: Database, svc: CiteService, req: CiteFormatRequ
 		locale: req.locale ?? qc.locale,
 		mode,
 		formats: [...new Set(formats)],
+		engine,
 	});
 	const out: CiteFormatResult = { keys: items.map((i) => i.key) };
 	for (const f of formats) out[f] = res[f];
 	return out;
 }
 
-async function previewRequest(db: Database, svc: CiteService, style: string, keys: string[], locale?: string): Promise<CiteStylePreview> {
+async function previewRequest(
+	db: Database,
+	svc: CiteService,
+	style: string,
+	keys: string[],
+	locale?: string,
+	engine?: CiteEngine,
+): Promise<CiteStylePreview> {
 	if (!style) throw new HttpError(400, "id required");
+	if (engine !== undefined && !ENGINES.includes(engine)) throw new HttpError(400, "engine must be 'citeproc' or 'hayagriva'");
 	if (keys.length > MAX_KEYS) throw new HttpError(400, `at most ${MAX_KEYS} items`);
 	let items = keys.length ? loadItems(db, keys.slice(0, 50)).slice(0, MAX_PREVIEW) : [];
 	let sample = false;
@@ -149,7 +169,13 @@ async function previewRequest(db: Database, svc: CiteService, style: string, key
 		sample = true;
 	}
 	const info = await svc.store.styleInfo(style);
-	const r = await previewItems(svc.store, { items, style, locale: locale || svc.getSettings().quickCopy.locale || undefined });
+	const settings = svc.getSettings();
+	const r = await previewItems(svc.store, {
+		items,
+		style,
+		locale: locale || settings.quickCopy.locale || undefined,
+		engine: engine ?? settings.engine,
+	});
 	return {
 		id: style,
 		title: info.title,
@@ -281,7 +307,9 @@ export async function handleCiteApi(req: Request, db: Database): Promise<Respons
 				.split(",")
 				.map((k) => k.trim())
 				.filter(Boolean);
-			return json(await svc.preview(db, sp.get("id") ?? "", keys, sp.get("locale") ?? undefined));
+			const rawEngine = sp.get("engine");
+			const engine = rawEngine ? (rawEngine as CiteEngine) : undefined;
+			return json(await svc.preview(db, sp.get("id") ?? "", keys, sp.get("locale") ?? undefined, engine));
 		}
 		if (parts[0] === "styles" && parts.length === 2 && m === "GET") {
 			// a style's CSL XML (the Office.js Word add-in formats in its task pane): installed styles from disk, others through

@@ -6,7 +6,7 @@ import { Icon } from "../../icons";
 import { Button, Checkbox, Select, TextInput, toast } from "../../ui";
 import { Chip, Line, Para, Row, Scroll, t, tok, Txt } from "../kit";
 import { errMsg, htmlToText } from "../text";
-import { bumpCite, citeApi, type CiteStyleInfo, type CiteStylePreview } from "./client";
+import { bumpCite, citeApi, citeRev, type CiteStyleInfo, type CiteStylePreview } from "./client";
 
 const FORMATS: { value: string; label: string }[] = [
 	{ value: "", label: "Any format" },
@@ -151,9 +151,15 @@ export function StylePicker(props: {
 
 	// ---- live preview of the highlighted style (debounced; a newer selection cancels the older request)
 	const keysKey = () => (props.itemKeys ?? []).slice(0, 3).join(",");
+	let lastRev = citeRev();
 	createEffect(() => {
 		const id = hi();
 		const kk = keysKey();
+		const rev = citeRev();
+		if (rev !== lastRev) {
+			lastRev = rev;
+			pvCache.clear();
+		}
 		clearTimeout(pvTimer);
 		pvCtl?.abort();
 		if (!id) {

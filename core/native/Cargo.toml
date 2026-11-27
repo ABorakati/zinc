@@ -4,6 +4,7 @@ members = [
     "crates/zn-base",
     "crates/zn-io",
     "crates/zn-bbt",
+    "crates/zn-cite",
     "crates/zn-pdf",
     "crates/zn-db",
     "crates/zn-search",
@@ -29,6 +30,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+hayagriva = { version = "0.9", default-features = false }
 unicode-normalization = "0.1"
 thiserror = "2"
 flate2 = "1"

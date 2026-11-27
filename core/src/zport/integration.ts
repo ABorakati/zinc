@@ -467,23 +467,25 @@ class Session {
 
 	formatter(): Promise<CslFormatter> {
 		const id = styleUrlToId(this.prefs.styleId);
-		const k = `${id}|${this.prefs.locale}`;
+		const engine = citeService(this.db).getSettings().engine;
+		const k = `${id}|${this.prefs.locale}|${engine}`;
 		let f = this.fmtCache.get(k);
 		if (!f) {
-			f = CslFormatter.create(this.styles, id, this.prefs.locale || undefined);
+			f = CslFormatter.create(this.styles, id, this.prefs.locale || undefined, engine);
 			this.fmtCache.set(k, f);
 		}
 		return f;
 	}
 
 	/**
-	 * formatter() for formatting the whole document, kept between commands for this document, style and locale, so its
+	 * formatter() for formatting the whole document, kept between commands for this document, style, locale and engine, so its
 	 * formatDocument() keeps its citeproc engine (a Session lasts one command). Rebuilt when the style file changed.
 	 */
 	async documentFormatter(): Promise<CslFormatter> {
 		const id = styleUrlToId(this.prefs.styleId);
 		if (!this.doc.id) return this.formatter();
-		const k = `${this.doc.id}|${id}|${this.prefs.locale}`;
+		const engine = citeService(this.db).getSettings().engine;
+		const k = `${this.doc.id}|${id}|${this.prefs.locale}|${engine}`;
 		const cached = docFormatters.get(k);
 		if (cached) {
 			const f = await cached.catch(() => null);
@@ -499,7 +501,7 @@ class Session {
 				return f;
 			}
 		}
-		const f = CslFormatter.create(this.styles, id, this.prefs.locale || undefined);
+		const f = CslFormatter.create(this.styles, id, this.prefs.locale || undefined, engine);
 		f.catch(() => docFormatters.delete(k));
 		docFormatters.set(k, f);
 		while (docFormatters.size > DOC_FORMATTERS_MAX) docFormatters.delete(docFormatters.keys().next().value!);

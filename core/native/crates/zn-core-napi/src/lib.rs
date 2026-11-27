@@ -1242,3 +1242,25 @@ pub fn markdown_to_html(md: String) -> String {
 pub fn batch_html_to_markdown_json(htmls_json: String) -> Result<String> {
     zn_core::notes::batch_html_to_markdown_json(&htmls_json).map_err(map_core_err)
 }
+
+// ---- Pure-Rust Hayagriva CSL Citation & Bibliography Engine (zn-cite) -------
+
+#[napi]
+pub fn hayagriva_format_json(req_json: String) -> Result<String> {
+    zn_core::cite::hayagriva_format_json(&req_json).map_err(map_core_err)
+}
+
+#[napi]
+pub fn hayagriva_preview_json(req_json: String) -> Result<String> {
+    zn_core::cite::hayagriva_preview_json(&req_json).map_err(map_core_err)
+}
+
+#[napi]
+pub fn hayagriva_format_doc_json(req_json: String) -> Result<String> {
+    zn_core::cite::hayagriva_format_doc_json(&req_json).map_err(map_core_err)
+}
+
+#[napi]
+pub fn hayagriva_clear_cache() {
+    zn_core::cite::hayagriva_clear_cache();
+}

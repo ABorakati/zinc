@@ -1,4 +1,5 @@
-// Citations & bibliographies (core/src/cite/*). Engine: citeproc-js over items converted to CSL-JSON.
+// Citations & bibliographies (core/src/cite/*). Engine: citeproc-js (default) or optional native hayagriva over items
+// converted to CSL-JSON.
 // Styles are fetched from zotero.org/styles on demand and cached in <db dir>/styles/<id>.csl; locales come from the
 // CSL locales repository and are cached in <db dir>/locales/. Settings live in <db dir>/cite-settings.json.
 //
@@ -16,7 +17,7 @@
 //        404 when zotero.org has no such style.
 // DELETE /api/cite/styles/<id>   Removes a user-installed style. 409 for the built-in default styles, the
 //        current Quick Copy style, and a parent that installed dependent styles still use.
-// GET    /api/cite/styles/preview?id=&items=KEY,KEY&locale= -> CiteStylePreview
+// GET    /api/cite/styles/preview?id=&items=KEY,KEY&locale=&engine= -> CiteStylePreview
 //        In-text citations (one per sample item) and the bibliography as HTML. Works for styles that are
 //        NOT installed: the CSL is fetched into <db dir>/style-cache/styles/ without installing it. items:
 //        item keys (first 3 used); omitted, a few varied items from the library; an empty library falls back
@@ -25,8 +26,8 @@
 //        keys: item keys (top-level; child notes/attachments resolve to their parent, duplicates are dropped,
 //        the order given is kept). style defaults to the Quick Copy style, locale to the Quick Copy locale
 //        (then the style's default locale, then en-US). A not-yet-installed style is downloaded automatically.
-// GET    /api/cite/settings              -> CiteSettings
-// PUT    /api/cite/settings              Partial<CiteSettings> (or {quickCopy: Partial<QuickCopySettings>}) -> CiteSettings
+// GET    /api/cite/settings              -> CiteSettings (includes engine: "citeproc" | "hayagriva")
+// PUT    /api/cite/settings              Partial<CiteSettings> (or {quickCopy?: Partial<QuickCopySettings>, engine?: "citeproc" | "hayagriva"}) -> CiteSettings
 
 export const DEFAULT_STYLES: { id: string; title: string }[] = [
 	{ id: "vancouver", title: "Vancouver" },
@@ -41,6 +42,7 @@ export const DEFAULT_STYLES: { id: string; title: string }[] = [
 
 export type CiteMode = "bibliography" | "citation";
 export type CiteFormat = "html" | "text" | "rtf";
+export type CiteEngine = "citeproc" | "hayagriva";
 
 export interface CiteStyleInfo {
 	id: string; // zotero.org style id, e.g. "vancouver"
@@ -80,6 +82,7 @@ export interface CiteFormatRequest {
 	locale?: string; // BCP-47 tag as used by CSL locales, e.g. "en-GB"
 	mode?: CiteMode; // default "bibliography"
 	format?: CiteFormat | CiteFormat[]; // default "html"; an array returns several at once
+	engine?: CiteEngine;
 }
 
 /** Only the requested formats are present. */
@@ -100,8 +103,10 @@ export interface QuickCopySettings {
 
 export interface CiteSettings {
 	quickCopy: QuickCopySettings;
+	engine: CiteEngine;
 }
 
 export const DEFAULT_SETTINGS: CiteSettings = {
 	quickCopy: { style: "vancouver", locale: "", mode: "bibliography", format: "html" },
+	engine: "citeproc",
 };

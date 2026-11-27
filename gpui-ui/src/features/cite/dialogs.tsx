@@ -11,6 +11,7 @@ import {
 	citeRev,
 	FILE,
 	LOCALES,
+	type CiteEngine,
 	type CiteFormat,
 	type CiteFormatResult,
 	type CiteMode,
@@ -29,6 +30,10 @@ const MODES = [
 ];
 const FORMAT_OPTS = (Object.keys(FILE) as CiteFormat[]).map((k) => ({ value: k, label: FILE[k].label }));
 const LOCALE_OPTS = LOCALES.map(([value, label]) => ({ value, label }));
+const ENGINE_OPTS: { value: CiteEngine; label: string }[] = [
+	{ value: "citeproc", label: "citeproc-js (default)" },
+	{ value: "hayagriva", label: "Hayagriva (Rust, faster)" },
+];
 const QUICK_AS = [
 	{ value: "", label: "Citation style" },
 	...EXPORT_FORMATS.map((f) => ({ value: f.id as string, label: f.label, hint: f.hint })),
@@ -87,6 +92,7 @@ function BibliographyDialog(p: { title: string; keys: string[] | (() => Promise<
 			st = style(),
 			loc = locale(),
 			md = mode();
+		citeRev();
 		if (ks.length === 0) return;
 		const my = ++seq;
 		setWorking(true);
@@ -219,16 +225,20 @@ export const openBibliography = (title: string, keys: string[] | (() => Promise<
 
 function CiteSettingsDialog(p: { itemKeys: string[]; close: () => void }): JSX.Element {
 	const [cur, setCur] = createSignal<CiteSettings["quickCopy"]>({ style: "vancouver", locale: "", mode: "bibliography", format: "html" });
+	const [engine, setEngine] = createSignal<CiteEngine>("citeproc");
 	onMount(
 		() =>
 			void citeApi.settings().then(
-				(s) => setCur(s.quickCopy),
+				(s) => {
+					setCur(s.quickCopy);
+					setEngine(s.engine ?? "citeproc");
+				},
 				(e) => fail("Could not load citation settings", e),
 			),
 	);
 	const save = async () => {
 		try {
-			await citeApi.putSettings(cur());
+			await citeApi.putCiteSettings({ quickCopy: cur(), engine: engine() });
 			bumpCite();
 			toast("Quick Copy settings saved", { kind: "success" });
 			p.close();
@@ -256,6 +266,9 @@ function CiteSettingsDialog(p: { itemKeys: string[]; close: () => void }): JSX.E
 				</Field>
 				<Field label="Language" style={{ flexGrow: 1 }}>
 					<Select value={cur().locale} onChange={(locale) => setCur({ ...cur(), locale })} options={LOCALE_OPTS} />
+				</Field>
+				<Field label="Citation engine" style={{ width: 220, flexShrink: 0 }}>
+					<Select value={engine()} onChange={setEngine} options={ENGINE_OPTS} width={220} />
 				</Field>
 			</div>
 			<Footer>
@@ -294,6 +307,14 @@ export function CiteSettingsSection(): JSX.Element {
 	createEffect(on(citeRev, reload, { defer: true }));
 	const put = (patch: Partial<CiteSettings["quickCopy"]>) =>
 		citeApi.putSettings(patch).then(setSettings, (e) => fail("Could not save", e));
+	const putEngine = (engine: CiteEngine) =>
+		citeApi.putCiteSettings({ engine }).then(
+			(next) => {
+				setSettings(next);
+				bumpCite();
+			},
+			(e) => fail("Could not save", e),
+		);
 	const styleOpts = () => {
 		const s = settings()!.quickCopy.style;
 		const l = styles().map((x) => ({ value: x.id, label: x.titleShort || x.title }));
@@ -347,6 +368,17 @@ export function CiteSettingsSection(): JSX.Element {
 								onChange={(format) => void put({ format })}
 								options={FORMAT_OPTS}
 								width={160}
+							/>
+						</SettingRow>
+						<SettingRow
+							label="Citation engine"
+							description="CSL processor for citations, bibliographies, previews, and Word/LibreOffice. Hayagriva is faster in Rust with minor formatting differences on some styles."
+						>
+							<Select
+								value={s().engine ?? "citeproc"}
+								onChange={(engine) => void putEngine(engine)}
+								options={ENGINE_OPTS}
+								width={220}
 							/>
 						</SettingRow>
 					</>
