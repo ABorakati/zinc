@@ -27,7 +27,7 @@ use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
     ButtonVariant, ColorSchemeId, FontChoice, ThemeMode, ThemeTokens, WhenExt, ZincAssets,
     ZnTextInput, bind_text_input_keys, button, card_surface, count_badge, divider, icon,
-    register_bundled_fonts, with_alpha,
+    icon_button, register_bundled_fonts, with_alpha,
 };
 
 static DEMO_PDF_BYTES: &[u8] = include_bytes!("../../../../gpui-ui/web/demo-article.pdf");
@@ -231,6 +231,9 @@ fn embedded_svg_icons() -> HashMap<String, Vec<u8>> {
         ("zoom-in", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##),
         ("zoom-out", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##),
         ("circle-help", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>"##),
+        ("panel-left", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>"##),
+        ("panel-right", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>"##),
+        ("x", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##),
     ];
     entries
         .iter()
@@ -370,6 +373,8 @@ pub struct ZincWebApp {
     detail_tab: DetailTab,
     cite_style: CiteStyleChoice,
     filter: SidebarFilter,
+    show_sidebar: Option<bool>,
+    show_inspector: Option<bool>,
     items: Vec<DemoItem>,
     selected_key: String,
     search_input: Entity<ZnTextInput>,
@@ -393,6 +398,8 @@ impl ZincWebApp {
             detail_tab: DetailTab::Details,
             cite_style: CiteStyleChoice::Apa,
             filter: SidebarFilter::All,
+            show_sidebar: None,
+            show_inspector: None,
             items,
             selected_key,
             search_input,
@@ -456,7 +463,7 @@ impl Focusable for ZincWebApp {
 }
 
 impl Render for ZincWebApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.active_tab == ActiveTab::Reader {
             self.ensure_pdf_rendered();
         }
@@ -464,13 +471,41 @@ impl Render for ZincWebApp {
         let filtered = self.filtered_items(cx);
         let selected = self.selected_item().cloned();
 
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let is_compact = viewport_w < 960.0;
+        let is_narrow = viewport_w < 680.0;
+
+        let sidebar_visible = match self.show_sidebar {
+            Some(v) => v,
+            None => !is_narrow,
+        };
+        let inspector_visible = match self.show_inspector {
+            Some(v) => v,
+            None => !is_compact,
+        };
+
+        // Ensure the center item list always has breathing room (>= 300px) when multiple panes are open.
+        let mut show_left = sidebar_visible;
+        let mut show_right = inspector_visible;
+        let left_w = if viewport_w < 1100.0 { 196.0 } else { 224.0 };
+        let right_w = if viewport_w < 1100.0 { 290.0 } else { 340.0 };
+        if show_left && show_right && viewport_w - left_w - right_w < 300.0 {
+            if self.show_inspector == Some(true) {
+                show_left = false;
+            } else {
+                show_right = false;
+            }
+        }
+        let left_w = left_w.min((viewport_w * 0.42).max(160.0));
+        let right_w = right_w.min((viewport_w * 0.55).max(240.0));
+
         let top_bar = div()
-            .h(px(44.))
+            .h(px(42.))
             .w_full()
             .flex()
             .items_center()
             .justify_between()
-            .px(px(14.))
+            .px(px(10.))
             .bg(theme.topbar)
             .border_b_1()
             .border_color(theme.border)
@@ -478,17 +513,35 @@ impl Render for ZincWebApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
+                    .child(
+                        icon_button(
+                            "toggle-sidebar",
+                            "panel-left",
+                            28.,
+                            15.,
+                            show_left && self.active_tab == ActiveTab::Library,
+                            false,
+                            &theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_sidebar = Some(!show_left);
+                            if !show_left && is_compact {
+                                this.show_inspector = Some(false);
+                            }
+                            cx.notify();
+                        })),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .pr(px(8.))
-                            .child(icon("library", 16., theme.primary))
+                            .px(px(4.))
+                            .child(icon("library", 15., theme.primary))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child("Zinc"),
@@ -504,7 +557,7 @@ impl Render for ZincWebApp {
                             } else {
                                 ButtonVariant::Ghost
                             },
-                            28.,
+                            26.,
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -515,14 +568,14 @@ impl Render for ZincWebApp {
                     .child(
                         button(
                             "tab-reader",
-                            "PDF Reader (Demo)",
+                            "PDF",
                             Some("file-text"),
                             if self.active_tab == ActiveTab::Reader {
                                 ButtonVariant::Primary
                             } else {
                                 ButtonVariant::Ghost
                             },
-                            28.,
+                            26.,
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -536,57 +589,19 @@ impl Render for ZincWebApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(theme.primary_tint)
-                            .border_1()
-                            .border_color(theme.primary_line)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary)
-                            .child("Rust GPUI · WebAssembly"),
-                    )
-                    .child(
-                        button(
-                            "btn-scheme",
-                            self.scheme.label(),
-                            Some("palette"),
-                            ButtonVariant::Outline,
-                            28.,
-                            &theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.scheme = match this.scheme {
-                                ColorSchemeId::Paper => ColorSchemeId::Blue,
-                                ColorSchemeId::Blue => ColorSchemeId::Teal,
-                                ColorSchemeId::Teal => ColorSchemeId::Violet,
-                                ColorSchemeId::Violet => ColorSchemeId::Rose,
-                                ColorSchemeId::Rose => ColorSchemeId::Amber,
-                                ColorSchemeId::Amber => ColorSchemeId::Graphite,
-                                _ => ColorSchemeId::Paper,
-                            };
-                            this.apply_theme(cx);
-                        })),
-                    )
-                    .child(
-                        button(
+                        icon_button(
                             "btn-theme",
                             if self.mode == ThemeMode::Dark {
-                                "Light"
-                            } else {
-                                "Dark"
-                            },
-                            Some(if self.mode == ThemeMode::Dark {
                                 "sun"
                             } else {
                                 "moon"
-                            }),
-                            ButtonVariant::Outline,
+                            },
                             28.,
+                            15.,
+                            false,
+                            false,
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -596,6 +611,24 @@ impl Render for ZincWebApp {
                                 ThemeMode::Dark
                             };
                             this.apply_theme(cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-inspector",
+                            "panel-right",
+                            28.,
+                            15.,
+                            show_right && self.active_tab == ActiveTab::Library,
+                            false,
+                            &theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_inspector = Some(!show_right);
+                            if !show_right && is_compact {
+                                this.show_sidebar = Some(false);
+                            }
+                            cx.notify();
                         })),
                     ),
             );
@@ -621,7 +654,7 @@ impl Render for ZincWebApp {
                 div()
                     .p(px(24.))
                     .text_color(theme.muted_foreground)
-                    .child("Rendering PDF page via pure-Rust hayro…")
+                    .child("Loading page…")
                     .into_any_element()
             };
 
@@ -772,9 +805,10 @@ impl Render for ZincWebApp {
             let all_count = self.items.len();
 
             let mut sidebar = div()
-                .w(px(228.))
+                .w(px(left_w))
                 .flex_none()
                 .h_full()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -1020,19 +1054,20 @@ impl Render for ZincWebApp {
                 .child(list_col);
 
             // Right Detail Pane
-            let right_pane = self.render_detail_pane(selected.as_ref(), &theme, cx);
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_row()
-                .child(sidebar)
-                .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
-                .child(center_pane)
-                .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
-                .child(right_pane)
-                .into_any_element()
+            let mut layout = div().flex_1().min_h_0().flex().flex_row().overflow_hidden();
+            if show_left {
+                layout = layout
+                    .child(sidebar)
+                    .child(div().w(px(1.)).h_full().flex_none().bg(theme.border));
+            }
+            layout = layout.child(center_pane);
+            if show_right {
+                let right_pane = self.render_detail_pane(selected.as_ref(), right_w, &theme, cx);
+                layout = layout
+                    .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
+                    .child(right_pane);
+            }
+            layout.into_any_element()
         };
 
         div()
@@ -1117,13 +1152,15 @@ impl ZincWebApp {
     fn render_detail_pane(
         &self,
         selected: Option<&DemoItem>,
+        width_px: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut pane = div()
-            .w(px(360.))
+            .w(px(width_px))
             .flex_none()
             .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(theme.background);
@@ -1288,7 +1325,7 @@ impl ZincWebApp {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child("NOTE (CONVERTED LIVE VIA ZN-NOTES)"),
+                            .child("NOTES"),
                     )
                     .child(
                         div()
