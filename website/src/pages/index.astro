@@ -19,9 +19,9 @@ const word = paragraphs(section("## The Word add-in"))[0];
 /** a bullet of that list by the start of its bold title (not by position: bullets get added) */
 const closedBy = (title: RegExp) => closed.find((c) => title.test(c.title))?.body ?? "";
 const items = [
-	{ id: "word" as const, icon: "panel-right", title: "Cite in Word, from a sidebar", lead: true, body: [word, closedBy(/^Cite in Word/)], tags: ["Word for Windows", "Live citations", "Any CSL style", "App can stay closed"] },
-	{ id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge", body: [closedBy(/^Save references/), closedBy(/^Browse your library/)].filter(Boolean), tags: ["Pages, PDFs, references", "Save popup", "Library in a tab", "App can stay closed"] },
-	{ id: "agent" as const, icon: "bot", title: "Hand it to an agent", body: [closedBy(/^Ask an agent/), paragraphs(section("### Built-in MCP for AI agents"))[0]], tags: ["MCP", "Claude Code", "Loopback only"] },
+	{ id: "word" as const, icon: "panel-right", title: "Cite in Word, from a sidebar", lead: true, body: [word, closedBy(/^Cite in Word/)], tags: ["Word on Windows", "Updates as you write", "Any citation style", "Zinc can stay closed"] },
+	{ id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge", body: [closedBy(/^Save references/), closedBy(/^Browse your library/)].filter(Boolean), tags: ["Saves the PDF too", "Pick the collection", "Your library in a tab", "Zinc can stay closed"] },
+	{ id: "agent" as const, icon: "bot", title: "Ask an AI assistant", body: [closedBy(/^Ask an (AI assistant|agent)/), paragraphs(section("### Built-in MCP for AI agents"))[0]], tags: ["Claude and other assistants", "Nothing to install", "Stays on your computer"] },
 ];
 const still = paragraphs(section("### Still your Zotero library"));
 const why = bullets(section("## Why Zinc"));
@@ -30,13 +30,13 @@ const why = bullets(section("## Why Zinc"));
 	<section class="hero">
 		<div class="wrap hero-grid">
 			<div>
-				<h1 class="display">Your Zotero library. <span class="accent">Fast, modern, AI&nbsp;native.</span></h1>
-				<p class="lede">Opens in ~0.6 s, uses a third of Zotero's memory, and searches 12,400 items in milliseconds. Save from your browser and cite from a sidebar in Word, even with the app closed, and let AI agents work with your library.</p>
+				<h1 class="display">Your Zotero library, <span class="accent">open in under a&nbsp;second.</span></h1>
+				<p class="lede">Zinc is a free app for the Zotero library you already have, and it stays in sync with Zotero. Find any paper as you type, save from your browser, and cite in Word without starting the app.</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
 					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try it in your browser</a>
 				</div>
-				<p class="fine"><span class="mono">0.1.18</span> · Windows, Linux and macOS · per-user install, no admin rights</p>
+				<p class="fine"><span class="mono">0.2.8.1</span> · Windows, Linux and macOS · installs without administrator rights</p>
 			</div>
 			<HeroShow />
 		</div>
@@ -45,8 +45,8 @@ const why = bullets(section("## Why Zinc"));
 	<section class="room-tight" style="padding-bottom: clamp(4rem, 8vw, 6.5rem)">
 		<div class="wrap volume" style="align-items: center">
 			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">Feel the difference</h2>
-				<p>The same 12,400-item library in Zotero 10 and pure-Rust Zinc, raced in real time. Zinc opens in ~0.6 s using a third of Zotero 10's memory, and answers a search before you lift your finger.</p>
+				<h2 class="h2" style="margin-bottom: 1.1rem">See the difference</h2>
+				<p>The same library of 12,400 papers, opened in Zotero 10 and in Zinc and replayed at real speed. Zinc has your library on screen in 0.65 s, where Zotero 10 takes 16 s. A search for a common word comes back in a tenth of a second instead of two, and Zinc uses a third of the memory.</p>
 			</div>
 			<Race />
 		</div>
@@ -56,7 +56,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap closed">
 			<div class="closed-head">
 				<h2 class="h2">Works with the app closed</h2>
-				<p>The Word add-in, the browser connector and the agent server each open your library file themselves. Cite, save and ask without starting Zinc.</p>
+				<p>You can cite a paper in Word, save one from your browser, or ask an AI assistant about your library without opening Zinc. Each of them reads your library file directly.</p>
 			</div>
 			<div class="closed-show" data-closed-show>
 				<div class="closed-stage" aria-hidden="true">
@@ -95,18 +95,18 @@ const why = bullets(section("## Why Zinc"));
 	<section class="room">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">Everything in one app</h2>
-				<p>Library, reader, notes, sync, translators, citation keys, the Word add-in and an agent server. <a href={`${base}features/`}>See every feature</a>.</p>
+				<h2 class="h2">Everything you need, in one download</h2>
+				<p>Your library, a PDF reader, notes, sync with Zotero, citation keys, a Word add-in and access for AI assistants. <a href={`${base}features/`}>See all the features</a>.</p>
 			</div>
 			<article class="volume">
 				<div>
 					<h2 class="h2">Cards when you browse, a table when you sort</h2>
-					<div class="prose"><p>The window is drawn on the GPU by Zed's GPUI, not inside a web page, so it opens fast and scrolls at your display's rate.</p></div>
+					<div class="prose"><p>Scrolling stays smooth with thousands of papers, because Zinc draws its window on your graphics card instead of inside a web page.</p></div>
 					<ul class="points">
 						<li>Cards with authors, venue, tags and one-click actions, or a sortable Classic table</li>
 						<li>Collections with colours, icons, pins and your own sections</li>
 						<li>Grouping, multi-level sorting, saved searches, duplicate merging</li>
-						<li>Drop files on the window, or paste an identifier into the list</li>
+						<li>Drop PDFs on the window, or paste a DOI, ISBN or PubMed ID to add a paper</li>
 					</ul>
 				</div>
 				<Plate n="II" src="classic-table-dark.png" tilt={0.8} alt="The Classic table, grouped by year, in the dark theme" caption="The Classic table, grouped by year, dark theme." />
@@ -115,11 +115,11 @@ const why = bullets(section("## Why Zinc"));
 			<article class="volume flip">
 				<div>
 					<h2 class="h2">A reader that keeps your marks</h2>
-					<div class="prose"><p>Pages are rendered natively in pure Rust by hayro — no PDFium dependency. Annotations live in the library, so they sync like everything else.</p></div>
+					<div class="prose"><p>Your highlights and notes are saved in your library, so they sync to zotero.org with everything else and show up in Zotero too.</p></div>
 					<ul class="points">
 						<li>Highlight, underline, note, ink, image and eraser, with colours, tags and comments</li>
 						<li>Thumbnails, outline, search, spreads, rotation, dark and sepia page tints</li>
-						<li>Click an in-text citation to see the reference and add it to your library</li>
+						<li>Hover over a citation such as [3] to see the paper, and add it to your library in one click</li>
 					</ul>
 				</div>
 				<Plate n="III" src="pdf-reader-annotations-light.png" dark="pdf-reader-annotations-dark.png" h={881} tilt={-0.9} alt="The PDF reader with highlights and the annotations panel" caption="The PDF reader with the annotations panel." />
@@ -128,7 +128,7 @@ const why = bullets(section("## Why Zinc"));
 			<article class="volume">
 				<div>
 					<h2 class="h2">Read the paper, not the page layout</h2>
-					<div class="prose"><p>The reading view reflows an article into one column in your own font, size and width. Figures and tables become cards you can open, and every reference is one click away.</p></div>
+					<div class="prose"><p>The reading view reflows an article into one column in your own font, size and width. Figures and tables become cards you can open, and the references are a click away.</p></div>
 				</div>
 				<Plate n="IV" src="reading-view-table.png" tilt={0.6} alt="The reading view, showing an article's table as a card" caption="The reading view, with a table set as a card." />
 			</article>
@@ -139,7 +139,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap">
 			<div class="head">
 				<h2 class="h2">Built with</h2>
-				<p>What Zinc is made of, and which part does what. The full map is in the <a href={`${base}developer-guide/architecture/`}>architecture guide</a>.</p>
+				<p>For the curious: what Zinc is made of, and which part does what. The full map is in the <a href={`${base}developer-guide/architecture/`}>architecture guide</a>.</p>
 			</div>
 			<Stack />
 		</div>
@@ -148,8 +148,8 @@ const why = bullets(section("## Why Zinc"));
 	<section class="room">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">Why Zinc</h2>
-				<p>The name, and where it comes from.</p>
+				<h2 class="h2">Why the name?</h2>
+				<p>Four reasons, one of them a chemistry joke.</p>
 			</div>
 			<ul class="points why-zinc">
 				{why.map((b) => <li set:html={inline(b, base)} />)}

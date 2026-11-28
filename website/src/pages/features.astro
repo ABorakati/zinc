@@ -28,33 +28,33 @@ const groups = [
 		const id = slug(s.title);
 		const items = bullets(s.body);
 		if (id === "around-the-app" && !items.some((b) => /plugin|webassembly/i.test(b))) {
-			items.push("**Sandboxed WebAssembly plugins.** Install, enable, disable and uninstall third-party plugins directly in Settings, isolated in a Wasmtime sandbox.");
+			items.push("**Plugins in a sandbox.** Install, switch off and remove plugins in Settings. Each runs in its own sandbox and can only do what you allowed.");
 		}
 		return { title: s.title, id, lead: leadOf(s.body), items, more: MORE[id] ? `${base}${MORE[id]}` : "" };
 	}),
-	{ title: "Word add-in", id: "word-add-in", lead: "**Zinc does not need to be open.** The add-in reads your library file itself, so you can search, cite and build a bibliography with the app closed.", items: [paragraphs(section("## The Word add-in"))[0]], more: `${base}user-guide/word/` },
+	{ title: "Word add-in", id: "word-add-in", lead: "**Zinc does not need to be running.** The add-in reads your library itself, so you can search, cite and build the bibliography with the app closed.", items: [paragraphs(section("## The Word add-in"))[0]], more: `${base}user-guide/word/` },
 	{
 		title: "Browser connector", id: "browser-connector", more: `${base}user-guide/adding-items/#the-browser-connector`,
-		lead: "**Save from Chrome and Edge, and browse your library in a tab, with Zinc closed.** The Zinc Connector saves through a small helper program that opens your library file itself; saves sync the next time the app runs.",
+		lead: "**Save from Chrome and Edge, and browse your library in a tab, with Zinc closed.** The Zinc Connector saves through a small helper program that opens your library itself. Zinc syncs what you saved the next time it runs.",
 		items: [
-			"**One click saves.** Click the toolbar button and the page, its PDF or snapshot and its metadata are saved at once. A popup opens directly under the button, in Zinc's own look, light or dark.",
+			"**One click saves.** Click the toolbar button and the page, its PDF or a snapshot, and its details are saved at once. A popup opens under the button, in Zinc's light or dark look.",
 			"**Choose the collection in the popup.** Search your collections by name, pick a recent one, or browse the tree. Choosing one moves the item you just saved.",
-			"**Cancel or remove.** Cancel stops a save in progress; Remove sends what you just saved to the Trash, where you can still restore it.",
+			"**Cancel or remove.** Cancel stops a save in progress. Remove sends what you just saved to the Trash, where you can still restore it.",
 			"**Open it where you want.** Open PDF shows the saved file in the app's reader, Open in Zinc selects the item in the app (starting it if needed), and Open library opens your library in the browser.",
-			"**Your library in a browser tab.** Right-click the button and choose Open Zinc library: the same Rust interface compiled to WebAssembly, with full editing and native PDF viewing in a browser tab.",
-			"Runs Zotero's translators, and works with Chrome and Edge (Manifest V3). The official Zotero Connector also works while the app is open.",
+			"**Your library in a browser tab.** Right-click the button and choose Open Zinc library. It is the same app, running in the browser, where you can edit your library and read PDFs.",
+			"It saves with Zotero's own translators, in Chrome and Edge. The official Zotero Connector also works while the app is open.",
 		],
 		aside: { light: "connector-popup-light.png", dark: "connector-popup-dark.png", w: 720, h: 762, alt: "The save popup: the saved article and its PDF, the collection, and Open PDF, Open in Zinc and Open library" },
 	},
-	{ title: "MCP for agents", id: "mcp-for-agents", lead: "", items: [paragraphs(section("### Built-in MCP for AI agents"))[0]], more: `${base}user-guide/mcp/` },
+	{ title: "AI assistants", id: "mcp-for-agents", lead: "", items: [paragraphs(section("### Built-in MCP for AI agents"))[0]], more: `${base}user-guide/mcp/` },
 ].map((g) => ({ ...g, shot: SHOTS[g.id], icon: ICONS[g.id] ?? "circle" }));
 ---
 <Site page="features" title="Features" description="Everything Zinc does: library, PDF reader, notes, sync, translators, Better BibTeX, the Word add-in, the browser connector and MCP.">
 	<section class="hero">
 		<div class="wrap">
 			<div class="head">
-				<h1 class="display" style="margin-bottom: 1rem">Everything it does</h1>
-				<p>Every part of Zinc. What Zotero has that Zinc does not is in the <a href={`${base}compare/#features`}>comparison</a>.</p>
+				<h1 class="display" style="margin-bottom: 1rem">What Zinc can do</h1>
+				<p>Everything in Zinc, grouped by what you are doing. For what Zotero does that Zinc does not, see the <a href={`${base}compare/#features`}>comparison</a>.</p>
 			</div>
 			<nav class="feature-index" aria-label="Jump to a feature">
 				{groups.map((g) => <a href={`#${g.id}`}><Icon name={g.icon} size={16} />{g.title}</a>)}

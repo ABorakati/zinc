@@ -61,7 +61,7 @@ const gridIntro = paragraphs(gridBody).map((p) => p.replace(/^✅ yes, ⚠️ pa
 	<section class="room-tight">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">The speed register</h2>
+				<h2 class="h2">Speed and size</h2>
 				<p set:html={inline(vsIntro, base)} />
 			</div>
 			<div class="register stack" data-reveal>
@@ -82,7 +82,7 @@ const gridIntro = paragraphs(gridBody).map((p) => p.replace(/^✅ yes, ⚠️ pa
 					</tbody>
 				</table>
 			</div>
-			<p class="register-caption">Lower is better in every row. Each figure is the median of three runs, with their range underneath; the green note shows how far ahead Zinc is where it leads.</p>
+			<p class="register-caption">Lower is better in every row. Each figure is the middle of three runs, with their range underneath. The green note shows how far ahead Zinc is where it leads.</p>
 
 			<details class="method" style="margin-top: 2rem">
 				<summary class="h3" style="font-size: 1.15rem; cursor: pointer">How this was measured</summary>
@@ -114,7 +114,7 @@ const gridIntro = paragraphs(gridBody).map((p) => p.replace(/^✅ yes, ⚠️ pa
 	<section class="room" id="features" style="background: var(--ground-2); margin-top: clamp(3rem, 7vw, 6rem)">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">The feature register</h2>
+				<h2 class="h2">Feature by feature</h2>
 				{gridIntro.map((p) => <p set:html={inline(p, base)} />)}
 			</div>
 			<div class="register" data-reveal>
