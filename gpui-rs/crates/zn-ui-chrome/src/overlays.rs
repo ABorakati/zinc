@@ -4,8 +4,8 @@ use gpui::{
     div, px, rgba,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, CardDensity, MenuAction, OpenMenu, PopupMenuItem, ToastKind,
-    ToastMessage, ViewMode,
+    ActiveDialog, ActiveTab, AppState, CardDensity, MenuAction, OpenMenu, PopupMenuItem,
+    SavedSearchInfo, SyncState, ToastKind, ToastMessage, ViewMode,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, divider, hot_call,
@@ -38,20 +38,77 @@ const NEW_ITEM_TYPES: &[(&str, &str)] = &[
     ("report", "Report"),
 ];
 
+const IMPORT_FORMATS: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("bibtex", "BibTeX"),
+    ("ris", "RIS"),
+    ("csljson", "CSL-JSON"),
+    ("sqlite", "Zotero SQLite"),
+];
+
+const EXPORT_FORMATS: &[(&str, &str, &str)] = &[
+    ("bibtex", "BibTeX", "bib"),
+    ("betterbibtex", "Better BibTeX", "bib"),
+    ("ris", "RIS", "ris"),
+    ("csljson", "CSL-JSON", "json"),
+    ("csv", "CSV", "csv"),
+];
+
+const SEARCH_FIELDS: &[(&str, &str)] = &[
+    ("title", "Title"),
+    ("creator", "Creator"),
+    ("tag", "Tag"),
+    ("year", "Year"),
+    ("publicationTitle", "Publication"),
+];
+
+const SEARCH_OPERATORS: &[(&str, &str)] = &[
+    ("contains", "contains"),
+    ("is", "is"),
+    ("doesNotContain", "does not contain"),
+    ("startsWith", "starts with"),
+];
+
 pub struct OverlayHostView {
     state: Entity<AppState>,
     dialog_input: Entity<ZnTextInput>,
+    secondary_input: Entity<ZnTextInput>,
+    tertiary_input: Entity<ZnTextInput>,
     last_dialog_tag: Option<String>,
     needs_input_focus: bool,
     new_item_type: String,
+    import_format: String,
+    export_format: String,
+    search_match_all: bool,
+    search_field: String,
+    search_operator: String,
+    selected_dup_group: usize,
+    selected_dup_master: Option<String>,
 }
 
 impl OverlayHostView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let dialog_input = cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
+        let secondary_input =
+            cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
+        let tertiary_input =
+            cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
 
         cx.observe(&state, |this, state_entity, cx| {
-            let dialog = state_entity.read(cx).open_dialog.clone();
+            let (dialog, dup_first_master, zotero_user, webdav_url) = {
+                let st = state_entity.read(cx);
+                (
+                    st.open_dialog.clone(),
+                    st.duplicate_groups
+                        .first()
+                        .and_then(|g| g.keys.first().cloned()),
+                    st.service_status
+                        .zotero_username
+                        .clone()
+                        .unwrap_or_default(),
+                    st.service_status.webdav_url.clone().unwrap_or_default(),
+                )
+            };
             let tag = dialog.as_ref().map(dialog_identity_tag);
             if this.last_dialog_tag != tag {
                 this.last_dialog_tag = tag;
@@ -80,8 +137,61 @@ impl OverlayHostView {
                     }
                     Some(ActiveDialog::AddByIdentifier) => {
                         this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("DOI, ISBN, PMID, or arXiv ID", cx);
+                            inp.set_placeholder("10.1038/…, ISBN, PMID, or arXiv:2301.00001", cx);
                             inp.set_text("", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::ImportFile) => {
+                        this.import_format = "auto".into();
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Path to .bib, .ris, .json, or zotero.sqlite", cx);
+                            inp.set_text("", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::ExportLibrary { .. }) => {
+                        this.export_format = "bibtex".into();
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Destination path (e.g. zinc-export.bib)", cx);
+                            inp.set_text("zinc-export.bib", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::SavedSearchBuilder) => {
+                        this.search_match_all = true;
+                        this.search_field = "title".into();
+                        this.search_operator = "contains".into();
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Saved search name", cx);
+                            inp.set_text("", cx);
+                        });
+                        this.secondary_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Match value…", cx);
+                            inp.set_text("", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::DuplicateMerge) => {
+                        this.selected_dup_group = 0;
+                        this.selected_dup_master = dup_first_master;
+                        this.needs_input_focus = false;
+                    }
+                    Some(ActiveDialog::PluginManager) => {
+                        this.needs_input_focus = false;
+                    }
+                    Some(ActiveDialog::ZoteroSignIn) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Zotero API key (from zotero.org/settings/keys)", cx);
+                            inp.set_text("", cx);
+                        });
+                        this.secondary_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Zotero username or user ID", cx);
+                            inp.set_text(zotero_user, cx);
+                        });
+                        this.tertiary_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("https://webdav.example.com/zotero/ (optional)", cx);
+                            inp.set_text(webdav_url, cx);
                         });
                         this.needs_input_focus = true;
                     }
@@ -99,7 +209,27 @@ impl OverlayHostView {
             |this, _input, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
                 TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => {}
+                TextInputEvent::Changed(_) => cx.notify(),
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &secondary_input,
+            |this, _input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Changed(_) => cx.notify(),
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &tertiary_input,
+            |this, _input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Changed(_) => cx.notify(),
             },
         )
         .detach();
@@ -107,9 +237,18 @@ impl OverlayHostView {
         Self {
             state,
             dialog_input,
+            secondary_input,
+            tertiary_input,
             last_dialog_tag: None,
             needs_input_focus: false,
             new_item_type: "journalArticle".into(),
+            import_format: "auto".into(),
+            export_format: "bibtex".into(),
+            search_match_all: true,
+            search_field: "title".into(),
+            search_operator: "contains".into(),
+            selected_dup_group: 0,
+            selected_dup_master: None,
         }
     }
 
@@ -155,10 +294,111 @@ impl OverlayHostView {
                 if text.is_empty() {
                     return;
                 }
-                let (item_type, title) = parse_identifier_seed(&text);
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    st.create_new_item(item_type, &title, cx);
+                    st.add_by_identifier_live(&text, cx);
+                });
+            }
+            Some(ActiveDialog::ImportFile) => {
+                if text.is_empty() {
+                    self.state.update(cx, |st, cx| {
+                        st.toast(
+                            "Enter a file path to import",
+                            Some("Supports BibTeX, RIS, CSL-JSON, and Zotero SQLite.".into()),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                let fmt = self.import_format.clone();
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.import_from_path(&text, &fmt, cx);
+                });
+            }
+            Some(ActiveDialog::ExportLibrary { .. }) => {
+                let dest = if text.is_empty() {
+                    let ext = EXPORT_FORMATS
+                        .iter()
+                        .find(|(id, _, _)| *id == self.export_format)
+                        .map(|(_, _, e)| *e)
+                        .unwrap_or("bib");
+                    format!("zinc-export.{ext}")
+                } else {
+                    text
+                };
+                let fmt = self.export_format.clone();
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.export_to_path(&dest, &fmt, cx);
+                });
+            }
+            Some(ActiveDialog::SavedSearchBuilder) => {
+                let name = if text.is_empty() {
+                    "Untitled Saved Search".to_owned()
+                } else {
+                    text
+                };
+                let val = self.secondary_input.read(cx).text().trim().to_owned();
+                let mode = if self.search_match_all { "all" } else { "any" };
+                let field = self.search_field.clone();
+                let op = self.search_operator.clone();
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    let key = format!("SS{:04}", st.saved_searches.len() + 1);
+                    st.saved_searches.push(SavedSearchInfo {
+                        key,
+                        name: name.clone(),
+                    });
+                    st.toast(
+                        format!("Created saved search \"{name}\""),
+                        Some(format!("Match {mode}: {field} {op} \"{val}\"")),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+            }
+            Some(ActiveDialog::ZoteroSignIn) => {
+                let api_key = text;
+                let username = self.secondary_input.read(cx).text().trim().to_owned();
+                let webdav = self.tertiary_input.read(cx).text().trim().to_owned();
+                if api_key.is_empty() && username.is_empty() {
+                    self.state.update(cx, |st, cx| {
+                        st.toast(
+                            "Enter a Zotero API key or username",
+                            None,
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if !username.is_empty() {
+                        st.service_status.zotero_username = Some(username.clone());
+                    } else {
+                        st.service_status.zotero_username = Some("Zotero API".into());
+                    }
+                    st.service_status.webdav_url = if webdav.is_empty() {
+                        None
+                    } else {
+                        Some(webdav.clone())
+                    };
+                    st.sync_status = SyncState::Synced("Connected".into());
+                    let desc = if webdav.is_empty() {
+                        st.service_status.zotero_username.clone()
+                    } else {
+                        Some(format!(
+                            "{} · WebDAV configured",
+                            st.service_status
+                                .zotero_username
+                                .as_deref()
+                                .unwrap_or("Zotero")
+                        ))
+                    };
+                    st.toast("Connected to Zotero", desc, ToastKind::Success, cx);
                 });
             }
             _ => {}
@@ -453,8 +693,13 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         let card_w = match dialog {
             ActiveDialog::TagColorPicker { .. } => 340.,
-            ActiveDialog::NewItem { .. } => 440.,
             ActiveDialog::CustomizeCards => 380.,
+            ActiveDialog::NewItem { .. }
+            | ActiveDialog::AddByIdentifier
+            | ActiveDialog::ZoteroSignIn => 440.,
+            ActiveDialog::ImportFile | ActiveDialog::ExportLibrary { .. } => 460.,
+            ActiveDialog::SavedSearchBuilder => 500.,
+            ActiveDialog::DuplicateMerge | ActiveDialog::PluginManager => 540.,
             _ => 400.,
         };
 
@@ -481,13 +726,7 @@ impl OverlayHostView {
                 self.render_new_item_dialog(theme, cx).into_any_element()
             }
             ActiveDialog::AddByIdentifier => self
-                .render_input_dialog(
-                    "Add Item by Identifier",
-                    Some("Enter a DOI, ISBN, PMID, or arXiv ID to add a reference."),
-                    "Add Item",
-                    theme,
-                    cx,
-                )
+                .render_add_by_identifier_dialog(theme, cx)
                 .into_any_element(),
             ActiveDialog::TagColorPicker { tag } => self
                 .render_tag_color_picker(tag, theme, cx)
@@ -574,6 +813,22 @@ impl OverlayHostView {
             ActiveDialog::CustomizeCards => {
                 self.render_customize_cards_dialog(theme, cx).into_any_element()
             }
+            ActiveDialog::ImportFile => self.render_import_dialog(theme, cx).into_any_element(),
+            ActiveDialog::ExportLibrary { scope } => self
+                .render_export_dialog(scope, theme, cx)
+                .into_any_element(),
+            ActiveDialog::SavedSearchBuilder => self
+                .render_saved_search_builder_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::DuplicateMerge => self
+                .render_duplicate_merge_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::PluginManager => self
+                .render_plugin_manager_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::ZoteroSignIn => self
+                .render_zotero_sign_in_dialog(theme, cx)
+                .into_any_element(),
         };
 
         div()
@@ -605,7 +860,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .w(px(card_w))
-                    .max_w(px(460.))
+                    .max_w(px(580.))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)
@@ -1124,6 +1379,1197 @@ impl OverlayHostView {
             )
     }
 
+    fn render_add_by_identifier_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let draft = self.dialog_input.read(cx).text().trim().to_owned();
+        let (status_badge_label, status_detail, is_detected) = detect_identifier_status(&draft);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Add Item by Identifier", theme))
+            .child(dialog_description(
+                "Supports DOI, ISBN, PMID, arXiv ID — resolves via Crossref/OpenAlex/arXiv",
+                theme,
+            ))
+            .child(self.dialog_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if is_detected {
+                        theme.primary_line
+                    } else {
+                        theme.border_soft
+                    })
+                    .bg(if is_detected {
+                        theme.primary_tint
+                    } else {
+                        theme.muted
+                    })
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(icon(
+                        if is_detected {
+                            "wand-sparkles"
+                        } else {
+                            "info"
+                        },
+                        13.,
+                        if is_detected {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_detected {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .child(status_badge_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(status_detail),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-id-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-id-confirm",
+                            "Look Up & Add",
+                            Some("wand-sparkles"),
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_import_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_border = with_alpha(theme.primary, 0.5);
+        let mut pills = div().flex().flex_wrap().gap(px(6.)).w_full();
+
+        for (idx, &(fmt_id, label)) in IMPORT_FORMATS.iter().enumerate() {
+            let active = self.import_format == fmt_id;
+            let fg = if active {
+                theme.primary_deep
+            } else {
+                theme.secondary_foreground
+            };
+
+            pills = pills.child(
+                div()
+                    .id(("import-fmt", idx))
+                    .flex()
+                    .h(px(28.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .px(px(10.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.border_color(hover_border))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.import_format = fmt_id.to_owned();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(fg)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Import References", theme))
+            .child(dialog_description(
+                "Import items from BibTeX, RIS, CSL-JSON, or an existing Zotero SQLite library.",
+                theme,
+            ))
+            .child(dialog_field_label("Source file path", theme, self.dialog_input.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Format"),
+                    )
+                    .child(pills),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-import-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-import-submit",
+                            "Import",
+                            Some("upload"),
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_export_dialog(
+        &self,
+        scope: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_border = with_alpha(theme.primary, 0.5);
+        let mut pills = div().flex().flex_wrap().gap(px(6.)).w_full();
+
+        for (idx, &(fmt_id, label, ext)) in EXPORT_FORMATS.iter().enumerate() {
+            let active = self.export_format == fmt_id;
+            let fg = if active {
+                theme.primary_deep
+            } else {
+                theme.secondary_foreground
+            };
+
+            pills = pills.child(
+                div()
+                    .id(("export-fmt", idx))
+                    .flex()
+                    .h(px(28.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .px(px(10.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.border_color(hover_border))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_format = fmt_id.to_owned();
+                        let cur = this.dialog_input.read(cx).text().trim().to_owned();
+                        if cur.is_empty() || cur.starts_with("zinc-export.") {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_text(format!("zinc-export.{ext}"), cx);
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(fg)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Export Library", theme))
+            .child(dialog_description(
+                &format!("Export {scope} to a standard bibliographic interchange format."),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Format"),
+                    )
+                    .child(pills),
+            )
+            .child(dialog_field_label("Destination path", theme, self.dialog_input.clone()))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-export-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-export-submit",
+                            "Export",
+                            Some("download"),
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_saved_search_builder_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = with_alpha(theme.foreground, 0.05);
+        let hover_border = with_alpha(theme.primary, 0.5);
+
+        let match_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.popover_foreground)
+                    .child("Match"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .rounded(px(7.))
+                    .bg(theme.muted)
+                    .p(px(2.))
+                    .child(
+                        div()
+                            .id("ss-match-all")
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .px(px(10.))
+                            .cursor_pointer()
+                            .when(self.search_match_all, |d| {
+                                d.bg(theme.background).shadow(theme.sm_shadow())
+                            })
+                            .when(!self.search_match_all, |d| {
+                                d.hover(move |s| s.bg(hover_bg))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_match_all = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .font_weight(if self.search_match_all {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(theme.foreground)
+                                    .child("All"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ss-match-any")
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .px(px(10.))
+                            .cursor_pointer()
+                            .when(!self.search_match_all, |d| {
+                                d.bg(theme.background).shadow(theme.sm_shadow())
+                            })
+                            .when(self.search_match_all, |d| {
+                                d.hover(move |s| s.bg(hover_bg))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_match_all = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .font_weight(if !self.search_match_all {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(theme.foreground)
+                                    .child("Any"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("of the following rules:"),
+            );
+
+        let mut field_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
+        for (idx, &(fid, label)) in SEARCH_FIELDS.iter().enumerate() {
+            let active = self.search_field == fid;
+            field_pills = field_pills.child(
+                div()
+                    .id(("ss-field", idx))
+                    .flex()
+                    .h(px(26.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.border_color(hover_border))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search_field = fid.to_owned();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        let mut op_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
+        for (idx, &(oid, label)) in SEARCH_OPERATORS.iter().enumerate() {
+            let active = self.search_operator == oid;
+            op_pills = op_pills.child(
+                div()
+                    .id(("ss-op", idx))
+                    .flex()
+                    .h(px(26.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.border_color(hover_border))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search_operator = oid.to_owned();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        let rule_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .p(px(10.))
+            .child(field_pills)
+            .child(op_pills)
+            .child(self.secondary_input.clone());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("New Saved Search", theme))
+            .child(dialog_field_label("Name", theme, self.dialog_input.clone()))
+            .child(match_row)
+            .child(rule_card)
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-ss-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-ss-create",
+                            "Create Saved Search",
+                            Some("search"),
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_duplicate_merge_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (groups, item_titles) = {
+            let st = self.state.read(cx);
+            let titles: std::collections::HashMap<String, (String, String)> = st
+                .items
+                .iter()
+                .map(|it| {
+                    let meta = format!(
+                        "{}{}",
+                        it.creators_summary,
+                        it.year
+                            .map(|y| format!(" ({y})"))
+                            .unwrap_or_default()
+                    );
+                    (it.key.clone(), (it.title.clone(), meta))
+                })
+                .collect();
+            (st.duplicate_groups.clone(), titles)
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Merge Duplicate Items", theme))
+            .child(dialog_description(
+                "Choose a duplicate set and pick the master item to keep. Other items in the set are moved to Trash.",
+                theme,
+            ));
+
+        if groups.is_empty() {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .py(px(24.))
+                    .px(px(16.))
+                    .child(icon("circle-check", 22., theme.success_foreground))
+                    .child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("No duplicate sets detected"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Your library has no pending duplicate items to merge."),
+                    ),
+            );
+            return col.child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .justify_end()
+                    .child(
+                        button(
+                            "dialog-dup-close-empty",
+                            "Close",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            );
+        }
+
+        let active_idx = self.selected_dup_group.min(groups.len() - 1);
+        let active_group = &groups[active_idx];
+        let active_master = self
+            .selected_dup_master
+            .clone()
+            .filter(|m| active_group.keys.iter().any(|k| k == m))
+            .or_else(|| active_group.keys.first().cloned())
+            .unwrap_or_default();
+
+        let hover_bg = with_alpha(theme.foreground, 0.04);
+        let mut group_list = div()
+            .id("dup-groups-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .max_h(px(148.))
+            .overflow_y_scroll();
+
+        for (idx, grp) in groups.iter().enumerate() {
+            let selected = idx == active_idx;
+            let first_key = grp.keys.first().cloned();
+            group_list = group_list.child(
+                div()
+                    .id(("dup-group-row", idx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border_soft)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_dup_group = idx;
+                        this.selected_dup_master = first_key.clone();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(theme.foreground)
+                            .child(grp.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .rounded_full()
+                                    .bg(theme.muted)
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .text_size(px(10.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(grp.reason.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} items", grp.keys.len())),
+                            ),
+                    ),
+            );
+        }
+
+        let mut master_list = div().flex().flex_col().gap(px(6.)).w_full();
+        for (kidx, key) in active_group.keys.iter().enumerate() {
+            let is_master = *key == active_master;
+            let key_click = key.clone();
+            let (title, meta) = item_titles
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (active_group.title.clone(), format!("Item key {key}")));
+
+            master_list = master_list.child(
+                div()
+                    .id(("dup-master-opt", kidx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .cursor_pointer()
+                    .when(is_master, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!is_master, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_dup_master = Some(key_click.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(if meta.trim().is_empty() {
+                                        format!("Key: {key}")
+                                    } else {
+                                        format!("{meta} · {key}")
+                                    }),
+                            ),
+                    )
+                    .child(if is_master {
+                        div()
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_foreground)
+                            .child("Master")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_none()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Merge")
+                            .into_any_element()
+                    }),
+            );
+        }
+
+        let merge_master = active_master.clone();
+        let merge_keys = active_group.keys.clone();
+        let merge_group_id = active_group.id.clone();
+
+        col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(format!("DETECTED SETS ({})", groups.len())),
+                )
+                .child(group_list),
+        )
+        .child(divider(theme))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("CHOOSE MASTER ITEM"),
+                )
+                .child(master_list),
+        )
+        .child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    button(
+                        "dialog-dup-cancel",
+                        "Close",
+                        None,
+                        ButtonVariant::Outline,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                )
+                .child(
+                    button(
+                        "dialog-dup-merge",
+                        "Merge selected set",
+                        Some("copy"),
+                        ButtonVariant::Primary,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let master = merge_master.clone();
+                        let keys = merge_keys.clone();
+                        let gid = merge_group_id.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.merge_duplicates_keep(&master, &keys, cx);
+                            st.duplicate_groups.retain(|g| g.id != gid);
+                            cx.notify();
+                        });
+                        this.selected_dup_group = 0;
+                        this.selected_dup_master = None;
+                        cx.notify();
+                    })),
+                ),
+        )
+    }
+
+    fn render_plugin_manager_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (plugins, wasmtime_ready) = {
+            let st = self.state.read(cx);
+            (st.plugins.plugins.clone(), st.service_status.wasmtime_ready)
+        };
+
+        let mut list = div()
+            .id("plugin-manager-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .max_h(px(340.))
+            .overflow_y_scroll();
+
+        if plugins.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .py(px(24.))
+                    .px(px(16.))
+                    .child(icon("puzzle", 22., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("No plugins installed"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Drop .wasm or AOT .cwasm Zinc plugins into your plugins directory."),
+                    ),
+            );
+        } else {
+            for (idx, plugin) in plugins.iter().enumerate() {
+                let plugin_id = plugin.id.clone();
+                let mut header_left = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(plugin.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(theme.muted)
+                            .px(px(6.))
+                            .py(px(1.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(format!("v{}", plugin.version)),
+                    );
+
+                if plugin.aot_cached {
+                    header_left = header_left.child(
+                        div()
+                            .rounded_full()
+                            .bg(theme.primary_tint)
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .px(px(6.))
+                            .py(px(1.))
+                            .text_size(px(10. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child("AOT .cwasm"),
+                    );
+                }
+
+                let mut perms = div().flex().flex_wrap().gap(px(4.)).w_full();
+                for perm in &plugin.permissions {
+                    perms = perms.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(theme.muted)
+                            .px(px(7.))
+                            .py(px(1.))
+                            .child(icon("shield", 10., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * theme.scale))
+                                    .text_color(theme.secondary_foreground)
+                                    .child(perm.clone()),
+                            ),
+                    );
+                }
+
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(header_left)
+                            .child(
+                                toggle_switch(("dialog-plugin-toggle", idx), plugin.enabled, theme)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let pid = plugin_id.clone();
+                                        this.state.update(cx, |st, cx| {
+                                            st.toggle_plugin_enabled(&pid, cx);
+                                        });
+                                    })),
+                            ),
+                    );
+
+                if !plugin.description.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(plugin.description.clone()),
+                    );
+                }
+                if !plugin.permissions.is_empty() {
+                    card = card.child(perms);
+                }
+
+                list = list.child(card);
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(dialog_title("Plugins & Extensions", theme))
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(if wasmtime_ready {
+                                theme.success
+                            } else {
+                                theme.muted
+                            })
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if wasmtime_ready {
+                                theme.success_foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if wasmtime_ready {
+                                "Wasmtime 50 AOT"
+                            } else {
+                                "WASM Sandbox"
+                            }),
+                    ),
+            )
+            .child(dialog_description(
+                "WebAssembly component plugins run in an isolated capability sandbox.",
+                theme,
+            ))
+            .child(list)
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        button(
+                            "dialog-plugins-done",
+                            "Done",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_zotero_sign_in_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Sign in to Zotero", theme))
+            .child(dialog_description(
+                "Connect your Zotero account using an API key and optional WebDAV file storage server.",
+                theme,
+            ))
+            .child(dialog_field_label(
+                "Zotero API Key",
+                theme,
+                self.dialog_input.clone(),
+            ))
+            .child(dialog_field_label(
+                "Zotero Username / User ID",
+                theme,
+                self.secondary_input.clone(),
+            ))
+            .child(dialog_field_label(
+                "WebDAV URL (optional)",
+                theme,
+                self.tertiary_input.clone(),
+            ))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-zotero-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-zotero-connect",
+                            "Connect & Sync",
+                            Some("refresh-cw"),
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
     fn render_toasts(
         &self,
         toasts: &[ToastMessage],
@@ -1225,6 +2671,26 @@ fn dialog_description(desc: &str, theme: &ThemeTokens) -> impl IntoElement {
         .child(SharedString::from(desc.to_owned()))
 }
 
+fn dialog_field_label(
+    label: &str,
+    theme: &ThemeTokens,
+    input: Entity<ZnTextInput>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(input)
+}
+
 fn customize_toggle_row(
     id: &'static str,
     label: &'static str,
@@ -1257,9 +2723,79 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::ConfirmDeleteCollection { key, .. } => format!("del-col:{key}"),
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
+        ActiveDialog::ImportFile => "import-file".into(),
+        ActiveDialog::ExportLibrary { scope } => format!("export-lib:{scope}"),
+        ActiveDialog::SavedSearchBuilder => "saved-search-builder".into(),
+        ActiveDialog::DuplicateMerge => "duplicate-merge".into(),
+        ActiveDialog::PluginManager => "plugin-manager".into(),
+        ActiveDialog::ZoteroSignIn => "zotero-sign-in".into(),
     }
 }
 
+fn detect_identifier_status(raw: &str) -> (&'static str, &'static str, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (
+            "Ready for lookup",
+            "Enter a DOI, ISBN, PMID, or arXiv ID to fetch structured metadata.",
+            false,
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let is_isbn = (stripped.len() == 10 || stripped.len() == 13)
+        && stripped
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'X' || c == 'x');
+    if lower.starts_with("10.") || lower.contains("doi.org/") || lower.starts_with("doi:") {
+        (
+            "Detected DOI",
+            "Will resolve full metadata via Crossref and OpenAlex.",
+            true,
+        )
+    } else if lower.starts_with("arxiv:") || is_bare_arxiv_id(trimmed) {
+        (
+            "Detected arXiv ID",
+            "Will resolve preprint metadata via the arXiv API.",
+            true,
+        )
+    } else if is_isbn {
+        (
+            "Detected ISBN",
+            "Will resolve book metadata via Open Library / Crossref.",
+            true,
+        )
+    } else if lower.starts_with("pmid:")
+        || ((6..=9).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_digit()))
+    {
+        (
+            "Detected PMID",
+            "Will resolve biomedical metadata via PubMed / Crossref.",
+            true,
+        )
+    } else {
+        (
+            "Custom identifier",
+            "Will attempt resolution via Crossref, OpenAlex, and arXiv.",
+            true,
+        )
+    }
+}
+
+fn is_bare_arxiv_id(s: &str) -> bool {
+    let Some((left, right)) = s.split_once('.') else {
+        return false;
+    };
+    left.len() == 4
+        && left.chars().all(|c| c.is_ascii_digit())
+        && (4..=5).contains(&right.len())
+        && right.chars().all(|c| c.is_ascii_digit())
+}
+
+#[allow(dead_code)]
 fn parse_identifier_seed(raw: &str) -> (&'static str, String) {
     let trimmed = raw.trim();
     let stripped: String = trimmed

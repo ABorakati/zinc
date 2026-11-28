@@ -1,0 +1,774 @@
+//! Unified native Citation Engine runtime for Zinc.
+//!
+//! Combines:
+//! - Default engine: `citeproc-js` running inside native QuickJS-NG (`rquickjs` 0.9) on a
+//!   persistent warm background worker thread with LRU-cached `CSL.Engine` instances.
+//! - Secondary engine: `zn-cite` (pure-Rust Hayagriva CSL 1.0.2 processor), also used as a
+//!   graceful fallback if `citeproc_commonjs.js` is absent on disk.
+//! - Better BibTeX citekey generation via `zn-bbt`.
+
+pub mod csl_convert;
+mod quickjs_worker;
+mod styles;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use csl_convert::zotero_item_to_csl_json;
+pub use quickjs_worker::compile_bytecode_cache;
+
+use csl_convert::normalize_item_for_bbt;
+use quickjs_worker::CiteprocWorker;
+use styles::{StyleRegistry, discover_citeproc_js};
+
+/// Which citation formatting backend to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CiteRuntimeEngine {
+    /// `citeproc-js` running on a persistent warm QuickJS-NG worker thread (default).
+    #[default]
+    CiteprocJs,
+    /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
+    Hayagriva,
+}
+
+/// Output representation for formatted citations and bibliographies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CiteOutputFormat {
+    #[default]
+    Text,
+    Html,
+}
+
+impl CiteOutputFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Html => "html",
+        }
+    }
+}
+
+/// Result of formatting a batch of items.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormattedCitation {
+    pub engine_used: CiteRuntimeEngine,
+    pub citation: String,
+    pub bibliography: String,
+    pub elapsed_ms: f64,
+}
+
+/// Generate a Better BibTeX citation key for an item using `zn-bbt`.
+///
+/// When `pattern` is `None`, honors any pinned `Citation Key` in the item's `extra` field (or
+/// `citationKey`) before evaluating `zn_bbt::types::DEFAULT_FORMULA`.
+/// When `pattern` is `Some(formula)`, evaluates that BBT formula directly (falling back to the
+/// default formula if the custom formula fails to compile).
+pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
+    let normalized = normalize_item_for_bbt(item);
+    let mut settings = zn_bbt::types::BbtSettings::default();
+
+    if pattern.is_none() {
+        let pinned = zn_bbt::formula::pinned_key_of(&normalized);
+        if !pinned.is_empty() {
+            return pinned;
+        }
+    }
+
+    if let Some(pat) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.citekey_format = pat.to_owned();
+    }
+
+    let compiled = zn_bbt::formula::compile(&settings.citekey_format).unwrap_or_else(|err| {
+        log::warn!(
+            "invalid BBT citekey formula '{}': {}; falling back to default",
+            settings.citekey_format,
+            err
+        );
+        zn_bbt::formula::compile(zn_bbt::types::DEFAULT_FORMULA)
+            .expect("default BBT formula must compile")
+    });
+
+    let cfg = zn_bbt::formula::formula_config_from_settings(&settings);
+    match zn_bbt::formula::generate(&compiled, &normalized, &cfg) {
+        Ok(generated) => {
+            let key: String = generated
+                .text
+                .chars()
+                .filter(|&ch| ch != zn_bbt::formula::MARK)
+                .collect();
+            if !key.is_empty() {
+                return key;
+            }
+        }
+        Err(err) => {
+            log::warn!("BBT citekey generation failed: {err}");
+        }
+    }
+
+    normalized
+        .get("key")
+        .or_else(|| normalized.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "untitled".to_owned())
+}
+
+/// Thread-safe (`Send + Sync`) native citation runtime, cheap to wrap in `Arc<CiteRuntime>`.
+pub struct CiteRuntime {
+    styles: StyleRegistry,
+    citeproc_path: Option<PathBuf>,
+    citeproc: Option<CiteprocWorker>,
+}
+
+impl Default for CiteRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CiteRuntime {
+    /// Initialize the citation runtime, discovering `citeproc_commonjs.js`, CSL styles, and
+    /// locales, and spawning the warm QuickJS-NG worker thread when `citeproc_commonjs.js` is
+    /// available on disk.
+    pub fn new() -> Self {
+        let styles = StyleRegistry::load();
+        let citeproc_path = discover_citeproc_js();
+        let citeproc = match &citeproc_path {
+            Some(path) => match CiteprocWorker::spawn(path) {
+                Ok(worker) => Some(worker),
+                Err(err) => {
+                    log::warn!(
+                        "failed to start QuickJS citeproc-js worker from {}: {err}; falling back to Hayagriva",
+                        path.display()
+                    );
+                    None
+                }
+            },
+            None => {
+                log::info!(
+                    "citeproc_commonjs.js not found on disk; CiteRuntime will fall back to Hayagriva"
+                );
+                None
+            }
+        };
+
+        Self {
+            styles,
+            citeproc_path,
+            citeproc,
+        }
+    }
+
+    /// Returns `true` when the warm QuickJS-NG `citeproc-js` worker is running and ready.
+    pub fn citeproc_available(&self) -> bool {
+        self.citeproc.is_some()
+    }
+
+    /// List available CSL styles as `(id, title)` pairs.
+    pub fn available_styles(&self) -> Vec<(String, String)> {
+        self.styles.available_styles()
+    }
+
+    /// Compile the discovered `citeproc_commonjs.js` bundle into QuickJS-NG bytecode.
+    pub fn compile_citeproc_bytecode(&self) -> Result<Vec<u8>> {
+        let path = self
+            .citeproc_path
+            .as_ref()
+            .ok_or_else(|| anyhow!("citeproc_commonjs.js not found on disk"))?;
+        let source = fs::read_to_string(path)?;
+        compile_bytecode_cache(&source)
+    }
+
+    /// Format a list of Zotero (or CSL-JSON) items into an in-text citation and bibliography.
+    ///
+    /// Gracefully falls back to `CiteRuntimeEngine::Hayagriva` if `CiteprocJs` is requested
+    /// while `citeproc_commonjs.js` is unavailable on disk.
+    pub fn format_items(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        items: &[Value],
+        format: CiteOutputFormat,
+    ) -> Result<FormattedCitation> {
+        let started = Instant::now();
+        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+
+        if csl_items.is_empty() {
+            let effective_engine = match engine {
+                CiteRuntimeEngine::CiteprocJs if self.citeproc.is_some() => {
+                    CiteRuntimeEngine::CiteprocJs
+                }
+                _ => CiteRuntimeEngine::Hayagriva,
+            };
+            return Ok(FormattedCitation {
+                engine_used: effective_engine,
+                citation: String::new(),
+                bibliography: String::new(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        match engine {
+            CiteRuntimeEngine::CiteprocJs => {
+                if let Some(worker) = &self.citeproc {
+                    let locale_xml = self.styles.locale_xml(&default_locale);
+                    let items_json = serde_json::to_string(&csl_items)?;
+                    let out = worker.format_items(
+                        &style_xml,
+                        locale_xml,
+                        &items_json,
+                        "both",
+                        format.as_str(),
+                    )?;
+                    let citation = out.citations.into_iter().next().unwrap_or_default();
+                    return Ok(FormattedCitation {
+                        engine_used: CiteRuntimeEngine::CiteprocJs,
+                        citation,
+                        bibliography: out.bibliography,
+                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                // Graceful fallback to Hayagriva when citeproc_commonjs.js is absent.
+                self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
+            }
+            CiteRuntimeEngine::Hayagriva => {
+                self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
+            }
+        }
+    }
+
+    /// Format an ordered sequence of document citation clusters (`clusters[i]` = item IDs in
+    /// cluster `i`) and the resulting document bibliography.
+    pub fn format_document(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        items: &[Value],
+        clusters: &[Vec<String>],
+        format: CiteOutputFormat,
+    ) -> Result<(Vec<String>, String)> {
+        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+
+        if clusters.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+
+        match engine {
+            CiteRuntimeEngine::CiteprocJs => {
+                if let Some(worker) = &self.citeproc {
+                    let locale_xml = self.styles.locale_xml(&default_locale);
+                    let items_json = serde_json::to_string(&csl_items)?;
+                    let clusters_json = serde_json::to_string(clusters)?;
+                    let out = worker.format_document(
+                        &style_xml,
+                        locale_xml,
+                        &items_json,
+                        &clusters_json,
+                        format.as_str(),
+                    )?;
+                    return Ok((out.citations, out.bibliography));
+                }
+                self.format_document_hayagriva(
+                    &style_xml,
+                    &default_locale,
+                    csl_items,
+                    clusters,
+                    format,
+                )
+            }
+            CiteRuntimeEngine::Hayagriva => self.format_document_hayagriva(
+                &style_xml,
+                &default_locale,
+                csl_items,
+                clusters,
+                format,
+            ),
+        }
+    }
+
+    /// Generate a Better BibTeX citekey for `item` using the default BBT formula.
+    pub fn generate_citekey(&self, item: &Value) -> String {
+        generate_bbt_citekey(item, None)
+    }
+
+    fn format_items_hayagriva(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        csl_items: Vec<Value>,
+        format: CiteOutputFormat,
+        started: Instant,
+    ) -> Result<FormattedCitation> {
+        let locales = self.styles.all_locales_map();
+        let fmt_name = format.as_str().to_owned();
+
+        let cite_resp = zn_cite::format_items(zn_cite::driver::FormatRequest {
+            style_xml: style_xml.to_owned(),
+            locales: locales.clone(),
+            lang: lang.to_owned(),
+            items: csl_items.clone(),
+            mode: "citation".to_owned(),
+            formats: vec![fmt_name.clone()],
+        })
+        .map_err(|e| anyhow!("Hayagriva citation formatting failed: {e}"))?;
+
+        let citation = match format {
+            CiteOutputFormat::Text => cite_resp.text.unwrap_or_default(),
+            CiteOutputFormat::Html => cite_resp.html.unwrap_or_default(),
+        };
+
+        let bib_result = zn_cite::format_items(zn_cite::driver::FormatRequest {
+            style_xml: style_xml.to_owned(),
+            locales,
+            lang: lang.to_owned(),
+            items: csl_items,
+            mode: "bibliography".to_owned(),
+            formats: vec![fmt_name],
+        });
+
+        let bibliography = match bib_result {
+            Ok(resp) => match format {
+                CiteOutputFormat::Text => resp.text.unwrap_or_default(),
+                CiteOutputFormat::Html => resp.html.unwrap_or_default(),
+            },
+            // Some note-only styles omit `<bibliography>`; return empty string rather than failing.
+            Err(zn_base::error::CoreError::Http { status: 422, .. }) => String::new(),
+            Err(e) => return Err(anyhow!("Hayagriva bibliography formatting failed: {e}")),
+        };
+
+        Ok(FormattedCitation {
+            engine_used: CiteRuntimeEngine::Hayagriva,
+            citation: citation.trim().to_owned(),
+            bibliography: bibliography.trim().to_owned(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn format_document_hayagriva(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        csl_items: Vec<Value>,
+        clusters: &[Vec<String>],
+        format: CiteOutputFormat,
+    ) -> Result<(Vec<String>, String)> {
+        let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
+        for (idx, mut item) in csl_items.into_iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("item_{idx}"));
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("id".to_owned(), Value::String(id.clone()));
+            }
+            items_map.insert(id, item);
+        }
+
+        let citations_input: Vec<zn_cite::driver::DocCitationInput> = clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, ids)| zn_cite::driver::DocCitationInput {
+                citation_id: format!("c{idx}"),
+                note_index: 0,
+                unsorted: false,
+                items: ids
+                    .iter()
+                    .map(|id| zn_cite::driver::DocCitationItemInput {
+                        id: id.clone(),
+                        locator: None,
+                        label: None,
+                        prefix: None,
+                        suffix: None,
+                        suppress_author: false,
+                        author_only: false,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let resp = zn_cite::format_doc(zn_cite::driver::FormatDocRequest {
+            style_xml: style_xml.to_owned(),
+            locales: self.styles.all_locales_map(),
+            lang: lang.to_owned(),
+            citations: citations_input,
+            items: items_map,
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .map_err(|e| anyhow!("Hayagriva document formatting failed: {e}"))?;
+
+        let formatted_clusters: Vec<String> = (0..clusters.len())
+            .map(|idx| {
+                let raw_html = resp
+                    .citations
+                    .get(&format!("c{idx}"))
+                    .cloned()
+                    .unwrap_or_default();
+                match format {
+                    CiteOutputFormat::Html => raw_html.trim().to_owned(),
+                    CiteOutputFormat::Text => html_to_plain_text(&raw_html),
+                }
+            })
+            .collect();
+
+        let bibliography = match resp.bibliography {
+            Some(bib) if !bib.entries.is_empty() => match format {
+                CiteOutputFormat::Html => {
+                    let mut body = String::from("<div class=\"csl-bib-body\">");
+                    for entry in &bib.entries {
+                        body.push_str("\n  ");
+                        body.push_str(&entry.html);
+                    }
+                    body.push_str("\n</div>");
+                    body
+                }
+                CiteOutputFormat::Text => bib
+                    .entries
+                    .iter()
+                    .map(|e| html_to_plain_text(&e.html))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            _ => String::new(),
+        };
+
+        Ok((formatted_clusters, bibliography))
+    }
+}
+
+/// Strip simple inline/block HTML tags and decode common HTML entities for `CiteOutputFormat::Text`.
+fn html_to_plain_text(html: &str) -> String {
+    let mut stripped = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
+            '>' if in_tag => {
+                in_tag = false;
+                // Add a space between adjacent margin/inline divs (e.g., Vancouver `1.` + text).
+                if tag_buf.starts_with("/div")
+                    && !stripped.is_empty()
+                    && !stripped.ends_with(' ')
+                    && !stripped.ends_with('\n')
+                {
+                    stripped.push(' ');
+                }
+            }
+            _ if in_tag => tag_buf.push(ch),
+            _ => stripped.push(ch),
+        }
+    }
+
+    let decoded = stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+
+    decoded.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_zotero_article() -> Value {
+        json!({
+            "key": "ART00001",
+            "itemType": "journalArticle",
+            "title": "Enhanced recovery after surgery in liver transplantation",
+            "creators": [
+                { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
+                { "creatorType": "author", "firstName": "Alan B", "lastName": "Jones" }
+            ],
+            "publicationTitle": "New England Journal of Medicine",
+            "journalAbbreviation": "N Engl J Med",
+            "volume": "382",
+            "issue": "5",
+            "pages": "123-130",
+            "date": "2020-03-15",
+            "DOI": "10.1000/xyz123",
+            "url": "https://example.org/articles/xyz123",
+            "ISSN": "0028-4793"
+        })
+    }
+
+    fn sample_zotero_book() -> Value {
+        json!({
+            "key": "BOOK0001",
+            "itemType": "book",
+            "title": "Principles of Surgery",
+            "creators": [
+                { "creatorType": "author", "firstName": "Seymour", "lastName": "Schwartz" },
+                { "creatorType": "editor", "firstName": "Dana", "lastName": "Brunicardi" }
+            ],
+            "publisher": "McGraw-Hill",
+            "place": "New York",
+            "date": "2019",
+            "edition": "11",
+            "ISBN": "978-1-259-83535-3 1259835359"
+        })
+    }
+
+    #[test]
+    fn runtime_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CiteRuntime>();
+        assert_send_sync::<Arc<CiteRuntime>>();
+    }
+
+    #[test]
+    fn zotero_item_to_csl_json_maps_fields_creators_and_dates() {
+        let csl = zotero_item_to_csl_json(&sample_zotero_article());
+        assert_eq!(csl["id"], "ART00001");
+        assert_eq!(csl["type"], "article-journal");
+        assert_eq!(
+            csl["title"],
+            "Enhanced recovery after surgery in liver transplantation"
+        );
+        assert_eq!(csl["container-title"], "New England Journal of Medicine");
+        assert_eq!(csl["container-title-short"], "N Engl J Med");
+        assert_eq!(csl["volume"], "382");
+        assert_eq!(csl["issue"], "5");
+        assert_eq!(csl["page"], "123-130");
+        assert_eq!(csl["DOI"], "10.1000/xyz123");
+        assert_eq!(csl["URL"], "https://example.org/articles/xyz123");
+        assert_eq!(csl["ISSN"], "0028-4793");
+        assert_eq!(csl["issued"]["date-parts"], json!([[2020, 3, 15]]));
+        assert_eq!(csl["author"][0]["family"], "Smith");
+        assert_eq!(csl["author"][0]["given"], "Jane");
+        assert_eq!(csl["author"][1]["family"], "Jones");
+
+        let book_csl = zotero_item_to_csl_json(&sample_zotero_book());
+        assert_eq!(book_csl["type"], "book");
+        assert_eq!(book_csl["publisher"], "McGraw-Hill");
+        assert_eq!(book_csl["publisher-place"], "New York");
+        assert_eq!(book_csl["ISBN"], "978-1-259-83535-3");
+        assert_eq!(book_csl["editor"][0]["family"], "Brunicardi");
+        assert_eq!(book_csl["issued"]["date-parts"], json!([[2019]]));
+
+        // Institutional author + natural language date + Extra override + {key, data} wrapper
+        let wrapped = json!({
+            "key": "ORG00001",
+            "data": {
+                "itemType": "report",
+                "title": "Global Health Report",
+                "creators": [{ "creatorType": "author", "name": "World Health Organization" }],
+                "date": "May 4, 2021",
+                "extra": "PMID: 12345678\nGeneral note line"
+            }
+        });
+        let org_csl = zotero_item_to_csl_json(&wrapped);
+        assert_eq!(org_csl["id"], "ORG00001");
+        assert_eq!(org_csl["type"], "report");
+        assert_eq!(org_csl["author"][0]["literal"], "World Health Organization");
+        assert_eq!(org_csl["issued"]["date-parts"], json!([[2021, 5, 4]]));
+        assert_eq!(org_csl["PMID"], "12345678");
+        assert_eq!(org_csl["note"], "General note line");
+    }
+
+    #[test]
+    fn citeproc_js_formats_apa_journal_article() {
+        let runtime = CiteRuntime::new();
+        assert!(
+            runtime.citeproc_available(),
+            "expected core/node_modules/citeproc/citeproc_commonjs.js to load in QuickJS-NG"
+        );
+
+        let items = vec![sample_zotero_article()];
+        let text_out = runtime
+            .format_items(
+                CiteRuntimeEngine::CiteprocJs,
+                "apa",
+                &items,
+                CiteOutputFormat::Text,
+            )
+            .expect("citeproc-js APA text formatting should succeed");
+
+        assert_eq!(text_out.engine_used, CiteRuntimeEngine::CiteprocJs);
+        assert!(
+            text_out.citation.contains("Smith")
+                && text_out.citation.contains("Jones")
+                && text_out.citation.contains("2020"),
+            "unexpected APA citation: {}",
+            text_out.citation
+        );
+        assert!(
+            text_out.bibliography.contains("Smith")
+                && text_out.bibliography.contains("2020")
+                && text_out
+                    .bibliography
+                    .contains("Enhanced recovery after surgery in liver transplantation"),
+            "unexpected APA bibliography: {}",
+            text_out.bibliography
+        );
+
+        // Second warm call should reuse the cached CSL.Engine and also support HTML output.
+        let html_out = runtime
+            .format_items(
+                CiteRuntimeEngine::CiteprocJs,
+                "apa",
+                &items,
+                CiteOutputFormat::Html,
+            )
+            .expect("citeproc-js APA HTML formatting should succeed");
+        assert_eq!(html_out.engine_used, CiteRuntimeEngine::CiteprocJs);
+        assert!(
+            html_out.bibliography.contains("<i>New England Journal of Medicine</i>"),
+            "expected italicized journal title in APA HTML: {}",
+            html_out.bibliography
+        );
+    }
+
+    #[test]
+    fn hayagriva_formats_apa_and_vancouver() {
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+
+        let apa = runtime
+            .format_items(
+                CiteRuntimeEngine::Hayagriva,
+                "apa",
+                &items,
+                CiteOutputFormat::Text,
+            )
+            .expect("Hayagriva APA formatting should succeed");
+        assert_eq!(apa.engine_used, CiteRuntimeEngine::Hayagriva);
+        assert!(
+            apa.citation.contains("Smith") && apa.citation.contains("2020"),
+            "unexpected Hayagriva APA citation: {}",
+            apa.citation
+        );
+        assert!(
+            apa.bibliography.contains("Smith")
+                && apa.bibliography.contains("Enhanced recovery after surgery")
+                && apa.bibliography.contains("Principles of Surgery"),
+            "unexpected Hayagriva APA bibliography: {}",
+            apa.bibliography
+        );
+
+        let vancouver = runtime
+            .format_items(
+                CiteRuntimeEngine::Hayagriva,
+                "vancouver",
+                &items,
+                CiteOutputFormat::Html,
+            )
+            .expect("Hayagriva Vancouver formatting should succeed");
+        assert_eq!(vancouver.engine_used, CiteRuntimeEngine::Hayagriva);
+        assert_eq!(vancouver.citation, "(1,2)");
+        assert!(vancouver.bibliography.contains("<div class=\"csl-bib-body\">"));
+    }
+
+    #[test]
+    fn format_document_works_with_both_engines() {
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+        let clusters = vec![
+            vec!["ART00001".to_owned()],
+            vec!["BOOK0001".to_owned()],
+            vec!["ART00001".to_owned(), "BOOK0001".to_owned()],
+        ];
+
+        for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+            let (cites, bib) = runtime
+                .format_document(engine, "vancouver", &items, &clusters, CiteOutputFormat::Text)
+                .expect("format_document should succeed");
+            assert_eq!(cites.len(), 3);
+            assert!(cites[0].contains('1'), "engine={engine:?}, cite0={}", cites[0]);
+            assert!(cites[1].contains('2'), "engine={engine:?}, cite1={}", cites[1]);
+            assert!(
+                bib.contains("Smith") && bib.contains("Schwartz"),
+                "engine={engine:?}, bib={bib}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_citekey_uses_zn_bbt() {
+        let runtime = CiteRuntime::new();
+        let article = sample_zotero_article();
+
+        let default_key = runtime.generate_citekey(&article);
+        assert_eq!(default_key, "smithEnhancedRecoverySurgery2020");
+
+        let custom_key = generate_bbt_citekey(&article, Some("auth.upper + '_' + year"));
+        assert_eq!(custom_key, "SMITH_2020");
+
+        let pinned_item = json!({
+            "key": "PIN1",
+            "itemType": "book",
+            "title": "Some Book",
+            "extra": "Citation Key: myPinnedKey2025"
+        });
+        assert_eq!(generate_bbt_citekey(&pinned_item, None), "myPinnedKey2025");
+
+        // Also works on CSL-JSON input directly.
+        let csl = zotero_item_to_csl_json(&article);
+        assert_eq!(runtime.generate_citekey(&csl), "smithEnhancedRecoverySurgery2020");
+    }
+
+    #[test]
+    fn available_styles_and_fallback_styles_format_cleanly() {
+        let runtime = CiteRuntime::new();
+        let styles = runtime.available_styles();
+        for expected in [
+            "apa",
+            "vancouver",
+            "chicago-author-date",
+            "ieee",
+            "mla",
+            "harvard-cite-them-right",
+        ] {
+            assert!(
+                styles.iter().any(|(id, _)| id == expected),
+                "missing expected style '{expected}' in {styles:?}"
+            );
+        }
+
+        let items = vec![sample_zotero_article()];
+        for style_id in ["chicago-author-date", "ieee", "mla", "harvard-cite-them-right"] {
+            for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+                let res = runtime
+                    .format_items(engine, style_id, &items, CiteOutputFormat::Text)
+                    .unwrap_or_else(|e| panic!("style={style_id} engine={engine:?} failed: {e}"));
+                assert!(!res.citation.is_empty(), "empty citation for {style_id} ({engine:?})");
+                assert!(
+                    res.bibliography.contains("Smith"),
+                    "missing author in {style_id} ({engine:?}): {}",
+                    res.bibliography
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compile_bytecode_cache_emits_quickjs_bytecode() {
+        let bytes = compile_bytecode_cache("module.exports = { version: '1.0' };")
+            .expect("bytecode compilation should succeed");
+        assert!(!bytes.is_empty(), "expected non-empty QuickJS bytecode");
+    }
+}

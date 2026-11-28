@@ -6,8 +6,8 @@ use gpui::{
     relative,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, Collection, Library, LibraryView, MenuAction, PopupMenuItem,
-    SavedSearchInfo, TagColor, TagCount,
+    ActiveDialog, ActiveTab, AppState, Collection, DragItemsPayload, Library, LibraryView,
+    MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
 };
 use zn_ui_theme::{
     TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, collection_folder_color, count_badge,
@@ -113,15 +113,13 @@ impl SidebarView {
         // LIBRARY section
         scroll_content = scroll_content.child(self.render_library_section(&snap, &theme, cx));
 
-        // SAVED SEARCHES section (only if any saved searches exist)
-        if !snap.saved_searches.is_empty() {
-            scroll_content = scroll_content.child(self.render_saved_searches_section(
-                &snap.saved_searches,
-                &snap.view,
-                &theme,
-                cx,
-            ));
-        }
+        // SAVED SEARCHES section (always visible so users can create saved searches with +)
+        scroll_content = scroll_content.child(self.render_saved_searches_section(
+            &snap.saved_searches,
+            &snap.view,
+            &theme,
+            cx,
+        ));
 
         // COLLECTIONS section (16px gap above)
         scroll_content = scroll_content.child(self.render_collections_section(
@@ -379,14 +377,33 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = with_alpha(theme.foreground, 0.05);
+        let accent = theme.accent;
         let mut sec = div().flex().flex_col().w_full().mt(px(12.));
+
+        let add_search_btn = div()
+            .id("sidebar-new-saved-search-btn")
+            .flex()
+            .size(px(20.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| {
+                    st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                });
+            }))
+            .child(icon("plus", 15., theme.muted_foreground))
+            .into_any_element();
 
         sec = sec.child(section_header(
             "sidebar-hdr-searches",
             "SAVED SEARCHES",
             None,
             self.searches_section_open,
-            None,
+            Some(add_search_btn),
             theme,
             cx.listener(|this, _, _, cx| {
                 this.searches_section_open = !this.searches_section_open;
@@ -395,6 +412,16 @@ impl SidebarView {
         ));
 
         if self.searches_section_open {
+            if searches.is_empty() {
+                sec = sec.child(
+                    div()
+                        .pl(px(24.))
+                        .py(px(4.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("No saved searches"),
+                );
+            }
             for (idx, s) in searches.iter().enumerate() {
                 let selected = *current_view == LibraryView::SavedSearch(s.key.clone());
                 let icon_color = if selected {
@@ -540,9 +567,12 @@ impl SidebarView {
 
                     let key_for_toggle = col.key.clone();
                     let key_for_select = col.key.clone();
+                    let key_for_drop = col.key.clone();
                     let key_for_menu = col.key.clone();
                     let name_for_menu = col.name.clone();
                     let has_children = row.has_children;
+                    let drop_bg = theme.primary_tint;
+                    let drop_border = theme.primary_line;
 
                     let mut chevron_slot = div()
                         .id(("col-chev", idx))
@@ -614,6 +644,7 @@ impl SidebarView {
 
                     sec = sec.child(
                         div()
+                            .id(("col-drop-row", idx))
                             .flex()
                             .min_h(px(28.))
                             .mb(px(1.))
@@ -633,6 +664,17 @@ impl SidebarView {
                                 d.border_color(Hsla::transparent_black())
                                     .hover(move |s| s.bg(hover_bg))
                             })
+                            .drag_over::<DragItemsPayload>(move |style, _payload, _window, _cx| {
+                                style.bg(drop_bg).border_color(drop_border)
+                            })
+                            .on_drop::<DragItemsPayload>(cx.listener(
+                                move |this, payload: &DragItemsPayload, _window, cx| {
+                                    let k = key_for_drop.clone();
+                                    this.state.update(cx, |st, cx| {
+                                        st.add_items_to_collection(&payload.keys, &k, cx);
+                                    });
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -992,7 +1034,10 @@ impl SidebarView {
                     .and_then(|c| parse_hex_color(&c.color));
                 let has_color = dot_color.is_some();
                 let tag_for_click = tag.tag.clone();
+                let tag_for_drop = tag.tag.clone();
                 let tag_for_menu = tag.tag.clone();
+                let tag_drop_bg = theme.primary_tint;
+                let tag_drop_border = theme.primary;
 
                 let mut pill = div()
                     .id(("tag-pill", idx))
@@ -1014,6 +1059,17 @@ impl SidebarView {
                             .border_color(theme.border)
                             .hover(move |s| s.border_color(hover_ring))
                     })
+                    .drag_over::<DragItemsPayload>(move |style, _payload, _window, _cx| {
+                        style.bg(tag_drop_bg).border_color(tag_drop_border)
+                    })
+                    .on_drop::<DragItemsPayload>(cx.listener(
+                        move |this, payload: &DragItemsPayload, _window, cx| {
+                            let t = tag_for_drop.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.add_tag_to_items(&payload.keys, &t, cx);
+                            });
+                        },
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let t = tag_for_click.clone();
                         this.state.update(cx, |st, cx| {

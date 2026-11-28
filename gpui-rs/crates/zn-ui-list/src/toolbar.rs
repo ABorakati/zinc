@@ -1,10 +1,10 @@
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use zn_ui_state::{ActiveDialog, AppState, GroupBy, MenuAction, SortLevel, ViewMode};
+use zn_ui_state::{ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, SortLevel, ViewMode};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, v_divider, with_alpha,
+    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -146,9 +146,9 @@ pub fn render_toolbar(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_wash))
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            let items = tools_menu();
             state_tools.update(cx, |st, cx| {
-                st.open_popup_menu(ev.position(), 220., items, cx);
+                let items = tools_menu(st);
+                st.open_popup_menu(ev.position(), 272., items, cx);
             });
         })
         .child(icon("wrench", 16., theme.muted_foreground));
@@ -558,4 +558,123 @@ pub fn render_sort_bar(
     }
 
     bar
+}
+
+/// Quiet Paper banner shown above the item list when viewing Duplicate Items.
+pub fn render_duplicates_banner(
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+    cx: &Context<ItemsPaneView>,
+) -> Option<gpui::AnyElement> {
+    let st = state.read(cx);
+    if st.view != LibraryView::Duplicates {
+        return None;
+    }
+
+    let set_count = st
+        .duplicate_groups
+        .len()
+        .max(st.duplicate_count.max(0) as usize);
+
+    let title_text = match set_count {
+        0 => "No duplicate sets found".to_owned(),
+        1 => "1 duplicate set found".to_owned(),
+        n => format!("{} duplicate sets found", format_number(n as i64)),
+    };
+
+    let hint_text = if set_count == 0 {
+        "Your library currently has no matching duplicate records."
+    } else {
+        "Choose a master item to keep and merge attachments, notes, and tags into one record."
+    };
+
+    let state_merge = state.clone();
+    let primary_hover = with_alpha(theme.primary, 0.90);
+
+    let banner = div()
+        .id("duplicates-merge-banner")
+        .flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .border_b_1()
+        .border_color(with_alpha(theme.primary, 0.22))
+        .bg(mix_hsla(theme.primary, 0.06, theme.card))
+        .px(px(20.))
+        .py(px(10.))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .size(px(28.))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(with_alpha(theme.primary, 0.12))
+                        .child(icon("git-merge", 15., theme.primary)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13. * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(title_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(hint_text),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("duplicates-merge-btn")
+                .flex()
+                .flex_none()
+                .h(px(30.))
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(7.))
+                .bg(theme.primary)
+                .px(px(12.))
+                .shadow(theme.primary_shadow())
+                .cursor_pointer()
+                .hover(move |s| s.bg(primary_hover))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_merge.update(cx, |st, cx| {
+                        st.run_menu_action(MenuAction::OpenDuplicateMerge, cx);
+                    });
+                })
+                .child(icon("git-merge", 13., theme.primary_foreground))
+                .child(
+                    div()
+                        .text_size(px(12.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_foreground)
+                        .whitespace_nowrap()
+                        .child("Merge duplicates…"),
+                ),
+        );
+
+    Some(banner.into_any_element())
 }

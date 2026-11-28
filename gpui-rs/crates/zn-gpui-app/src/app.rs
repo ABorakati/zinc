@@ -55,6 +55,11 @@ impl ZincApp {
 
         cx.observe(&state, |this, state, cx| {
             this.sync_reader_views(&state, cx);
+            crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+            let drag = state.update(cx, |st, _| st.pending_drag_out.take());
+            if let Some((plain, html)) = drag {
+                let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
+            }
             cx.notify();
         })
         .detach();

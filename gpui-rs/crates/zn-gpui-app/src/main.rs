@@ -1,8 +1,9 @@
 mod app;
+mod win_native;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
+    App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
+    prelude::*, px, size,
 };
 use zn_ui_state::{AppState, ViewMode};
 use zn_ui_theme::{
@@ -20,8 +21,8 @@ struct LaunchArgs {
     mode: Option<ThemeMode>,
     initial_tab: String,
     initial_view: Option<ViewMode>,
-    width: f32,
-    height: f32,
+    width: Option<f32>,
+    height: Option<f32>,
 }
 
 fn parse_args() -> LaunchArgs {
@@ -32,8 +33,8 @@ fn parse_args() -> LaunchArgs {
         mode: None,
         initial_tab: "library".into(),
         initial_view: None,
-        width: 1440.0,
-        height: 900.0,
+        width: None,
+        height: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -57,12 +58,12 @@ fn parse_args() -> LaunchArgs {
             }
             "--width" => {
                 if let Some(w) = args.next().and_then(|s| s.parse().ok()) {
-                    out.width = w;
+                    out.width = Some(w);
                 }
             }
             "--height" => {
                 if let Some(h) = args.next().and_then(|s| s.parse().ok()) {
-                    out.height = h;
+                    out.height = Some(h);
                 }
             }
             _ => {}
@@ -71,7 +72,48 @@ fn parse_args() -> LaunchArgs {
     out
 }
 
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static STDERR_LOGGER: StderrLogger = StderrLogger;
+
+fn init_logger() {
+    let _ = log::set_logger(&STDERR_LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+}
+
+fn hsla_to_rgb24(c: gpui::Hsla) -> u32 {
+    let rgba = c.to_rgb();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+pub(crate) fn sync_native_window_theme(tokens: &zn_ui_theme::ThemeTokens) {
+    win_native::apply_dwm_frame_theme(
+        tokens.dark,
+        hsla_to_rgb24(tokens.canvas),
+        hsla_to_rgb24(tokens.foreground),
+        hsla_to_rgb24(tokens.border),
+    );
+}
+
 fn main() {
+    init_logger();
     let launch = parse_args();
 
     Application::new()
@@ -133,7 +175,21 @@ fn main() {
                 _ => {}
             }
 
-            let bounds = Bounds::centered(None, size(px(launch.width), px(launch.height)), cx);
+            let (win_w, win_h) = if let Some(display) = cx.primary_display() {
+                let db = display.bounds();
+                let max_w = (f32::from(db.size.width) - 48.0).max(960.0);
+                let max_h = (f32::from(db.size.height) - 96.0).max(640.0);
+                let w = launch.width.unwrap_or_else(|| 1320.0_f32.min(max_w));
+                let h = launch.height.unwrap_or_else(|| 804.0_f32.min(max_h));
+                (w, h)
+            } else {
+                (
+                    launch.width.unwrap_or(1280.0),
+                    launch.height.unwrap_or(780.0),
+                )
+            };
+
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -142,6 +198,8 @@ fn main() {
                             title: Some("Zinc".into()),
                             ..Default::default()
                         }),
+                        focus: true,
+                        show: true,
                         ..Default::default()
                     },
                     |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
@@ -168,8 +226,49 @@ fn main() {
             })
             .detach();
 
-            let _ = window.update(cx, |_view, _window, cx| {
+            // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
+            // apply native DWM titlebar/border colors and `.ico` app icon.
+            let _ = window.update(cx, |view, window, cx| {
+                let fh = view.focus_handle(cx);
+                window.focus(&fh);
+                window.activate_window();
                 cx.activate(true);
             });
+            win_native::force_show_and_lift(false);
+            win_native::apply_window_icon();
+            sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+            let win_handle = window;
+            cx.spawn(async move |cx| {
+                gpui::Timer::after(std::time::Duration::from_millis(180)).await;
+                let _ = cx.update(|cx| {
+                    let _ = win_handle.update(cx, |_view, window, _cx| {
+                        window.activate_window();
+                    });
+                    win_native::force_show_and_lift(true);
+                    win_native::apply_window_icon();
+                    sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                });
+            })
+            .detach();
+
+            // Poll in-process Connector / MCP / Word reveal events cleanly on the foreground loop.
+            let state_poll = app_state.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    gpui::Timer::after(std::time::Duration::from_millis(400)).await;
+                    let _ = cx.update(|cx| {
+                        state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                    });
+                }
+            })
+            .detach();
+
+            eprintln!(
+                "[zinc-gpui] Window ready ({}x{}, {})",
+                win_w as i32,
+                win_h as i32,
+                if launch.demo { "demo library" } else { "local library" }
+            );
         });
 }

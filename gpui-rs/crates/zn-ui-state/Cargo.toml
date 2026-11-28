@@ -10,8 +10,12 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
+zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-wasm-runtime = { path = "../zn-wasm-runtime" }
+zn-services = { path = "../zn-services" }
 zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
 zn-notes.workspace = true
+zn-bbt.workspace = true

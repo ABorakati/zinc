@@ -1,6 +1,7 @@
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ObjectFit, ParentElement, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    Context, Div, FontWeight, InteractiveElement, MouseButton, ObjectFit, ParentElement,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, px,
 };
 use zn_ui_theme::{ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
 
@@ -388,13 +389,16 @@ fn render_annotations_body(
 
     if view.annotations.is_empty() {
         return list.child(empty_sidebar_state(
-            "No annotations yet. Pick Highlight, Note, or Underline in the toolbar and click a page.",
+            "No annotations yet. Drag over text to highlight, or pick Note in the toolbar.",
             theme,
         ));
     }
 
+    let editing_id = view.editing_annotation_id.clone();
+
     for (idx, ann) in view.annotations.iter().enumerate() {
         let target_page = ann.page_index;
+        let ann_id = ann.id.clone();
         let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
         let type_icon = match ann.annotation_type.as_str() {
             "note" => "sticky-note",
@@ -403,6 +407,7 @@ fn render_annotations_body(
         };
         let quote = ann.text.clone().filter(|t| !t.trim().is_empty());
         let comment = ann.comment.clone();
+        let is_editing = editing_id.as_deref() == Some(ann.id.as_str());
 
         let mut content = div()
             .flex()
@@ -456,15 +461,98 @@ fn render_annotations_body(
             );
         }
 
-        if !comment.trim().is_empty() {
+        if is_editing {
+            let cancel_hover = theme.muted;
+            let save_hover = with_alpha(theme.primary, 0.90);
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(5.))
+                    .pt(px(2.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(view.annot_comment_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("reader-ann-cancel-{idx}")))
+                                    .flex()
+                                    .h(px(22.))
+                                    .items_center()
+                                    .px(px(7.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(cancel_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_editing_annotation(cx);
+                                    }))
+                                    .text_size(px(10.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("reader-ann-save-{idx}")))
+                                    .flex()
+                                    .h(px(22.))
+                                    .items_center()
+                                    .px(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(theme.primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(save_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.save_editing_annotation_comment(cx);
+                                    }))
+                                    .text_size(px(10.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary_foreground)
+                                    .child("Save"),
+                            ),
+                    ),
+            );
+        } else if !comment.trim().is_empty() {
             content = content.child(
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .line_height(px(15.5 * theme.scale))
                     .text_color(theme.secondary_foreground)
-                    .child(comment),
+                    .child(comment.clone()),
+            );
+        } else {
+            content = content.child(
+                div()
+                    .text_size(px(10.5 * theme.scale))
+                    .italic()
+                    .text_color(with_alpha(theme.muted_foreground, 0.75))
+                    .child("Click to add comment…"),
             );
         }
+
+        let card_border = if is_editing {
+            theme.primary_line
+        } else {
+            theme.border_soft
+        };
+        let card_bg = if is_editing {
+            theme.primary_soft
+        } else {
+            theme.background
+        };
 
         list = list.child(
             div()
@@ -477,12 +565,18 @@ fn render_annotations_body(
                 .p(px(8.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(theme.border_soft)
-                .bg(theme.background)
+                .border_color(card_border)
+                .bg(card_bg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.go_to_page(target_page, cx);
+                .when(!is_editing, |d| d.hover(move |s| s.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_annotation_in_sidebar(
+                        ann_id.clone(),
+                        target_page,
+                        comment.clone(),
+                        window,
+                        cx,
+                    );
                 }))
                 .child(div().w(px(3.)).flex_none().rounded_full().bg(bar_color))
                 .child(content),

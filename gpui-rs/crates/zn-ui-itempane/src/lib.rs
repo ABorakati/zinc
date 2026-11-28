@@ -19,6 +19,25 @@ use crate::sections::{
 use crate::util::data_str;
 use crate::views::{render_empty_state, render_multi_select, render_note_pane};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteViewMode {
+    Preview,
+    Edit,
+    SplitPreview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteFormatAction {
+    H1,
+    H2,
+    Bold,
+    Italic,
+    List,
+    Quote,
+    Code,
+    Cite,
+}
+
 pub struct ItemPaneView {
     pub(crate) state: Entity<AppState>,
     pub(crate) field_input: Entity<ZnTextInput>,
@@ -26,7 +45,7 @@ pub struct ItemPaneView {
     pub(crate) note_input: Entity<ZnTextInput>,
     pub(crate) body_scroll: ScrollHandle,
     pub(crate) open_note_key: Option<String>,
-    pub(crate) note_edit_mode: bool,
+    pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_draft_key: Option<String>,
     pub(crate) expanded_creators: bool,
     last_item_key: Option<String>,
@@ -61,12 +80,16 @@ impl ItemPaneView {
             note_input,
             body_scroll: ScrollHandle::new(),
             open_note_key: None,
-            note_edit_mode: false,
+            note_view_mode: NoteViewMode::Preview,
             note_draft_key: None,
             expanded_creators: false,
             last_item_key: initial_key,
             _subscriptions: vec![sub_state, sub_field, sub_tag, sub_note],
         }
+    }
+
+    pub(crate) fn is_note_editing(&self) -> bool {
+        !matches!(self.note_view_mode, NoteViewMode::Preview)
     }
 
     fn on_state_changed(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
@@ -78,7 +101,7 @@ impl ItemPaneView {
         if cur_key != self.last_item_key {
             self.last_item_key = cur_key;
             self.open_note_key = None;
-            self.note_edit_mode = false;
+            self.note_view_mode = NoteViewMode::Preview;
             self.note_draft_key = None;
             self.expanded_creators = false;
         }
@@ -89,7 +112,7 @@ impl ItemPaneView {
                 let html = self.load_note_html(&nk, cx);
                 let md = zn_notes::html_to_markdown(&html);
                 self.open_note_key = Some(nk.clone());
-                self.note_edit_mode = true;
+                self.note_view_mode = NoteViewMode::Edit;
                 self.sync_note_input_text(&nk, &md, cx);
             }
         }
@@ -146,14 +169,19 @@ impl ItemPaneView {
         match event {
             TextInputEvent::Submit(_) => {
                 self.save_active_note(cx);
-                self.note_edit_mode = false;
+                self.note_view_mode = NoteViewMode::Preview;
                 cx.notify();
             }
             TextInputEvent::Cancel => {
-                self.note_edit_mode = false;
+                self.note_view_mode = NoteViewMode::Preview;
                 cx.notify();
             }
-            TextInputEvent::Changed(_) => {}
+            TextInputEvent::Changed(_) => {
+                // Re-render live Split Preview on every keystroke.
+                if self.note_view_mode == NoteViewMode::SplitPreview {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -238,6 +266,27 @@ impl ItemPaneView {
         });
     }
 
+    pub(crate) fn open_note_with_mode(
+        &mut self,
+        note_key: &str,
+        markdown: &str,
+        mode: NoteViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entering = !self.is_note_editing() || self.note_draft_key.as_deref() != Some(note_key);
+        self.open_note_key = Some(note_key.to_owned());
+        self.note_view_mode = mode;
+        if entering {
+            self.sync_note_input_text(note_key, markdown, cx);
+        }
+        if mode != NoteViewMode::Preview {
+            let fh = self.note_input.read(cx).focus_handle(cx);
+            window.focus(&fh);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_note_for_editing(
         &mut self,
         note_key: &str,
@@ -245,12 +294,37 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entering = !self.note_edit_mode || self.note_draft_key.as_deref() != Some(note_key);
-        self.open_note_key = Some(note_key.to_owned());
-        self.note_edit_mode = true;
-        if entering {
-            self.sync_note_input_text(note_key, markdown, cx);
-        }
+        self.open_note_with_mode(note_key, markdown, NoteViewMode::Edit, window, cx);
+    }
+
+    pub(crate) fn apply_note_format(
+        &mut self,
+        action: NoteFormatAction,
+        cite_token: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.note_input.read(cx).text().to_owned();
+        let updated = match action {
+            NoteFormatAction::H1 => toggle_line_prefix(&current, "# ", "Heading"),
+            NoteFormatAction::H2 => toggle_line_prefix(&current, "## ", "Subheading"),
+            NoteFormatAction::List => toggle_line_prefix(&current, "- ", "List item"),
+            NoteFormatAction::Quote => toggle_line_prefix(&current, "> ", "Quoted text"),
+            NoteFormatAction::Bold => wrap_last_segment(&current, "**", "**", "bold"),
+            NoteFormatAction::Italic => wrap_last_segment(&current, "*", "*", "italic"),
+            NoteFormatAction::Code => wrap_last_segment(&current, "`", "`", "code"),
+            NoteFormatAction::Cite => {
+                let token = cite_token.unwrap_or_else(|| "[@citekey]".to_owned());
+                if current.trim().is_empty() {
+                    token
+                } else if current.ends_with(char::is_whitespace) {
+                    format!("{current}{token}")
+                } else {
+                    format!("{current} {token}")
+                }
+            }
+        };
+        self.note_input.update(cx, |inp, cx| inp.set_text(updated, cx));
         let fh = self.note_input.read(cx).focus_handle(cx);
         window.focus(&fh);
         cx.notify();
@@ -335,5 +409,42 @@ impl ItemPaneView {
 impl Render for ItemPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+fn toggle_line_prefix(src: &str, prefix: &str, placeholder: &str) -> String {
+    if src.trim().is_empty() {
+        return format!("{prefix}{placeholder}");
+    }
+    let (head, tail) = match src.rfind('\n') {
+        Some(pos) => (&src[..=pos], &src[pos + 1..]),
+        None => ("", src),
+    };
+    if let Some(stripped) = tail.strip_prefix(prefix) {
+        format!("{head}{stripped}")
+    } else if tail.trim().is_empty() {
+        format!("{head}{prefix}{placeholder}")
+    } else {
+        format!("{head}{prefix}{tail}")
+    }
+}
+
+fn wrap_last_segment(src: &str, open: &str, close: &str, placeholder: &str) -> String {
+    if src.trim().is_empty() {
+        return format!("{open}{placeholder}{close}");
+    }
+    if src.ends_with(char::is_whitespace) {
+        return format!("{src}{open}{placeholder}{close}");
+    }
+    let split_idx = src
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let (before, token) = src.split_at(split_idx);
+    if token.starts_with(open) && token.ends_with(close) && token.len() > open.len() + close.len() {
+        let inner = &token[open.len()..token.len() - close.len()];
+        format!("{before}{inner}")
+    } else {
+        format!("{before}{open}{token}{close}")
     }
 }

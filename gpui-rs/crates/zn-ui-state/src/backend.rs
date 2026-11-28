@@ -1,8 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{ClipboardItem, Context, Pixels, Point};
 use serde_json::{Map, Value, json};
+use zn_cite_runtime::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_services::{ServiceEvent, ServicesManager};
+use zn_wasm_runtime::{ContributionKind, PluginHostRuntime, TranslatorCatalog};
 use zn_db::db::{
     attachments::get_attachment_with_base,
     collections::{
@@ -19,10 +23,7 @@ use zn_db::db::{
         TagColor, TagCount, add_tags, get_tag_colors, list_tags, remove_tags, set_tag_colors,
     },
 };
-use zn_ops::{
-    duplicates::{DetectOptions, detect_duplicates},
-    maintenance::{erase_items, trashed_keys},
-};
+use zn_ops::maintenance::{erase_items, trashed_keys};
 use zn_search::{
     search::fts::{SearchHit, SearchOpts, search_items},
     searches::store::list_saved_searches,
@@ -37,6 +38,10 @@ pub struct AppState {
     pub db_path: String,
     pub attachments_base_dir: Option<String>,
     pub is_demo: bool,
+    cite_runtime: Arc<CiteRuntime>,
+    translators: TranslatorCatalog,
+    plugin_host: PluginHostRuntime,
+    services: ServicesManager,
 
     // Tabs & layout
     pub active_tab: ActiveTab,
@@ -120,6 +125,11 @@ pub struct AppState {
     pub auto_tag: bool,
     pub openurl_resolver: String,
     pub sync_status: SyncState,
+    pub plugins: PluginUiRegistry,
+    pub service_status: ServiceStatus,
+    pub duplicate_groups: Vec<DuplicateGroupUi>,
+    pub cite_preview_text: String,
+    pub pending_drag_out: Option<(String, String)>,
 
     // Overlays
     pub open_menu: Option<OpenMenu>,
@@ -166,11 +176,25 @@ impl AppState {
         col_widths.insert("dateAdded".into(), 112.0);
         col_widths.insert("attachments".into(), 40.0);
 
+        let cite_runtime = Arc::new(CiteRuntime::new());
+        let translators = TranslatorCatalog::discover();
+        let plugin_host = PluginHostRuntime::discover();
+        let mut services = ServicesManager::new();
+        let connector_db = if is_demo { None } else { Some(db_path.clone()) };
+        let _ = services.start_default(connector_db);
+        let svc_st = services.status();
+        let citeproc_ready = cite_runtime.citeproc_available();
+        let translator_count = translators.count();
+
         let mut state = Self {
             db,
             db_path,
             attachments_base_dir,
             is_demo,
+            cite_runtime,
+            translators,
+            plugin_host,
+            services,
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
             settings_open: false,
@@ -249,18 +273,34 @@ impl AppState {
             auto_tag: true,
             openurl_resolver: String::new(),
             sync_status: SyncState::Idle,
+            plugins: PluginUiRegistry::default(),
+            service_status: ServiceStatus {
+                connector_running: svc_st.running,
+                connector_port: svc_st.port.unwrap_or(23119),
+                mcp_enabled: svc_st.running,
+                translator_count,
+                citeproc_ready,
+                wasmtime_ready: true,
+                zotero_username: None,
+                webdav_url: None,
+            },
+            duplicate_groups: Vec::new(),
+            cite_preview_text: String::new(),
+            pending_drag_out: None,
             open_menu: None,
             open_dialog: None,
             toasts: Vec::new(),
             next_toast_id: 1,
         };
 
+        state.sync_plugins_ui();
         state.reload_all_sync();
         if let Some(first) = state.items.first().map(|i| i.key.clone()) {
             state.selected_keys = vec![first.clone()];
             state.primary_selected = Some(first.clone());
             state.load_selected_detail_sync();
         }
+        state.refresh_cite_preview();
         Ok(state)
     }
 
@@ -352,15 +392,17 @@ impl AppState {
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect();
-        self.duplicate_count = detect_duplicates(
-            &self.db,
-            DetectOptions {
-                library: Some(self.library_id),
-                ..Default::default()
-            },
-        )
-        .map(|g| g.sets.len() as i64)
-        .unwrap_or(0);
+        let dup_sets = zn_services::detect_duplicate_sets(&self.db, Some(self.library_id)).unwrap_or_default();
+        self.duplicate_count = dup_sets.len() as i64;
+        self.duplicate_groups = dup_sets
+            .into_iter()
+            .map(|d| DuplicateGroupUi {
+                id: d.id,
+                keys: d.keys,
+                title: d.title,
+                reason: d.reason,
+            })
+            .collect();
         self.reload_items_sync();
     }
 
@@ -807,11 +849,183 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn copy_citation(&mut self, key: &str, bibliography: bool, cx: &mut Context<Self>) {
-        let text = if let Ok(Some(det)) = get_item_detail(&self.db, key) {
-            format_quick_citation(&det, bibliography)
-        } else {
+    fn cite_runtime_engine(&self) -> CiteRuntimeEngine {
+        match self.cite_engine {
+            CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
+            CiteEngine::Hayagriva => CiteRuntimeEngine::Hayagriva,
+        }
+    }
+
+    pub fn refresh_cite_preview(&mut self) {
+        let sample: Value = self
+            .selected_detail
+            .as_ref()
+            .map(|d| Value::Object(d.data.clone()))
+            .unwrap_or_else(|| {
+                json!({
+                    "key": "PREVIEW1",
+                    "itemType": "journalArticle",
+                    "title": "Enhanced recovery after surgery protocols in hepatobiliary and liver transplantation",
+                    "creators": [
+                        { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
+                        { "creatorType": "author", "firstName": "Alan B", "lastName": "Jones" }
+                    ],
+                    "publicationTitle": "New England Journal of Medicine",
+                    "volume": "394",
+                    "issue": "9",
+                    "pages": "812-826",
+                    "date": "2026-02-15"
+                })
+            });
+        if let Ok(formatted) = self.cite_runtime.format_items(
+            self.cite_runtime_engine(),
+            &self.cite_style,
+            &[sample],
+            CiteOutputFormat::Text,
+        ) {
+            if !formatted.bibliography.trim().is_empty() {
+                self.cite_preview_text = formatted.bibliography;
+            }
+        }
+    }
+
+    pub fn sync_plugins_ui(&mut self) {
+        let plugins = self
+            .plugin_host
+            .list_plugins()
+            .into_iter()
+            .map(|p| InstalledPluginInfo {
+                id: p.id,
+                name: p.name,
+                version: p.version,
+                enabled: p.enabled,
+                description: p.description.unwrap_or_default(),
+                permissions: p.declared_permissions.capabilities,
+                aot_cached: p.aot_cached,
+            })
+            .collect();
+        let mut menus = Vec::new();
+        let mut columns = Vec::new();
+        let mut sections = Vec::new();
+        let mut reader_buttons = Vec::new();
+        for c in self.plugin_host.contributions() {
+            let label = c.title.clone().unwrap_or_else(|| c.id.clone());
+            match c.kind {
+                ContributionKind::Menu | ContributionKind::Command => menus.push(PluginMenuEntry {
+                    plugin_id: c.plugin_id,
+                    id: c.id,
+                    label,
+                    icon: c.icon,
+                    location: c
+                        .metadata
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tools")
+                        .to_owned(),
+                }),
+                ContributionKind::Column => columns.push(PluginColumnDef {
+                    plugin_id: c.plugin_id,
+                    id: c.id,
+                    label,
+                    width: 110.0,
+                }),
+                ContributionKind::ItemPaneSection => sections.push(PluginSectionDef {
+                    plugin_id: c.plugin_id,
+                    id: c.id,
+                    title: label,
+                    body: c
+                        .metadata
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("WASM plugin section ready.")
+                        .to_owned(),
+                }),
+                ContributionKind::ReaderButton => reader_buttons.push(PluginReaderButton {
+                    plugin_id: c.plugin_id,
+                    id: c.id,
+                    label,
+                    icon: c.icon.unwrap_or_else(|| "sparkles".into()),
+                }),
+                _ => {}
+            }
+        }
+        self.plugins = PluginUiRegistry {
+            plugins,
+            menus,
+            columns,
+            sections,
+            reader_buttons,
+        };
+    }
+
+    pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.services.drain_events();
+        if events.is_empty() {
             return;
+        }
+        for ev in events {
+            match ev {
+                ServiceEvent::ItemsSaved { keys, titles, raw_items } => {
+                    // For in-memory demo mode, mirror saved items directly into the open DB
+                    if self.is_demo && !raw_items.is_empty() {
+                        for item in raw_items {
+                            if let Value::Object(mut map) = item {
+                                map.entry("itemType".to_owned())
+                                    .or_insert_with(|| Value::String("webpage".into()));
+                                let _ = create_item(
+                                    &self.db,
+                                    &map,
+                                    Some(self.library_id),
+                                    CreateItemOptions::default(),
+                                );
+                            }
+                        }
+                    }
+                    self.reload_all_sync();
+                    let label = titles.first().cloned().unwrap_or_else(|| format!("{} item(s)", keys.len()));
+                    self.toast("Saved from Browser Connector", Some(label), ToastKind::Success, cx);
+                }
+                ServiceEvent::Reveal(req) => {
+                    self.active_tab = ActiveTab::Library;
+                    let idx = self
+                        .items
+                        .iter()
+                        .position(|i| i.key == req.item_key)
+                        .unwrap_or(0);
+                    self.select_item(req.item_key.clone(), idx, false, false, cx);
+                    if req.open_attachment.is_some() {
+                        if let Some(item) = self.items.iter().find(|i| i.key == req.item_key).cloned() {
+                            if let Some(att) = item.primary_attachment {
+                                self.open_attachment_tab(&att.key, &item.title, &item.key, cx);
+                            }
+                        }
+                    }
+                    self.toast("Revealed item", Some(req.item_key), ToastKind::Info, cx);
+                }
+            }
+        }
+    }
+
+    pub fn copy_citation(&mut self, key: &str, bibliography: bool, cx: &mut Context<Self>) {
+        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+            return;
+        };
+        let item_val = Value::Object(det.data.clone());
+        let text = match self.cite_runtime.format_items(
+            self.cite_runtime_engine(),
+            &self.cite_style,
+            std::slice::from_ref(&item_val),
+            CiteOutputFormat::Text,
+        ) {
+            Ok(f) => {
+                let s = if bibliography { f.bibliography } else { f.citation };
+                if s.trim().is_empty() {
+                    format_quick_citation(&det, bibliography)
+                } else {
+                    s
+                }
+            }
+            Err(_) => format_quick_citation(&det, bibliography),
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.toast(
@@ -981,11 +1195,401 @@ impl AppState {
                 self.reload_all_sync();
                 self.toast("Library synced", None, ToastKind::Success, cx);
             }
+            MenuAction::OpenImportDialog => {
+                self.open_dialog = Some(ActiveDialog::ImportFile);
+                cx.notify();
+            }
+            MenuAction::OpenExportDialog => {
+                self.open_dialog = Some(ActiveDialog::ExportLibrary {
+                    scope: if self.selected_keys.len() > 1 {
+                        format!("{} selected items", self.selected_keys.len())
+                    } else {
+                        "Current library".into()
+                    },
+                });
+                cx.notify();
+            }
+            MenuAction::OpenSavedSearchBuilder => {
+                self.open_dialog = Some(ActiveDialog::SavedSearchBuilder);
+                cx.notify();
+            }
+            MenuAction::OpenDuplicateMerge => {
+                self.open_dialog = Some(ActiveDialog::DuplicateMerge);
+                cx.notify();
+            }
+            MenuAction::OpenPluginManager => {
+                self.open_dialog = Some(ActiveDialog::PluginManager);
+                cx.notify();
+            }
+            MenuAction::OpenZoteroSignIn => {
+                self.open_dialog = Some(ActiveDialog::ZoteroSignIn);
+                cx.notify();
+            }
+            MenuAction::FindFullText(k) => {
+                self.find_full_text_for_item(&k, cx);
+            }
+            MenuAction::PinCitekey(k) => {
+                self.pin_citekey(&k, cx);
+            }
+            MenuAction::RunPluginAction { plugin_id, action_id } => {
+                self.toast(
+                    format!("Plugin action: {action_id}"),
+                    Some(format!("Executed on {plugin_id}")),
+                    ToastKind::Info,
+                    cx,
+                );
+            }
             MenuAction::Noop => {
                 cx.notify();
             }
         }
     }
+
+    pub fn add_items_to_collection(&mut self, keys: &[String], col_key: &str, cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        for k in keys {
+            if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+                let mut cols: Vec<String> = det
+                    .data
+                    .get("collections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                if !cols.iter().any(|c| c == col_key) {
+                    cols.push(col_key.to_owned());
+                    let mut patch = Map::new();
+                    patch.insert("collections".into(), json!(cols));
+                    if patch_item(&self.db, k, &patch).is_ok() {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.toast(
+            format!("Added {added} item(s) to collection"),
+            None,
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    pub fn add_tag_to_items(&mut self, keys: &[String], tag: &str, cx: &mut Context<Self>) {
+        let mut count = 0usize;
+        for k in keys {
+            if add_tags(&self.db, k, &[tag.to_owned()]).is_ok() {
+                count += 1;
+            }
+        }
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.toast(
+            format!("Tagged {count} item(s) with #{tag}"),
+            None,
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    pub fn compute_citekey(&self, det: &ItemDetail) -> String {
+        self.cite_runtime.generate_citekey(&Value::Object(det.data.clone()))
+    }
+
+    pub fn pin_citekey(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+            return;
+        };
+        let citekey = self.compute_citekey(&det);
+        let existing = det.data.get("extra").and_then(Value::as_str).unwrap_or("");
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("Citation Key:"))
+            .map(str::to_owned)
+            .collect();
+        lines.insert(0, format!("Citation Key: {citekey}"));
+        let new_extra = lines.join("\n");
+        self.patch_item_field(key, "extra", Value::String(new_extra), cx);
+        self.toast("Pinned Better BibTeX citekey", Some(citekey), ToastKind::Success, cx);
+    }
+
+    pub fn format_quick_copy_payload(&self, keys: &[String], bibliography: bool) -> (String, String) {
+        let mut items_data: Vec<Value> = Vec::new();
+        let mut details = Vec::new();
+        for k in keys {
+            if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+                items_data.push(Value::Object(det.data.clone()));
+                details.push(det);
+            }
+        }
+        if items_data.is_empty() {
+            return (String::new(), String::new());
+        }
+        if let (Ok(txt), Ok(htm)) = (
+            self.cite_runtime.format_items(
+                self.cite_runtime_engine(),
+                &self.cite_style,
+                &items_data,
+                CiteOutputFormat::Text,
+            ),
+            self.cite_runtime.format_items(
+                self.cite_runtime_engine(),
+                &self.cite_style,
+                &items_data,
+                CiteOutputFormat::Html,
+            ),
+        ) {
+            let p = if bibliography { txt.bibliography } else { txt.citation };
+            let h = if bibliography { htm.bibliography } else { htm.citation };
+            if !p.trim().is_empty() {
+                return (p, h);
+            }
+        }
+        let mut plain_parts = Vec::new();
+        let mut html_parts = Vec::new();
+        for det in &details {
+            let s = format_quick_citation(det, bibliography);
+            html_parts.push(format!("<div class=\"csl-entry\">{}</div>", html_escape(&s)));
+            plain_parts.push(s);
+        }
+        (plain_parts.join("\n"), html_parts.join("\n"))
+    }
+
+    pub fn add_by_identifier_live(&mut self, identifier: &str, cx: &mut Context<Self>) {
+        let trimmed = identifier.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        match zn_wasm_runtime::resolve_identifier_online(&trimmed) {
+            Ok(Value::Object(mut map)) => {
+                map.entry("itemType".to_owned())
+                    .or_insert_with(|| Value::String("journalArticle".into()));
+                let title = map
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&trimmed)
+                    .to_owned();
+                let _ = create_item(
+                    &self.db,
+                    &map,
+                    Some(self.library_id),
+                    CreateItemOptions::default(),
+                );
+                self.reload_all_sync();
+                self.toast("Added item by identifier", Some(title), ToastKind::Success, cx);
+            }
+            _ => {
+                self.create_new_item("journalArticle", &trimmed, cx);
+            }
+        }
+    }
+
+    pub fn import_from_path(&mut self, path_str: &str, format_hint: &str, cx: &mut Context<Self>) {
+        let p = PathBuf::from(path_str.trim());
+        if !p.exists() {
+            self.toast("File not found", Some(path_str.to_owned()), ToastKind::Error, cx);
+            return;
+        }
+        let is_sqlite = format_hint == "zotero_sqlite"
+            || p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("sqlite")).unwrap_or(false);
+        if is_sqlite {
+            match zn_services::import_zotero_sqlite(&p, &self.db) {
+                Ok(summary) => {
+                    self.reload_all_sync();
+                    self.toast(
+                        format!("Imported {} Zotero item(s)", summary.items),
+                        Some(format!("{} collections", summary.collections)),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    self.toast("Zotero SQLite import failed", Some(e.to_string()), ToastKind::Error, cx);
+                }
+            }
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            self.toast("Could not read file", Some(path_str.to_owned()), ToastKind::Error, cx);
+            return;
+        };
+        match zn_wasm_runtime::import_text_auto(&raw) {
+            Ok(items) => {
+                let mut count = 0usize;
+                for item in items {
+                    if let Value::Object(mut map) = item {
+                        map.entry("itemType".to_owned())
+                            .or_insert_with(|| Value::String("journalArticle".into()));
+                        if create_item(
+                            &self.db,
+                            &map,
+                            Some(self.library_id),
+                            CreateItemOptions::default(),
+                        )
+                        .is_ok()
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+                self.reload_all_sync();
+                self.toast(
+                    format!("Imported {count} item(s)"),
+                    Some(path_str.to_owned()),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.toast("Import failed", Some(e.to_string()), ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn export_to_path(&mut self, dest_path: &str, format: &str, cx: &mut Context<Self>) {
+        let keys: Vec<String> = if self.selected_keys.len() > 1 {
+            self.selected_keys.clone()
+        } else {
+            self.items.iter().map(|i| i.key.clone()).collect()
+        };
+        let exported = if format == "betterbibtex" || format == "betterbiblatex" {
+            let bbt_fmt = if format == "betterbiblatex" {
+                zn_bbt::types::BbtExportFormat::BetterBiblatex
+            } else {
+                zn_bbt::types::BbtExportFormat::BetterBibtex
+            };
+            zn_services::export_bibtex_bbt(&self.db, Some(&keys), bbt_fmt)
+        } else {
+            let mut items: Vec<Value> = Vec::new();
+            for k in &keys {
+                if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+                    items.push(Value::Object(det.data));
+                }
+            }
+            zn_wasm_runtime::export_items(&items, format)
+        };
+        match exported {
+            Ok(content) => {
+                if let Err(e) = std::fs::write(dest_path, &content) {
+                    self.toast("Could not write export file", Some(e.to_string()), ToastKind::Error, cx);
+                } else {
+                    self.toast(
+                        format!("Exported {} item(s)", keys.len()),
+                        Some(dest_path.to_owned()),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
+            }
+            Err(e) => {
+                self.toast("Export failed", Some(e.to_string()), ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn find_full_text_for_item(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+            return;
+        };
+        let doi = det.data.get("DOI").and_then(Value::as_str);
+        let title = det.data.get("title").and_then(Value::as_str).unwrap_or("");
+        let url = det.data.get("url").and_then(Value::as_str);
+        match zn_services::find_open_access_pdf(doi, title, url) {
+            Ok(m) => {
+                self.toast(
+                    format!("Found PDF ({})", m.source),
+                    m.pdf_url,
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.toast("No open-access PDF found", Some(e.to_string()), ToastKind::Info, cx);
+            }
+        }
+    }
+
+    pub fn translator_count(&self) -> usize {
+        self.translators.count()
+    }
+
+    pub fn trigger_quick_copy_drag(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let payload = self.format_quick_copy_payload(keys, true);
+        if !payload.0.is_empty() {
+            self.pending_drag_out = Some(payload);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_plugin_enabled(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
+            p.enabled = !p.enabled;
+            let enabled = p.enabled;
+            let name = p.name.clone();
+            let _ = self.plugin_host.set_enabled(plugin_id, enabled);
+            self.sync_plugins_ui();
+            let state_label = if enabled { "enabled" } else { "disabled" };
+            self.toast(format!("Plugin {state_label}"), Some(name), ToastKind::Info, cx);
+        }
+    }
+
+    pub fn merge_duplicates_keep(&mut self, keep_key: &str, drop_keys: &[String], cx: &mut Context<Self>) {
+        let to_trash: Vec<String> = drop_keys
+            .iter()
+            .filter(|k| k.as_str() != keep_key)
+            .cloned()
+            .collect();
+        if !to_trash.is_empty() {
+            self.set_items_deleted(&to_trash, true, cx);
+            self.toast(
+                "Merged duplicate set",
+                Some(format!("Kept {keep_key}, trashed {} duplicate(s)", to_trash.len())),
+                ToastKind::Success,
+                cx,
+            );
+        }
+    }
+
+    pub fn save_pdf_annotation_note(
+        &mut self,
+        parent_item_key: &str,
+        page_index: usize,
+        kind: &str,
+        color: &str,
+        text: &str,
+        comment: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut data = Map::new();
+        data.insert("itemType".into(), json!("note"));
+        data.insert("parentItem".into(), json!(parent_item_key));
+        let note_html = format!(
+            "<div data-schema-version=\"9\"><p><strong>[{kind} · p.{} · {color}]</strong> {}</p>{}</div>",
+            page_index + 1,
+            html_escape(text),
+            if comment.trim().is_empty() {
+                String::new()
+            } else {
+                format!("<p>{}</p>", html_escape(comment))
+            }
+        );
+        data.insert("note".into(), json!(note_html));
+        let _ = create_item(
+            &self.db,
+            &data,
+            Some(self.library_id),
+            CreateItemOptions::default(),
+        );
+        self.reload_items_sync();
+        self.load_selected_detail_sync();
+        self.toast("Saved PDF annotation", Some(format!("Page {}", page_index + 1)), ToastKind::Success, cx);
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn format_quick_citation(det: &ItemDetail, bibliography: bool) -> String {

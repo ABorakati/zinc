@@ -1,18 +1,22 @@
+use std::ops::Range;
+
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, ElementId, FontWeight, Hsla, SharedString, Stateful,
-    div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, CursorStyle, Div, ElementId, FontStyle, FontWeight,
+    HighlightStyle, Hsla, SharedString, Stateful, StyledText, div, prelude::*, px,
 };
-use zn_ui_state::{ChildSummary, ItemDetail, ItemTag, LibraryView, RelatedItem, ToastKind};
+use zn_ui_state::{
+    ChildSummary, ItemDetail, ItemTag, LibraryView, PluginSectionDef, RelatedItem, ToastKind,
+};
 use zn_ui_theme::{
     ThemeTokens, collection_folder_color, count_badge, icon, icon_button, item_type_icon,
     item_type_label, parse_hex_color, with_alpha,
 };
 
-use crate::ItemPaneView;
 use crate::util::{
     attachment_icon_and_color, citation_key_of, collection_path, data_str, extract_creators,
     first_note_title, fmt_timestamp,
 };
+use crate::{ItemPaneView, NoteFormatAction, NoteViewMode};
 
 const INFO_FIELDS: &[(&str, &str, Option<&str>)] = &[
     ("title", "Title", Some("type")),
@@ -215,10 +219,64 @@ pub fn render_info_section(
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let editing_field = view.state.read(cx).editing_field.clone();
+    let item_key = data_str(detail, "key").to_owned();
+    let (editing_field, citekey, plugin_sections) = {
+        let st = view.state.read(cx);
+        let ck = st.compute_citekey(detail);
+        let secs: Vec<PluginSectionDef> = st
+            .plugins
+            .sections
+            .iter()
+            .filter(|sec| {
+                st.plugins
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == sec.plugin_id)
+                    .map_or(true, |p| p.enabled)
+            })
+            .cloned()
+            .collect();
+        (st.editing_field.clone(), ck, secs)
+    };
+    let is_citekey_pinned = data_str(detail, "extra")
+        .lines()
+        .any(|l| l.trim_start().starts_with("Citation Key:"));
     let item_type_str = item_type_label(data_str(detail, "itemType"));
     let creators = extract_creators(detail);
     let expanded_creators = view.expanded_creators;
+
+    let plugin_header_badge = if !plugin_sections.is_empty() {
+        let n = plugin_sections.len();
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(theme.primary_line)
+                .px(px(7.))
+                .py(px(1.))
+                .child(icon("puzzle", 11., theme.primary_deep))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(if n == 1 {
+                            "1 plugin".to_owned()
+                        } else {
+                            format!("{n} plugins")
+                        }),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
     render_section_frame(
         view,
@@ -227,7 +285,7 @@ pub fn render_info_section(
         "info",
         None,
         true,
-        None,
+        plugin_header_badge,
         theme,
         cx,
         |cx| {
@@ -247,6 +305,149 @@ pub fn render_info_section(
                     .into_any_element(),
                 theme,
             ));
+
+            // Better BibTeX Citekey chip row (computed/pinned + Copy + Pin)
+            {
+                let ck_copy = citekey.clone();
+                let key_pin = item_key.clone();
+                let hover_bg = theme.accent;
+                let pin_bg = if is_citekey_pinned {
+                    theme.primary_soft
+                } else {
+                    theme.background
+                };
+                let pin_border = if is_citekey_pinned {
+                    theme.primary_line
+                } else {
+                    theme.border
+                };
+                let pin_fg = if is_citekey_pinned {
+                    theme.primary_deep
+                } else {
+                    theme.foreground
+                };
+
+                let chip_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if is_citekey_pinned {
+                                theme.primary_line
+                            } else {
+                                theme.border_soft
+                            })
+                            .bg(if is_citekey_pinned {
+                                theme.primary_soft
+                            } else {
+                                theme.muted
+                            })
+                            .px(px(7.))
+                            .py(px(2.))
+                            .when(is_citekey_pinned, |d| {
+                                d.child(icon("pin", 11., theme.primary_deep))
+                            })
+                            .child(
+                                div()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_citekey_pinned {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(citekey.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ip-citekey-copy")
+                            .flex()
+                            .flex_none()
+                            .h(px(22.))
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .px(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(ck_copy.clone()));
+                                this.state.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Copied citekey",
+                                        Some(ck_copy.clone()),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            }))
+                            .child(icon("copy", 11., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .whitespace_nowrap()
+                                    .child("Copy"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ip-citekey-pin")
+                            .flex()
+                            .flex_none()
+                            .h(px(22.))
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(pin_border)
+                            .bg(pin_bg)
+                            .px(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.pin_citekey(&key_pin, cx);
+                                });
+                            }))
+                            .child(icon("pin", 11., pin_fg))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(if is_citekey_pinned {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(pin_fg)
+                                    .whitespace_nowrap()
+                                    .child(if is_citekey_pinned { "Pinned" } else { "Pin" }),
+                            ),
+                    );
+
+                col = col.child(render_meta_row(
+                    "Citekey",
+                    Some("key-round"),
+                    chip_row.into_any_element(),
+                    theme,
+                ));
+            }
 
             // Creators list
             if creators.is_empty() {
@@ -425,6 +626,123 @@ pub fn render_info_section(
                     .into_any_element(),
                 theme,
             ));
+
+            // Plugin-contributed collapsible sections at the bottom of Info / Details
+            if !plugin_sections.is_empty() {
+                let mut plugins_wrap = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .mt(px(10.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border_soft)
+                    .gap(px(6.));
+
+                for (idx, psec) in plugin_sections.iter().enumerate() {
+                    let collapse_key = format!("plugin:{}:{}", psec.plugin_id, psec.id);
+                    let collapsed = view
+                        .state
+                        .read(cx)
+                        .collapsed_itempane_sections
+                        .contains(&collapse_key);
+                    let chevron = if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    };
+                    let toggle_key = collapse_key.clone();
+                    let head_hover = with_alpha(theme.foreground, 0.05);
+
+                    let mut card = div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.card)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "ip-plugin-sec-{idx}-{}",
+                                    psec.id
+                                )))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(head_hover))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    let k = toggle_key.clone();
+                                    this.state.update(cx, |s, cx| {
+                                        if s.collapsed_itempane_sections.contains(&k) {
+                                            s.collapsed_itempane_sections.remove(&k);
+                                        } else {
+                                            s.collapsed_itempane_sections.insert(k);
+                                        }
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon(chevron, 12., theme.muted_foreground))
+                                        .child(icon("puzzle", 13., theme.primary_deep))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12. * theme.scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(psec.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(theme.primary_soft)
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .text_size(px(10. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_deep)
+                                        .whitespace_nowrap()
+                                        .child("Plugin"),
+                                ),
+                        );
+
+                    if !collapsed {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(theme.border_soft)
+                                .bg(theme.background)
+                                .px(px(10.))
+                                .py(px(8.))
+                                .child(render_markdown_preview(&psec.body, theme)),
+                        );
+                    }
+
+                    plugins_wrap = plugins_wrap.child(card);
+                }
+
+                col = col.child(plugins_wrap);
+            }
 
             col
         },
@@ -636,7 +954,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(20. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(strip_inline_md(rest)),
+                    .child(render_inline_md(rest, theme)),
             );
         } else if let Some(rest) = s.strip_prefix("## ") {
             container = container.child(
@@ -646,7 +964,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(21. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(strip_inline_md(rest)),
+                    .child(render_inline_md(rest, theme)),
             );
         } else if let Some(rest) = s.strip_prefix("# ") {
             container = container.child(
@@ -656,7 +974,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(23. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(strip_inline_md(rest)),
+                    .child(render_inline_md(rest, theme)),
             );
         } else if let Some(rest) = s.strip_prefix("> ") {
             container = container.child(
@@ -670,7 +988,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                     .line_height(px(19. * theme.scale))
                     .italic()
                     .text_color(theme.secondary_foreground)
-                    .child(strip_inline_md(rest)),
+                    .child(render_inline_md(rest, theme)),
             );
         } else if let Some(rest) = s.strip_prefix("- [x] ").or_else(|| s.strip_prefix("- [X] ")) {
             container = container.child(
@@ -688,7 +1006,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                             .line_height(px(19. * theme.scale))
                             .line_through()
                             .text_color(theme.muted_foreground)
-                            .child(strip_inline_md(rest)),
+                            .child(render_inline_md(rest, theme)),
                     ),
             );
         } else if let Some(rest) = s.strip_prefix("- [ ] ") {
@@ -706,7 +1024,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                             .text_size(px(13. * theme.scale))
                             .line_height(px(19. * theme.scale))
                             .text_color(theme.foreground)
-                            .child(strip_inline_md(rest)),
+                            .child(render_inline_md(rest, theme)),
                     ),
             );
         } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
@@ -730,7 +1048,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                             .text_size(px(13. * theme.scale))
                             .line_height(px(19. * theme.scale))
                             .text_color(theme.foreground)
-                            .child(strip_inline_md(rest)),
+                            .child(render_inline_md(rest, theme)),
                     ),
             );
         } else {
@@ -739,7 +1057,7 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
                     .text_size(px(13. * theme.scale))
                     .line_height(px(19. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(strip_inline_md(s)),
+                    .child(render_inline_md(s, theme)),
             );
         }
     }
@@ -762,11 +1080,99 @@ pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
     container
 }
 
-fn strip_inline_md(s: &str) -> String {
-    s.replace("***", "")
-        .replace("**", "")
-        .replace("~~", "")
-        .replace('`', "")
+/// Parses inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `[@citekey]`) into `StyledText`.
+fn render_inline_md(src: &str, theme: &ThemeTokens) -> StyledText {
+    let mut plain = String::with_capacity(src.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut rest = src;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    let start = plain.len();
+                    plain.push_str(&after[..end]);
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    ));
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                if end > 0 {
+                    let start = plain.len();
+                    plain.push_str(&after[..end]);
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            background_color: Some(theme.muted),
+                            color: Some(theme.primary_deep),
+                            ..Default::default()
+                        },
+                    ));
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('*') {
+            if !after.starts_with('*') {
+                if let Some(end) = after.find('*') {
+                    if end > 0 {
+                        let start = plain.len();
+                        plain.push_str(&after[..end]);
+                        highlights.push((
+                            start..plain.len(),
+                            HighlightStyle {
+                                font_style: Some(FontStyle::Italic),
+                                ..Default::default()
+                            },
+                        ));
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("[@") {
+            if let Some(end) = after.find(']') {
+                if end > 0 {
+                    let start = plain.len();
+                    plain.push('[');
+                    plain.push('@');
+                    plain.push_str(&after[..end]);
+                    plain.push(']');
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            background_color: Some(theme.primary_soft),
+                            color: Some(theme.primary_deep),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            ..Default::default()
+                        },
+                    ));
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        plain.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+
+    if highlights.is_empty() {
+        StyledText::new(plain)
+    } else {
+        StyledText::new(plain).with_highlights(highlights)
+    }
 }
 
 pub fn render_note_editor_box(
@@ -777,10 +1183,21 @@ pub fn render_note_editor_box(
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let edit_mode = view.note_edit_mode;
+    let view_mode = view.note_view_mode;
+    let is_editing = view.is_note_editing();
+    let is_split = view_mode == NoteViewMode::SplitPreview;
     let key_for_save = note_key.to_owned();
     let key_for_edit = note_key.to_owned();
+    let key_for_split = note_key.to_owned();
     let md_for_edit = markdown.to_owned();
+    let md_for_split = markdown.to_owned();
+
+    let cite_token = {
+        let st = view.state.read(cx);
+        st.selected_detail
+            .as_ref()
+            .map(|det| format!("[@{}]", st.compute_citekey(det)))
+    };
 
     let mode_toggle = div()
         .flex()
@@ -788,6 +1205,7 @@ pub fn render_note_editor_box(
         .rounded(px(6.))
         .bg(theme.muted)
         .p(px(2.))
+        .gap(px(2.))
         .child(
             div()
                 .id(SharedString::from(format!("ip-note-mode-edit-{note_key}")))
@@ -796,16 +1214,22 @@ pub fn render_note_editor_box(
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(4.))
-                .px(px(8.))
+                .px(px(7.))
                 .cursor_pointer()
-                .when(edit_mode, |d| d.bg(theme.background))
+                .when(view_mode == NoteViewMode::Edit, |d| d.bg(theme.background))
                 .on_click(cx.listener(move |this, _ev, window, cx| {
-                    this.open_note_for_editing(&key_for_edit, &md_for_edit, window, cx);
+                    this.open_note_with_mode(
+                        &key_for_edit,
+                        &md_for_edit,
+                        NoteViewMode::Edit,
+                        window,
+                        cx,
+                    );
                 }))
                 .child(icon(
                     "pencil",
                     11.,
-                    if edit_mode {
+                    if view_mode == NoteViewMode::Edit {
                         theme.foreground
                     } else {
                         theme.muted_foreground
@@ -814,12 +1238,54 @@ pub fn render_note_editor_box(
                 .child(
                     div()
                         .text_size(px(11. * theme.scale))
-                        .text_color(if edit_mode {
+                        .text_color(if view_mode == NoteViewMode::Edit {
                             theme.foreground
                         } else {
                             theme.muted_foreground
                         })
+                        .whitespace_nowrap()
                         .child("Edit"),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("ip-note-mode-split-{note_key}")))
+                .flex()
+                .h(px(20.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .px(px(7.))
+                .cursor_pointer()
+                .when(is_split, |d| d.bg(theme.background))
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.open_note_with_mode(
+                        &key_for_split,
+                        &md_for_split,
+                        NoteViewMode::SplitPreview,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(icon(
+                    "columns-2",
+                    11.,
+                    if is_split {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(if is_split {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child("Split Preview"),
                 ),
         )
         .child(
@@ -832,20 +1298,22 @@ pub fn render_note_editor_box(
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(4.))
-                .px(px(8.))
+                .px(px(7.))
                 .cursor_pointer()
-                .when(!edit_mode, |d| d.bg(theme.background))
+                .when(view_mode == NoteViewMode::Preview, |d| {
+                    d.bg(theme.background)
+                })
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    if this.note_edit_mode {
+                    if this.is_note_editing() {
                         this.save_active_note(cx);
                     }
-                    this.note_edit_mode = false;
+                    this.note_view_mode = NoteViewMode::Preview;
                     cx.notify();
                 }))
                 .child(icon(
                     "eye",
                     11.,
-                    if !edit_mode {
+                    if view_mode == NoteViewMode::Preview {
                         theme.foreground
                     } else {
                         theme.muted_foreground
@@ -854,16 +1322,17 @@ pub fn render_note_editor_box(
                 .child(
                     div()
                         .text_size(px(11. * theme.scale))
-                        .text_color(if !edit_mode {
+                        .text_color(if view_mode == NoteViewMode::Preview {
                             theme.foreground
                         } else {
                             theme.muted_foreground
                         })
+                        .whitespace_nowrap()
                         .child("Preview"),
                 ),
         );
 
-    let save_btn = if edit_mode {
+    let save_btn = if is_editing {
         Some(
             div()
                 .id(SharedString::from(format!("ip-note-save-{note_key}")))
@@ -879,7 +1348,7 @@ pub fn render_note_editor_box(
                     this.state.update(cx, |s, cx| {
                         s.save_note_markdown(&key_for_save, &md, cx);
                     });
-                    this.note_edit_mode = false;
+                    this.note_view_mode = NoteViewMode::Preview;
                     cx.notify();
                 }))
                 .child(
@@ -908,11 +1377,11 @@ pub fn render_note_editor_box(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    if this.note_edit_mode {
+                    if this.is_note_editing() {
                         this.save_active_note(cx);
                     }
                     this.open_note_key = None;
-                    this.note_edit_mode = false;
+                    this.note_view_mode = NoteViewMode::Preview;
                     this.state.update(cx, |s, cx| {
                         s.editing_note_key = None;
                         cx.notify();
@@ -935,7 +1404,7 @@ pub fn render_note_editor_box(
         .h(px(32.))
         .w_full()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .px(px(8.))
         .bg(with_alpha(theme.muted, 0.7))
         .border_b_1()
@@ -945,13 +1414,75 @@ pub fn render_note_editor_box(
         .when_some(save_btn, |bar, el| bar.child(el))
         .when_some(close_btn, |bar, el| bar.child(el));
 
-    let content = if edit_mode {
-        div()
+    // Quiet Paper Markdown formatting toolbar (shown in Edit & Split Preview modes)
+    let fmt_bar = if is_editing {
+        const FMT_BTNS: &[(&str, &str, &str, NoteFormatAction)] = &[
+            ("h1", "H1", "heading-1", NoteFormatAction::H1),
+            ("h2", "H2", "heading-2", NoteFormatAction::H2),
+            ("bold", "Bold", "bold", NoteFormatAction::Bold),
+            ("italic", "Italic", "italic", NoteFormatAction::Italic),
+            ("list", "List", "list", NoteFormatAction::List),
+            ("quote", "Quote", "quote", NoteFormatAction::Quote),
+            ("code", "Code", "code", NoteFormatAction::Code),
+            ("cite", "Cite", "book-open", NoteFormatAction::Cite),
+        ];
+        let fmt_hover = with_alpha(theme.foreground, 0.06);
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .gap(px(3.))
+            .px(px(8.))
+            .py(px(5.))
+            .bg(theme.card)
+            .border_b_1()
+            .border_color(theme.border_soft);
+
+        for &(slug, label, ic, action) in FMT_BTNS {
+            let cite = cite_token.clone();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("ip-note-fmt-{slug}-{note_key}")))
+                    .flex()
+                    .flex_none()
+                    .h(px(22.))
+                    .items_center()
+                    .gap(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(fmt_hover))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.apply_note_format(action, cite.clone(), window, cx);
+                    }))
+                    .child(icon(ic, 11., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        }
+        Some(bar)
+    } else {
+        None
+    };
+
+    let content = if is_editing {
+        let live_md = view.note_input.read(cx).text().to_owned();
+        let mut edit_col = div()
             .flex()
             .flex_col()
             .w_full()
             .p(px(10.))
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 div()
                     .w_full()
@@ -962,15 +1493,54 @@ pub fn render_note_editor_box(
                     .px(px(8.))
                     .py(px(6.))
                     .child(view.note_input.clone()),
-            )
-            .child(
+            );
+
+        if is_split {
+            edit_col = edit_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon("eye", 11., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(10. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("LIVE PREVIEW"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(5.))
+                            .bg(theme.card)
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .p(px(10.))
+                            .child(render_markdown_preview(&live_md, theme)),
+                    ),
+            );
+        } else {
+            edit_col = edit_col.child(
                 div()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "Markdown supported (# heading, **bold**, *italic*, - list) · Enter to save",
+                        "Markdown supported (# heading, **bold**, *italic*, > quote, `code`) · Enter to save",
                     ),
-            )
+            );
+        }
+        edit_col
     } else {
         div()
             .w_full()
@@ -988,6 +1558,7 @@ pub fn render_note_editor_box(
         .border_color(theme.border)
         .bg(theme.background)
         .child(toolbar)
+        .when_some(fmt_bar, |box_el, bar| box_el.child(bar))
         .child(content)
 }
 
@@ -1099,14 +1670,14 @@ pub fn render_notes_section(
                                 let md = note_md.clone();
                                 move |this, _ev, _window, cx| {
                                     if this.open_note_key.as_deref() == Some(nk.as_str()) {
-                                        if this.note_edit_mode {
+                                        if this.is_note_editing() {
                                             this.save_active_note(cx);
                                         }
                                         this.open_note_key = None;
-                                        this.note_edit_mode = false;
+                                        this.note_view_mode = NoteViewMode::Preview;
                                     } else {
                                         this.open_note_key = Some(nk.clone());
-                                        this.note_edit_mode = false;
+                                        this.note_view_mode = NoteViewMode::Preview;
                                         this.sync_note_input_text(&nk, &md, cx);
                                     }
                                     cx.notify();
@@ -1158,7 +1729,7 @@ pub fn render_notes_section(
                                         cx.stop_propagation();
                                         if this.open_note_key.as_deref() == Some(nk.as_str()) {
                                             this.open_note_key = None;
-                                            this.note_edit_mode = false;
+                                            this.note_view_mode = NoteViewMode::Preview;
                                         }
                                         this.state.update(cx, |s, cx| {
                                             s.set_items_deleted(&[nk.clone()], true, cx);

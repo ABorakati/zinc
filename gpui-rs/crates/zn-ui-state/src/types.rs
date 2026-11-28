@@ -229,17 +229,96 @@ impl SortLevel {
 #[serde(rename_all = "lowercase")]
 pub enum CiteEngine {
     #[default]
-    Hayagriva,
     Citeproc,
+    Hayagriva,
 }
 
 impl CiteEngine {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Citeproc => "citeproc-js (QuickJS-NG)",
             Self::Hayagriva => "Hayagriva (Rust)",
-            Self::Citeproc => "citeproc-js",
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginMenuEntry {
+    pub plugin_id: String,
+    pub id: String,
+    pub label: String,
+    pub icon: Option<String>,
+    pub location: String, // "tools" | "item" | "collection"
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginColumnDef {
+    pub plugin_id: String,
+    pub id: String,
+    pub label: String,
+    pub width: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginSectionDef {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginReaderButton {
+    pub plugin_id: String,
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstalledPluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub description: String,
+    pub permissions: Vec<String>,
+    pub aot_cached: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginUiRegistry {
+    pub plugins: Vec<InstalledPluginInfo>,
+    pub menus: Vec<PluginMenuEntry>,
+    pub columns: Vec<PluginColumnDef>,
+    pub sections: Vec<PluginSectionDef>,
+    pub reader_buttons: Vec<PluginReaderButton>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServiceStatus {
+    pub connector_running: bool,
+    pub connector_port: u16,
+    pub mcp_enabled: bool,
+    pub translator_count: usize,
+    pub citeproc_ready: bool,
+    pub wasmtime_ready: bool,
+    pub zotero_username: Option<String>,
+    pub webdav_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DragItemsPayload {
+    pub keys: Vec<String>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateGroupUi {
+    pub id: String,
+    pub keys: Vec<String>,
+    pub title: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +382,15 @@ pub enum MenuAction {
     ToggleRightPane,
     ToggleMenubar,
     SyncNow,
+    OpenImportDialog,
+    OpenExportDialog,
+    OpenSavedSearchBuilder,
+    OpenDuplicateMerge,
+    OpenPluginManager,
+    OpenZoteroSignIn,
+    FindFullText(String),
+    PinCitekey(String),
+    RunPluginAction { plugin_id: String, action_id: String },
     Noop,
 }
 
@@ -339,6 +427,12 @@ pub enum ActiveDialog {
     ConfirmDeleteCollection { key: String, name: String },
     ConfirmDeleteTag { tag: String },
     CustomizeCards,
+    ImportFile,
+    ExportLibrary { scope: String },
+    SavedSearchBuilder,
+    DuplicateMerge,
+    PluginManager,
+    ZoteroSignIn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,7 +475,7 @@ impl Default for PersistedPrefs {
             right_open: true,
             sidebar_width: 244.0,
             itempane_width: 390.0,
-            cite_engine: CiteEngine::Hayagriva,
+            cite_engine: CiteEngine::Citeproc,
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
             show_unread_dots: true,

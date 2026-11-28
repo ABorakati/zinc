@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/zn-ui-theme",
+    "crates/zn-cite-runtime",
+    "crates/zn-wasm-runtime",
+    "crates/zn-services",
     "crates/zn-ui-state",
     "crates/zn-ui-chrome",
     "crates/zn-ui-list",
@@ -22,9 +25,14 @@ subsecond = "0.7.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 anyhow = "1"
+log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 hayro = "0.8"
+rquickjs = { version = "0.9", features = ["array-buffer"] }
+wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
+tiny_http = "0.12"
+ureq = "3"
 
 # Shared Zinc core crates (zero-copy direct in-process Rust calls)
 zn-base = { path = "../core/native/crates/zn-base" }
@@ -34,6 +42,15 @@ zn-ops = { path = "../core/native/crates/zn-ops" }
 zn-notes = { path = "../core/native/crates/zn-notes" }
 zn-pdf = { path = "../core/native/crates/zn-pdf" }
 zn-pdf-annot = { path = "../core/native/crates/zn-pdf-annot" }
+zn-cite = { path = "../core/native/crates/zn-cite" }
+zn-io = { path = "../core/native/crates/zn-io" }
+zn-bbt = { path = "../core/native/crates/zn-bbt" }
+zn-zport = { path = "../core/native/crates/zn-zport" }
+zn-sync = { path = "../core/native/crates/zn-sync" }
+zn-connector = { path = "../core/native/crates/zn-connector" }
+zn-mcp = { path = "../core/native/crates/zn-mcp" }
+zn-plugin-sup = { path = "../core/native/crates/zn-plugin-sup" }
+zn-core = { path = "../core/native/crates/zn-core" }
 
 [profile.dev]
 debug = 0

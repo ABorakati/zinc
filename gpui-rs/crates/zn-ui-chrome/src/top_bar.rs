@@ -4,7 +4,8 @@ use gpui::{
     Window, div, point, px,
 };
 use zn_ui_state::{
-    ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, SyncState, ViewMode,
+    ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ServiceStatus, SyncState,
+    ViewMode,
 };
 use zn_ui_theme::{ThemeMode, ThemeTokens, WhenExt, hot_call, icon, icon_button, with_alpha};
 
@@ -29,6 +30,7 @@ impl TopBarView {
             left_open,
             right_open,
             sync_status,
+            service_status,
         ) = {
             let st = self.state.read(cx);
             (
@@ -39,6 +41,7 @@ impl TopBarView {
                 st.left_open,
                 st.right_open,
                 st.sync_status.clone(),
+                st.service_status.clone(),
             )
         };
 
@@ -113,6 +116,7 @@ impl TopBarView {
                     right_open,
                     active_tab == ActiveTab::Settings,
                     &sync_status,
+                    &service_status,
                     &theme,
                     cx,
                 )),
@@ -226,6 +230,25 @@ impl TopBarView {
                     false,
                     false,
                     MenuAction::OpenNewCollectionDialog(None),
+                ),
+                PopupMenuItem::Separator,
+                menu_action(
+                    "Import…",
+                    Some("upload"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenImportDialog,
+                ),
+                menu_action(
+                    "Export Library…",
+                    Some("download"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenExportDialog,
                 ),
                 PopupMenuItem::Separator,
                 menu_action(
@@ -373,18 +396,84 @@ impl TopBarView {
                     MenuAction::OpenSettingsSection("appearance".into()),
                 ),
             ],
-            "tools" => vec![
-                menu_action(
-                    "Sync Library",
-                    Some("refresh-cw"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::SyncNow,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
+            "tools" => {
+                let mut items = vec![
+                    menu_action(
+                        "Sync Library",
+                        Some("refresh-cw"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::SyncNow,
+                    ),
+                    menu_action(
+                        "Zotero Account & Sync…",
+                        Some("cloud"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenZoteroSignIn,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "New Saved Search…",
+                        Some("search"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSavedSearchBuilder,
+                    ),
+                    menu_action(
+                        "Merge Duplicates…",
+                        Some("copy"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenDuplicateMerge,
+                    ),
+                    menu_action(
+                        "Plugins & Extensions…",
+                        Some("plug"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenPluginManager,
+                    ),
+                ];
+
+                let plugin_tools: Vec<_> = st
+                    .plugins
+                    .menus
+                    .iter()
+                    .filter(|m| m.location.is_empty() || m.location == "tools")
+                    .cloned()
+                    .collect();
+                if !plugin_tools.is_empty() {
+                    items.push(PopupMenuItem::Separator);
+                    items.push(PopupMenuItem::Heading("Plugins".into()));
+                    for entry in plugin_tools {
+                        items.push(PopupMenuItem::Action {
+                            label: entry.label,
+                            icon: entry.icon.or_else(|| Some("puzzle".into())),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::RunPluginAction {
+                                plugin_id: entry.plugin_id,
+                                action_id: entry.id,
+                            },
+                        });
+                    }
+                }
+
+                items.push(PopupMenuItem::Separator);
+                items.push(menu_action(
                     "Empty Trash…",
                     Some("trash-2"),
                     None,
@@ -392,8 +481,9 @@ impl TopBarView {
                     true,
                     false,
                     MenuAction::ConfirmEmptyTrash,
-                ),
-            ],
+                ));
+                items
+            }
             "help" => vec![
                 menu_action(
                     "Appearance Settings",
@@ -684,30 +774,85 @@ impl TopBarView {
         strip
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_right_controls(
         &self,
         on_library: bool,
         right_open: bool,
         settings_active: bool,
         sync_status: &SyncState,
+        service_status: &ServiceStatus,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = with_alpha(theme.foreground, 0.05);
-        let (sync_icon, sync_icon_color, sync_label): (&'static str, Hsla, SharedString) =
-            match sync_status {
-                SyncState::Idle => ("refresh-cw", theme.muted_foreground, "Zotero".into()),
-                SyncState::Syncing => ("refresh-cw", theme.primary, "Syncing…".into()),
-                SyncState::Synced(msg) => (
-                    "refresh-cw",
-                    theme.foreground,
-                    if msg.is_empty() {
-                        "Synced".into()
-                    } else {
-                        msg.clone().into()
-                    },
-                ),
-                SyncState::Error(_) => ("circle-alert", theme.destructive, "Sync error".into()),
+        let (sync_icon, sync_icon_color, sync_fg, sync_bg, sync_border, sync_label): (
+            &'static str,
+            Hsla,
+            Hsla,
+            Hsla,
+            Hsla,
+            SharedString,
+        ) = match sync_status {
+            SyncState::Idle => (
+                "refresh-cw",
+                theme.muted_foreground,
+                theme.muted_foreground,
+                Hsla::transparent_black(),
+                Hsla::transparent_black(),
+                service_status
+                    .zotero_username
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .map(|u| SharedString::from(u.to_owned()))
+                    .unwrap_or_else(|| "Zotero".into()),
+            ),
+            SyncState::Syncing => (
+                "refresh-cw",
+                theme.primary,
+                theme.primary_deep,
+                theme.primary_tint,
+                theme.primary_line,
+                "Syncing…".into(),
+            ),
+            SyncState::Synced(msg) => (
+                "circle-check",
+                theme.success_foreground,
+                theme.success_foreground,
+                with_alpha(theme.success, 0.65),
+                with_alpha(theme.success_foreground, 0.22),
+                if msg.is_empty() {
+                    "Synced".into()
+                } else {
+                    msg.clone().into()
+                },
+            ),
+            SyncState::Error(err) => (
+                "circle-alert",
+                theme.destructive,
+                theme.destructive,
+                theme.error,
+                with_alpha(theme.destructive, 0.35),
+                if err.is_empty() {
+                    "Sync error".into()
+                } else {
+                    "Sync error".into()
+                },
+            ),
+        };
+
+        let services_live = service_status.connector_running || service_status.mcp_enabled;
+        let service_dot_color = if services_live {
+            theme.success_foreground
+        } else {
+            with_alpha(theme.muted_foreground, 0.45)
+        };
+        let service_label: SharedString =
+            match (service_status.connector_running, service_status.mcp_enabled) {
+                (true, true) => format!("MCP · {}", service_status.connector_port).into(),
+                (true, false) => format!(":{}", service_status.connector_port).into(),
+                (false, true) => "MCP".into(),
+                (false, false) => "Local".into(),
             };
 
         div()
@@ -715,17 +860,69 @@ impl TopBarView {
             .flex_none()
             .items_center()
             .gap(px(4.))
-            // Sync status button
+            // Subtle Connector / MCP service status indicator
+            .child(
+                div()
+                    .id("topbar-service-status")
+                    .flex()
+                    .h(px(24.))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if services_live {
+                        with_alpha(theme.success_foreground, 0.22)
+                    } else {
+                        theme.border_soft
+                    })
+                    .bg(if services_live {
+                        with_alpha(theme.success, 0.45)
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.open_settings(Some("integrations"), cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(service_dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if services_live {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(service_label),
+                    ),
+            )
+            // Live sync status pill
             .child(
                 div()
                     .id("topbar-sync-btn")
                     .flex()
-                    .h(px(28.))
+                    .h(px(26.))
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(sync_border)
+                    .bg(sync_bg)
+                    .px(px(9.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -733,11 +930,12 @@ impl TopBarView {
                             st.run_menu_action(MenuAction::SyncNow, cx);
                         });
                     }))
-                    .child(icon(sync_icon, 14., sync_icon_color))
+                    .child(icon(sync_icon, 13., sync_icon_color))
                     .child(
                         div()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.foreground)
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sync_fg)
                             .whitespace_nowrap()
                             .child(sync_label),
                     ),

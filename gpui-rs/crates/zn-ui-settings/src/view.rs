@@ -4,8 +4,8 @@ use gpui::{
     Subscription, Window, div, px, rgb,
 };
 use zn_ui_state::{
-    AppState, CardDensity, CiteEngine, GroupBy, MenuAction, QuickSearchMode, SyncState, ToastKind,
-    ViewMode,
+    AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode,
+    ServiceStatus, SyncState, ToastKind, ViewMode,
 };
 use zn_ui_theme::{
     ButtonVariant, ColorSchemeId, FontChoice, TextInputEvent, ThemeMode, ThemeTokens, WhenExt,
@@ -108,6 +108,7 @@ struct SettingsSnapshot {
 
     cite_engine: CiteEngine,
     cite_style: String,
+    cite_preview_text: String,
 
     reader_default_zoom: String,
     reader_appearance: String,
@@ -119,6 +120,8 @@ struct SettingsSnapshot {
     auto_tag: bool,
     openurl_resolver: String,
     sync_status: SyncState,
+    plugins: Vec<InstalledPluginInfo>,
+    service_status: ServiceStatus,
 }
 
 impl SettingsSnapshot {
@@ -154,6 +157,7 @@ impl SettingsSnapshot {
             base_font_size: s.base_font_size,
             cite_engine: s.cite_engine,
             cite_style: s.cite_style.clone(),
+            cite_preview_text: s.cite_preview_text.clone(),
             reader_default_zoom: s.reader_default_zoom.clone(),
             reader_appearance: s.reader_appearance.clone(),
             reader_scroll_mode: s.reader_scroll_mode.clone(),
@@ -163,6 +167,8 @@ impl SettingsSnapshot {
             auto_tag: s.auto_tag,
             openurl_resolver: s.openurl_resolver.clone(),
             sync_status: s.sync_status.clone(),
+            plugins: s.plugins.plugins.clone(),
+            service_status: s.service_status.clone(),
         }
     }
 }
@@ -1272,24 +1278,8 @@ impl SettingsView {
 
             // ======================== CITE ========================
             "cite.engine" => {
-                let ctrl = segmented(
-                    "settings-cite-engine",
-                    snap.cite_engine,
-                    &[
-                        (CiteEngine::Hayagriva, "Hayagriva (Rust)"),
-                        (CiteEngine::Citeproc, "citeproc-js"),
-                    ],
-                    theme,
-                    move |engine, _window, cx| {
-                        state.update(cx, |s, cx| {
-                            s.cite_engine = engine;
-                            s.save_prefs_now();
-                            cx.notify();
-                        });
-                    },
-                )
-                .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+                let ctrl = self.render_cite_engine_cards(snap, theme).into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.style" => {
                 let is_open = self.open_dropdown == Some("cite_style");
@@ -1308,6 +1298,7 @@ impl SettingsView {
                     move |val, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.cite_style = val.to_owned();
+                            s.refresh_cite_preview();
                             s.save_prefs_now();
                             cx.notify();
                         });
@@ -1326,6 +1317,48 @@ impl SettingsView {
             }
 
             // ======================== SYNC ========================
+            "sync.account" => {
+                let connected_user = snap
+                    .service_status
+                    .zotero_username
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty());
+                let ctrl = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(if let Some(user) = connected_user {
+                        status_badge(format!("Signed in · {user}"), BadgeTone::Success, theme)
+                    } else {
+                        status_badge("Not signed in", BadgeTone::Muted, theme)
+                    })
+                    .child(
+                        button(
+                            "settings-zotero-signin",
+                            if connected_user.is_some() {
+                                "Account settings…"
+                            } else {
+                                "Sign in to Zotero…"
+                            },
+                            Some("cloud"),
+                            if connected_user.is_some() {
+                                ButtonVariant::Outline
+                            } else {
+                                ButtonVariant::Primary
+                            },
+                            28.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.run_menu_action(MenuAction::OpenZoteroSignIn, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "sync.status" => {
                 let (badge_label, tone) = match &snap.sync_status {
                     SyncState::Idle => ("Ready".to_owned(), BadgeTone::Muted),
@@ -1356,6 +1389,77 @@ impl SettingsView {
                     )
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "sync.webdav" => {
+                let webdav = snap
+                    .service_status
+                    .webdav_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty());
+                let ctrl = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon("server", 14., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(if webdav.is_some() {
+                                        theme.font_mono.clone()
+                                    } else {
+                                        theme.font_sans.clone()
+                                    })
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(if webdav.is_some() {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(
+                                        webdav
+                                            .unwrap_or(
+                                                "Not configured — using Zotero file storage",
+                                            )
+                                            .to_owned(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "settings-sync-webdav-config",
+                            "Configure…",
+                            None,
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.run_menu_action(MenuAction::OpenZoteroSignIn, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "sync.engine" => {
                 let ctrl = div()
@@ -1451,14 +1555,65 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
 
-            // ======================== INTEGRATIONS ========================
-            "integrations.browser" => {
+            // ======================== PLUGINS ========================
+            "plugins.runtime" => {
+                let aot_ready = snap.service_status.wasmtime_ready;
                 let ctrl = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(status_badge("zn-connector Ready", BadgeTone::Success, theme))
+                    .child(if aot_ready {
+                        status_badge("Wasmtime 50 AOT Ready", BadgeTone::Success, theme)
+                    } else {
+                        status_badge("Wasmtime 50 Standby", BadgeTone::Muted, theme)
+                    })
+                    .child(
+                        button(
+                            "settings-open-plugin-mgr",
+                            "Manage Plugins…",
+                            Some("puzzle"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.run_menu_action(MenuAction::OpenPluginManager, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "plugins.installed" => {
+                let ctrl = self.render_plugins_list(snap, theme).into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+
+            // ======================== INTEGRATIONS ========================
+            "integrations.services" => {
+                let ctrl = self
+                    .render_local_services_card(snap, theme)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "integrations.browser" => {
+                let port = snap.service_status.connector_port;
+                let ctrl = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(if snap.service_status.connector_running {
+                        status_badge(
+                            format!("Listening on 127.0.0.1:{port}"),
+                            BadgeTone::Success,
+                            theme,
+                        )
+                    } else {
+                        status_badge(format!("Port {port} Offline"), BadgeTone::Muted, theme)
+                    })
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -1479,7 +1634,11 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(status_badge("MCP Available", BadgeTone::Primary, theme))
+                    .child(if snap.service_status.mcp_enabled {
+                        status_badge("MCP Active", BadgeTone::Success, theme)
+                    } else {
+                        status_badge("MCP Available", BadgeTone::Primary, theme)
+                    })
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -1794,8 +1953,135 @@ impl SettingsView {
         )
     }
 
+    fn render_cite_engine_cards(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+        let state_citeproc = self.state.clone();
+        let state_hayagriva = self.state.clone();
+        let is_citeproc = snap.cite_engine == CiteEngine::Citeproc;
+        let is_hayagriva = snap.cite_engine == CiteEngine::Hayagriva;
+        let hover_border = with_alpha(theme.primary, 0.5);
+
+        let make_card = |id: &'static str,
+                         title: &'static str,
+                         badge_text: &'static str,
+                         badge_tone: BadgeTone,
+                         summary: &'static str,
+                         active: bool,
+                         on_select: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .p(px(12.))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(theme.primary_tint)
+                        .border_color(theme.primary_line)
+                        .shadow(theme.sm_shadow())
+                })
+                .when(!active, |d| {
+                    d.bg(theme.background)
+                        .border_color(theme.border)
+                        .hover(move |s| s.border_color(hover_border))
+                })
+                .on_click(move |_ev, window, cx| on_select(window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(if active {
+                                    icon("circle-check", 14., theme.primary).into_any_element()
+                                } else {
+                                    div()
+                                        .size(px(14.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex_none()
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(13. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active {
+                                            theme.primary_deep
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .whitespace_nowrap()
+                                        .child(title),
+                                ),
+                        ),
+                )
+                .child(status_badge(badge_text, badge_tone, theme))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(summary),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(10.))
+            .w_full()
+            .child(make_card(
+                "settings-cite-engine-citeproc",
+                "citeproc-js (QuickJS-NG)",
+                "Default · Native QuickJS-NG",
+                BadgeTone::Primary,
+                "Full Zotero CSL 1.0.2 compatibility running in-process via embedded QuickJS-NG.",
+                is_citeproc,
+                Box::new(move |_window, cx| {
+                    state_citeproc.update(cx, |s, cx| {
+                        s.cite_engine = CiteEngine::Citeproc;
+                        s.refresh_cite_preview();
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(make_card(
+                "settings-cite-engine-hayagriva",
+                "Hayagriva (Rust)",
+                "Fast pure-Rust",
+                BadgeTone::Success,
+                "Zero-overhead pure-Rust CSL engine for instantaneous formatting across large libraries.",
+                is_hayagriva,
+                Box::new(move |_window, cx| {
+                    state_hayagriva.update(cx, |s, cx| {
+                        s.cite_engine = CiteEngine::Hayagriva;
+                        s.refresh_cite_preview();
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+    }
+
     fn render_cite_preview(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
-        let (in_text, bibliography) = format_sample_citation(&snap.cite_style);
+        let (in_text, sample_bibliography) = format_sample_citation(&snap.cite_style);
+        let bibliography = if snap.cite_preview_text.trim().is_empty() {
+            sample_bibliography.to_owned()
+        } else {
+            snap.cite_preview_text.clone()
+        };
         let style_label = CSL_STYLE_OPTIONS
             .iter()
             .find(|(id, _, _)| *id == snap.cite_style)
@@ -1826,10 +2112,13 @@ impl SettingsView {
                     )
                     .child(status_badge(
                         match snap.cite_engine {
-                            CiteEngine::Hayagriva => "Native Rust",
-                            CiteEngine::Citeproc => "CSL JS",
+                            CiteEngine::Citeproc => "Default · QuickJS-NG",
+                            CiteEngine::Hayagriva => "Fast pure-Rust",
                         },
-                        BadgeTone::Primary,
+                        match snap.cite_engine {
+                            CiteEngine::Citeproc => BadgeTone::Primary,
+                            CiteEngine::Hayagriva => BadgeTone::Success,
+                        },
                         theme,
                     )),
             )
@@ -1875,6 +2164,224 @@ impl SettingsView {
                             .child(bibliography),
                     ),
             )
+    }
+
+    fn render_plugins_list(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+        let mut list = div().flex().flex_col().gap(px(8.)).w_full();
+        if snap.plugins.is_empty() {
+            return list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(icon("puzzle", 14., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No WebAssembly plugins installed yet."),
+                    ),
+            );
+        }
+
+        for (idx, plugin) in snap.plugins.iter().enumerate() {
+            let state = self.state.clone();
+            let pid = plugin.id.clone();
+
+            let mut title_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(plugin.name.clone()),
+                )
+                .child(status_badge(
+                    format!("v{}", plugin.version),
+                    BadgeTone::Muted,
+                    theme,
+                ));
+
+            if plugin.aot_cached {
+                title_row =
+                    title_row.child(status_badge("AOT .cwasm", BadgeTone::Primary, theme));
+            }
+
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.background)
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(title_row)
+                        .child(
+                            toggle_switch(("settings-plugin-toggle", idx), plugin.enabled, theme)
+                                .on_click(move |_ev, _window, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.toggle_plugin_enabled(&pid, cx);
+                                    });
+                                }),
+                        ),
+                );
+
+            if !plugin.description.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(plugin.description.clone()),
+                );
+            }
+
+            if !plugin.permissions.is_empty() {
+                let mut perms = div().flex().flex_row().flex_wrap().gap(px(4.));
+                for perm in &plugin.permissions {
+                    perms = perms.child(status_badge(perm.clone(), BadgeTone::Muted, theme));
+                }
+                card = card.child(perms);
+            }
+
+            list = list.child(card);
+        }
+
+        list
+    }
+
+    fn render_local_services_card(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+        let svc = &snap.service_status;
+        let rows: Vec<(&str, String, String, BadgeTone)> = vec![
+            (
+                "Connector HTTP server",
+                format!("127.0.0.1:{} (Zotero Connector protocol)", svc.connector_port),
+                if svc.connector_running {
+                    format!("Running :{}", svc.connector_port)
+                } else {
+                    format!("Stopped :{}", svc.connector_port)
+                },
+                if svc.connector_running {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Muted
+                },
+            ),
+            (
+                "MCP server",
+                "Local Model Context Protocol server for AI assistants".into(),
+                if svc.mcp_enabled {
+                    "Enabled".into()
+                } else {
+                    "Standby".into()
+                },
+                if svc.mcp_enabled {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Muted
+                },
+            ),
+            (
+                "Zotero translators",
+                "Indexed web, import, and export translators".into(),
+                format!("{} indexed", format_number(svc.translator_count as i64)),
+                if svc.translator_count > 0 {
+                    BadgeTone::Primary
+                } else {
+                    BadgeTone::Muted
+                },
+            ),
+            (
+                "citeproc-js (QuickJS-NG)",
+                "Embedded QuickJS-NG CSL 1.0.2 citation runtime".into(),
+                if svc.citeproc_ready {
+                    "Ready".into()
+                } else {
+                    "Standby".into()
+                },
+                if svc.citeproc_ready {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Muted
+                },
+            ),
+            (
+                "Wasmtime 50 AOT",
+                "Precompiled .cwasm WebAssembly plugin host".into(),
+                if svc.wasmtime_ready {
+                    "Ready".into()
+                } else {
+                    "Standby".into()
+                },
+                if svc.wasmtime_ready {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Muted
+                },
+            ),
+        ];
+
+        let mut grid = div().flex().flex_col().gap(px(6.)).w_full();
+        for (name, desc, badge, tone) in rows {
+            grid = grid.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(desc),
+                            ),
+                    )
+                    .child(status_badge(badge, tone, theme)),
+            );
+        }
+        grid
     }
 
     fn render_engines_list(&self, theme: &ThemeTokens) -> Div {

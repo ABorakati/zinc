@@ -15,6 +15,7 @@ hot-reload = ["zn-ui-theme/hot-reload"]
 [dependencies]
 gpui.workspace = true
 anyhow.workspace = true
+log.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-chrome = { path = "../zn-ui-chrome" }

@@ -1,0 +1,441 @@
+//! Pure-Rust index of Zotero JavaScript translators (`core/vendor/zotero/translators/*.js`).
+//!
+//! Extracts the leading JSON metadata block from every `.js` translator without
+//! executing any JavaScript, compiles target URL matchers, and supports priority-ordered
+//! URL lookup and import/export discovery.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Zotero translatorType bitmask: Import translator.
+pub const TRANSLATOR_IMPORT: u32 = 1;
+/// Zotero translatorType bitmask: Export translator.
+pub const TRANSLATOR_EXPORT: u32 = 2;
+/// Zotero translatorType bitmask: Web translator.
+pub const TRANSLATOR_WEB: u32 = 4;
+/// Zotero translatorType bitmask: Search translator.
+pub const TRANSLATOR_SEARCH: u32 = 8;
+
+/// Metadata extracted from the leading JSON object of a Zotero translator `.js` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranslatorMeta {
+    #[serde(rename = "translatorID")]
+    pub translator_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(rename = "minVersion", default)]
+    pub min_version: Option<String>,
+    #[serde(rename = "maxVersion", default)]
+    pub max_version: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(rename = "inRepository", default)]
+    pub in_repository: bool,
+    #[serde(rename = "translatorType", default)]
+    pub translator_type: u32,
+    #[serde(rename = "browserSupport", default)]
+    pub browser_support: Option<String>,
+    #[serde(rename = "lastUpdated", default)]
+    pub last_updated: Option<String>,
+    #[serde(rename = "configOptions", default)]
+    pub config_options: Option<Value>,
+    #[serde(rename = "displayOptions", default)]
+    pub display_options: Option<Value>,
+    /// Filesystem path to the `.js` translator source file.
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+fn default_priority() -> i32 {
+    100
+}
+
+impl TranslatorMeta {
+    pub fn is_import(&self) -> bool {
+        (self.translator_type & TRANSLATOR_IMPORT) != 0
+    }
+
+    pub fn is_export(&self) -> bool {
+        (self.translator_type & TRANSLATOR_EXPORT) != 0
+    }
+
+    pub fn is_web(&self) -> bool {
+        (self.translator_type & TRANSLATOR_WEB) != 0
+    }
+
+    pub fn is_search(&self) -> bool {
+        (self.translator_type & TRANSLATOR_SEARCH) != 0
+    }
+
+    pub fn is_import_export(&self) -> bool {
+        (self.translator_type & (TRANSLATOR_IMPORT | TRANSLATOR_EXPORT)) != 0
+    }
+}
+
+enum CompiledTarget {
+    Regex(Regex),
+    /// Fallback for JS-only regex features (e.g. lookaheads or backreferences):
+    /// lowercase literal host/path tokens extracted from the pattern.
+    FallbackTokens(Vec<String>),
+}
+
+impl CompiledTarget {
+    fn compile(pattern: &str) -> Option<Self> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Zotero translator targets are case-insensitive JS RegExps (`new RegExp(target, "i")`).
+        let case_insensitive = format!("(?i){trimmed}");
+        if let Ok(re) = Regex::new(&case_insensitive) {
+            return Some(Self::Regex(re));
+        }
+        // Retry with unescaped forward slashes normalized (common in JS regex strings).
+        let normalized = trimmed.replace("\\/", "/");
+        if let Ok(re) = Regex::new(&format!("(?i){normalized}")) {
+            return Some(Self::Regex(re));
+        }
+        let tokens = extract_literal_tokens(trimmed);
+        if tokens.is_empty() {
+            None
+        } else {
+            Some(Self::FallbackTokens(tokens))
+        }
+    }
+
+    fn is_match(&self, url: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(url),
+            Self::FallbackTokens(tokens) => {
+                let lower = url.to_ascii_lowercase();
+                tokens.iter().any(|tok| lower.contains(tok))
+            }
+        }
+    }
+}
+
+/// Extract meaningful literal domain/path substrings from a JS regex that Rust's
+/// linear-time `regex` crate declined (for example, negative lookahead `(?!...)`).
+fn extract_literal_tokens(pattern: &str) -> Vec<String> {
+    let cleaned = pattern
+        .replace("\\.", ".")
+        .replace("\\/", "/")
+        .replace("\\-", "-");
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            if cur.contains('.') && cur.len() >= 4 && !cur.starts_with('.') && !cur.ends_with('.') {
+                tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.contains('.') && cur.len() >= 4 && !cur.starts_with('.') && !cur.ends_with('.') {
+        tokens.push(cur);
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+/// Catalog of indexed Zotero translators with O(1) ID lookup and priority-sorted URL matching.
+pub struct TranslatorCatalog {
+    source_dir: Option<PathBuf>,
+    translators: Vec<TranslatorMeta>,
+    by_id: HashMap<String, usize>,
+    web_matchers: Vec<(usize, CompiledTarget)>,
+}
+
+impl Default for TranslatorCatalog {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::fmt::Debug for TranslatorCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslatorCatalog")
+            .field("source_dir", &self.source_dir)
+            .field("count", &self.translators.len())
+            .field("web_matchers", &self.web_matchers.len())
+            .finish()
+    }
+}
+
+impl TranslatorCatalog {
+    /// Creates an empty catalog.
+    pub fn empty() -> Self {
+        Self {
+            source_dir: None,
+            translators: Vec::new(),
+            by_id: HashMap::new(),
+            web_matchers: Vec::new(),
+        }
+    }
+
+    /// Discovers and indexes Zotero translators from:
+    /// 1. `ZN_TRANSLATORS_DIR` environment variable
+    /// 2. Executable-adjacent `vendor/translators`
+    /// 3. Repository paths (`core/vendor/zotero/translators`, parent/manifest-relative fallbacks)
+    pub fn discover() -> Self {
+        for candidate in candidate_translator_dirs() {
+            if candidate.is_dir() {
+                let catalog = Self::from_dir(&candidate);
+                if !catalog.is_empty() {
+                    return catalog;
+                }
+            }
+        }
+        Self::empty()
+    }
+
+    /// Indexes all `*.js` translator files in `dir` by parsing their leading JSON headers.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Self {
+        let dir = dir.as_ref();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Self::empty();
+        };
+
+        let mut translators = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_js = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
+            if !is_js {
+                continue;
+            }
+            match parse_translator_file(&path) {
+                Ok(meta) => translators.push(meta),
+                Err(err) => {
+                    log::debug!("skipping translator {}: {err}", path.display());
+                }
+            }
+        }
+
+        // Canonical deterministic ordering: priority ascending, then label ascending.
+        translators.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+                .then_with(|| a.translator_id.cmp(&b.translator_id))
+        });
+
+        let mut by_id = HashMap::with_capacity(translators.len());
+        let mut web_matchers = Vec::new();
+        for (idx, meta) in translators.iter().enumerate() {
+            by_id.insert(meta.translator_id.clone(), idx);
+            if meta.is_web() {
+                if let Some(target) = meta.target.as_deref() {
+                    if let Some(compiled) = CompiledTarget::compile(target) {
+                        web_matchers.push((idx, compiled));
+                    }
+                }
+            }
+        }
+
+        Self {
+            source_dir: Some(dir.to_path_buf()),
+            translators,
+            by_id,
+            web_matchers,
+        }
+    }
+
+    /// Directory from which translators were loaded, if any.
+    pub fn source_dir(&self) -> Option<&Path> {
+        self.source_dir.as_deref()
+    }
+
+    /// Number of indexed translators.
+    pub fn count(&self) -> usize {
+        self.translators.len()
+    }
+
+    /// Returns `true` if no translators are indexed.
+    pub fn is_empty(&self) -> bool {
+        self.translators.is_empty()
+    }
+
+    /// Slice of all indexed translators (sorted by priority then label).
+    pub fn all(&self) -> &[TranslatorMeta] {
+        &self.translators
+    }
+
+    /// Matches a URL against all web translator `target` regex/substring patterns,
+    /// returning matches sorted by ascending priority (highest precedence first).
+    pub fn match_url(&self, url: &str) -> Vec<&TranslatorMeta> {
+        if url.trim().is_empty() {
+            return Vec::new();
+        }
+        // `self.translators` is already sorted by (priority ASC, label ASC),
+        // and `self.web_matchers` preserves that index order.
+        let mut matched: Vec<&TranslatorMeta> = self
+            .web_matchers
+            .iter()
+            .filter_map(|(idx, matcher)| {
+                if matcher.is_match(url) {
+                    Some(&self.translators[*idx])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        matched
+    }
+
+    /// Looks up a translator by its `translatorID` (UUID).
+    pub fn find_by_id(&self, id: &str) -> Option<&TranslatorMeta> {
+        self.by_id
+            .get(id)
+            .and_then(|&idx| self.translators.get(idx))
+    }
+
+    /// Lists all import and/or export translators, sorted by priority then label.
+    pub fn list_import_export(&self) -> Vec<&TranslatorMeta> {
+        self.translators
+            .iter()
+            .filter(|t| t.is_import_export())
+            .collect()
+    }
+
+    /// Lists all web translators, sorted by priority then label.
+    pub fn list_web(&self) -> Vec<&TranslatorMeta> {
+        self.translators.iter().filter(|t| t.is_web()).collect()
+    }
+
+    /// Reads the full JavaScript source of a translator by ID.
+    pub fn read_source(&self, id: &str) -> Result<String> {
+        let meta = self
+            .find_by_id(id)
+            .with_context(|| format!("translator not found: {id}"))?;
+        fs::read_to_string(&meta.path)
+            .with_context(|| format!("failed to read translator {}", meta.path.display()))
+    }
+}
+
+/// Parses the leading JSON metadata block of a Zotero translator `.js` file without executing JS.
+pub fn parse_translator_file(path: &Path) -> Result<TranslatorMeta> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read translator {}", path.display()))?;
+    let mut meta = parse_translator_header(&raw)
+        .with_context(|| format!("failed to parse metadata block in {}", path.display()))?;
+    meta.path = path.to_path_buf();
+    Ok(meta)
+}
+
+/// Extracts and deserializes the leading JSON object `{ ... }` from translator JS source text.
+pub fn parse_translator_header(source: &str) -> Result<TranslatorMeta> {
+    let json_slice = extract_leading_json_object(source)
+        .ok_or_else(|| anyhow::anyhow!("missing leading JSON metadata object"))?;
+    let meta: TranslatorMeta = serde_json::from_str(json_slice)
+        .with_context(|| "invalid JSON in translator metadata header")?;
+    if meta.translator_id.is_empty() {
+        anyhow::bail!("translator metadata missing translatorID");
+    }
+    Ok(meta)
+}
+
+/// Scans the leading `{ ... }` JSON object at the top of a Zotero translator file.
+/// Handles UTF-8 BOM, leading whitespace, nested objects, and escaped quotes inside strings.
+pub fn extract_leading_json_object(source: &str) -> Option<&str> {
+    let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&trimmed[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn candidate_translator_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("ZN_TRANSLATORS_DIR") {
+        if !env_dir.trim().is_empty() {
+            dirs.push(PathBuf::from(env_dir));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.join("vendor").join("translators"));
+            dirs.push(exe_dir.join("translators"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("core").join("vendor").join("zotero").join("translators"));
+        if let Some(p1) = cwd.parent() {
+            dirs.push(p1.join("core").join("vendor").join("zotero").join("translators"));
+            if let Some(p2) = p1.parent() {
+                dirs.push(p2.join("core").join("vendor").join("zotero").join("translators"));
+                if let Some(p3) = p2.parent() {
+                    dirs.push(p3.join("core").join("vendor").join("zotero").join("translators"));
+                }
+            }
+        }
+    }
+    // Compile-time workspace root fallback (`gpui-rs/crates/zn-wasm-runtime` -> repo root).
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        dirs.push(
+            repo_root
+                .join("core")
+                .join("vendor")
+                .join("zotero")
+                .join("translators"),
+        );
+    }
+    dirs
+}

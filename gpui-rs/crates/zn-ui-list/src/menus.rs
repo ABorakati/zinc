@@ -3,7 +3,7 @@ use zn_ui_state::{
     SortLevel,
 };
 
-use crate::groups::{field_str, is_starred, open_label};
+use crate::groups::{field_str, is_regular, is_starred, open_label};
 
 pub const SORT_OPTION_KEYS: &[&str] = &[
     "title",
@@ -86,8 +86,62 @@ pub fn quick_search_mode_menu(current: QuickSearchMode) -> Vec<PopupMenuItem> {
         .collect()
 }
 
-pub fn tools_menu() -> Vec<PopupMenuItem> {
-    vec![
+pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
+    !st.plugins
+        .plugins
+        .iter()
+        .any(|p| p.id == plugin_id && !p.enabled)
+}
+
+pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let mut out = vec![
+        action_item(
+            "Import file (BibTeX, RIS, Zotero SQLite)…",
+            Some("file-input"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenImportDialog,
+        ),
+        action_item(
+            "Export library…",
+            Some("file-output"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenExportDialog,
+        ),
+        PopupMenuItem::Separator,
+        action_item(
+            "New Saved Search…",
+            Some("search"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenSavedSearchBuilder,
+        ),
+        action_item(
+            "Duplicate Items",
+            Some("git-merge"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenDuplicateMerge,
+        ),
+        action_item(
+            "Manage Plugins…",
+            Some("puzzle"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenPluginManager,
+        ),
+        PopupMenuItem::Separator,
         action_item(
             "Rebuild Search Index",
             Some("refresh-cw"),
@@ -106,17 +160,44 @@ pub fn tools_menu() -> Vec<PopupMenuItem> {
             false,
             MenuAction::OpenSettingsSection("appearance".into()),
         ),
-        PopupMenuItem::Separator,
-        action_item(
-            "Settings…",
-            Some("settings"),
-            Some("Ctrl+,"),
-            false,
-            false,
-            false,
-            MenuAction::OpenSettingsSection("general".into()),
-        ),
-    ]
+    ];
+
+    let plugin_tools: Vec<_> = st
+        .plugins
+        .menus
+        .iter()
+        .filter(|m| m.location == "tools" && is_plugin_enabled(st, &m.plugin_id))
+        .collect();
+    if !plugin_tools.is_empty() {
+        out.push(PopupMenuItem::Separator);
+        out.push(PopupMenuItem::Heading("Plugins".into()));
+        for entry in plugin_tools {
+            out.push(action_item(
+                entry.label.clone(),
+                entry.icon.as_deref().or(Some("puzzle")),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::RunPluginAction {
+                    plugin_id: entry.plugin_id.clone(),
+                    action_id: entry.id.clone(),
+                },
+            ));
+        }
+    }
+
+    out.push(PopupMenuItem::Separator);
+    out.push(action_item(
+        "Settings…",
+        Some("settings"),
+        Some("Ctrl+,"),
+        false,
+        false,
+        false,
+        MenuAction::OpenSettingsSection("general".into()),
+    ));
+    out
 }
 
 pub fn add_menu() -> Vec<PopupMenuItem> {
@@ -299,6 +380,15 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         false,
         MenuAction::CopyBibliography(item.key.clone()),
     ));
+    out.push(action_item(
+        "Drag / Quick Copy Citation",
+        Some("clipboard-copy"),
+        Some("Shift+Drag"),
+        false,
+        false,
+        false,
+        MenuAction::CopyBibliography(item.key.clone()),
+    ));
 
     if let Some(doi) = field_str(item, "DOI") {
         out.push(action_item(
@@ -312,6 +402,28 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         ));
     }
 
+    if is_regular(item) {
+        out.push(PopupMenuItem::Separator);
+        out.push(action_item(
+            "Find full text",
+            Some("download"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::FindFullText(item.key.clone()),
+        ));
+        out.push(action_item(
+            "Pin Better BibTeX Citekey",
+            Some("pin"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::PinCitekey(item.key.clone()),
+        ));
+    }
+
     out.push(PopupMenuItem::Separator);
     out.push(action_item(
         if starred { "Remove Star" } else { "Star Item" },
@@ -322,6 +434,30 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         false,
         MenuAction::ToggleStar(item.key.clone()),
     ));
+
+    let plugin_items: Vec<_> = st
+        .plugins
+        .menus
+        .iter()
+        .filter(|m| m.location == "item" && is_plugin_enabled(st, &m.plugin_id))
+        .collect();
+    if !plugin_items.is_empty() {
+        out.push(PopupMenuItem::Separator);
+        for entry in plugin_items {
+            out.push(action_item(
+                entry.label.clone(),
+                entry.icon.as_deref().or(Some("puzzle")),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::RunPluginAction {
+                    plugin_id: entry.plugin_id.clone(),
+                    action_id: entry.id.clone(),
+                },
+            ));
+        }
+    }
 
     out.push(PopupMenuItem::Separator);
     if in_trash {

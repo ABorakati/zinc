@@ -1,0 +1,24 @@
+[package]
+name = "zn-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
+ureq.workspace = true
+zn-base.workspace = true
+zn-db.workspace = true
+zn-search.workspace = true
+zn-ops.workspace = true
+zn-io.workspace = true
+zn-bbt.workspace = true
+zn-zport.workspace = true
+zn-sync.workspace = true
+zn-connector.workspace = true
+zn-mcp.workspace = true
+zn-core.workspace = true

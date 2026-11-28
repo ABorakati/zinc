@@ -1,10 +1,11 @@
 use gpui::{
-    App, ClickEvent, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::{
-    AppState, CardDensity, ChildSummary, GroupBy, ItemSummary, LibraryView, ToastKind,
+    AppState, CardDensity, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView,
+    MenuAction, ToastKind, ViewMode,
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, format_number, icon, item_type_icon, item_type_label, mix_hsla,
@@ -12,14 +13,20 @@ use zn_ui_theme::{
 };
 
 use crate::ItemsPaneView;
+use crate::drag::{DragGhostView, build_drag_payload};
 use crate::groups::{
     DisplayGroup, STAR_TAG, authors_text, child_label, child_look, compute_groups,
     extra_attachments, is_regular, is_starred, needs_full_text, open_label, plural, webpage_of,
 };
 use crate::menus::item_context_menu;
 
+pub const DEFAULT_CARDS_LIMIT: usize = 400;
+
 pub fn render_cards_view(
     state: &Entity<AppState>,
+    focus_handle: &FocusHandle,
+    cards_limit: usize,
+    pane: Entity<ItemsPaneView>,
     theme: &ThemeTokens,
     cx: &Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
@@ -29,6 +36,7 @@ pub fn render_cards_view(
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
+            LibraryView::Duplicates => "No duplicate items",
             _ => "No items",
         };
         return div()
@@ -57,26 +65,199 @@ pub fn render_cards_view(
         .overflow_y_scroll()
         .pb(px(10.));
 
+    let mut rendered = 0usize;
+    let mut total_visible = 0usize;
+
     if st.group_by != GroupBy::None {
         let groups = compute_groups(st);
         for (g_idx, group) in groups.iter().enumerate() {
             let collapsed = st.collapsed_groups.contains(&group.key);
+            if !collapsed {
+                total_visible += group.item_indices.len();
+            }
+            if rendered >= cards_limit {
+                continue;
+            }
             list = list.child(render_group_header(state, group, g_idx, collapsed, theme));
             if !collapsed {
                 for &idx in &group.item_indices {
+                    if rendered >= cards_limit {
+                        break;
+                    }
                     if let Some(item) = st.items.get(idx) {
-                        list = list.child(render_card_with_children(state, st, item, idx, theme));
+                        list = list.child(render_card_with_children(
+                            state,
+                            st,
+                            item,
+                            idx,
+                            focus_handle,
+                            theme,
+                        ));
+                        rendered += 1;
                     }
                 }
             }
         }
     } else {
-        for (idx, item) in st.items.iter().enumerate() {
-            list = list.child(render_card_with_children(state, st, item, idx, theme));
+        total_visible = st.items.len();
+        for (idx, item) in st.items.iter().enumerate().take(cards_limit) {
+            list = list.child(render_card_with_children(
+                state,
+                st,
+                item,
+                idx,
+                focus_handle,
+                theme,
+            ));
+            rendered += 1;
         }
     }
 
+    if total_visible > rendered {
+        let remaining = total_visible - rendered;
+        list = list.child(render_show_more_bar(
+            state,
+            pane,
+            rendered,
+            total_visible,
+            remaining,
+            theme,
+        ));
+    }
+
     list.into_any_element()
+}
+
+fn render_show_more_bar(
+    state: &Entity<AppState>,
+    pane: Entity<ItemsPaneView>,
+    rendered: usize,
+    total_visible: usize,
+    remaining: usize,
+    theme: &ThemeTokens,
+) -> impl IntoElement {
+    let hover_bg = theme.accent;
+    let pane_more = pane.clone();
+    let batch = remaining.min(DEFAULT_CARDS_LIMIT);
+
+    let mut controls = div().flex().items_center().gap(px(8.)).child(
+        div()
+            .id("cards-show-more-btn")
+            .flex()
+            .flex_none()
+            .h(px(30.))
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(with_alpha(theme.primary, 0.30))
+            .bg(mix_hsla(theme.primary, 0.08, theme.card))
+            .px(px(12.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                pane_more.update(cx, |v, cx| {
+                    v.cards_limit = v.cards_limit.saturating_add(DEFAULT_CARDS_LIMIT);
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary)
+                    .whitespace_nowrap()
+                    .child(format!(
+                        "Show {} more ({} remaining)",
+                        format_number(batch as i64),
+                        format_number(remaining as i64)
+                    )),
+            ),
+    );
+
+    if remaining <= 1200 {
+        let pane_all = pane;
+        controls = controls.child(
+            div()
+                .id("cards-show-all-btn")
+                .flex()
+                .flex_none()
+                .h(px(30.))
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card)
+                .px(px(10.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    pane_all.update(cx, |v, cx| {
+                        v.cards_limit = usize::MAX;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Show all"),
+                ),
+        );
+    } else {
+        let state_tbl = state.clone();
+        controls = controls.child(
+            div()
+                .id("cards-switch-table-btn")
+                .flex()
+                .flex_none()
+                .h(px(30.))
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card)
+                .px(px(10.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_tbl.update(cx, |st, cx| st.set_view_mode(ViewMode::Table, cx));
+                })
+                .child(icon("table-2", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Switch to Classic Table"),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(20.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(with_alpha(theme.border, 0.50))
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "Showing {} of {} items",
+                    format_number(rendered as i64),
+                    format_number(total_visible as i64)
+                )),
+        )
+        .child(controls)
 }
 
 fn render_group_header(
@@ -157,6 +338,7 @@ fn render_card_with_children(
     st: &AppState,
     item: &ItemSummary,
     index: usize,
+    focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement {
     let compact = st.card_density == CardDensity::Compact;
@@ -180,6 +362,7 @@ fn render_card_with_children(
             unread,
             has_children,
             expanded,
+            focus_handle,
             theme,
         ));
 
@@ -196,6 +379,7 @@ fn render_card_with_children(
                     c_idx,
                     is_last,
                     compact,
+                    focus_handle,
                     theme,
                 ));
             }
@@ -216,6 +400,7 @@ fn render_card_row(
     unread: bool,
     has_children: bool,
     expanded: bool,
+    focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement {
     let key = item.key.clone();
@@ -306,7 +491,7 @@ fn render_card_row(
             cx.stop_propagation();
             state_more.update(cx, |st, cx| {
                 let menu = item_context_menu(st, &item_more);
-                st.open_popup_menu(ev.position(), 220., menu, cx);
+                st.open_popup_menu(ev.position(), 236., menu, cx);
             });
         })
         .child(icon("ellipsis", 16., theme.muted_foreground));
@@ -553,7 +738,7 @@ fn render_card_row(
     if needs_full_text(item) {
         has_any_action = true;
         let state_ft = state.clone();
-        let it_title = title_str.clone();
+        let key_ft = key.clone();
         actions_row = actions_row.child(card_action_btn(
             ("card-find-ft", index),
             "download",
@@ -565,18 +750,14 @@ fn render_card_row(
             move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 state_ft.update(cx, |st, cx| {
-                    st.toast(
-                        "Searching for full text…",
-                        Some(it_title.clone()),
-                        ToastKind::Info,
-                        cx,
-                    );
+                    st.run_menu_action(MenuAction::FindFullText(key_ft.clone()), cx);
                 });
             },
         ));
     }
 
-    if let Some(url) = webpage_of(item) {
+    let webpage_opt = webpage_of(item);
+    if let Some(url) = webpage_opt.clone() {
         has_any_action = true;
         actions_row = actions_row.child(card_action_btn(
             ("card-open-web", index),
@@ -608,6 +789,43 @@ fn render_card_row(
             move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
+            },
+        ));
+
+        let state_qc = state.clone();
+        let key_qc = key.clone();
+        actions_row = actions_row.child(card_action_btn(
+            ("card-quick-copy", index),
+            "clipboard-copy",
+            "Quick Copy",
+            ActionTint::Neutral,
+            false,
+            compact,
+            theme,
+            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                state_qc.update(cx, |st, cx| {
+                    let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
+                        st.selected_keys.clone()
+                    } else {
+                        vec![key_qc.clone()]
+                    };
+                    st.trigger_quick_copy_drag(&keys, cx);
+                    let (plain, _) = st.format_quick_copy_payload(&keys, true);
+                    if !plain.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
+                        st.toast(
+                            if keys.len() > 1 {
+                                format!("Quick Copied {} citations", keys.len())
+                            } else {
+                                "Quick Copied citation".into()
+                            },
+                            Some(plain),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                });
             },
         ));
     }
@@ -658,14 +876,19 @@ fn render_card_row(
         right_col = right_col.child(actions_row);
     }
 
-    // Card surface + click / double-click / right-click handlers
+    // Card surface + click / double-click / right-click / drag handlers
     let state_click = state.clone();
     let key_click = key.clone();
     let primary_att = item.primary_attachment.clone();
     let title_dbl = title_str.clone();
+    let focus_click = focus_handle.clone();
 
     let state_ctx = state.clone();
     let item_ctx = item.clone();
+    let focus_ctx = focus_handle.clone();
+
+    let drag_payload = build_drag_payload(st, item);
+    let state_drag = state.clone();
 
     let card = div()
         .id(("card-item", index))
@@ -688,29 +911,51 @@ fn render_card_row(
             })
             .hover(move |s| s.bg(hover_card_bg))
         })
-        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+        .on_drag(
+            drag_payload,
+            move |payload: &DragItemsPayload, _pos: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                let quick_copy = window.modifiers().shift;
+                if quick_copy {
+                    let keys = payload.keys.clone();
+                    state_drag.update(cx, |st, cx| {
+                        st.trigger_quick_copy_drag(&keys, cx);
+                    });
+                }
+                let ghost = DragGhostView::new(payload, quick_copy);
+                cx.new(|_| ghost)
+            },
+        )
+        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+            focus_click.focus(window);
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
             let shift = mods.shift;
+            let mut open_url: Option<String> = None;
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), index, shift, ctrl, cx);
                 if ev.click_count() >= 2 && !shift && !ctrl {
                     if let Some(ref pa) = primary_att {
                         st.open_attachment_tab(&pa.key, &title_dbl, &key_click, cx);
+                    } else if let Some(ref url) = webpage_opt {
+                        open_url = Some(url.clone());
                     }
                 }
             });
+            if let Some(url) = open_url {
+                cx.open_url(&url);
+            }
         })
         .on_mouse_down(
             MouseButton::Right,
-            move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+            move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
+                focus_ctx.focus(window);
                 state_ctx.update(cx, |st, cx| {
                     if !st.is_selected(&item_ctx.key) {
                         st.select_item(item_ctx.key.clone(), index, false, false, cx);
                     }
                     let menu = item_context_menu(st, &item_ctx);
-                    st.open_popup_menu(ev.position, 220., menu, cx);
+                    st.open_popup_menu(ev.position, 236., menu, cx);
                 });
             },
         )
@@ -729,6 +974,7 @@ fn render_card_child_row(
     child_index: usize,
     is_last: bool,
     compact: bool,
+    focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement {
     let (ic_name, ic_color) = child_look(child, theme);
@@ -741,6 +987,7 @@ fn render_card_child_row(
     let child_type = child.item_type.clone();
     let child_title = label.clone();
     let parent_key = parent.key.clone();
+    let focus_c = focus_handle.clone();
     let row_id: SharedString = format!("card-child-{parent_index}-{child_index}").into();
 
     let mut inner = div()
@@ -755,7 +1002,8 @@ fn render_card_child_row(
         .pr(px(10.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+            focus_c.focus(window);
             state_c.update(cx, |st, cx| {
                 st.select_item(parent_key.clone(), parent_index, false, false, cx);
                 if ev.click_count() >= 2 && child_type == "attachment" {
