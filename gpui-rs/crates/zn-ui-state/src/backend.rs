@@ -356,7 +356,7 @@ impl AppState {
             state.primary_selected = Some(first.clone());
             state.load_selected_detail_sync();
         }
-        state.refresh_cite_preview();
+        // Defer citation preview formatting until Settings → Citations is opened so startup stays instantaneous.
         Ok(state)
     }
 
@@ -1874,6 +1874,9 @@ impl AppState {
         self.settings_open = true;
         if let Some(s) = section {
             self.settings_section = s.to_owned();
+        }
+        if self.cite_preview_text.is_empty() && self.settings_section == "cite" {
+            self.refresh_cite_preview();
         }
         self.active_tab = ActiveTab::Settings;
         cx.notify();

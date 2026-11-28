@@ -14,6 +14,7 @@ mod styles;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -131,7 +132,7 @@ pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
 pub struct CiteRuntime {
     styles: StyleRegistry,
     citeproc_path: Option<PathBuf>,
-    citeproc: Option<CiteprocWorker>,
+    citeproc: OnceLock<Option<CiteprocWorker>>,
 }
 
 impl Default for CiteRuntime {
@@ -142,40 +143,45 @@ impl Default for CiteRuntime {
 
 impl CiteRuntime {
     /// Initialize the citation runtime, discovering `citeproc_commonjs.js`, CSL styles, and
-    /// locales, and spawning the warm QuickJS-NG worker thread when `citeproc_commonjs.js` is
-    /// available on disk.
+    /// locales. The QuickJS-NG `citeproc-js` worker thread starts lazily on first citation call
+    /// so application startup stays instantaneous and uses zero JS heap until needed.
     pub fn new() -> Self {
         let styles = StyleRegistry::load();
         let citeproc_path = discover_citeproc_js();
-        let citeproc = match &citeproc_path {
-            Some(path) => match CiteprocWorker::spawn(path) {
-                Ok(worker) => Some(worker),
-                Err(err) => {
-                    log::warn!(
-                        "failed to start QuickJS citeproc-js worker from {}: {err}; falling back to Hayagriva",
-                        path.display()
-                    );
-                    None
-                }
-            },
-            None => {
-                log::info!(
-                    "citeproc_commonjs.js not found on disk; CiteRuntime will fall back to Hayagriva"
-                );
-                None
-            }
-        };
+        if citeproc_path.is_none() {
+            log::info!(
+                "citeproc_commonjs.js not found on disk; CiteRuntime will fall back to Hayagriva"
+            );
+        }
 
         Self {
             styles,
             citeproc_path,
-            citeproc,
+            citeproc: OnceLock::new(),
         }
     }
 
-    /// Returns `true` when the warm QuickJS-NG `citeproc-js` worker is running and ready.
+    fn citeproc_worker(&self) -> Option<&CiteprocWorker> {
+        self.citeproc
+            .get_or_init(|| match &self.citeproc_path {
+                Some(path) => match CiteprocWorker::spawn(path) {
+                    Ok(worker) => Some(worker),
+                    Err(err) => {
+                        log::warn!(
+                            "failed to start QuickJS citeproc-js worker from {}: {err}; falling back to Hayagriva",
+                            path.display()
+                        );
+                        None
+                    }
+                },
+                None => None,
+            })
+            .as_ref()
+    }
+
+    /// Returns `true` when `citeproc_commonjs.js` is available for QuickJS-NG formatting.
     pub fn citeproc_available(&self) -> bool {
-        self.citeproc.is_some()
+        self.citeproc_path.is_some()
     }
 
     /// List available CSL styles as `(id, title)` pairs.
@@ -221,7 +227,7 @@ impl CiteRuntime {
 
         if csl_items.is_empty() {
             let effective_engine = match engine {
-                CiteRuntimeEngine::CiteprocJs if self.citeproc.is_some() => {
+                CiteRuntimeEngine::CiteprocJs if self.citeproc_available() => {
                     CiteRuntimeEngine::CiteprocJs
                 }
                 _ => CiteRuntimeEngine::Hayagriva,
@@ -236,7 +242,7 @@ impl CiteRuntime {
 
         match engine {
             CiteRuntimeEngine::CiteprocJs => {
-                if let Some(worker) = &self.citeproc {
+                if let Some(worker) = self.citeproc_worker() {
                     let locale_xml = self.styles.locale_xml(&default_locale);
                     let items_json = serde_json::to_string(&csl_items)?;
                     let out = worker.format_items(
@@ -282,7 +288,7 @@ impl CiteRuntime {
 
         match engine {
             CiteRuntimeEngine::CiteprocJs => {
-                if let Some(worker) = &self.citeproc {
+                if let Some(worker) = self.citeproc_worker() {
                     let locale_xml = self.styles.locale_xml(&default_locale);
                     let items_json = serde_json::to_string(&csl_items)?;
                     let clusters_json = serde_json::to_string(clusters)?;

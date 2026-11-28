@@ -8,8 +8,9 @@ mod toolbar;
 
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollStrategy, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px,
 };
 use zn_ui_state::{AppState, GroupBy, LibraryView, QuickSearchMode, ToastKind, ViewMode};
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
@@ -30,7 +31,8 @@ pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
     search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
-    pub(crate) card_scroll_handle: UniformListScrollHandle,
+    pub(crate) card_list_state: ListState,
+    pub(crate) card_list_count: usize,
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
@@ -48,7 +50,7 @@ impl Focusable for ItemsPaneView {
 impl ItemsPaneView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let card_scroll_handle = UniformListScrollHandle::new();
+        let card_list_state = ListState::new(0, ListAlignment::Top, px(600.));
         let table_scroll_handle = UniformListScrollHandle::new();
 
         let (initial_query, initial_is_ft) = {
@@ -129,7 +131,8 @@ impl ItemsPaneView {
             state,
             search_input,
             focus_handle,
-            card_scroll_handle,
+            card_list_state,
+            card_list_count: 0,
             card_rows: Vec::new(),
             table_scroll_handle,
             table_rows: Vec::new(),
@@ -531,7 +534,7 @@ impl ItemsPaneView {
                     .iter()
                     .position(|r| matches!(r, CardListRow::Item { item_index, .. } if *item_index == item_idx))
                 {
-                    self.card_scroll_handle.scroll_to_item(row_idx, strategy);
+                    self.card_list_state.scroll_to_reveal_item(row_idx);
                 }
             }
             ViewMode::Table => {

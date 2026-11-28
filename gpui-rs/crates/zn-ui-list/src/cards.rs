@@ -4,7 +4,7 @@ use std::ops::Range;
 use gpui::{
     App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, list, px,
 };
 use zn_ui_state::{
     AppState, CardDensity, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView,
@@ -226,34 +226,17 @@ pub(crate) fn render_cards_view(
             .into_any_element();
     }
 
-    // Variable-height scrollable column for <= 250 rows keeps GroupHeader / Child / Card heights
-    // pixel-tight (no uniform-height gap above group headers); seamlessly switches to O(visible)
-    // `uniform_list` virtualization for large libraries.
-    if row_count <= 250 {
-        let rendered = render_cards_range(this, 0..row_count, false, cx);
-        return div()
-            .id("items-cards-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .pb(px(16.))
-            .children(rendered)
-            .into_any_element();
+    if this.card_list_count != row_count {
+        this.card_list_state.reset(row_count);
+        this.card_list_count = row_count;
     }
 
-    let scroll_handle = this.card_scroll_handle.clone();
-    let list = uniform_list(
-        "items-cards-list",
-        row_count,
-        cx.processor(|this, range: Range<usize>, _window, cx| {
-            render_cards_range(this, range, true, cx)
-        }),
-    )
-    .size_full()
-    .track_scroll(scroll_handle);
+    let list_state = this.card_list_state.clone();
+    let entity = cx.entity().clone();
+    let vlist = list(list_state, move |row_idx, _window, cx| {
+        entity.update(cx, |this, cx| render_single_card_row(this, row_idx, cx))
+    })
+    .size_full();
 
     div()
         .flex()
@@ -262,8 +245,19 @@ pub(crate) fn render_cards_view(
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        .child(list)
+        .child(vlist)
         .into_any_element()
+}
+
+fn render_single_card_row(
+    this: &mut ItemsPaneView,
+    row_idx: usize,
+    cx: &mut Context<ItemsPaneView>,
+) -> gpui::AnyElement {
+    render_cards_range(this, row_idx..row_idx + 1, false, cx)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| div().into_any_element())
 }
 
 fn render_cards_range(
@@ -756,6 +750,8 @@ fn render_card_row(
             meta_row = meta_row.child(
                 div()
                     .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .text_size(meta_size)
                     .text_color(with_alpha(theme.primary, 0.90))
                     .whitespace_nowrap()
