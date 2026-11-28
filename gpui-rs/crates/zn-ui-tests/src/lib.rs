@@ -65,24 +65,29 @@ pub mod seed_keys {
     pub const NOTE_RICH_V9: &str = "NOTE0001";
 }
 
-/// Locate the repository's checked-in sample PDF (`gpui-ui/web/demo-article.pdf`), if present.
+/// Locate the repository's checked-in sample PDF (`gpui-rs/assets/demo-article.pdf`), if present.
 pub fn find_repo_demo_pdf() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?.parent()?;
-    let candidates = [
-        repo_root.join("gpui-ui").join("web").join("demo-article.pdf"),
-        repo_root
-            .join("vendor")
-            .join("reader")
-            .join("demo")
-            .join("pdf")
-            .join("demo.pdf"),
-        repo_root
-            .join("core")
-            .join("test")
-            .join("fixtures")
-            .join("sample.pdf"),
-    ];
+    let gpui_rs_root = manifest_dir.parent()?.parent()?;
+    let mut candidates = vec![gpui_rs_root.join("assets").join("demo-article.pdf")];
+    if let Some(repo_root) = gpui_rs_root.parent() {
+        candidates.push(repo_root.join("gpui-ui").join("web").join("demo-article.pdf"));
+        candidates.push(
+            repo_root
+                .join("vendor")
+                .join("reader")
+                .join("demo")
+                .join("pdf")
+                .join("demo.pdf"),
+        );
+        candidates.push(
+            repo_root
+                .join("core")
+                .join("test")
+                .join("fixtures")
+                .join("sample.pdf"),
+        );
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 

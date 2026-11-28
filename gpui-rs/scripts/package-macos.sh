@@ -100,8 +100,16 @@ cp -R "$BUNDLE_DIR/vendor" "$RESOURCES_DIR/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$RESOURCES_DIR/version.txt"
 
 # Build Zinc.icns from icon.png if sips & iconutil are available
-ICON_PNG="$REPO_ROOT/gpui-ui/assets/icon.png"
-if [ -f "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+ICON_PNG=""
+for candidate in \
+  "$GPUI_RS_ROOT/assets/icon.png" \
+  "$REPO_ROOT/gpui-ui/assets/icon.png"; do
+  if [ -f "$candidate" ]; then
+    ICON_PNG="$candidate"
+    break
+  fi
+done
+if [ -n "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_DIR="$OUT_DIR/Zinc.iconset"
   rm -rf "$ICONSET_DIR"
   mkdir -p "$ICONSET_DIR"

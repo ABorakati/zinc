@@ -24,7 +24,7 @@ const toBase64 = (bytes) => {
 const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function resolveHostName(search, isTestExtension) {
-  const param = new URLSearchParams(search).get("host");
+  const param = new URLSearchParams(search || "").get("host");
   if (param && /^com\.zotero_next\.[a-z0-9_.]+$/.test(param)) {
     return param;
   }
@@ -33,6 +33,21 @@ export function resolveHostName(search, isTestExtension) {
 
 function getRuntime() {
   return typeof globalThis.chrome !== "undefined" ? globalThis.chrome?.runtime : undefined;
+}
+
+function getLocationSearch() {
+  return typeof globalThis.window !== "undefined" ? globalThis.window.location?.search || "" : "";
+}
+
+function dispatchBridgeEvent(name, detail) {
+  if (typeof globalThis.window === "undefined" || typeof CustomEvent === "undefined") {
+    return;
+  }
+  try {
+    globalThis.window.dispatchEvent(new CustomEvent(name, { detail }));
+  } catch {
+    // Non-fatal in restricted contexts.
+  }
 }
 
 function isTestManifest(runtime) {
@@ -134,7 +149,14 @@ function createPortTransport(openPort, opts = {}) {
     return nextPort;
   };
 
-  const sendRequest = async ({ method = "api", http = "GET", path = "/", headers = {}, bodyBytes = null, signal } = {}) => {
+  const sendRequest = async ({
+    method = "api",
+    http = "GET",
+    path = "/",
+    headers = {},
+    bodyBytes = null,
+    signal,
+  } = {}) => {
     const activePort = await ensurePort();
     const id = nextId++;
     let wireBody;
@@ -185,6 +207,9 @@ function createPortTransport(openPort, opts = {}) {
   };
 
   const onChanged = (listener) => {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
     changeListeners.add(listener);
     return () => changeListeners.delete(listener);
   };
@@ -192,12 +217,16 @@ function createPortTransport(openPort, opts = {}) {
   return { sendRequest, onChanged };
 }
 
-export async function initExtensionBridge() {
+export async function initExtensionBridge(options = {}) {
   const runtime = getRuntime();
-  const params = new URLSearchParams(window.location.search);
+  const search = getLocationSearch();
+  const params = new URLSearchParams(search);
   const requestedMode = params.get("mode");
 
   if (!runtime?.id) {
+    if (typeof globalThis.window !== "undefined") {
+      globalThis.window.__ZINC_EXTENSION_BRIDGE__ = null;
+    }
     return null;
   }
 
@@ -211,7 +240,7 @@ export async function initExtensionBridge() {
     );
 
   const createNativeTransport = () => {
-    const hostName = resolveHostName(window.location.search, isTestManifest(runtime));
+    const hostName = resolveHostName(search, isTestManifest(runtime));
     return createPortTransport(
       async () => runtime.connectNative(hostName),
       { peer: "Zinc Connector host" },
@@ -220,6 +249,7 @@ export async function initExtensionBridge() {
 
   let mode = requestedMode === "browser" ? "browser" : "native";
   let transport = mode === "browser" ? createBrowserTransport() : createNativeTransport();
+  let connected = false;
 
   if (mode === "native") {
     try {
@@ -227,12 +257,14 @@ export async function initExtensionBridge() {
       if (!res.ok) {
         throw new Error(`Native host ping returned ${res.status}`);
       }
+      connected = true;
     } catch (err) {
       if (/not found/i.test(String(err))) {
         mode = "browser";
         transport = createBrowserTransport();
         try {
           await ensureBrowserDb(runtime);
+          connected = true;
         } catch (dbErr) {
           console.warn("[zinc-extension-bridge] browser DB ensure failed:", dbErr);
         }
@@ -243,13 +275,37 @@ export async function initExtensionBridge() {
   } else {
     try {
       await ensureBrowserDb(runtime);
+      connected = true;
     } catch (err) {
       console.warn("[zinc-extension-bridge] browser DB ensure failed:", err);
     }
   }
 
+  const localHooks = {
+    serializeDb: typeof options.serializeDb === "function" ? options.serializeDb : null,
+    flushPersistence: typeof options.flushPersistence === "function" ? options.flushPersistence : null,
+    onSync: typeof options.onSync === "function" ? options.onSync : null,
+  };
+
   const bridge = {
     mode,
+    connected,
+    lastDataVersion: null,
+    lastSyncAt: null,
+    lastState: null,
+
+    registerLocalHooks(hooks = {}) {
+      if (typeof hooks.serializeDb === "function") {
+        localHooks.serializeDb = hooks.serializeDb;
+      }
+      if (typeof hooks.flushPersistence === "function") {
+        localHooks.flushPersistence = hooks.flushPersistence;
+      }
+      if (typeof hooks.onSync === "function") {
+        localHooks.onSync = hooks.onSync;
+      }
+    },
+
     async request(method, path, init = {}) {
       const http = (init.method || init.http || "GET").toUpperCase();
       const headers = {};
@@ -279,27 +335,184 @@ export async function initExtensionBridge() {
         signal: init.signal,
       });
     },
+
     apiFetch(path, init = {}) {
       return bridge.request("api", path, init);
     },
+
     ping() {
       return bridge.request("ping", "/ping");
     },
+
     getBrowserState() {
       return bridge.apiFetch("/api/browser/state");
     },
+
     exportBrowserLibrary() {
       return bridge.apiFetch("/api/browser/export");
     },
+
+    async exportLibrarySnapshot() {
+      try {
+        if (bridge.mode === "browser") {
+          const res = await bridge.exportBrowserLibrary();
+          if (res.ok) {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            bridge.connected = true;
+            return {
+              ok: true,
+              mode: bridge.mode,
+              status: res.status,
+              contentType: res.headers.get("content-type") || "application/zip",
+              bytes,
+              dataVersion: bridge.lastDataVersion,
+            };
+          }
+          return {
+            ok: false,
+            mode: bridge.mode,
+            status: res.status,
+            error: `Browser export returned HTTP ${res.status}`,
+            bytes: localHooks.serializeDb ? localHooks.serializeDb() : null,
+            dataVersion: bridge.lastDataVersion,
+          };
+        }
+
+        const [itemsRes, collectionsRes] = await Promise.all([
+          bridge.apiFetch("/api/items?limit=10000"),
+          bridge.apiFetch("/api/collections"),
+        ]);
+        const items = itemsRes.ok ? await itemsRes.json().catch(() => null) : null;
+        const collections = collectionsRes.ok ? await collectionsRes.json().catch(() => null) : null;
+        bridge.connected = itemsRes.ok || collectionsRes.ok;
+        return {
+          ok: bridge.connected,
+          mode: bridge.mode,
+          status: itemsRes.status,
+          items,
+          collections,
+          bytes: localHooks.serializeDb ? localHooks.serializeDb() : null,
+          dataVersion: bridge.lastDataVersion,
+        };
+      } catch (err) {
+        const localBytes = (() => {
+          try {
+            return localHooks.serializeDb ? localHooks.serializeDb() : null;
+          } catch {
+            return null;
+          }
+        })();
+        return {
+          ok: false,
+          mode: bridge.mode,
+          error: err instanceof Error ? err.message : String(err),
+          bytes: localBytes,
+          dataVersion: bridge.lastDataVersion,
+        };
+      }
+    },
+
+    async syncFromBridge() {
+      try {
+        let state = null;
+        if (bridge.mode === "browser") {
+          const res = await bridge.getBrowserState();
+          if (!res.ok) {
+            bridge.connected = false;
+            return {
+              ok: false,
+              mode: bridge.mode,
+              connected: false,
+              status: res.status,
+              dataVersion: bridge.lastDataVersion,
+              error: `Browser state returned HTTP ${res.status}`,
+            };
+          }
+          state = await res.json().catch(() => null);
+          bridge.connected = true;
+        } else {
+          const pingRes = await bridge.ping();
+          if (!pingRes.ok) {
+            bridge.connected = false;
+            return {
+              ok: false,
+              mode: bridge.mode,
+              connected: false,
+              status: pingRes.status,
+              dataVersion: bridge.lastDataVersion,
+              error: `Native host ping returned HTTP ${pingRes.status}`,
+            };
+          }
+          const pingBody = await pingRes.json().catch(() => ({ ok: true }));
+          const collectionsRes = await bridge.apiFetch("/api/collections").catch(() => null);
+          const collections = collectionsRes?.ok ? await collectionsRes.json().catch(() => null) : null;
+          state = {
+            host: pingBody,
+            collectionsCount: Array.isArray(collections) ? collections.length : null,
+          };
+          bridge.connected = true;
+        }
+
+        bridge.lastState = state;
+        bridge.lastSyncAt = Date.now();
+        if (state && typeof state.dataVersion === "number") {
+          bridge.lastDataVersion = state.dataVersion;
+        }
+
+        const result = {
+          ok: true,
+          mode: bridge.mode,
+          connected: bridge.connected,
+          dataVersion: bridge.lastDataVersion,
+          state,
+          syncedAt: bridge.lastSyncAt,
+        };
+
+        if (localHooks.onSync) {
+          try {
+            await localHooks.onSync(result);
+          } catch {
+            // Keep bridge sync resilient to listener errors.
+          }
+        }
+        dispatchBridgeEvent("zinc:bridge-sync", result);
+        return result;
+      } catch (err) {
+        bridge.connected = false;
+        return {
+          ok: false,
+          mode: bridge.mode,
+          connected: false,
+          dataVersion: bridge.lastDataVersion,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+
     moveState() {
       return runtime.sendMessage({ zincMoveState: true });
     },
+
     moveBrowserLibrary() {
       return runtime.sendMessage({ zincMoveLibrary: true });
     },
+
     onChanged: transport.onChanged,
   };
 
-  window.__ZINC_EXTENSION_BRIDGE__ = bridge;
+  // Track pushed `{ t: "changed", dataVersion }` frames from the extension DB owner.
+  transport.onChanged((dataVersion) => {
+    if (typeof dataVersion === "number") {
+      bridge.lastDataVersion = dataVersion;
+    }
+    dispatchBridgeEvent("zinc:bridge-changed", {
+      mode: bridge.mode,
+      dataVersion: bridge.lastDataVersion,
+    });
+  });
+
+  if (typeof globalThis.window !== "undefined") {
+    globalThis.window.__ZINC_EXTENSION_BRIDGE__ = bridge;
+  }
   return bridge;
 }

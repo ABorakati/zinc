@@ -225,8 +225,11 @@ if ($IncludeConnector) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $ConnStageDir $scriptName) -Force
     }
 
-    $HowtoSrc = Join-Path $RepoRoot "gpui-ui\installer\connector-howto.html"
-    if (Test-Path -LiteralPath $HowtoSrc -PathType Leaf) {
+    $HowtoSrc = @(
+        (Join-Path $GpuiRsRoot "assets\connector-howto.html"),
+        (Join-Path $RepoRoot "gpui-ui\installer\connector-howto.html")
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($HowtoSrc) {
         Copy-Item -LiteralPath $HowtoSrc -Destination (Join-Path $ConnStageDir "connector-howto.html") -Force
         $ConnHasHowto = $true
     }
@@ -251,9 +254,13 @@ if ($IncludeConnector) {
 }
 
 # 5. Generate Inno Setup (.iss) script (per-user %LOCALAPPDATA%\Programs\Zinc, no admin, preserves user data)
-$IconPath = Join-Path $BundleDir "vendor\icon.ico"
-if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
-    $IconPath = Join-Path $RepoRoot "gpui-ui\assets\icon.ico"
+$IconPath = @(
+    (Join-Path $BundleDir "vendor\icon.ico"),
+    (Join-Path $GpuiRsRoot "assets\icon.ico"),
+    (Join-Path $RepoRoot "gpui-ui\assets\icon.ico")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $IconPath) {
+    $IconPath = Join-Path $GpuiRsRoot "assets\icon.ico"
 }
 $SetupBaseName = "Zinc-$Version-win-x64-setup"
 $IssPath = Join-Path $OutDir "Zinc-$Version-win-x64.iss"

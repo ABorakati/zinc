@@ -1335,7 +1335,7 @@ impl SettingsView {
     ) -> impl IntoElement + use<> {
         let mut nav = div()
             .id("settings-left-nav")
-            .w(px(208.))
+            .w(px(236.))
             .flex_none()
             .h_full()
             .flex()

@@ -89,6 +89,7 @@ chmod +x "$BUNDLE_DIR/zinc-gpui"
 ICONS_SRC=""
 for candidate in \
   "${ZN_ICONS_DIR:-}" \
+  "$GPUI_RS_ROOT/assets/icons" \
   "$REPO_ROOT/gpui-ui/node_modules/lucide-static/icons" \
   "$REPO_ROOT/website/node_modules/lucide-static/icons"; do
   if [ -n "$candidate" ] && [ -d "$candidate" ]; then
@@ -98,7 +99,7 @@ for candidate in \
 done
 
 if [ -z "$ICONS_SRC" ]; then
-  echo "Error: could not find Lucide icons directory (set ZN_ICONS_DIR or install lucide-static in gpui-ui)." >&2
+  echo "Error: could not find Lucide icons directory (set ZN_ICONS_DIR or check gpui-rs/assets/icons)." >&2
   exit 1
 fi
 
@@ -114,6 +115,7 @@ echo "[bundle-standalone] Staged $ICON_COUNT icons from $ICONS_SRC"
 FONTS_SRC=""
 for candidate in \
   "${ZN_FONTS_DIR:-}" \
+  "$GPUI_RS_ROOT/assets/fonts" \
   "$REPO_ROOT/gpui-ui/assets/fonts"; do
   if [ -n "$candidate" ] && [ -d "$candidate" ]; then
     FONTS_SRC="$candidate"
@@ -122,7 +124,7 @@ for candidate in \
 done
 
 if [ -z "$FONTS_SRC" ]; then
-  echo "Error: could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-ui/assets/fonts)." >&2
+  echo "Error: could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-rs/assets/fonts)." >&2
   exit 1
 fi
 
@@ -193,12 +195,20 @@ fi
 echo "[bundle-standalone] Staged $TRANSLATORS_COUNT translators"
 
 # 9. Copy window icon (icon.ico)
-ICON_ICO_SRC="$REPO_ROOT/gpui-ui/assets/icon.ico"
-if [ -f "$ICON_ICO_SRC" ]; then
+ICON_ICO_SRC=""
+for candidate in \
+  "$GPUI_RS_ROOT/assets/icon.ico" \
+  "$REPO_ROOT/gpui-ui/assets/icon.ico"; do
+  if [ -f "$candidate" ]; then
+    ICON_ICO_SRC="$candidate"
+    break
+  fi
+done
+if [ -n "$ICON_ICO_SRC" ]; then
   cp "$ICON_ICO_SRC" "$VENDOR_DIR/icon.ico"
-  echo "[bundle-standalone] Staged vendor/icon.ico"
+  echo "[bundle-standalone] Staged vendor/icon.ico from $ICON_ICO_SRC"
 else
-  echo "[bundle-standalone] Warning: icon.ico not found at $ICON_ICO_SRC" >&2
+  echo "[bundle-standalone] Warning: icon.ico not found in gpui-rs/assets or gpui-ui/assets" >&2
 fi
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

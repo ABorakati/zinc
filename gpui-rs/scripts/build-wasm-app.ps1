@@ -60,7 +60,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "wasm-bindgen failed with exit code $LASTEXITCODE"
 }
 
-$sqliteSrcDir = Join-Path $RepoRoot "gpui-ui\node_modules\@sqlite.org\sqlite-wasm\dist"
+$sqliteSrcDir = @(
+    (Join-Path $GpuiRsRoot "assets\sqlite-wasm"),
+    (Join-Path $RepoRoot "gpui-ui\node_modules\@sqlite.org\sqlite-wasm\dist")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+if (-not $sqliteSrcDir) {
+    throw "Could not find sqlite-wasm assets directory (checked gpui-rs/assets/sqlite-wasm and gpui-ui/node_modules/@sqlite.org/sqlite-wasm/dist)."
+}
 foreach ($file in @("index.mjs", "sqlite3.wasm", "sqlite3-opfs-async-proxy.js")) {
     $srcFile = Join-Path $sqliteSrcDir $file
     if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {

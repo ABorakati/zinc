@@ -203,12 +203,19 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .expect("gpui-rs root");
-    let repo_root = gpui_rs_root.parent().expect("repo root");
-    let icon_dir = repo_root
-        .join("gpui-ui")
-        .join("node_modules")
-        .join("lucide-static")
-        .join("icons");
+    let gpui_rs_icons = gpui_rs_root.join("assets").join("icons");
+    let icon_dir = if gpui_rs_icons.is_dir() {
+        gpui_rs_icons
+    } else if let Some(repo_root) = gpui_rs_root.parent() {
+        repo_root
+            .join("gpui-ui")
+            .join("node_modules")
+            .join("lucide-static")
+            .join("icons")
+    } else {
+        gpui_rs_icons
+    };
+    println!("cargo:rerun-if-changed={}", icon_dir.display());
 
     let available = collect_available_icons(&icon_dir);
     let mut selected = BTreeSet::new();

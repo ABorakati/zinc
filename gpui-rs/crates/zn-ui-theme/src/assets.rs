@@ -43,23 +43,24 @@ fn discover_icon_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Workspace development fallback paths
+    // 2. Workspace `gpui-rs/assets/icons` (self-contained) before `gpui-ui/` fallback
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        push_unique_dir(
-            &mut dirs,
-            repo_root
-                .join("gpui-ui")
-                .join("node_modules")
-                .join("lucide-static")
-                .join("icons"),
-        );
+    if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        push_unique_dir(&mut dirs, gpui_rs_root.join("assets").join("icons"));
+        if let Some(repo_root) = gpui_rs_root.parent() {
+            push_unique_dir(
+                &mut dirs,
+                repo_root
+                    .join("gpui-ui")
+                    .join("node_modules")
+                    .join("lucide-static")
+                    .join("icons"),
+            );
+        }
     }
     if let Ok(cwd) = std::env::current_dir() {
+        push_unique_dir(&mut dirs, cwd.join("gpui-rs").join("assets").join("icons"));
+        push_unique_dir(&mut dirs, cwd.join("assets").join("icons"));
         push_unique_dir(
             &mut dirs,
             cwd.join("gpui-ui")
@@ -98,19 +99,20 @@ fn discover_font_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Workspace development fallback paths
+    // 2. Workspace `gpui-rs/assets/fonts` (self-contained) before `gpui-ui/` fallback
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        push_unique_dir(
-            &mut dirs,
-            repo_root.join("gpui-ui").join("assets").join("fonts"),
-        );
+    if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        push_unique_dir(&mut dirs, gpui_rs_root.join("assets").join("fonts"));
+        if let Some(repo_root) = gpui_rs_root.parent() {
+            push_unique_dir(
+                &mut dirs,
+                repo_root.join("gpui-ui").join("assets").join("fonts"),
+            );
+        }
     }
     if let Ok(cwd) = std::env::current_dir() {
+        push_unique_dir(&mut dirs, cwd.join("gpui-rs").join("assets").join("fonts"));
+        push_unique_dir(&mut dirs, cwd.join("assets").join("fonts"));
         push_unique_dir(&mut dirs, cwd.join("gpui-ui").join("assets").join("fonts"));
     }
     dirs
@@ -206,17 +208,17 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
 pub fn register_bundled_fonts(cx: &mut App) {
     #[cfg(target_arch = "wasm32")]
     {
-        static INTER_TTF: &[u8] = include_bytes!("../../../../gpui-ui/assets/fonts/Inter-Variable.ttf");
+        static INTER_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Variable.ttf");
         static SERIF_TTF: &[u8] =
-            include_bytes!("../../../../gpui-ui/assets/fonts/SourceSerif4-Variable.ttf");
+            include_bytes!("../../../assets/fonts/SourceSerif4-Variable.ttf");
         static LITERATA_TTF: &[u8] =
-            include_bytes!("../../../../gpui-ui/assets/fonts/Literata-Variable.ttf");
+            include_bytes!("../../../assets/fonts/Literata-Variable.ttf");
         static MANROPE_TTF: &[u8] =
-            include_bytes!("../../../../gpui-ui/assets/fonts/Manrope-Variable.ttf");
+            include_bytes!("../../../assets/fonts/Manrope-Variable.ttf");
         static IBM_PLEX_TTF: &[u8] =
-            include_bytes!("../../../../gpui-ui/assets/fonts/IBMPlexSans-Variable.ttf");
+            include_bytes!("../../../assets/fonts/IBMPlexSans-Variable.ttf");
         static SOURCE_SANS_TTF: &[u8] =
-            include_bytes!("../../../../gpui-ui/assets/fonts/SourceSans3-Variable.ttf");
+            include_bytes!("../../../assets/fonts/SourceSans3-Variable.ttf");
         let _ = cx.text_system().add_fonts(vec![
             Cow::Borrowed(INTER_TTF),
             Cow::Borrowed(SERIF_TTF),

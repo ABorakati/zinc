@@ -26,7 +26,7 @@ mod embedded_icons {
 /// URI under which the bundled demo PDF is registered in `zn-ui-reader`.
 pub const DEMO_PDF_URI: &str = "mem://demo-article.pdf";
 
-static DEMO_PDF_BYTES: &[u8] = include_bytes!("../../../../gpui-ui/web/demo-article.pdf");
+static DEMO_PDF_BYTES: &[u8] = include_bytes!("../../../assets/demo-article.pdf");
 
 /// Build the embedded Lucide SVG icon map generated at build time from `lucide-static`.
 pub fn embedded_svg_icons() -> HashMap<String, Vec<u8>> {

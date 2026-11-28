@@ -4356,11 +4356,13 @@ fn find_sample_pdf() -> Option<String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn find_sample_pdf() -> Option<String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?.parent()?;
-    let candidates = [
-        repo_root.join("core").join("test").join("fixtures").join("sample.pdf"),
-        repo_root.join("gpui-ui").join("test").join("fixtures").join("sample.pdf"),
-    ];
+    let gpui_rs_root = manifest_dir.parent()?.parent()?;
+    let mut candidates = vec![gpui_rs_root.join("assets").join("demo-article.pdf")];
+    if let Some(repo_root) = gpui_rs_root.parent() {
+        candidates.push(repo_root.join("gpui-ui").join("web").join("demo-article.pdf"));
+        candidates.push(repo_root.join("core").join("test").join("fixtures").join("sample.pdf"));
+        candidates.push(repo_root.join("gpui-ui").join("test").join("fixtures").join("sample.pdf"));
+    }
     for c in candidates {
         if c.is_file() {
             return Some(c.to_string_lossy().into_owned());

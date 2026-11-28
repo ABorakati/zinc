@@ -124,8 +124,16 @@ Keywords=zotero;references;citations;bibliography;pdf;
 EOF
 cp "$APPDIR/Zinc.desktop" "$APPDIR/usr/share/applications/Zinc.desktop"
 
-ICON_PNG="$REPO_ROOT/gpui-ui/assets/icon.png"
-if [ -f "$ICON_PNG" ]; then
+ICON_PNG=""
+for candidate in \
+  "$GPUI_RS_ROOT/assets/icon.png" \
+  "$REPO_ROOT/gpui-ui/assets/icon.png"; do
+  if [ -f "$candidate" ]; then
+    ICON_PNG="$candidate"
+    break
+  fi
+done
+if [ -n "$ICON_PNG" ]; then
   cp "$ICON_PNG" "$APPDIR/zinc.png"
   cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/zinc.png"
   ln -sf "zinc.png" "$APPDIR/.DirIcon"

@@ -66,13 +66,14 @@ $IconsDst = Join-Path $VendorDir "icons"
 New-Item -ItemType Directory -Path $IconsDst -Force | Out-Null
 $IconCandidates = @(
     $env:ZN_ICONS_DIR,
+    (Join-Path $GpuiRsRoot "assets\icons"),
     (Join-Path $RepoRoot "gpui-ui\node_modules\lucide-static\icons"),
     (Join-Path $RepoRoot "website\node_modules\lucide-static\icons")
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 
 $IconsSrc = $IconCandidates | Select-Object -First 1
 if (-not $IconsSrc) {
-    throw "Could not find Lucide icons directory (set ZN_ICONS_DIR or install lucide-static in gpui-ui)."
+    throw "Could not find Lucide icons directory (set ZN_ICONS_DIR or check gpui-rs/assets/icons)."
 }
 $IconFiles = @(Get-ChildItem -LiteralPath $IconsSrc -Filter "*.svg" -File)
 foreach ($f in $IconFiles) {
@@ -85,12 +86,13 @@ $FontsDst = Join-Path $VendorDir "fonts"
 New-Item -ItemType Directory -Path $FontsDst -Force | Out-Null
 $FontsSrcCandidates = @(
     $env:ZN_FONTS_DIR,
+    (Join-Path $GpuiRsRoot "assets\fonts"),
     (Join-Path $RepoRoot "gpui-ui\assets\fonts")
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 
 $FontsSrc = $FontsSrcCandidates | Select-Object -First 1
 if (-not $FontsSrc) {
-    throw "Could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-ui/assets/fonts)."
+    throw "Could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-rs/assets/fonts)."
 }
 $RequiredFonts = @(
     "Inter-Variable.ttf",
@@ -159,12 +161,16 @@ if (Test-Path -LiteralPath $TranslatorsSrc -PathType Container) {
 Write-Host "[bundle-standalone] Staged $StagedTranslators translators"
 
 # 9. Copy window icon (icon.ico)
-$IconIcoSrc = Join-Path $RepoRoot "gpui-ui\assets\icon.ico"
-if (Test-Path -LiteralPath $IconIcoSrc -PathType Leaf) {
+$IconIcoCandidates = @(
+    (Join-Path $GpuiRsRoot "assets\icon.ico"),
+    (Join-Path $RepoRoot "gpui-ui\assets\icon.ico")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+$IconIcoSrc = $IconIcoCandidates | Select-Object -First 1
+if ($IconIcoSrc) {
     Copy-Item -LiteralPath $IconIcoSrc -Destination (Join-Path $VendorDir "icon.ico") -Force
-    Write-Host "[bundle-standalone] Staged vendor/icon.ico"
+    Write-Host "[bundle-standalone] Staged vendor/icon.ico from $IconIcoSrc"
 } else {
-    Write-Warning "[bundle-standalone] icon.ico not found at $IconIcoSrc"
+    Write-Warning "[bundle-standalone] icon.ico not found in gpui-rs/assets or gpui-ui/assets"
 }
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc
