@@ -1,0 +1,1610 @@
+//! Pure-Rust Property-Based Fuzz Testing Suite for Zinc (`gpui-rs`).
+//!
+//! Zero external fuzzing crate dependencies: uses a clean, deterministic `Rng64` (`xorshift64*`)
+//! driven by environment variables:
+//! - `ZN_FUZZ_RUNS`: cases per target (default `200` for fast `cargo test`; `5000+` in nightly CI)
+//! - `ZN_FUZZ_SEED`: explicit `u64` seed (decimal or `0x...` hex). Defaults to a fixed deterministic
+//!   seed locally, or a fresh wall-clock seed when `CI` is set and `ZN_FUZZ_SEED` is empty.
+//! - `ZN_FUZZ_CASE`: optional single case index to replay an exact failure in O(1).
+//!
+//! Any panic or assertion failure prints:
+//! ```text
+//! [fuzz] FAILED <target>
+//!   replay: ZN_FUZZ_SEED=<seed> ZN_FUZZ_CASE=<i> ...
+//! ```
+//! matching `.github/workflows/fuzz-nightly.yml`'s failure-seed collector.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hayro::hayro_syntax::Pdf;
+use serde_json::{Value, json};
+use zn_cite::{
+    hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
+};
+use zn_cite_runtime::{
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, zotero_item_to_csl_json,
+};
+use zn_notes::sanitize::{
+    decode_html_entities, escape_html_attr, escape_html_text, is_safe_href, is_safe_img_src,
+};
+use zn_notes::{
+    batch_html_to_markdown_json, html_to_markdown, is_simple_note_html, markdown_to_html,
+    note_plain_text_and_title,
+};
+use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
+use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
+use zn_ui_reader::pdf_engine::{
+    PdfDocumentData, extract_single_page_pdf_bytes, register_memory_pdf, unregister_memory_pdf,
+};
+use zn_ui_theme::bidi::{
+    Dir, FieldDir, auto_bidi, base_dir, bidi_isolate, block_align, block_dir, field_direction,
+    is_ltr_char, is_rtl, is_rtl_char, is_rtl_language, language_to_iso6391, safe_truncate_chars,
+};
+use zn_wasm_runtime::io_bridge::{export_items, import_text_auto};
+use zn_wasm_runtime::plugins::PluginHostRuntime;
+
+// Directly compile and fuzz the real `zn-gpui-app::layout_editor` state machine without adding
+// extra Cargo dependencies.
+#[allow(dead_code, unused_imports)]
+#[path = "../../zn-gpui-app/src/layout_editor.rs"]
+mod layout_editor;
+
+use layout_editor::{DockDropTarget, DockLayoutState, PaneLayoutPreset, PaneSlot};
+
+// =================================================================================================
+// Deterministic PRNG (`xorshift64*`) & Replayable Property Harness
+// =================================================================================================
+
+const DEFAULT_FUZZ_SEED: u64 = 0x5A49_4E43_2026_0001;
+const DEFAULT_FUZZ_RUNS: usize = 200;
+
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        // SplitMix64 finalizer guarantees a well-mixed, non-zero initial xorshift state.
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let state = z ^ (z >> 31);
+        Self(if state == 0 {
+            0xD1B5_4A32_D192_ED03
+        } else {
+            state
+        })
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn gen_usize(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper_exclusive
+    }
+
+    #[inline]
+    fn gen_range_usize(&mut self, lo: usize, hi_inclusive: usize) -> usize {
+        if hi_inclusive <= lo {
+            return lo;
+        }
+        lo + self.gen_usize(hi_inclusive - lo + 1)
+    }
+
+    #[inline]
+    fn gen_bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+
+    #[inline]
+    fn gen_u8(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+
+    #[inline]
+    fn choose<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+        &slice[self.gen_usize(slice.len())]
+    }
+
+    fn gen_bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = self.gen_usize(max_len + 1);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.gen_u8());
+        }
+        out
+    }
+
+    fn mutate_bytes(&mut self, seed: &[u8], max_len: usize) -> Vec<u8> {
+        let mut buf = seed.to_vec();
+        if buf.len() > max_len {
+            buf.truncate(max_len);
+        }
+        let ops = self.gen_range_usize(1, 6);
+        for _ in 0..ops {
+            match self.gen_usize(6) {
+                // Truncate
+                0 => {
+                    if !buf.is_empty() {
+                        let cut = self.gen_usize(buf.len());
+                        buf.truncate(cut);
+                    }
+                }
+                // Flip random byte / bit
+                1 => {
+                    if !buf.is_empty() {
+                        let idx = self.gen_usize(buf.len());
+                        let bit = 1u8 << self.gen_usize(8);
+                        buf[idx] ^= bit;
+                    }
+                }
+                // Overwrite byte
+                2 => {
+                    if !buf.is_empty() {
+                        let idx = self.gen_usize(buf.len());
+                        buf[idx] = self.gen_u8();
+                    }
+                }
+                // Insert random chunk
+                3 => {
+                    if buf.len() < max_len {
+                        let pos = self.gen_usize(buf.len() + 1);
+                        let n = self.gen_range_usize(1, 16).min(max_len - buf.len());
+                        for _ in 0..n {
+                            let b = self.gen_u8();
+                            buf.insert(pos, b);
+                        }
+                    }
+                }
+                // Delete slice
+                4 => {
+                    if buf.len() > 1 {
+                        let start = self.gen_usize(buf.len());
+                        let end = (start + self.gen_range_usize(1, 32)).min(buf.len());
+                        buf.drain(start..end);
+                    }
+                }
+                // Duplicate slice
+                _ => {
+                    if !buf.is_empty() && buf.len() < max_len {
+                        let start = self.gen_usize(buf.len());
+                        let len = self
+                            .gen_range_usize(1, 24)
+                            .min(buf.len() - start)
+                            .min(max_len - buf.len());
+                        let chunk = buf[start..start + len].to_vec();
+                        let pos = self.gen_usize(buf.len() + 1);
+                        buf.splice(pos..pos, chunk);
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    fn gen_mixed_utf8(&mut self, max_tokens: usize) -> String {
+        const TOKENS: &[&str] = &[
+            "a", "Z", "0", "9", " ", "\t", "\n", "\r", "\0", "-", "_", ".", ",", ";", ":", "/",
+            "\\", "<", ">", "&", "\"", "'", "{", "}", "[", "]", "(", ")", "=", "?", "#", "@", "%",
+            "Müller", "Łukasz", "Østergaard", "García", "العربية", "الذكاء", "الاصطناعي", "شלום",
+            "מחקר", "קליני", "پژوهش", "اردو", "中文", "日本語", "한국어", "👩‍🔬", "🧬", "😀",
+            "\u{0301}", "\u{064B}", "\u{05B0}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}",
+            "\u{202E}", "\u{2066}", "\u{2067}", "\u{2069}", "\u{FEFF}",
+        ];
+        let count = self.gen_usize(max_tokens + 1);
+        let mut out = String::new();
+        for _ in 0..count {
+            out.push_str(self.choose(TOKENS));
+        }
+        out
+    }
+
+    fn mutate_utf8(&mut self, seed: &str, max_chars: usize) -> String {
+        let mut chars: Vec<char> = seed.chars().take(max_chars).collect();
+        let ops = self.gen_range_usize(1, 6);
+        for _ in 0..ops {
+            match self.gen_usize(5) {
+                // Truncate
+                0 => {
+                    if !chars.is_empty() {
+                        let cut = self.gen_usize(chars.len());
+                        chars.truncate(cut);
+                    }
+                }
+                // Delete span
+                1 => {
+                    if !chars.is_empty() {
+                        let start = self.gen_usize(chars.len());
+                        let end = (start + self.gen_range_usize(1, 12)).min(chars.len());
+                        chars.drain(start..end);
+                    }
+                }
+                // Insert mixed tokens
+                2 => {
+                    let extra = self.gen_mixed_utf8(4);
+                    let pos = self.gen_usize(chars.len() + 1);
+                    let remaining = max_chars.saturating_sub(chars.len());
+                    let ins: Vec<char> = extra.chars().take(remaining).collect();
+                    chars.splice(pos..pos, ins);
+                }
+                // Replace char with punctuation/control/RTL
+                3 => {
+                    if !chars.is_empty() {
+                        const SPECIAL: &[char] = &[
+                            '\0', '<', '>', '&', '"', '\'', '{', '}', '[', ']', '\\', '\n', '\r',
+                            '=', ';', ':', 'ع', 'א', 'é', '🧬', '\u{2067}', '\u{2069}',
+                        ];
+                        let idx = self.gen_usize(chars.len());
+                        chars[idx] = *self.choose(SPECIAL);
+                    }
+                }
+                // Duplicate slice
+                _ => {
+                    if !chars.is_empty() && chars.len() < max_chars {
+                        let start = self.gen_usize(chars.len());
+                        let len = self
+                            .gen_range_usize(1, 16)
+                            .min(chars.len() - start)
+                            .min(max_chars - chars.len());
+                        let slice = chars[start..start + len].to_vec();
+                        let pos = self.gen_usize(chars.len() + 1);
+                        chars.splice(pos..pos, slice);
+                    }
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn parse_seed_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| trimmed.parse::<i64>().ok().map(|v| v as u64))
+}
+
+fn resolve_fuzz_seed() -> u64 {
+    if let Ok(raw) = std::env::var("ZN_FUZZ_SEED") {
+        if let Some(parsed) = parse_seed_str(&raw) {
+            return parsed;
+        }
+    }
+    // In CI (nightly fuzz runs), default to a fresh wall-clock seed when ZN_FUZZ_SEED is empty;
+    // locally, default to a stable deterministic seed so `cargo test` is 100% reproducible.
+    if std::env::var_os("CI").is_some() {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ (u64::from(std::process::id()) << 32))
+            .unwrap_or(DEFAULT_FUZZ_SEED)
+    } else {
+        DEFAULT_FUZZ_SEED
+    }
+}
+
+fn resolve_fuzz_runs() -> usize {
+    std::env::var("ZN_FUZZ_RUNS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_FUZZ_RUNS)
+}
+
+fn resolve_fuzz_case() -> Option<usize> {
+    std::env::var("ZN_FUZZ_CASE")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+fn derive_case_seed(base_seed: u64, target_hash: u64, case_idx: usize) -> u64 {
+    base_seed
+        ^ target_hash.rotate_left(17)
+        ^ (case_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn run_fuzz_target<F>(target: &str, mut body: F)
+where
+    F: FnMut(&mut Rng64, usize),
+{
+    let seed = resolve_fuzz_seed();
+    let runs = resolve_fuzz_runs();
+    let single_case = resolve_fuzz_case();
+    let target_hash = fnv1a_64(target.as_bytes());
+
+    let (start, end) = match single_case {
+        Some(idx) => (idx, idx.saturating_add(1)),
+        None => (0, runs),
+    };
+
+    for case_idx in start..end {
+        let case_seed = derive_case_seed(seed, target_hash, case_idx);
+        let mut rng = Rng64::new(case_seed);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            body(&mut rng, case_idx);
+        }));
+        if let Err(payload) = res {
+            eprintln!(
+                "[fuzz] FAILED {target}\n  replay: ZN_FUZZ_SEED={seed} ZN_FUZZ_CASE={case_idx} cargo test --offline --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust {target} -- --exact --nocapture"
+            );
+            resume_unwind(payload);
+        }
+    }
+
+    eprintln!("[fuzz] OK {target} ({} cases, seed={seed})", end - start);
+}
+
+// =================================================================================================
+// Shared helpers
+// =================================================================================================
+
+static FUZZ_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let seq = FUZZ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "zn-fuzz-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create fuzz temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates")
+        .parent()
+        .expect("gpui-rs")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn read_cite_fixture(name: &str) -> String {
+    let path = repo_root()
+        .join("core")
+        .join("test")
+        .join("cite")
+        .join("fixtures")
+        .join(name);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read CSL fixture {}: {e}", path.display()))
+}
+
+fn build_minimal_valid_pdf() -> Vec<u8> {
+    let content_stream = b"q\n0.1 0.2 0.4 rg\n72 700 400 24 re f\nQ\n";
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let o1 = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let o2 = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n");
+    let o3 = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+    );
+    let o4 = pdf.len();
+    pdf.extend_from_slice(
+        format!("4 0 obj\n<< /Length {} >>\nstream\n", content_stream.len()).as_bytes(),
+    );
+    pdf.extend_from_slice(content_stream);
+    pdf.extend_from_slice(b"endstream\nendobj\n");
+
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "xref\n0 5\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+// =================================================================================================
+// 1. Importers & Format Detection (`zn-io` via `zn-wasm-runtime::io_bridge`)
+// =================================================================================================
+
+#[test]
+fn fuzz_importers_and_format_detection() {
+    const FORMAT_SEEDS: &[&str] = &[
+        // BibTeX
+        "@article{borakati2026,\n  author = {Borakati, Aditya and M\\\"{u}ller, Anna},\n  title = {{Diagnostic Accuracy} of Foundation Models},\n  journal = {The Lancet Digital Health},\n  year = {2026},\n  volume = {8},\n  pages = {e214--e228},\n  doi = {10.1016/S2589-7500(26)00042-1}\n}\n",
+        // RIS
+        "TY  - JOUR\nAU  - Borakati, Aditya\nAU  - Smith, Jane\nTI  - Enhanced recovery protocols\nJO  - NEJM\nPY  - 2026\nSP  - 812\nEP  - 826\nDO  - 10.1056/NEJMoa2511092\nER  - \n",
+        // EndNote XML
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><xml><records><record><ref-type name=\"Journal Article\">17</ref-type><contributors><authors><author>Vance, Elena</author></authors></contributors><titles><title>EndNote XML Study</title><secondary-title>Nature Medicine</secondary-title></titles><dates><year>2025</year></dates></record></records></xml>",
+        // MODS XML
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><modsCollection xmlns=\"http://www.loc.gov/mods/v3\"><mods><titleInfo><title>MODS Scholarly Record</title></titleInfo><name type=\"personal\"><namePart type=\"family\">Sobo</namePart><namePart type=\"given\">Nathan</namePart></name><originInfo><dateIssued>2025</dateIssued></originInfo></mods></modsCollection>",
+        // PubMed / NBIB
+        "PMID- 39991234\nOWN - NLM\nTI  - Prospective multicentre radiology calibration.\nFAU - Borakati, Aditya\nAU  - Borakati A\nJT  - The Lancet Digital Health\nDP  - 2026 Apr\nPG  - e214-e228\nLID - 10.1016/S2589-7500(26)00042-1 [doi]\n",
+        // Zotero RDF
+        "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:bib=\"http://purl.org/net/biblio#\"><bib:Article rdf:about=\"#item_1\"><dc:title>RDF Bibliographic Entry</dc:title><dc:date>2025</dc:date></bib:Article></rdf:RDF>",
+        // CSL-JSON
+        r#"[{"id":"csl1","type":"article-journal","title":"CSL-JSON Unicode الذكاء الاصطناعي","author":[{"family":"المنصور","given":"ليلى"}],"issued":{"date-parts":[[2025,6,10]]},"DOI":"10.5555/csl.2025"}]"#,
+        // Zotero CSV
+        "\"Key\",\"Item Type\",\"Publication Year\",\"Author\",\"Title\",\"Publication Title\",\"DOI\"\n\"CSV00001\",\"journalArticle\",\"2026\",\"Borakati, Aditya; Vance, Elena\",\"CSV Clinical Evaluation\",\"Lancet\",\"10.5555/csv.2026\"\n",
+    ];
+    const EXPORT_FORMATS: &[&str] = &[
+        "bibtex", "biblatex", "ris", "csljson", "csv", "endnote", "mods", "rdf",
+    ];
+
+    run_fuzz_target("fuzz_importers_and_format_detection", |rng, case_idx| {
+        let payload = if case_idx < FORMAT_SEEDS.len() {
+            FORMAT_SEEDS[case_idx].to_owned()
+        } else {
+            match rng.gen_usize(5) {
+                // Mutate one known format
+                0 | 1 => {
+                    let seed = *rng.choose(FORMAT_SEEDS);
+                    rng.mutate_utf8(seed, 1024)
+                }
+                // Splice two formats together
+                2 => {
+                    let a = *rng.choose(FORMAT_SEEDS);
+                    let b = *rng.choose(FORMAT_SEEDS);
+                    let cut_a = rng.gen_usize(a.chars().count() + 1);
+                    let cut_b = rng.gen_usize(b.chars().count() + 1);
+                    let mut s: String = a.chars().take(cut_a).collect();
+                    s.push('\n');
+                    s.extend(b.chars().skip(cut_b));
+                    s
+                }
+                // Deeply nested BibTeX braces / XML tags
+                3 => {
+                    let depth = rng.gen_range_usize(1, 40);
+                    if rng.gen_bool() {
+                        format!(
+                            "@article{{k, title={}{}x{}{}}}",
+                            "{".repeat(depth),
+                            rng.gen_mixed_utf8(6),
+                            "}".repeat(depth),
+                            if rng.gen_bool() { "}" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "<xml>{}text{}</xml>",
+                            "<a>".repeat(depth),
+                            "</a>".repeat(depth / 2)
+                        )
+                    }
+                }
+                // Pure arbitrary UTF-8
+                _ => rng.gen_mixed_utf8(48),
+            }
+        };
+
+        if let Ok(items) = import_text_auto(&payload) {
+            if !items.is_empty() {
+                let sample = &items[..items.len().min(4)];
+                let fmt = *rng.choose(EXPORT_FORMATS);
+                let _ = export_items(sample, fmt);
+            }
+        }
+    });
+}
+
+// =================================================================================================
+// 2. Notes HTML <-> Markdown & XSS Sanitizer (`zn-notes`)
+// =================================================================================================
+
+#[test]
+fn fuzz_notes_html_markdown_and_xss_sanitizer() {
+    const HTML_SEEDS: &[&str] = &[
+        "<div data-schema-version=\"9\"><h1>ملخص سريري</h1><p>Observed <strong>sensitivity</strong> &amp; H<sub>2</sub>O.</p></div>",
+        "<table><thead><tr><th>A</th><th align=\"right\">B</th></tr></thead><tbody><tr><td>1</td><td align=\"right\">2</td></tr></tbody></table>",
+        "<ul><li><input type=\"checkbox\" checked> Done<ul><li>Nested</li></ul></li></ul><pre><code class=\"language-rust\">fn f() {}</code></pre>",
+        "<blockquote><p>Quote with <a href=\"https://example.org/?a=1&amp;b=2\">link</a> and <img src=\"data:image/png;base64,AAAA\" alt=\"fig\"></p></blockquote>",
+    ];
+    const XSS_TAGS: &[&str] = &[
+        "<script>alert(1)</script>",
+        "<ScRiPt src=\"https://evil.example/x.js\">evil()</ScRiPt>",
+        "<script type=\"text/javascript\">document.cookie</script>",
+        "<img src=x onerror=\"alert(1)\">",
+        "<svg onload=\"alert(1)\"><script>alert(2)</script></svg>",
+        "<a href=\"javascript:alert(1)\">click me</a>",
+        "<a href=\"JaVaScRiPt:alert(2)\">case</a>",
+        "<a href=\"java\tscript:alert(3)\">tab</a>",
+        "<a href=\"java\nscript:alert(4)\">newline</a>",
+        "<iframe src=\"javascript:alert(5)\"></iframe>",
+        "<p onclick=\"alert(6)\" onmouseover=\"evil()\">event attr</p>",
+        "<style>body{background:url(javascript:alert(7))}</style>",
+    ];
+    const BAD_SCHEMES: &[&str] = &[
+        "javascript:alert(1)",
+        "JAVASCRIPT:void(0)",
+        "  java\tscript:alert(1)",
+        "\u{0001}java\r\nscript:evil()",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "data:text/html,<script>alert(1)</script>",
+    ];
+
+    run_fuzz_target("fuzz_notes_html_markdown_and_xss_sanitizer", |rng, _| {
+        // A. Arbitrary HTML & Markdown never panic
+        let raw_html = if rng.gen_bool() {
+            let seed = *rng.choose(HTML_SEEDS);
+            rng.mutate_utf8(seed, 600)
+        } else {
+            rng.gen_mixed_utf8(40)
+        };
+        let md = html_to_markdown(&raw_html);
+        let back_html = markdown_to_html(&md);
+        let _ = note_plain_text_and_title(&raw_html);
+        let _ = is_simple_note_html(&raw_html);
+        let _ = decode_html_entities(&raw_html);
+        let _ = escape_html_text(&raw_html);
+        let _ = escape_html_attr(&raw_html);
+
+        // Batch JSON API never panics on valid or invalid JSON
+        let batch_in = json!([&raw_html, &back_html]).to_string();
+        assert!(batch_html_to_markdown_json(&batch_in).is_ok());
+        let _ = batch_html_to_markdown_json(&raw_html);
+
+        // B. Structured XSS payloads: sanitized HTML output MUST strip `<script` and `javascript:`
+        //    and event handler attributes (`onerror=`, `onload=`, `onclick=`).
+        let safe_prefix = "Safe clinical note";
+        let xss_a = *rng.choose(XSS_TAGS);
+        let xss_b = *rng.choose(XSS_TAGS);
+        let xss_html = format!("<div data-schema-version=\"9\"><p>{safe_prefix}</p>{xss_a}{xss_b}</div>");
+        let sanitized_md = html_to_markdown(&xss_html);
+        let sanitized_html = markdown_to_html(&sanitized_md);
+        let lower = sanitized_html.to_ascii_lowercase();
+        assert!(
+            !lower.contains("<script"),
+            "sanitized HTML leaked <script: {sanitized_html}"
+        );
+        assert!(
+            !lower.contains("javascript:"),
+            "sanitized HTML leaked javascript:: {sanitized_html}"
+        );
+        assert!(
+            !lower.contains("onerror=") && !lower.contains("onload=") && !lower.contains("onclick="),
+            "sanitized HTML leaked inline event handler: {sanitized_html}"
+        );
+
+        // C. Direct Markdown XSS payloads -> `markdown_to_html` escapes `<script` & strips `javascript:`
+        let bad_url = *rng.choose(BAD_SCHEMES);
+        let xss_md = format!(
+            "# Heading\n\n<script>alert(1)</script>\n\n[Click]({bad_url}) and ![Img]({bad_url})\n"
+        );
+        let md_out = markdown_to_html(&xss_md);
+        let md_lower = md_out.to_ascii_lowercase();
+        assert!(
+            !md_lower.contains("<script"),
+            "markdown_to_html leaked unescaped <script: {md_out}"
+        );
+        assert!(
+            !md_lower.contains("javascript:"),
+            "markdown_to_html leaked javascript: URL: {md_out}"
+        );
+
+        // D. URL sanitizer rejects all dangerous schemes (including obfuscated control/whitespace)
+        assert!(
+            !is_safe_href(bad_url),
+            "is_safe_href must reject dangerous URL: {bad_url:?}"
+        );
+        assert!(
+            !is_safe_img_src(bad_url),
+            "is_safe_img_src must reject dangerous URL: {bad_url:?}"
+        );
+        assert!(
+            !is_safe_img_src("data:image/svg+xml,<svg onload=alert(1)>"),
+            "is_safe_img_src must reject data:image/svg+xml"
+        );
+    });
+}
+
+// =================================================================================================
+// 3. Better BibTeX Formula Parser & Citekey Generator (`zn-bbt` via `zn-cite-runtime`)
+// =================================================================================================
+
+#[test]
+fn fuzz_bbt_formula_parser_and_citekey_gen() {
+    const FORMULA_SEEDS: &[&str] = &[
+        "auth.lower + shorttitle(3,3) + year",
+        "auth(0,1) + veryshorttitle + year",
+        "auth.fold.lower + year + shorttitle(1,2).lower",
+        "authors(2,1).lower + '_' + year",
+        "[auth:lower][year][shorttitle3_3]",
+        "zotero.clean + year",
+        "auth.lower + ':' + year + ':' + title.skipwords.select(1,2)",
+        "auth.lower || editors.lower || 'anon' + year",
+        "len(title) + year + auth.capitalize",
+    ];
+
+    run_fuzz_target("fuzz_bbt_formula_parser_and_citekey_gen", |rng, case_idx| {
+        let formula = if case_idx < FORMULA_SEEDS.len() {
+            FORMULA_SEEDS[case_idx].to_owned()
+        } else if rng.gen_bool() {
+            let seed = *rng.choose(FORMULA_SEEDS);
+            rng.mutate_utf8(seed, 180)
+        } else {
+            rng.gen_mixed_utf8(28)
+        };
+
+        let creator_count = rng.gen_usize(5);
+        let mut creators = Vec::with_capacity(creator_count);
+        for _ in 0..creator_count {
+            if rng.gen_bool() {
+                creators.push(json!({
+                    "creatorType": "author",
+                    "firstName": rng.gen_mixed_utf8(4),
+                    "lastName": rng.gen_mixed_utf8(5)
+                }));
+            } else {
+                creators.push(json!({
+                    "creatorType": "author",
+                    "name": rng.gen_mixed_utf8(6)
+                }));
+            }
+        }
+
+        let extra = if rng.gen_usize(4) == 0 {
+            format!("Citation Key: {}", rng.gen_mixed_utf8(5))
+        } else {
+            rng.gen_mixed_utf8(6)
+        };
+
+        let item = json!({
+            "key": format!("BBT{:05}", case_idx % 99_999),
+            "itemType": *rng.choose(&["journalArticle", "book", "conferencePaper", "report", "preprint", ""]),
+            "title": rng.gen_mixed_utf8(12),
+            "creators": creators,
+            "date": *rng.choose(&["2026-04-12", "Spring 2020", "c. 1890", "", "????", "2025/2026", "١٤٤٧"]),
+            "publicationTitle": rng.gen_mixed_utf8(8),
+            "DOI": rng.gen_mixed_utf8(6),
+            "language": *rng.choose(&["en", "ar", "he", "fa", "zh", "de", ""]),
+            "extra": extra
+        });
+
+        let key_custom = generate_bbt_citekey(&item, Some(&formula));
+        assert!(
+            !key_custom.is_empty(),
+            "generate_bbt_citekey with custom formula must return non-empty key"
+        );
+        let key_default = generate_bbt_citekey(&item, None);
+        assert!(
+            !key_default.is_empty(),
+            "generate_bbt_citekey with default formula must return non-empty key"
+        );
+    });
+}
+
+// =================================================================================================
+// 4. Bidi & UTF-8 Safe Truncation (`zn-ui-theme::bidi`)
+// =================================================================================================
+
+#[test]
+fn fuzz_bidi_and_utf8_truncation() {
+    const LANGUAGES: &[&str] = &[
+        "", "en", "en-US", "ar", "ar-EG", "he", "he-IL", "fa", "fa-IR", "ur", "yi", "ps", "sd",
+        "ug", "ckb", "syr", "العربية", "עברית", "فارسی", "zh-Hans", "sr-Arab", "az-Arab-IR",
+        "invalid_lang_tag_123",
+    ];
+    const LTR_ID_FIELDS: &[&str] = &["DOI", "ISBN", "ISSN", "url", "citationKey", "dateAdded"];
+    const TEXT_FIELDS: &[&str] = &["title", "abstractNote", "publicationTitle", "publisher"];
+
+    run_fuzz_target("fuzz_bidi_and_utf8_truncation", |rng, _| {
+        let text = rng.gen_mixed_utf8(40);
+        let char_count = text.chars().count();
+
+        // Strong char classification consistency
+        for ch in text.chars() {
+            assert!(
+                !(is_rtl_char(ch) && is_ltr_char(ch)),
+                "char {ch:?} cannot be both strong RTL and strong LTR"
+            );
+        }
+
+        // `is_rtl` and `base_dir` agreement
+        let rtl = is_rtl(&text);
+        assert_eq!(rtl, base_dir(&text, Dir::Ltr) == Dir::Rtl);
+
+        // `auto_bidi` invariants
+        let isolated = auto_bidi(&text);
+        if rtl {
+            assert!(
+                isolated.starts_with('\u{2067}') && isolated.ends_with('\u{2069}'),
+                "RTL text must be wrapped with RLI..PDI: {isolated:?}"
+            );
+            assert!(isolated.contains(&text));
+        } else {
+            assert_eq!(isolated, text);
+        }
+
+        // `bidi_isolate` invariants
+        let iso_ltr = bidi_isolate(&text, Dir::Ltr);
+        let iso_rtl = bidi_isolate(&text, Dir::Rtl);
+        if text.is_empty() {
+            assert!(iso_ltr.is_empty() && iso_rtl.is_empty());
+        } else {
+            assert!(iso_ltr.starts_with('\u{2066}') && iso_ltr.ends_with('\u{2069}'));
+            assert!(iso_rtl.starts_with('\u{2067}') && iso_rtl.ends_with('\u{2069}'));
+        }
+
+        // `safe_truncate_chars` invariants across boundary lengths
+        let max_chars = rng.gen_usize(char_count + 6);
+        let trunc = safe_truncate_chars(&text, max_chars);
+        if max_chars == 0 {
+            assert!(trunc.is_empty());
+        } else if char_count <= max_chars {
+            assert_eq!(trunc, text);
+        } else {
+            assert!(trunc.ends_with('…'), "truncated string must end with ellipsis: {trunc:?}");
+            assert!(
+                trunc.chars().count() <= max_chars + 1,
+                "truncated char count {} exceeded max_chars+1 ({})",
+                trunc.chars().count(),
+                max_chars + 1
+            );
+        }
+
+        // Field direction & block direction/alignment invariants
+        let lang = *rng.choose(LANGUAGES);
+        let _ = language_to_iso6391(lang);
+        let _ = is_rtl_language(lang);
+
+        let ltr_field = *rng.choose(LTR_ID_FIELDS);
+        assert_eq!(
+            field_direction(ltr_field, None, Some(lang)),
+            FieldDir::Ltr,
+            "identifier/date field {ltr_field} must stay LTR even for language {lang:?}"
+        );
+
+        let txt_field = *rng.choose(TEXT_FIELDS);
+        let fd = field_direction(txt_field, None, if lang.is_empty() { None } else { Some(lang) });
+        let _ = fd.resolve(&text);
+
+        let dir_attr = *rng.choose(&[None, Some("rtl"), Some("ltr"), Some("auto"), Some("RTL")]);
+        let resolved_dir = block_dir(dir_attr, &text);
+        let align_attr = *rng.choose(&[None, Some("left"), Some("right"), Some("center"), Some("")]);
+        let _ = block_align(align_attr, resolved_dir);
+    });
+}
+
+// =================================================================================================
+// 5. Layout Editor State Machine & Responsive Panes (`zn-gpui-app::layout_editor` + responsive math)
+// =================================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResponsivePanes {
+    left_open: bool,
+    right_open: bool,
+    sidebar_w: f32,
+    inspector_w: f32,
+    center_min_w: f32,
+}
+
+/// Pure responsive pane-clamping model matching `zn-gpui-app/src/app.rs`
+/// (`compute_responsive_library_panes_with_override`).
+fn compute_responsive_panes(
+    viewport_w: f32,
+    left_open: bool,
+    right_open: bool,
+    sidebar_w: f32,
+    inspector_w: f32,
+    narrow_override: Option<PaneSlot>,
+) -> ResponsivePanes {
+    const DESKTOP_FULL_W: f32 = 1050.0;
+    const NARROW_COLLAPSE_W: f32 = 760.0;
+    const MIN_CENTER_W: f32 = 460.0;
+    const MIN_SIDEBAR_W: f32 = 170.0;
+    const MIN_INSPECTOR_W: f32 = 240.0;
+    const NARROW_MAX_SIDE_W: f32 = 220.0;
+    const NARROW_SIDE_RATIO: f32 = 0.36;
+    const CHROME_OVERHEAD_3COL: f32 = 36.0;
+    const CHROME_OVERHEAD_2COL: f32 = 24.0;
+
+    if !viewport_w.is_finite() || viewport_w <= 0.0 || viewport_w >= DESKTOP_FULL_W {
+        return ResponsivePanes {
+            left_open,
+            right_open,
+            sidebar_w,
+            inspector_w,
+            center_min_w: 320.0,
+        };
+    }
+
+    if viewport_w < NARROW_COLLAPSE_W {
+        let max_side_w = (viewport_w * NARROW_SIDE_RATIO).min(NARROW_MAX_SIDE_W);
+        let (eff_left, eff_right, eff_sw, eff_iw) = match narrow_override {
+            Some(PaneSlot::Sidebar) => (true, false, sidebar_w.min(max_side_w).max(0.0), inspector_w),
+            Some(PaneSlot::Inspector) => {
+                (false, true, sidebar_w, inspector_w.min(max_side_w).max(0.0))
+            }
+            _ => (false, false, sidebar_w, inspector_w),
+        };
+        let center_min_w = if eff_left {
+            ((viewport_w - CHROME_OVERHEAD_2COL - eff_sw).max(160.0)).min(280.0)
+        } else if eff_right {
+            ((viewport_w - CHROME_OVERHEAD_2COL - eff_iw).max(160.0)).min(280.0)
+        } else {
+            (viewport_w - 24.0).clamp(180.0, 280.0)
+        };
+        return ResponsivePanes {
+            left_open: eff_left,
+            right_open: eff_right,
+            sidebar_w: eff_sw,
+            inspector_w: eff_iw,
+            center_min_w,
+        };
+    }
+
+    let mut eff_left = left_open;
+    let mut eff_right = right_open;
+    let mut eff_sw = sidebar_w;
+    let mut eff_iw = inspector_w;
+
+    if eff_left && eff_right {
+        let avail_for_sides = (viewport_w - CHROME_OVERHEAD_3COL - MIN_CENTER_W).max(0.0);
+        if eff_sw + eff_iw > avail_for_sides {
+            if avail_for_sides >= MIN_SIDEBAR_W + MIN_INSPECTOR_W {
+                let total = (eff_sw + eff_iw).max(1.0);
+                let ratio = avail_for_sides / total;
+                eff_sw = (eff_sw * ratio).max(MIN_SIDEBAR_W);
+                eff_iw = (avail_for_sides - eff_sw).max(MIN_INSPECTOR_W);
+                eff_sw = (avail_for_sides - eff_iw).max(MIN_SIDEBAR_W);
+            } else {
+                eff_right = false;
+            }
+        }
+    }
+
+    if eff_left && !eff_right {
+        let avail_for_left = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+        if avail_for_left < MIN_SIDEBAR_W {
+            eff_left = false;
+        } else if eff_sw > avail_for_left {
+            eff_sw = avail_for_left.max(MIN_SIDEBAR_W);
+        }
+    } else if !eff_left && eff_right {
+        let avail_for_right = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+        if avail_for_right < MIN_INSPECTOR_W {
+            eff_right = false;
+        } else if eff_iw > avail_for_right {
+            eff_iw = avail_for_right.max(MIN_INSPECTOR_W);
+        }
+    }
+
+    let center_min_w = 280.0_f32.min((viewport_w - 24.0).max(180.0));
+    ResponsivePanes {
+        left_open: eff_left,
+        right_open: eff_right,
+        sidebar_w: eff_sw,
+        inspector_w: eff_iw,
+        center_min_w,
+    }
+}
+
+fn assert_dock_layout_invariants(dock: &DockLayoutState) {
+    assert!(!dock.columns.is_empty(), "layout must have >= 1 column");
+    let mut seen = HashSet::new();
+    for col in &dock.columns {
+        assert!(!col.is_empty(), "every column must have >= 1 stack");
+        for stack in col {
+            assert!(!stack.panes.is_empty(), "every stack must have >= 1 pane");
+            assert!(
+                stack.panes.contains(&stack.active),
+                "stack active {:?} not in {:?}",
+                stack.active,
+                stack.panes
+            );
+            for &slot in &stack.panes {
+                assert!(
+                    seen.insert(slot),
+                    "duplicate pane slot {:?} in layout {:?}",
+                    slot,
+                    dock.columns
+                );
+            }
+        }
+    }
+    for required in PaneSlot::DEFAULT_ORDER {
+        assert!(
+            seen.contains(&required),
+            "pane slot {:?} vanished from layout {:?}",
+            required,
+            dock.columns
+        );
+        assert!(dock.locate(required).is_some());
+    }
+    assert_eq!(dock.flat_order().len(), 3);
+    let json_text = dock.to_json();
+    let roundtrip = DockLayoutState::from_json(&json_text)
+        .expect("serialized DockLayoutState JSON must always round-trip");
+    assert_eq!(roundtrip, dock.columns);
+}
+
+#[test]
+fn fuzz_layout_editor_and_responsive_panes() {
+    run_fuzz_target("fuzz_layout_editor_and_responsive_panes", |rng, _| {
+        let mut dock = DockLayoutState::new_in_memory();
+        let steps = rng.gen_range_usize(12, 40);
+
+        for _ in 0..steps {
+            let slot_a = *rng.choose(&PaneSlot::DEFAULT_ORDER);
+            let slot_b = *rng.choose(&PaneSlot::DEFAULT_ORDER);
+            let col = rng.gen_usize(dock.columns.len() + 2);
+            let stack = if col < dock.columns.len() {
+                rng.gen_usize(dock.columns[col].len() + 1)
+            } else {
+                0
+            };
+
+            match rng.gen_usize(11) {
+                // swap_slots
+                0 => {
+                    let _ = dock.swap_slots(slot_a, slot_b);
+                }
+                // move_slot left
+                1 => {
+                    let _ = dock.move_left(slot_a);
+                }
+                // move_slot right
+                2 => {
+                    let _ = dock.move_right(slot_a);
+                }
+                // stack_on (tab stacking)
+                3 => {
+                    let _ = dock.apply_drop(slot_a, DockDropTarget::StackTab { col, stack });
+                }
+                // detach_tab / move to own column before or after
+                4 => {
+                    let target = if rng.gen_bool() {
+                        DockDropTarget::BeforeColumn(col)
+                    } else {
+                        DockDropTarget::AfterColumn(col)
+                    };
+                    let _ = dock.apply_drop(slot_a, target);
+                }
+                // vertical split above/below (also detaches tabs)
+                5 => {
+                    let target = if rng.gen_bool() {
+                        DockDropTarget::SplitAbove { col, stack }
+                    } else {
+                        DockDropTarget::SplitBelow { col, stack }
+                    };
+                    let _ = dock.apply_drop(slot_a, target);
+                }
+                // activate tab
+                6 => {
+                    let _ = dock.activate_stack_tab(col, stack, slot_a);
+                }
+                // undo
+                7 => {
+                    let _ = dock.undo();
+                }
+                // reset
+                8 => {
+                    let _ = dock.reset();
+                }
+                // preset
+                9 => {
+                    let preset = *rng.choose(PaneLayoutPreset::ALL);
+                    let _ = dock.apply_preset(preset);
+                }
+                // arbitrary mutated JSON deserialization
+                _ => {
+                    let garbage = rng.mutate_utf8(&dock.to_json(), 512);
+                    if let Some(parsed) = DockLayoutState::from_json(&garbage) {
+                        // Any accepted JSON must still preserve all 3 slots uniquely.
+                        let mut slots = HashSet::new();
+                        for c in &parsed {
+                            assert!(!c.is_empty());
+                            for st in c {
+                                assert!(!st.panes.is_empty());
+                                assert!(st.panes.contains(&st.active));
+                                for &s in &st.panes {
+                                    assert!(slots.insert(s));
+                                }
+                            }
+                        }
+                        assert_eq!(slots.len(), 3);
+                    }
+                }
+            }
+
+            assert_dock_layout_invariants(&dock);
+        }
+
+        // Responsive viewport widths `200..=3000` (plus boundary edge values)
+        let viewport_w = match rng.gen_usize(12) {
+            0 => 0.0,
+            1 => -50.0,
+            2 => f32::NAN,
+            3 => f32::INFINITY,
+            _ => rng.gen_range_usize(200, 3000) as f32,
+        };
+        let left_open = rng.gen_bool();
+        let right_open = rng.gen_bool();
+        let sidebar_w = rng.gen_range_usize(140, 520) as f32;
+        let inspector_w = rng.gen_range_usize(180, 640) as f32;
+        let narrow_override = *rng.choose(&[
+            None,
+            Some(PaneSlot::Sidebar),
+            Some(PaneSlot::Inspector),
+            Some(PaneSlot::ItemList),
+        ]);
+
+        let eff = compute_responsive_panes(
+            viewport_w,
+            left_open,
+            right_open,
+            sidebar_w,
+            inspector_w,
+            narrow_override,
+        );
+        assert!(eff.sidebar_w.is_finite() && eff.sidebar_w >= 0.0);
+        assert!(eff.inspector_w.is_finite() && eff.inspector_w >= 0.0);
+        assert!(eff.center_min_w.is_finite() && eff.center_min_w >= 160.0);
+        assert!(DockLayoutState::is_slot_visible(
+            PaneSlot::ItemList,
+            eff.left_open,
+            eff.right_open
+        ));
+
+        if viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < 760.0 {
+            assert!(
+                !(eff.left_open && eff.right_open),
+                "narrow viewport {viewport_w}px must never open both sidebars simultaneously"
+            );
+            if narrow_override.is_none() || narrow_override == Some(PaneSlot::ItemList) {
+                assert!(!eff.left_open && !eff.right_open);
+            }
+        } else if viewport_w.is_finite() && (760.0..1050.0).contains(&viewport_w) {
+            let used_sides = (if eff.left_open { eff.sidebar_w } else { 0.0 })
+                + (if eff.right_open { eff.inspector_w } else { 0.0 });
+            let chrome = if eff.left_open && eff.right_open {
+                36.0
+            } else if eff.left_open || eff.right_open {
+                24.0
+            } else {
+                0.0
+            };
+            if eff.left_open || eff.right_open {
+                assert!(
+                    viewport_w - used_sides - chrome >= 459.0,
+                    "medium viewport {viewport_w}px crushed center pane: left={}({}), right={}({})",
+                    eff.left_open,
+                    eff.sidebar_w,
+                    eff.right_open,
+                    eff.inspector_w
+                );
+            }
+        } else {
+            assert_eq!(eff.left_open, left_open);
+            assert_eq!(eff.right_open, right_open);
+        }
+
+        // Active visible pane inside every stack must remain consistent
+        for col in &dock.columns {
+            for stack in col {
+                let vis = stack.visible_panes(eff.left_open, eff.right_open);
+                let act = stack.active_visible(eff.left_open, eff.right_open);
+                assert_eq!(vis.is_empty(), act.is_none());
+            }
+        }
+    });
+}
+
+// =================================================================================================
+// 6. Plugin ZIP, Manifest & Permissions / Net-Host Enforcement (`zn-wasm-runtime` + `zn-plugin-sup`)
+// =================================================================================================
+
+#[test]
+fn fuzz_plugin_zip_manifest_and_permissions() {
+    const MINIMAL_VALID_WASM: &[u8] = b"\x00asm\x01\x00\x00\x00";
+    const ZIP_SLIP_NAMES: &[&str] = &[
+        "../escape.txt",
+        "../../outside/evil.wasm",
+        "pkg/../../escape.json",
+        "/etc/passwd",
+        "C:\\Windows\\Temp\\escape.txt",
+        "..\\..\\escape.wasm",
+        "pkg/..\\..\\escape.txt",
+        "manifest.json\0.txt",
+    ];
+    const FORBIDDEN_ZINC_URLS: &[&str] = &[
+        "http://127.0.0.1:23119/connector/ping",
+        "http://127.0.0.1:23120/api/items",
+        "https://127.0.0.1:23119/connector/saveItems",
+        "https://127.0.0.1:23120/api/library",
+        "http://localhost:23119/connector/ping",
+        "http://localhost:23120/api/cite/format",
+        "http://[::1]:23119/connector/ping",
+        "http://[::1]:23120/api/items",
+        "http://LOCALHOST:23119/",
+        "http://127.0.0.2:23119/connector/ping",
+        "http://127.0.0.1:23120/mcp",
+    ];
+
+    let tmp = TempDirGuard::new("plugin-host");
+    let plugins_dir = tmp.path().join("plugins");
+    let cache_dir = tmp.path().join("cache");
+    let state_file = plugins_dir.join("state.json");
+    let staging_dir = tmp.path().join("staging");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    fs::create_dir_all(&cache_dir).expect("cache dir");
+    fs::create_dir_all(&staging_dir).expect("staging dir");
+
+    let mut host = PluginHostRuntime::discover_with_options(
+        &[(plugins_dir.clone(), false)],
+        cache_dir,
+        Some(state_file),
+    )
+    .expect("discover empty PluginHostRuntime");
+
+    // Install one known valid plugin so we can fuzz live `check_net_host` & `grant_permission`
+    // against `zn-plugin-sup` rules (including loopback & forbidden ports 23119/23120).
+    let base_plugin_id = "fuzz-net-probe@zinc.test";
+    let valid_manifest = serde_json::to_vec_pretty(&json!({
+        "manifest_version": 1,
+        "id": base_plugin_id,
+        "name": "Fuzz Net Probe",
+        "version": "1.0.0",
+        "description": "Fuzz harness probe plugin",
+        "author": "Zinc Fuzz",
+        "license": "MIT",
+        "zinc": { "api_version": "0.1" },
+        "main": { "wasm": "plugin.wasm", "world": "plugin", "language": "rust" },
+        "activation_events": ["onStartup"],
+        "permissions": {
+            "capabilities": ["library.read"],
+            "net": { "hosts": ["api.crossref.org", "127.0.0.1:8080", "localhost:9000"] }
+        }
+    }))
+    .expect("serialize valid manifest");
+
+    let valid_zip_bytes = write_zip(&[
+        ZipWriteEntry {
+            name: "manifest.json",
+            data: &valid_manifest,
+            deflate: true,
+        },
+        ZipWriteEntry {
+            name: "plugin.wasm",
+            data: MINIMAL_VALID_WASM,
+            deflate: false,
+        },
+    ])
+    .expect("build valid .znplugin");
+
+    let base_archive = staging_dir.join("base.znplugin");
+    fs::write(&base_archive, &valid_zip_bytes).expect("write base archive");
+    host.install_plugin_from_path(&base_archive)
+        .expect("install base probe plugin");
+
+    let fuzz_archive = staging_dir.join("fuzz-input.znplugin");
+    let escape_sentinel = tmp.path().join("escape.txt");
+
+    run_fuzz_target("fuzz_plugin_zip_manifest_and_permissions", |rng, case_idx| {
+        let mode = rng.gen_usize(5);
+        let mut is_zip_slip = false;
+
+        let archive_bytes = match mode {
+            // Zip-slip path traversal archive (MUST be rejected!)
+            0 => {
+                is_zip_slip = true;
+                let bad_name = *rng.choose(ZIP_SLIP_NAMES);
+                let bad_id = format!("slip-{case_idx}@zinc.test");
+                let m = serde_json::to_vec(&json!({
+                    "manifest_version": 1,
+                    "id": bad_id,
+                    "name": "Zip Slip Probe",
+                    "version": "1.0.0",
+                    "zinc": { "api_version": "0.1" },
+                    "main": { "wasm": "plugin.wasm", "world": "plugin" }
+                }))
+                .unwrap();
+                write_zip(&[
+                    ZipWriteEntry {
+                        name: "manifest.json",
+                        data: &m,
+                        deflate: true,
+                    },
+                    ZipWriteEntry {
+                        name: "plugin.wasm",
+                        data: MINIMAL_VALID_WASM,
+                        deflate: false,
+                    },
+                    ZipWriteEntry {
+                        name: bad_name,
+                        data: b"zip-slip-payload",
+                        deflate: false,
+                    },
+                ])
+                .expect("build zip-slip archive")
+            }
+            // Truncated valid `.znplugin` bytes
+            1 => {
+                let cut = rng.gen_usize(valid_zip_bytes.len());
+                valid_zip_bytes[..cut].to_vec()
+            }
+            // Bit-flipped / mutated valid `.znplugin` bytes
+            2 => rng.mutate_bytes(&valid_zip_bytes, 4096),
+            // Valid ZIP with fuzzed/malformed `manifest.json` (bad IDs, traversal wasm path, bad hosts)
+            3 => {
+                let manifest_raw = if rng.gen_bool() {
+                    let bad_id = *rng.choose(&[
+                        "../evil",
+                        "a/b@test",
+                        "",
+                        "valid-fuzzed@zinc.test",
+                        "..\\evil",
+                    ]);
+                    let bad_wasm = *rng.choose(&[
+                        "../outside.wasm",
+                        "/abs/plugin.wasm",
+                        "plugin.wasm",
+                        "",
+                    ]);
+                    let bad_host = *rng.choose(&[
+                        "127.0.0.1:23119",
+                        "localhost:23120",
+                        "[::1]:23119",
+                        "*",
+                        "http://evil.example/path",
+                        "api.crossref.org",
+                    ]);
+                    serde_json::to_vec(&json!({
+                        "manifest_version": rng.gen_usize(3),
+                        "id": bad_id,
+                        "name": rng.gen_mixed_utf8(6),
+                        "version": rng.gen_mixed_utf8(4),
+                        "zinc": { "api_version": "0.1" },
+                        "main": { "wasm": bad_wasm, "world": "plugin" },
+                        "permissions": {
+                            "capabilities": [rng.gen_mixed_utf8(4)],
+                            "net": { "hosts": [bad_host] }
+                        }
+                    }))
+                    .unwrap()
+                } else {
+                    rng.gen_mixed_utf8(32).into_bytes()
+                };
+                write_zip(&[
+                    ZipWriteEntry {
+                        name: "manifest.json",
+                        data: &manifest_raw,
+                        deflate: true,
+                    },
+                    ZipWriteEntry {
+                        name: "plugin.wasm",
+                        data: MINIMAL_VALID_WASM,
+                        deflate: false,
+                    },
+                ])
+                .expect("build fuzzed manifest zip")
+            }
+            // Pure arbitrary non-ZIP bytes
+            _ => rng.gen_bytes(512),
+        };
+
+        fs::write(&fuzz_archive, &archive_bytes).expect("write fuzz archive");
+        let install_res = host.install_plugin_from_path(&fuzz_archive);
+        if is_zip_slip {
+            assert!(
+                install_res.is_err(),
+                "zip-slip archive MUST be rejected by install_plugin_from_path"
+            );
+            assert!(
+                !escape_sentinel.exists(),
+                "zip-slip wrote file outside plugins_dir!"
+            );
+        } else if let Ok(summary) = install_res {
+            // If a mutated archive happened to be valid, verify it stayed inside plugins_dir and clean up.
+            assert!(
+                summary.plugin_dir.starts_with(&plugins_dir),
+                "installed plugin dir escaped plugins_dir: {:?}",
+                summary.plugin_dir
+            );
+            if summary.id != base_plugin_id {
+                let _ = host.uninstall_plugin(&summary.id);
+            }
+        }
+
+        // Mandatory refusal of local Zinc connector/API ports 23119 & 23120 (never bypassed!)
+        let forbidden_url = *rng.choose(FORBIDDEN_ZINC_URLS);
+        assert!(
+            host.check_net_host(base_plugin_id, forbidden_url).is_err(),
+            "check_net_host MUST refuse forbidden Zinc local port URL: {forbidden_url}"
+        );
+
+        // Also test dynamic URLs constructed with loopback/localhost + ports 23119/23120 + fuzzed paths
+        let scheme = *rng.choose(&["http", "https", "HTTP", "HTTPS"]);
+        let host_part = *rng.choose(&["127.0.0.1", "localhost", "[::1]", "127.0.0.1."]);
+        let port = *rng.choose(&[23119u16, 23120u16]);
+        let suffix = rng.gen_mixed_utf8(4);
+        let dyn_forbidden = format!("{scheme}://{host_part}:{port}/{suffix}");
+        assert!(
+            host.check_net_host(base_plugin_id, &dyn_forbidden).is_err(),
+            "check_net_host MUST refuse local port {port}: {dyn_forbidden:?}"
+        );
+
+        // Fuzz arbitrary URLs & permission grant strings — never panics
+        let rand_url = rng.gen_mixed_utf8(16);
+        let _ = host.check_net_host(base_plugin_id, &rand_url);
+        let rand_perm = format!("net.hosts:{}", rng.gen_mixed_utf8(8));
+        let _ = host.grant_permission(base_plugin_id, &rand_perm);
+        let _ = host.require_permission(base_plugin_id, &rand_url);
+    });
+}
+
+// =================================================================================================
+// 7. PDF Parser, Text Extractor & Annotations (`hayro` + `zn-pdf-annot` + `zn-pdf`)
+// =================================================================================================
+
+#[test]
+fn fuzz_pdf_parser_and_annotations() {
+    let base_pdf = build_minimal_valid_pdf();
+    let sample_annot = json!([
+        {
+            "id": "FUZZ_HL1",
+            "type": "highlight",
+            "comment": "Fuzz note العربية",
+            "color": "#ffd400",
+            "position": { "pageIndex": 0, "rects": [[72.0, 700.0, 260.0, 720.0]] },
+            "authorName": "Dr. Müller",
+            "dateModified": "2026-11-28T00:00:00Z"
+        }
+    ])
+    .to_string();
+    let annotated_pdf =
+        write_pdf_annotations_json(&base_pdf, &sample_annot).expect("seed annotated pdf");
+
+    run_fuzz_target("fuzz_pdf_parser_and_annotations", |rng, case_idx| {
+        let pdf_bytes = match rng.gen_usize(5) {
+            // Mutated valid base PDF
+            0 => rng.mutate_bytes(&base_pdf, 4096),
+            // Mutated annotated PDF
+            1 => rng.mutate_bytes(&annotated_pdf, 6144),
+            // Truncated valid PDF
+            2 => {
+                let src = if rng.gen_bool() {
+                    &base_pdf
+                } else {
+                    &annotated_pdf
+                };
+                let cut = rng.gen_usize(src.len() + 1);
+                src[..cut].to_vec()
+            }
+            // Synthetic corrupted PDF structure tokens
+            3 => {
+                let body = rng.gen_mixed_utf8(24);
+                format!(
+                    "%PDF-1.{}\n1 0 obj\n<< /Type /Catalog /Pages {} 0 R >>\nendobj\nstream\n{}\nendstream\nxref\n0 {}\nstartxref\n{}\n%%EOF\n",
+                    rng.gen_usize(9),
+                    rng.gen_usize(50),
+                    body,
+                    rng.gen_usize(20),
+                    rng.gen_usize(99999)
+                )
+                .into_bytes()
+            }
+            // Pure random bytes
+            _ => rng.gen_bytes(1024),
+        };
+
+        // 1. `hayro` syntax parser — never panics
+        let _ = Pdf::new(Arc::new(pdf_bytes.clone()));
+
+        // 2. `zn-pdf-annot` reader & writer — never panics
+        let _ = read_pdf_annotations_json(&pdf_bytes);
+        let annot_payload = if rng.gen_bool() {
+            sample_annot.clone()
+        } else {
+            rng.mutate_utf8(&sample_annot, 512)
+        };
+        let _ = write_pdf_annotations_json(&pdf_bytes, &annot_payload);
+
+        // 3. Single-page PDF extractor — never panics
+        let page_idx = rng.gen_usize(4);
+        let _ = extract_single_page_pdf_bytes(&pdf_bytes, page_idx);
+
+        // 4. `zn-pdf` (`PdfDocumentData::load` -> `zn_pdf::pdf_hayro::extract_pdf_text`) — never panics
+        if case_idx % 5 == 0 {
+            let mem_key = format!("mem://fuzz-pdf-{case_idx}.pdf");
+            register_memory_pdf(mem_key.clone(), pdf_bytes);
+            let _doc = PdfDocumentData::load(Some(&mem_key), "Fuzz PDF");
+            let _ = unregister_memory_pdf(&mem_key);
+        }
+    });
+}
+
+// =================================================================================================
+// 8. Hayagriva CSL & Word Citation Clusters (`zn-cite` + `zn-cite-runtime`)
+// =================================================================================================
+
+#[test]
+fn fuzz_hayagriva_csl_and_word_clusters() {
+    let apa_xml = read_cite_fixture("apa.csl");
+    let vancouver_xml = read_cite_fixture("vancouver.csl");
+    let en_us_xml = read_cite_fixture("locales-en-US.xml");
+    let mut locales = HashMap::new();
+    locales.insert("en-US".to_owned(), en_us_xml);
+
+    let runtime = CiteRuntime::new();
+    const STYLE_IDS: &[&str] = &["apa", "vancouver", "ieee", "chicago-note-bibliography"];
+    const LABELS: &[&str] = &["page", "chapter", "section", "figure", "line", "paragraph", "unknown"];
+
+    run_fuzz_target("fuzz_hayagriva_csl_and_word_clusters", |rng, case_idx| {
+        let item_count = rng.gen_range_usize(1, 5);
+        let mut zotero_items = Vec::with_capacity(item_count);
+        let mut csl_map = serde_json::Map::new();
+        let mut known_ids = Vec::with_capacity(item_count);
+
+        for i in 0..item_count {
+            let id = format!("FZ{case_idx:04}I{i}");
+            let z_item = json!({
+                "key": id,
+                "itemType": *rng.choose(&["journalArticle", "book", "conferencePaper", "report", ""]),
+                "title": if rng.gen_bool() {
+                    format!("Study {} {}", i, rng.gen_mixed_utf8(8))
+                } else {
+                    rng.gen_mixed_utf8(10)
+                },
+                "creators": if rng.gen_bool() {
+                    json!([{
+                        "creatorType": "author",
+                        "firstName": rng.gen_mixed_utf8(3),
+                        "lastName": *rng.choose(&["Müller", "Łukasz", "Østergaard", "المنصور", "לוי", "Smith", ""])
+                    }])
+                } else {
+                    json!([{
+                        "creatorType": "author",
+                        "name": *rng.choose(&["World Health Organization", "المجلس الطبي", ""])
+                    }])
+                },
+                "publicationTitle": rng.gen_mixed_utf8(6),
+                "volume": format!("{}", rng.gen_usize(120)),
+                "pages": format!("{}-{}", rng.gen_range_usize(1, 100), rng.gen_range_usize(101, 200)),
+                "date": *rng.choose(&["2026-04-12", "2024", "Spring 2020", "c. 1890", "", "invalid-date"]),
+                "language": *rng.choose(&["en-US", "ar", "he", "de", ""])
+            });
+            let csl = zotero_item_to_csl_json(&z_item);
+            csl_map.insert(id.clone(), csl);
+            known_ids.push(id);
+            zotero_items.push(z_item);
+        }
+
+        // Build random clusters with random orderings, duplicates, missing IDs, Unicode affixes/locators
+        let cluster_count = rng.gen_range_usize(0, 7);
+        let mut hayagriva_clusters = Vec::with_capacity(cluster_count);
+        let mut rt_clusters: Vec<Vec<String>> = Vec::with_capacity(cluster_count);
+
+        for ci in 0..cluster_count {
+            let items_in_cluster = rng.gen_range_usize(0, 4);
+            let mut c_items = Vec::with_capacity(items_in_cluster);
+            let mut rt_ids = Vec::with_capacity(items_in_cluster);
+            for _ in 0..items_in_cluster {
+                let target_id = if rng.gen_usize(5) == 0 {
+                    // Intentionally missing / orphan item ID
+                    format!("MISSING_{}", rng.gen_usize(99))
+                } else {
+                    rng.choose(&known_ids).clone()
+                };
+                rt_ids.push(target_id.clone());
+
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".to_owned(), json!(target_id));
+                if rng.gen_bool() {
+                    entry.insert("prefix".to_owned(), json!(rng.gen_mixed_utf8(4)));
+                }
+                if rng.gen_bool() {
+                    entry.insert("suffix".to_owned(), json!(rng.gen_mixed_utf8(4)));
+                }
+                if rng.gen_bool() {
+                    entry.insert("locator".to_owned(), json!(rng.gen_mixed_utf8(4)));
+                    entry.insert("label".to_owned(), json!(*rng.choose(LABELS)));
+                }
+                if rng.gen_bool() {
+                    entry.insert("suppress-author".to_owned(), json!(true));
+                }
+                c_items.push(Value::Object(entry));
+            }
+            hayagriva_clusters.push(json!({
+                "citationID": format!("cl_{ci}"),
+                "noteIndex": rng.gen_usize(4),
+                "items": c_items
+            }));
+            rt_clusters.push(rt_ids);
+        }
+
+        // 1. Direct `zn-cite::hayagriva_format_doc_json` — never panics, returns valid JSON on Ok
+        let style_xml = if rng.gen_bool() { &apa_xml } else { &vancouver_xml };
+        let doc_req = json!({
+            "styleXml": style_xml,
+            "locales": locales,
+            "lang": "en-US",
+            "citations": hayagriva_clusters,
+            "items": Value::Object(csl_map.clone()),
+            "uncited": if rng.gen_bool() { json!([known_ids[0]]) } else { json!([]) },
+            "wantBibliography": rng.gen_bool()
+        });
+        if let Ok(out_str) = hayagriva_format_doc_json(&doc_req.to_string()) {
+            let parsed: Value =
+                serde_json::from_str(&out_str).expect("hayagriva_format_doc_json must emit valid JSON");
+            assert!(parsed.is_object());
+        }
+
+        // 2. `CiteRuntime::format_document` (Hayagriva engine) — never panics
+        let style_id = *rng.choose(STYLE_IDS);
+        let fmt = if rng.gen_bool() {
+            CiteOutputFormat::Text
+        } else {
+            CiteOutputFormat::Html
+        };
+        let _ = runtime.format_document(
+            CiteRuntimeEngine::Hayagriva,
+            style_id,
+            &zotero_items,
+            &rt_clusters,
+            fmt,
+        );
+
+        // 3. Periodically fuzz malformed JSON into `hayagriva_format_json` & `hayagriva_preview_json`
+        if case_idx % 10 == 0 {
+            let bad_json = rng.mutate_utf8(&doc_req.to_string(), 400);
+            let _ = hayagriva_format_doc_json(&bad_json);
+            let _ = hayagriva_format_json(&bad_json);
+            let _ = hayagriva_preview_json(&bad_json);
+        }
+    });
+
+    hayagriva_clear_cache();
+}

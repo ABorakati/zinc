@@ -31,7 +31,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap hero-grid">
 			<div>
 				<h1 class="display">Your Zotero library. <span class="accent">Fast, modern, AI&nbsp;native.</span></h1>
-				<p class="lede">Opens in half a second and searches 12,000 items in milliseconds. Save from your browser and cite from a sidebar in Word, even with the app closed, and let AI agents work with your library.</p>
+				<p class="lede">Opens in ~0.6 s, uses a third of Zotero's memory, and searches 12,400 items in milliseconds. Save from your browser and cite from a sidebar in Word, even with the app closed, and let AI agents work with your library.</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
 					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try it in your browser</a>
@@ -46,7 +46,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap volume" style="align-items: center">
 			<div class="prose">
 				<h2 class="h2" style="margin-bottom: 1.1rem">Feel the difference</h2>
-				<p>The same 12,400-item library in Zotero 10 and Zinc, raced in real time. Zinc has your library ready before Zotero 10 has drawn it, and answers a search before you lift your finger.</p>
+				<p>The same 12,400-item library in Zotero 10 and pure-Rust Zinc, raced in real time. Zinc opens in ~0.6 s using a third of Zotero 10's memory, and answers a search before you lift your finger.</p>
 			</div>
 			<Race />
 		</div>
@@ -115,7 +115,7 @@ const why = bullets(section("## Why Zinc"));
 			<article class="volume flip">
 				<div>
 					<h2 class="h2">A reader that keeps your marks</h2>
-					<div class="prose"><p>Pages are rendered by PDFium through a small Rust library. Annotations live in the library, so they sync like everything else.</p></div>
+					<div class="prose"><p>Pages are rendered natively in pure Rust by hayro — no PDFium dependency. Annotations live in the library, so they sync like everything else.</p></div>
 					<ul class="points">
 						<li>Highlight, underline, note, ink, image and eraser, with colours, tags and comments</li>
 						<li>Thumbnails, outline, search, spreads, rotation, dark and sepia page tints</li>

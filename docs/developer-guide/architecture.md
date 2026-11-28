@@ -1,8 +1,8 @@
 # Architecture
 
-Zinc is a desktop reference manager for Windows, Linux and macOS (Apple Silicon) that reads and writes a Zotero-format library kept in one SQLite file. The user interface, the core service that owns the database, and most background work run inside a single Bun process. A few things live outside that process: the Word add-in, the browser-connector host, and the web views used for web content. The Word add-in, the connector host and the sign-in helper are Windows only.
+Zinc is a pure-Rust reference manager for Windows, Linux, macOS and the browser that reads and writes a Zotero-format library kept in one SQLite file. On desktop, the entire application — GPUI interface, SQLite/FTS5 library engine, PDF renderer, citation engine, background sync, local HTTP/MCP servers, and Wasmtime plugin host — runs inside **one native Rust executable (`zinc-gpui`)** with zero Bun or Node runtime required. The exact same Rust UI codebase also compiles to WebAssembly (`zn-gpui-web`) over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm` for the browser edition.
 
-The diagram below shows the Windows build. On Linux and macOS the executable has no `.exe`, the PDF library is `libzn_pdf.so` or `libzn_pdf.dylib`, and the web views are GTK 4 with WebKitGTK 6 or `WKWebView` instead of WebView2.
+A few components live outside the main process on Windows: the Microsoft Word COM add-in (`word/`), the pure-Rust browser connector native-messaging host (`zn-connector-host`), and lazy OS web views (`wry`) used for HTML snapshots, EPUBs, and institutional sign-in.
 
 This page is the map. Details are in [Building](building.md), [Testing](testing.md), [Database](database.md), [HTTP API](http-api.md) and [Translators](translators.md).
 
@@ -10,189 +10,169 @@ This page is the map. Details are in [Building](building.md), [Testing](testing.
 
 ```mermaid
 flowchart LR
-  subgraph proc["zotero-next-gpui.exe : one Bun process"]
-    ui["gpui-ui : Solid components drawn by GPUIX"]
-    core["core : handleApi, MCP, sync, import, cite, translate"]
-    svc["services.ts : Zotero port, sync, extract pool"]
-    wt["translate pool : Bun workers"]
-    wx["PDF extract pool : Bun workers"]
-    wp["prefetch worker"]
-    wd["document structure worker"]
-    ui <-->|"in-process calls, or loopback HTTP"| core
-    core --- svc
-    core --- wt
-    svc --- wx
-    ui --- wp
-    ui --- wd
+  subgraph proc["zinc-gpui : one native Rust process (zero Bun/Node)"]
+    subgraph ui["gpui-rs UI crates (Zed GPUI 1.30)"]
+      app["zn-gpui-app + zn-ui-chrome + zn-ui-theme"]
+      views["zn-ui-list + zn-ui-itempane + zn-ui-settings"]
+      reader["zn-ui-reader : hayro 0.8 PDF + 0.46 ms Reading View"]
+      state["zn-ui-state : reactive AppState"]
+    end
+    subgraph core["core/native shared Rust crates (zero-copy in-process)"]
+      dbcore["zn-db + zn-search (FTS5) + zn-ops + zn-notes"]
+      meta["zn-io + zn-bbt + zn-cite + zn-pdf + zn-pdf-annot"]
+      sync["zn-sync + zn-connector + zn-zport + zn-mcp + zn-plugin-sup"]
+    end
+    subgraph rt["gpui-rs runtime & service crates"]
+      svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
+      cite["zn-cite-runtime : Hayagriva CSL + QuickJS citeproc-js fallback"]
+      wasm["zn-wasm-runtime : Wasmtime 50 plugins + QuickJS translators"]
+    end
+    app --- state
+    views --- state
+    reader --- state
+    state <-->|"direct Rust calls"| core
+    state <--> rt
+    rt <--> core
   end
-  db[("library.sqlite : WAL")]
-  core --> db
-  pdf["zn_pdf.dll : Rust, PDFium plus hayro"]
-  ui -->|"bun:ffi"| pdf
-  wv["WebView2 popups : reader-host, note-host"]
-  ui -->|"owned popup windows"| wv
-  wv -->|"served by core at /reader-host/ and /note-host/"| core
-  gpuix["GPUIX native addon : ABorakati/gpuix, branch zn-cache"]
-  ui --- gpuix
-  fx["fulltext.wasm : zotero-fulltext engine"]
-  core --- fx
+
+  db[("library.sqlite : WAL + FTS5")]
+  dbcore --> db
+
+  wv["zn-ui-webview : lazy wry native webview (WebView2 / WebKitGTK / WKWebView)"]
+  app -->|"snapshots, EPUBs, sign-in"| wv
+
   api["port 23120 : /api and /mcp"]
-  zp["port 23119 : Zotero connector port"]
-  core --- api
+  zp["port 23119 : Zotero connector & BBT"]
+  svc --- api
   svc --- zp
   mcpc["MCP clients"] --> api
   conn["Zotero Connector extension"] --> zp
+
   word["Word add-in : C#, WebView2 sidebar"]
   word -->|"read-only SQLite"| db
   word -->|"optional HTTP"| api
   agents["AI agents"] -->|"MCP on 23125"| word
-  host["connector-host : zotero-next-host.exe"]
+
+  host["zn-connector-host : zotero-next-host.exe (pure Rust)"]
   ext["Zinc Connector extension"] -->|"native messaging"| host
-  host -->|"embeds core/src/connector"| db
+  host -->|"embeds zn-connector + zn-db"| db
+
+  subgraph web["Browser WebAssembly edition (zn-gpui-web)"]
+    wui["Same gpui-rs UI + hayro + hayagriva via gpui_web + gpui_wgpu"]
+    wdb[("@sqlite.org/sqlite-wasm")]
+    wui --> wdb
+  end
 ```
 
 ## Repository layout
 
 | Path | What is in it |
 | --- | --- |
-| `gpui-ui/` | The app: `src/` (UI), `native/pdf/` (Rust PDF library), `scripts/` (build, package, AppImage, disk image, release, screenshot and benchmark scripts), `installer/` (Inno Setup), `UPDATES.md` |
-| `core/` | The core service: `src/` (database, migrations, HTTP API, MCP, sync, import and export, translators, citations), `schema.sql`, `scripts/`, `test/`, `vendor/` (git-ignored) |
+| `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly workspace: 15 crates (`zn-gpui-app`, `zn-gpui-web`, UI crates, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-ui-tests`, `zn-bench`), bundled assets (variable fonts, Lucide SVG icons), and packaging/WASM build scripts |
+| `core/native/` | Shared pure-Rust core workspace: 20 crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`, plus N-API/WASM bindings) |
+| `core/` | Reference TypeScript core, database schema and migrations, vendor fetcher (`fetch-zotero-vendor.ts`), MCP stdio entry point, and integration/fuzz tests |
+| `gpui-ui/` | Legacy Bun/SolidJS/GPUIX desktop frontend and historical packaging/benchmark scripts |
 | `word/` | `addin/` (C# COM add-in, .NET Framework 4.8), `sidebar/` (TypeScript sidebar and agent API), `harness/` (test harness), `build.ps1`, `install.ps1`, `uninstall.ps1` |
-| `connector-host/` | Native-messaging host for the browser connector (`src/`, `test/`, `install.ps1`, `uninstall.ps1`) |
+| `connector-host/` | Registry install/uninstall scripts for Chrome and Edge native messaging (the pure-Rust host binary is built from `core/native/crates/zn-connector-host`) |
 | `reader-host/` | Host page for Zotero's web reader, used by snapshot and EPUB tabs (`build.sh`, `src/`, `dist/`) |
 | `note-host/` | Host page for Zotero's note editor (`build.sh`, `src/`, `dist/`) |
-| `vendor/` | Upstream Zotero repositories cloned by the build scripts (document-worker, reader, note-editor). Git-ignored |
-| `scripts/` | `build-docworker.sh` and `shims/` |
+| `vendor/` | Upstream Zotero repositories cloned by build scripts (git-ignored) |
 | `website/` | Project website sources (Astro): product pages and the docs |
 | `docs/` | Documentation: `user-guide/`, `developer-guide/`, `screenshots/` |
-| `data/` | A local library kept by a developer. Git-ignored; never commit or script against it |
-| `.github/workflows/` | `ci.yml`, `fuzz-nightly.yml`, `macos.yml`, `desktop-packages.yml`, `web.yml` (the website and its demo, deployed to GitHub Pages) and `extension.yml` (the browser extension) |
+| `data/` | Local developer library directory (git-ignored; never commit or script against it) |
+| `.github/workflows/` | CI, desktop release packaging, website deployment, and nightly fuzz runs |
 
-The old Electrobun app (`app/`, `ui/`) is not part of this documentation.
+## The pure-Rust GPUI workspace (`gpui-rs/`)
 
-## The app process
+All desktop and browser UI code lives in `gpui-rs/crates/`:
 
-`gpui-ui/src/main.tsx` is the entry point. It renders a splash screen first, registers fonts, and only then imports the heavy modules (the app, the store, the core), so the window appears before the core has loaded.
-
-### Entry layout and the `.web.ts` rule
-
-The desktop app, the browser extension's library page and the web page all start from `src/main.tsx`, so they cannot drift apart. The start-up is split in three:
-
-| File | Holds |
+| Crate | Role |
 | --- | --- |
-| `src/main.tsx` | Imports the platform module first, then calls `start(platform)`. |
-| `src/start.tsx` | The start-up steps, in one fixed order, with their trace marks (`mark(...)`, read by `scripts/startup.ts`): appearance, splash, `render()`, fonts, connect the data, store, `bindUiState`, `startAppearance`, App, first items, features. Also the `Platform` interface. |
-| `src/platform.ts` | The desktop: the four side-effect imports (`linuxDisplay`, `uvpool`, `signin/entry`, `packaged`), the error log, the prefetch worker, fonts, the in-process core, the window theme and icon, reveal requests, updates, the crash toast. |
-| `src/platform.web.ts` | The browser: the data path, the file fetcher for PDFs, the probes the headless checks read (`znLibrary`, `znPdfStats`, `znDemo`), the welcome screen, the move offer, `?select=`, outside-change handling. |
+| `zn-gpui-app` | Desktop entry point (`zinc-gpui` binary) and top-level `ZincApp` root view, keybindings, window chrome, native theme sync |
+| `zn-gpui-web` | Browser WebAssembly entry point (`cdylib`), mounting the exact same `ZincApp` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm` |
+| `zn-ui-theme` | Theme tokens (light/dark, typography scale, semantic colours), bundled variable fonts, 233 Lucide SVG icons, reusable GPUI primitives |
+| `zn-ui-state` | Reactive `AppState` entity, library queries, mutations, background job dispatch, plugin lifecycle hooks, and UI preferences |
+| `zn-ui-chrome` | Toolbar, collection sidebar, tabs, modals (including the Plugin Manager), command palette, and toast notifications |
+| `zn-ui-list` | Virtualised Cards view and sortable Classic table, multi-level sorting, grouping, inline child rows, drag-and-drop |
+| `zn-ui-itempane` | Right-hand metadata inspector, tags, collections, attachments, child notes, and plugin item-pane sections |
+| `zn-ui-reader` | Native PDF reader (`hayro 0.8`), annotation overlays, hover reference/figure cards, document intelligence, and pure-Rust continuous Reading View (`0.46 ms` reflow) |
+| `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
+| `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
+| `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero Connector & BBT server (port 23119), zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
+| `zn-cite-runtime` | Dual-engine CSL formatting: pure-Rust `hayagriva` fast path (~5.5 ms warm APA 7th) with embedded QuickJS-NG (`rquickjs`) `citeproc-js` fallback for arbitrary custom CSL XML styles |
+| `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
+| `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
+| `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM |
 
-`platform.web.ts` picks the data path when the page loads. An extension page uses the native host, or, with `?mode=browser`, the browser library over a `zinc-db` port. A plain web page is a read-only showcase: it always runs the in-memory demo library (`web/page-source.ts`), where every write answers 403 and My Library is marked not editable so the app hides its edit actions. Nothing is saved and there is no sync; the Zinc Connector is the browser product that keeps a library.
+## Shared core crates (`core/native/`)
 
-**The rule.** `web/build.ts` builds both browser targets from `src/main.tsx`. When a relative import resolves to `X.ts` or `X.tsx` and `X.web.ts` or `X.web.tsx` sits next to it, the browser builds use the sibling. Bun on the desktop never looks for `.web` files, and `tsc` checks them with everything else. Today there are three: `platform.web.ts`, `reader/pdf.web.ts` (PDFium WebAssembly in place of `zn_pdf.dll`) and `reader/structure/load.web.ts` (the document worker as a Web Worker). To make a module differ in the browser, add the sibling with the same exports; do not add a branch to the shared file. Build-time constants (`__ZN_EXTENSION__`, `__ZN_DOCWORKER__`, set in `web/build.ts`) drop code a target does not use.
+Rather than routing UI reads over loopback HTTP or crossing an FFI/IPC boundary, `gpui-rs` links the `core/native/` Rust crates directly into the binary:
 
-The UI is TypeScript with Solid components. GPUIX (a Solid adapter for Zed's GPUI) draws it natively; there is no browser engine in the main window. Features plug into the shell through the registry in `gpui-ui/src/registry.ts` (item actions, app actions, overlays, sidebar sections, settings sections); see [Contributing](contributing.md).
+- **Storage and search**: `zn-base` (shared types and `SqlBackend` trait), `zn-db` (`rusqlite` with bundled modern SQLite in WAL mode, items, collections, tags, notes, annotations, storage paths), and `zn-search` (FTS5 full-text index and query engine).
+- **Domain logic**: `zn-ops` (duplicate detection/merging, batch operations), `zn-notes`, `zn-io` (native RIS, BibTeX, CSL JSON, EndNote XML, PubMed, RDF, MODS importers/exporters), `zn-bbt` (Better BibTeX key formulas, pin management, auto-export), and `zn-cite` (`hayagriva` integration and CSL helpers).
+- **PDF and annotations**: `zn-pdf` and `zn-pdf-annot` (built on `hayro-syntax` / `hayro-interpret` 0.8 for geometry, text extraction, and Zotero-compatible annotation persistence).
+- **External protocols and plugins**: `zn-sync` (zotero.org Web API v3 and local `zotero.sqlite` sync), `zn-connector` & `zn-zport` (Zotero Connector protocol and BBT JSON-RPC/CAYW endpoints), `zn-mcp` (MCP tool definitions and handlers), `zn-plugin-sup` (plugin manifest validation, permissions, and supervisor state), and `zn-connector-host` (standalone pure-Rust native-messaging host binary for Chrome/Edge).
 
-### Core in the same process
+Settings, state files and the default library live in per-OS directories: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME` on Linux. An explicit `APPDATA` environment variable overrides the location on every OS (used by tests and isolated benchmarks).
 
-`gpui-ui/src/core.ts` decides where the core runs:
-
-| Setting | Behaviour |
-| --- | --- |
-| `ZN_DB=<library copy>` | The app starts the core itself on that database and starts an HTTP server on loopback. |
-| `ZN_DB` plus `ZN_CORE_DIRECT=1` | No HTTP at all. `gpui-ui/src/api.ts` calls the core's `handleApi(Request, db)` directly. Nothing else (MCP, connector, a browser) can reach the core, and web tabs and the web note editor are off. |
-| neither | An external core at `ZN_URL` (default `http://127.0.0.1:23160`). |
-| packaged exe | Always runs the core in-process. The database comes from `core/src/library-location.ts` (see [Database](database.md)). |
-
-Settings, state files and the default library go in per-OS folders chosen by `core/src/platform-dirs.ts`: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS, and on Linux `$XDG_CONFIG_HOME` (`~/.config`) for settings and `$XDG_DATA_HOME` (`~/.local/share`) for data. An explicit `APPDATA` wins on every OS, which tests rely on.
-
-The core writes to its database. An unpackaged run refuses the real library path unless `ZN_ALLOW_REAL_DB=1`; use a `VACUUM INTO` copy for development.
-
-### Ports
+## Ports
 
 | Port | Owner | Purpose |
 | --- | --- | --- |
-| 23120 | `core/src/server.ts` | The core HTTP API under `/api`, the MCP endpoint `/mcp`, and static mounts `/reader-host/` and `/note-host/`. Default for the packaged app; an unpackaged in-process run defaults to 23161 (`ZN_PORT` overrides). If the wanted port is taken, the core takes a free loopback port and leaves sync and port 23119 to the other instance. |
-| 23119 | `core/src/zport/index.ts` | The Zotero-compatible "Zotero port" for the Zotero Connector extension and Better BibTeX endpoints. Started by `gpui-ui/src/services.ts`, only while Zotero itself is not holding the port, retried every 30 seconds. |
-| 23125 | `word/addin/McpServer.cs` | The Word add-in's own MCP server (setting `mcpPort`, default 23125; `mcpEnabled`, default on). Separate from the core's `/mcp`. |
+| 23120 | `zn-services::connector_server` | Core HTTP API under `/api`, MCP endpoint `/mcp`, and UI reveal routes (`/api/ui/reveal`, `/api/ui/selection`). If occupied, Zinc binds a free loopback port. |
+| 23119 | `zn-services::connector_server` | Zotero-compatible connector port for the official Zotero Connector extension and Better BibTeX HTTP/JSON-RPC endpoints. Bound only when desktop Zotero is not holding it. |
+| 23125 | `word/addin/McpServer.cs` | The Word add-in's own MCP server (bearer-token authenticated, loopback only, rejects requests with an `Origin` header). |
 
 Details of the routes are in [HTTP API](http-api.md).
 
-### Services
+## PDF rendering and Reading View
 
-`gpui-ui/src/services.ts` runs in the packaged app (or with `ZN_SERVICES=1`): the Zotero port, two-way sync with the local Zotero library, the PDF text-extraction pool, the native folder dialog for Settings, and clean shutdown. `ZN_SYNC=0` and `ZN_ZPORT=0` turn two of them off.
+The PDF reader (`zn-ui-reader`) uses pure-Rust **`hayro` 0.8** for both page rasterization and text/layout extraction — no external PDFium shared library and no JavaScript document worker.
 
-### Worker threads
+- Opening a 3-page PDF and extracting words takes ~4.0 ms; rasterizing a page at 2× HiDPI (`1224×1584`) takes ~15.9 ms on background worker threads so the GPUI UI thread stays responsive.
+- Document intelligence (bibliography references, inline citations, figures and tables) runs in ~1.1 ms, full-document search in ~0.07 ms, and continuous Reading View structured reflow in ~0.46 ms.
+- Because `hayro` is pure Rust, the exact same PDF rendering and Reading View pipeline runs natively on Windows, Linux, macOS and inside the browser WebAssembly bundle (`zn-gpui-web`).
 
-| Worker | Source | Notes |
-| --- | --- | --- |
-| Translate pool | `core/src/translate/pool.ts`, `worker.ts` | Runs Zotero translators. Up to 2 workers, one job at a time each, 60 s default timeout, replaced after a timeout or 50 jobs. See [Translators](translators.md). |
-| PDF extract pool | `core/src/extract/pool.ts`, `pdf-worker.ts` | Runs Zotero's document-worker (pdf.js) for full-text extraction. Hard per-job timeout, workers recycled after 40 jobs. |
-| Prefetch worker | `gpui-ui/src/prefetch.ts`, `prefetch-worker.ts` | Answers the first screen's GET requests from a read-only connection while the main thread creates the window. Needs `ZN_DB`; `ZN_PREFETCH=0` turns it off. |
-| Document-structure worker | `gpui-ui/src/reader/structure/worker.ts`, `docworker-entry.ts` | Runs Zotero's document-worker for the reading view (citations, figures, layout). |
+## Sandboxed WebAssembly plugins
 
-## PDF rendering: `gpui-ui/native/pdf`
+`zn-wasm-runtime` embeds **Wasmtime 50** (with Cranelift and the WebAssembly Component Model) directly inside `zinc-gpui` — no separate sidecar process is needed.
 
-A Rust cdylib (`zn_pdf`) that renders pages with PDFium (loaded at run time from `pdfium.dll`, `libpdfium.so` or `libpdfium.dylib`) and uses the pure-Rust `hayro` crate for the text layer, links and outline. `hayro` also renders when PDFium cannot be loaded (`ZN_PDF_BACKEND=hayro` forces it). The app loads `zn_pdf.dll` (`libzn_pdf.so`, `libzn_pdf.dylib`) through `bun:ffi` in `gpui-ui/src/reader/pdf.ts`; rendering jobs run on Rust worker threads and are polled from JS so the UI thread is never blocked. See [Building](building.md) for how the DLL is built.
+- Plugins target the `zinc:plugin@0.1.0` WIT world and can be installed directly from `.znplugin`, `.zplugin`, or `.zip` archives, a `manifest.json` file, or an unpacked folder via Settings > Plugins or the Plugin Manager modal.
+- Compiled components are cached locally for fast startup, capability grants are enforced on every host call, and two-step **Uninstall** cleanly stops the component and removes its installed files, preferences, grants, and data directory without touching the library.
 
-## Web view pages
+## Web views (`zn-ui-webview`)
 
-GPUIX has no web-view element, so the few places that need web content use a native web view through `webview-bun`: WebView2 on Windows, WebKitGTK 6 on Linux and `WKWebView` on macOS. `gpui-ui/src/webview/host.ts` creates each web view in a popup window owned by the main window (a frameless one on Windows) and keeps it positioned over a placeholder element. Nothing is created until first use and it is destroyed on release, because the WebView2 processes cost roughly 100 to 200 MB.
+GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUBs, and institutional library sign-in need a web engine. `zn-ui-webview` uses `wry` (WebView2 on Windows, WebKitGTK on Linux, `WKWebView` on macOS) and creates web views lazily on first use, destroying them when closed so idle library browsing pays zero browser memory overhead.
 
-The OS calls for placing the popup are picked once in `gpui-ui/src/webview/popup.ts`: `win32.ts` on Windows, `x11.ts` on Linux and `cocoa.ts` on macOS. Each loads its libraries lazily.
+## Browser WebAssembly edition (`zn-gpui-web`)
 
-- **Linux.** The web view is a GTK 4 window over the app window, which only works when both are X11 windows. `gpui-ui/src/shell/linuxDisplay.ts` runs first in `main.tsx` and moves the app to X11 (XWayland on a Wayland desktop) before GPUIX loads. `ZN_WAYLAND=1` keeps native Wayland, with no web view. The same file turns off GTK's desktop portal for printing outside Flatpak, because the portal can hang where it has no dialog to show (WSLg).
-- **macOS.** The `WKWebView` is reparented into GPUI's own view (`cocoa.ts`, with Objective-C calls through `gpui-ui/src/shell/objc.ts`).
-- **Printing.** Linux prints through the GTK dialog and CUPS (`gpui-ui/src/reader/printGtk.ts`), macOS through PDFKit (`gpui-ui/src/reader/printMac.ts`).
+`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, and the full desktop interface.
 
-| Page | Directory | Served at | Used for |
-| --- | --- | --- | --- |
-| Reader host | `reader-host/` | `/reader-host/` | Web tabs: HTML snapshots and EPUBs, in Zotero's web reader (`WebTabView.tsx`) |
-| Note host | `note-host/` | `/note-host/` | Zotero's note editor in the item pane (`gpui-ui/src/webview/notes.ts`) |
+- As a standalone web page, it runs a read-only demo library.
+- Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges database queries to either the browser's OPFS SQLite library or the native messaging host.
 
-`gpui-ui/src/webview/mounts.ts` registers the two static mounts on the core server. If a `dist/` folder is missing, that mount is left out and the feature falls back (web tabs open in the default app; notes use the built-in Markdown editor). Both builds need the upstream clones under `vendor/`, built by `reader-host/build.sh` and `note-host/build.sh`.
+## External Windows components
 
-## The core: `core/`
-
-`core/src/api.ts` is the request router; `core/src/server.ts` wraps it in `Bun.serve`. Feature areas have their own folders and route modules: `additems/`, `bbt/` (Better BibTeX), `cite/` (citation styles and formatting), `duplicates/`, `files/`, `fulltext/` (Find Full Text), `import/` and `io/`, `integrations/`, `maintenance/`, `references/`, `searches/`, `sync/` (local Zotero), `websync/` (zotero.org), `translate/`, `update/` (auto-update logic), `mcp/`, `connector/` and `zport/`.
-
-### Full-text engine
-
-Find Full Text runs the zotero-fulltext engine as a WebAssembly module (`core/src/fulltext/wasm.ts` loads `core/vendor/fulltext-wasm/fulltext.wasm`; `host.ts` is the Bun host that performs the engine's effects). The engine is built in a separate private repository (`ABorakati/zotero-fulltext`) and is not in this repo. A fresh checkout needs at least an empty placeholder file at that path; see [Building](building.md) and [Testing](testing.md).
-
-### SQLite library
-
-One SQLite file in WAL mode holds items (as Zotero Web API JSON plus query columns), collections, tags, annotations, the sync outbox and settings state. See [Database](database.md).
-
-## The GPUIX fork
-
-On Windows the app runs a locally built `@gpuix/native` addon instead of the npm 0.11.0 binary. (Linux and macOS use the npm binary.) It adds a `cacheRegion` style key so that unchanged regions (sidebar, toolbar, item pane) are replayed instead of rebuilt when only the list scrolls. The source is the private repository `ABorakati/gpuix`, branch `zn-cache`. The addon is copied over the npm binary by hand after every `bun install`; without it the app still works with whole-window redraws. Instructions are in `gpui-ui/scripts/README.md` ("Custom GPUIX native addon") and summarised in [Building](building.md).
-
-## Word add-in: `word/`
-
-Windows only.
+### Word add-in (`word/`)
 
 | Part | Technology | Role |
 | --- | --- | --- |
-| `word/addin/` | C#, .NET Framework 4.8, COM add-in (no VSTO runtime, no admin rights) | Registers with Word per user, hosts the sidebar in a Custom Task Pane, reads the library read-only through `winsqlite3.dll` (`Sqlite.cs`, `Library.cs`), and runs the MCP server (`McpServer.cs`) |
-| `word/sidebar/` | TypeScript, bundled by `build.ts` | The sidebar UI (`main.ts`), the popup, and the agent API (`agent-main.ts`) that executes MCP tools in a hidden WebView2 (`AgentHost.cs`) |
-| `word/harness/` | C# | Test harness used by the end-to-end tests |
+| `word/addin/` | C#, .NET Framework 4.8, COM add-in (per-user HKCU, no admin rights) | Hosts the sidebar in a Custom Task Pane, reads the library read-only through `winsqlite3.dll`, and runs the Word MCP server on port 23125 |
+| `word/sidebar/` | TypeScript, bundled by `build.ts` | Sidebar UI, citation hover popup, and hidden WebView2 agent host for MCP tools |
+| `word/harness/` | C# | End-to-end test harness |
 
-The add-in finds the library with the same rule as `core/src/library-location.ts` (`word/addin/Settings.cs` mirrors it). The link to a running app is optional (`ZnClient.cs`, default `http://127.0.0.1:23120`). The MCP server requires a bearer token stored per user and refuses requests that carry an `Origin` header.
+### Browser connector host (`core/native/crates/zn-connector-host`)
 
-## Browser connector host: `connector-host/`
+`zotero-next-host.exe` is a pure-Rust native-messaging host launched by Chrome or Edge for the Zinc Connector extension. It embeds `zn-connector` and `zn-db` directly against the library SQLite file so saving pages, PDFs and references works with Zinc closed. `connector-host/install.ps1` and `uninstall.ps1` register and remove its HKCU native-messaging manifest.
 
-Windows only.
+### Open in Zinc: showing an item from outside the app
 
-`zotero-next-host.exe` is a Bun-compiled native-messaging host started by Chrome or Edge for the Zinc Connector extension (a fork kept in a separate repository). It embeds `core/src/connector` and runs the same connector handlers as port 23119 directly against the library database, so saving works with the app closed. It is registered per user in HKCU by `connector-host/install.ps1`. Protocol framing is in `connector-host/src/frames.ts`.
+When the Word add-in or connector popup triggers **Open in Zinc**:
 
-## Open in Zinc: showing an item from outside the app
+1. The caller launches `zinc-gpui.exe` if needed, waits for port 23120, and sends `POST /api/ui/reveal` with `{key, open: true}`.
+2. `zn-services` records the reveal request with a monotonic sequence number and resolves the best readable attachment (PDF, EPUB, or HTML snapshot).
+3. `zn-ui-state` drains service events, selects the item (switching to My Library if filtered out), scrolls the list to it, and opens the attachment tab when `open` is true.
 
-The Word sidebar and the browser connector's popup can ask the running app to show an item. The routes are in [HTTP API](http-api.md#the-apiui-routes).
+## Legacy Bun/SolidJS frontend (`gpui-ui/`)
 
-1. **The request.** The Word add-in (`word/addin/ZnClient.cs`, `Reveal`) starts the app if it is not running, waits up to about 40 seconds for its API, and posts `POST /api/ui/reveal` with `{key, open: true}`. The connector host (`connector-host/src/reveal.ts`) also posts reveal requests. The core keeps the latest one in memory with a sequence number (`core/src/connector/state.ts`). With `open: true` it also picks the item's readable attachment (the one asked for, else the PDF, else the EPUB, else the HTML snapshot).
-2. **Raising the window.** The app does not raise its own window. After a successful post the add-in does it (`BringToFront`): it looks for a visible window titled `Zinc` and of class `Zed::Window` (the GPUI app; `BasicWindowClass` is the old app), restores it if minimised and brings it forward.
-3. **The poll.** The app polls `GET /api/ui/selection` every 1.5 seconds (`gpui-ui/src/shell/revealRequests.ts`) and acts when `reveal.seq` changes. A request that is more than 60 seconds old when the app first looks is ignored.
-4. **A file.** If the request carries `open`, `gpui-ui/src/platform.ts` selects the item and opens that attachment in the reader.
-5. **No file.** Otherwise it calls `store.revealItem(key)` (`gpui-ui/src/store.ts`). That finds the item's row: in the rows already loaded, or else through `GET /api/items/index` with the list's current query. When the item is not in this view it switches to My Library with no search or filter and asks again. If even My Library does not list it, it gives up and returns `false`. Otherwise it selects the item and sets `scrollRequest` (`{index, seq}`). The duplicates view and full-text results are not plain listings, so they always switch to My Library.
-6. **The scroll.** `gpui-ui/src/table/Table.tsx` and `gpui-ui/src/cards/CardList.tsx` follow `scrollRequest`. The new list is still arriving (its row count, then the group headers that move every row down), so for `REVEAL_SETTLE_MS` (3 seconds) after a request they scroll again each time the row count changes.
-
-`gpui-ui/scripts/shot-reveal.tsx` checks the last two steps headlessly; see [Testing](testing.md#headless-screenshot-scripts).
+Before the pure-Rust `gpui-rs/` rewrite, Zinc ran as a TypeScript/SolidJS app on Bun (`gpui-ui/`) using GPUIX (`@gpuix/native`), a Rust/PDFium cdylib (`gpui-ui/native/pdf`), and a separate `zhw` Wasmtime sidecar (`plugin-host-wasmtime`). Those directories remain in the repository for reference and legacy tests, while `gpui-rs/` and `core/native/` are the primary architecture for all current builds.

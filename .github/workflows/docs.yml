@@ -8,6 +8,8 @@ on:
     paths:
       - "docs/**"
       - "website/**"
+      - "README.md"
+      - "gpui-rs/assets/**"
       - "gpui-ui/assets/**"
       - "word/sidebar/**"
       - "core/src/cite/**"
@@ -16,8 +18,11 @@ on:
     paths:
       - "docs/**"
       - "website/**"
+      - "README.md"
+      - "gpui-rs/assets/**"
       - "gpui-ui/assets/**"
       - "word/sidebar/**"
+      - "core/src/cite/**"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

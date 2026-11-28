@@ -10,27 +10,25 @@ const layers: { title: string; parts: Part[] }[] = [
 	{
 		title: "The app",
 		parts: [
-			{ name: "Bun", role: "Runs the app, and compiles it into one executable per system (ahead of time on Windows).", logo: L("siBun") },
-			{ name: "TypeScript", role: "The language of the app, the core and the Word sidebar.", logo: L("siTypescript") },
-			{ name: "Solid", role: "The components the interface is built from.", logo: L("siSolid") },
-			{ name: "GPUI", role: "Zed's GPU interface toolkit draws the window, through GPUIX. No browser engine in the main window.", logo: L("siZedindustries") },
+			{ name: "Rust", role: "The desktop app, library core, citation engine, PDF reader and browser build compile from one Rust codebase — no JS/Bun runtime in the desktop app.", logo: L("siRust") },
+			{ name: "GPUI", role: "Zed's GPU-accelerated Rust UI framework (gpui on desktop, gpui_web + gpui_wgpu in the browser). No browser engine in the main window.", logo: L("siZedindustries") },
+			{ name: "WebAssembly", role: "Runs the same desktop app in a browser tab (WebGPU / WebGL2) and isolates third-party plugins in a Wasmtime sandbox.", logo: L("siWebassembly") },
 		],
 	},
 	{
 		title: "Your library and papers",
 		parts: [
-			{ name: "SQLite", role: "The library is one Zotero-format SQLite file, read and written in place.", logo: L("siSqlite") },
-			{ name: "Rust", role: "The PDF engine, zn_pdf.dll: PDFium draws the pages, hayro reads text, links and outline.", logo: L("siRust") },
-			{ name: "WebAssembly", role: "The full-text search engine runs as a WebAssembly module.", logo: L("siWebassembly") },
-			{ name: "Zotero's translators", role: "Zotero's own translators for import, export and saving from the web; citeproc-js formats citations.", icon: "languages" },
+			{ name: "SQLite", role: "The library is one Zotero-format SQLite file on disk, or SQLite WebAssembly with IndexedDB / OPFS in the browser.", logo: L("siSqlite") },
+			{ name: "hayro & Hayagriva", role: "Pure-Rust PDF rendering (hayro), text extraction, reflowed Reading View, and CSL 1.0.2 citation formatting (hayagriva, with embedded QuickJS citeproc-js fallback).", icon: "file-text" },
+			{ name: "Zotero's translators", role: "Zotero's own translators for web saving, import and export, plus native Rust importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
 		],
 	},
 	{
 		title: "Connections",
 		parts: [
-			{ name: "MCP", role: "MCP servers in the core and in the Word add-in let AI agents search and edit.", logo: L("siModelcontextprotocol") },
-			{ name: ".NET", role: "The Word add-in: C# on .NET Framework 4.8, with a WebView2 sidebar.", logo: L("siDotnet") },
-			{ name: "Chrome and Edge", role: "The browser connector saves through native messaging, with the app closed.", logo: L("siGooglechrome") },
+			{ name: "MCP", role: "Built-in MCP servers in the Rust core and the Word add-in let AI agents search and edit your library and documents.", logo: L("siModelcontextprotocol") },
+			{ name: ".NET", role: "The Word add-in: C# on .NET Framework 4.8 with a WebView2 sidebar, plus Office.js support.", logo: L("siDotnet") },
+			{ name: "Chrome and Edge", role: "The browser connector saves through native messaging with the app closed and opens the same Rust app in a browser tab.", logo: L("siGooglechrome") },
 		],
 	},
 ];

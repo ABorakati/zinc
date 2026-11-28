@@ -7,7 +7,7 @@ const base = import.meta.env.BASE_URL;
 const version = "0.1.18";
 const released = "17 Nov 2026";
 const latest = "https://github.com/ABorakati/zinc/releases/latest";
-// the browser edition (gpui-ui/web, attached to releases by .github/workflows/web.yml)
+// the browser edition (gpui-rs/crates/zn-gpui-web, attached to releases by .github/workflows/web.yml)
 const webZip = `https://github.com/ABorakati/zinc/releases/download/v${version}/Zinc-Web-v${version}.zip`;
 // the AppImage and the disk image (gpui-ui/scripts/appimage.ts, dmg.ts) are attached to releases by .github/workflows/desktop-packages.yml
 const releases = "https://github.com/ABorakati/zinc/releases";
@@ -36,7 +36,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 						<tr style="--r:0"><td>Linux</td><td><a href="#linux-mac">AppImage</a>, x86-64</td></tr>
 						<tr style="--r:1"><td>macOS</td><td><a href="#linux-mac">13 or later</a>, Apple Silicon</td></tr>
 						<tr style="--r:1"><td>Installs to</td><td>your user, no admin</td></tr>
-						<tr style="--r:2"><td>Size</td><td>about 100 to 145 MB</td></tr>
+						<tr style="--r:2"><td>Size</td><td>about 53 to 62 MB</td></tr>
 						<tr style="--r:3"><td>Updates</td><td>signed auto-update</td></tr>
 						<tr style="--r:4"><td>Released</td><td class="typed-date">{released}</td></tr>
 					</tbody>
@@ -135,8 +135,8 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 		<div class="wrap volume" style="align-items: start">
 			<div class="prose">
 				<h2 class="h2" style="margin-bottom: 1.1rem">The browser edition</h2>
-				<p>The same interface and core, built for the browser: GPUI, SQLite and PDFium compiled to WebAssembly, with Zotero's layout analysis for the reader. It runs in a recent Chrome, Edge, Firefox or Safari on any system, with nothing to install.</p>
-				<p>It opens a read-only demo library of well-known papers and a demo article: you can browse, search and read, but not change it. To keep a library in your browser, install the Zinc Connector; web tabs, sync and anything that needs your disk are in the desktop app only. <a href={`${base}demo/`}>Try it here first</a>, nothing to download.</p>
+				<p>The same pure-Rust GPUI interface, SQLite library core and <code>hayro</code> PDF engine compiled to WebAssembly, with reflowed Reading View and <code>hayagriva</code> citations built in — no PDFium or separate worker download. It works offline over local HTTP in a recent Chrome, Edge, Firefox or Safari on any system, with nothing to install.</p>
+				<p>It opens a demo library of well-known papers and a demo article: you can browse, search, edit and read, and your edits persist locally in IndexedDB (add <code>?reset=1</code> to reset). To open your desktop library in a browser tab, install the Zinc Connector; web tabs, sync and anything that needs your disk stay in the desktop app. <a href={`${base}demo/`}>Try it here first</a>, nothing to download.</p>
 				<div class="actions" style="margin-top: 1.5rem">
 					<a class="btn btn-primary" href={webZip}><Icon name="download" />Download the browser edition (zip)</a>
 					<a class="btn btn-outline" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Open the demo</a>
@@ -145,9 +145,9 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 			<div class="card">
 				<div class="card-head"><span>ZN {version}</span><span>Browser</span></div>
 				<ol class="card-steps">
-					<li><div><strong>Unzip it.</strong><p><code>Zinc-Web-v{version}.zip</code>, about 60 MB unpacked.</p></div></li>
+					<li><div><strong>Unzip it.</strong><p><code>Zinc-Web-v{version}.zip</code>, about 31 MB unpacked (~10.4 MB gzipped).</p></div></li>
 					<li><div><strong>Serve the folder.</strong><p>In the folder: <code>python3 -m http.server 8080</code>, or any static file server. Browsers only run WebAssembly over http://, not from a file opened on disk.</p></div></li>
-					<li><div><strong>Open it.</strong><p><code>http://localhost:8080</code>. Add <code>?open=demo</code> to open the demo article in the reader.</p></div></li>
+					<li><div><strong>Open it.</strong><p><code>http://localhost:8080</code>. Add <code>?open=demo</code> to open the demo article in the reader, or <code>?open=demo&amp;view=reading</code> for Reading View.</p></div></li>
 				</ol>
 			</div>
 		</div>
@@ -168,7 +168,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 				</div>
 				<div class="ledger-row">
 					<h3><span class="row-icon"><Icon name="hammer" size={18} /></span>Build from source</h3>
-					<p>Bun 1.4.4 and Rust on Windows, Linux or macOS; Inno Setup 7 for the Windows installer. No Node or npm.</p>
+					<p>Rust (cargo) on Windows, Linux or macOS; Inno Setup 7 for the Windows installer. Zero Bun or Node needed for the desktop app.</p>
 					<a class="btn btn-ghost btn-sm" href={`${base}developer-guide/building/`}>Building guide<Icon name="arrow-right" size={14} /></a>
 				</div>
 			</div>

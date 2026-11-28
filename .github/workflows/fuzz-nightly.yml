@@ -98,3 +98,65 @@ jobs:
           path: fuzz-out/
           retention-days: 30
           if-no-files-found: warn
+
+  fuzz-rust:
+    name: Fuzz Rust (gpui-rs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GTK, WebKitGTK, XKB, and Vulkan development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libssl-dev
+
+      - name: Cache Cargo registry and gpui-rs target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpui-rs/target
+          key: cargo-gpui-rs-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-gpui-rs-fuzz-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fuzz Rust suite
+        env:
+          ZN_FUZZ_RUNS: ${{ inputs.runs || '5000' }}
+          ZN_FUZZ_SEED: ${{ inputs.seed }}
+        run: |
+          set -o pipefail
+          cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust -- --nocapture 2>&1 | tee "$RUNNER_TEMP/fuzz-rust.log"
+
+      # Runs even when the fuzz step failed: the replay lines are the point.
+      - name: Collect Rust failure seeds
+        if: always()
+        run: |
+          mkdir -p fuzz-rust-out
+          cp "$RUNNER_TEMP/fuzz-rust.log" fuzz-rust-out/fuzz-rust.log 2>/dev/null || true
+          { grep -E '^\[fuzz\] FAILED|^ *replay:' fuzz-rust-out/fuzz-rust.log || true; } > fuzz-rust-out/failure-seeds.txt
+          echo "failure seed lines: $(wc -l < fuzz-rust-out/failure-seeds.txt)"
+          cat fuzz-rust-out/failure-seeds.txt
+
+      - name: Upload Rust failure seeds
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-rust-failures-${{ github.run_id }}
+          path: fuzz-rust-out/
+          retention-days: 30
+          if-no-files-found: warn

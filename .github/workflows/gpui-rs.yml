@@ -1,6 +1,8 @@
 name: GPUI Native Rust
 
-# Cross-platform tests and Bun-free / Node-free standalone release packaging for gpui-rs.
+# Cross-platform tests, wasm32 compile verification, and Bun-free / Node-free standalone release packaging for gpui-rs.
+# Build jobs run with a read-only token; attaching packages and provenance attestations to a GitHub Release runs in the
+# permission-separated `release` job below, which checks nothing out and runs no repository code.
 on:
   push:
     branches: [main]
@@ -19,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version label (e.g. v0.1.0); defaults to gpui-rs/Cargo.toml version"
+        description: "Attach the desktop packages to this existing release (e.g. v0.1.0); empty: build artifacts only"
         required: false
         default: ""
 
@@ -81,6 +83,39 @@ jobs:
         shell: bash
         run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir gpui-rs/target
 
+  wasm32:
+    name: wasm32 check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Add wasm32-unknown-unknown target
+        shell: bash
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and wasm32 targets
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpui-rs/target
+            core/native/target
+          key: cargo-wasm32-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'core/native/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-wasm32-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check gpui-rs zn-gpui-web for wasm32-unknown-unknown
+        shell: bash
+        run: cargo check --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target wasm32-unknown-unknown --locked --target-dir gpui-rs/target
+
+      - name: Check core/native zn-core-wasm for wasm32-unknown-unknown
+        shell: bash
+        run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
+
   package:
     name: package (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
@@ -124,15 +159,14 @@ jobs:
           restore-keys: |
             cargo-gpui-rs-pkg-${{ runner.os }}-${{ runner.arch }}-
 
-      # Fetch static Lucide SVG icons and citeproc_commonjs.js directly via curl+tar (zero Bun/Node required).
-      - name: Stage static vendor assets (Lucide SVGs & citeproc_commonjs.js)
+      # Lucide SVGs are checked into gpui-rs/assets/icons; fetch only citeproc_commonjs.js via curl+tar (zero Bun/Node required).
+      - name: Stage static vendor assets (citeproc_commonjs.js; icons from gpui-rs/assets/icons)
         shell: bash
         run: |
+          test -d gpui-rs/assets/icons
           ASSETS_DIR="$RUNNER_TEMP/zinc-static-assets"
-          mkdir -p "$ASSETS_DIR/lucide" "$ASSETS_DIR/citeproc"
-          curl -fsSL https://registry.npmjs.org/lucide-static/-/lucide-static-0.544.0.tgz | tar -xz -C "$ASSETS_DIR/lucide" --strip-components=1 package/icons
+          mkdir -p "$ASSETS_DIR/citeproc"
           curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$ASSETS_DIR/citeproc" --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_ICONS_DIR=$ASSETS_DIR/lucide/icons" >> "$GITHUB_ENV"
           echo "ZN_CITEPROC_JS=$ASSETS_DIR/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
       - name: Package Windows ZIP & Inno Setup installer
@@ -186,3 +220,57 @@ jobs:
             gpui-rs/dist/release/*.sha256
             gpui-rs/dist/release/*.version
           retention-days: 14
+
+  # Attaches the packaged Windows/macOS/Linux installers & archives to the release. It does not check anything out and runs
+  # nothing from the repository: it downloads the artifacts, signs provenance attestations, and uploads them.
+  release:
+    needs: package
+    if: github.event_name == 'release' || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # gh release upload
+      id-token: write # build provenance attestations of the desktop packages
+      attestations: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+    steps:
+      - name: Download packaged desktop artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: zinc-gpui-rs-*
+          merge-multiple: true
+          path: release-assets
+
+      # a signed statement that these packages were built by this workflow from this commit: `gh attestation verify <file> -R ABorakati/zinc`
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/*.AppImage
+            release-assets/*.tar.gz
+
+      - name: Attach desktop packages to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/*.AppImage
+            release-assets/*.tar.gz
+            release-assets/*.sha256
+            release-assets/*.version
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No packaged desktop release assets found to upload."
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber

@@ -2225,3 +2225,513 @@ fn test_4_wasm_shared_core_parity_and_alignment() {
         );
     }
 }
+
+// =================================================================================================
+// Test 5 — Word Tracked Changes: Deleted Citations Renumber & Preserve Clean Bibliography
+// =================================================================================================
+
+#[test]
+fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliography() {
+    // Word `WdRevisionType` constants matching `word/addin/WordDoc.cs`
+    const WD_REVISION_NONE: u8 = 0;
+    const WD_REVISION_INSERT: u8 = 1;
+    const WD_REVISION_DELETE: u8 = 2;
+
+    #[derive(Clone)]
+    struct WordTrackedField {
+        citation_id: &'static str,
+        item_key: &'static str,
+        note_index: usize,
+        revision: u8,
+    }
+
+    // 1. Seed a throwaway SQLite library with 6 distinct academic papers and start live `zn-services`
+    let fixture = TempLibraryFixture::empty("t5-tracked-changes").expect("empty fixture");
+    let papers: Vec<(&str, Value)> = vec![
+        (
+            "TC000001",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Alpha prospective calibration of radiology foundation models",
+                "creators": [{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }],
+                "publicationTitle": "The Lancet Digital Health",
+                "volume": "8",
+                "pages": "10-22",
+                "date": "2026-01-15",
+                "DOI": "10.5555/tc.alpha.2026"
+            }),
+        ),
+        (
+            "TC000002",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Beta hepatobiliary enhanced recovery protocol",
+                "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }],
+                "publicationTitle": "New England Journal of Medicine",
+                "volume": "394",
+                "pages": "101-114",
+                "date": "2025-11-10",
+                "DOI": "10.5555/tc.beta.2025"
+            }),
+        ),
+        (
+            "TC000003",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Gamma surgical outcomes meta-analysis across registries",
+                "creators": [{ "creatorType": "author", "firstName": "Elena", "lastName": "Vance" }],
+                "publicationTitle": "Nature Medicine",
+                "volume": "32",
+                "pages": "210-225",
+                "date": "2025-07-04",
+                "DOI": "10.5555/tc.gamma.2025"
+            }),
+        ),
+        (
+            "TC000004",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Delta footnote methodology for perioperative risk scoring",
+                "creators": [{ "creatorType": "author", "firstName": "Marcus", "lastName": "Chen" }],
+                "publicationTitle": "BMJ",
+                "volume": "390",
+                "pages": "e081234",
+                "date": "2025-03-19",
+                "DOI": "10.5555/tc.delta.2025"
+            }),
+        ),
+        (
+            "TC000005",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Epsilon reviewer-inserted validation cohort study",
+                "creators": [{ "creatorType": "author", "firstName": "Priya", "lastName": "Nair" }],
+                "publicationTitle": "Annals of Surgery",
+                "volume": "283",
+                "pages": "412-424",
+                "date": "2026-05-01",
+                "DOI": "10.5555/tc.epsilon.2026"
+            }),
+        ),
+        (
+            "TC000006",
+            json!({
+                "itemType": "book",
+                "title": "Zeta uncited reference monograph in library",
+                "creators": [{ "creatorType": "author", "firstName": "Richard", "lastName": "McElreath" }],
+                "publisher": "CRC Press",
+                "date": "2024",
+                "ISBN": "978-0367139919"
+            }),
+        ),
+    ];
+
+    {
+        let db = fixture.open_db().expect("open temp db");
+        for (key, data) in &papers {
+            create_item(
+                &db,
+                data.as_object().unwrap(),
+                Some(1),
+                CreateItemOptions {
+                    key: Some((*key).to_owned()),
+                    now_iso: Some("2026-06-01T00:00:00Z".to_owned()),
+                },
+            )
+            .expect("seed tracked-changes paper");
+        }
+    }
+
+    let mut mgr = ServicesManager::new();
+    let (_, api_port) = mgr
+        .start_dual(0, 0, Some(fixture.db_path_str().unwrap().to_owned()))
+        .expect("start dual server for tracked-changes test");
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let agent = http_agent();
+
+    // Verify live `zn-services` serves IEEE style XML and en-US locale XML over HTTP
+    let style_resp: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{api_base}/api/cite/styles/ieee"))
+            .call()
+            .expect("GET /api/cite/styles/ieee")
+            .into_body()
+            .read_to_string()
+            .unwrap(),
+    )
+    .expect("ieee style json");
+    assert!(
+        style_resp["xml"]
+            .as_str()
+            .is_some_and(|s| s.contains("<style")),
+        "GET /api/cite/styles/ieee must return CSL XML"
+    );
+
+    // Bracketed IEEE numeric CSL style matching CiteRuntime's built-in `ieee` `[1]..[N]` format
+    // so the test is 100% deterministic even when optional vendored CSL files are absent.
+    const IEEE_BRACKET_CSL: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>IEEE Bracket Numeric Test Style</title>
+    <id>http://www.zotero.org/styles/ieee</id>
+    <category citation-format="numeric"/>
+  </info>
+  <citation collapse="citation-number">
+    <layout prefix="[" suffix="]" delimiter=", ">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush">
+    <layout suffix=".">
+      <text variable="citation-number" prefix="[" suffix="] "/>
+      <group delimiter=", ">
+        <names variable="author"><name initialize-with=". " delimiter=", "/></names>
+        <text variable="title" quotes="true"/>
+        <text variable="container-title" font-style="italic"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+    let ieee_xml = IEEE_BRACKET_CSL.to_owned();
+
+    let locale_resp: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{api_base}/api/cite/locales/en-US"))
+            .call()
+            .expect("GET /api/cite/locales/en-US")
+            .into_body()
+            .read_to_string()
+            .unwrap(),
+    )
+    .expect("locale json");
+    let en_us_xml = locale_resp["xml"]
+        .as_str()
+        .expect("en-US locale xml")
+        .to_owned();
+
+    let mut live_items_by_key: HashMap<String, Value> = HashMap::new();
+    let mut csl_items_map: Map<String, Value> = Map::new();
+    for (key, _) in &papers {
+        let resp = agent
+            .get(&format!("{api_base}/api/items/{key}"))
+            .call()
+            .expect("GET /api/items/:key");
+        assert_eq!(resp.status().as_u16(), 200);
+        let detail: Value = serde_json::from_str(&resp.into_body().read_to_string().unwrap())
+            .expect("item detail json");
+        let item_data = detail.get("data").cloned().unwrap_or(detail);
+        csl_items_map.insert((*key).to_owned(), zotero_item_to_csl_json(&item_data));
+        live_items_by_key.insert((*key).to_owned(), item_data);
+    }
+
+    let mut locales = HashMap::new();
+    locales.insert("en-US".to_owned(), en_us_xml);
+    let runtime = CiteRuntime::new();
+
+    // Helper simulating the Word add-in scan (`WordDoc.cs`: filters out `wdRevisionDelete` fields
+    // before formatting document citations and refreshing the bibliography).
+    let format_word_pass = |fields: &[WordTrackedField]| -> (Vec<(String, String)>, Vec<String>, String) {
+        let active: Vec<&WordTrackedField> = fields
+            .iter()
+            .filter(|f| f.revision != WD_REVISION_DELETE)
+            .collect();
+
+        // 1. Format full document (preserving footnote `noteIndex` and repeated citations)
+        let citations_json: Vec<Value> = active
+            .iter()
+            .map(|f| {
+                json!({
+                    "citationID": f.citation_id,
+                    "noteIndex": f.note_index,
+                    "items": [{ "id": f.item_key }]
+                })
+            })
+            .collect();
+
+        let mut cited_items_obj = Map::new();
+        let mut unique_order: Vec<String> = Vec::new();
+        for f in &active {
+            if !cited_items_obj.contains_key(f.item_key) {
+                cited_items_obj.insert(
+                    f.item_key.to_owned(),
+                    csl_items_map[f.item_key].clone(),
+                );
+                unique_order.push(f.item_key.to_owned());
+            }
+        }
+
+        let doc_req = json!({
+            "styleXml": ieee_xml,
+            "locales": locales,
+            "lang": "en-US",
+            "citations": citations_json,
+            "items": Value::Object(cited_items_obj),
+            "uncited": [],
+            "wantBibliography": true
+        });
+        let doc_out: Value = serde_json::from_str(
+            &hayagriva_format_doc_json(&doc_req.to_string()).expect("format_doc"),
+        )
+        .expect("format_doc json");
+
+        let rendered_cites: Vec<(String, String)> = active
+            .iter()
+            .map(|f| {
+                let text = doc_out["citations"][f.citation_id]
+                    .as_str()
+                    .expect("formatted citation text")
+                    .to_owned();
+                (f.citation_id.to_owned(), text)
+            })
+            .collect();
+
+        let bib_entries: Vec<String> = doc_out["bibliography"]["entries"]
+            .as_array()
+            .expect("bibliography entries")
+            .iter()
+            .map(|e| e["html"].as_str().unwrap_or_default().to_owned())
+            .collect();
+
+        // 2. Also cross-check `CiteRuntime::format_document` and live HTTP `POST /api/cite/format`
+        let rt_items: Vec<Value> = unique_order
+            .iter()
+            .map(|k| live_items_by_key[k].clone())
+            .collect();
+        let rt_clusters: Vec<Vec<String>> = active
+            .iter()
+            .map(|f| vec![f.item_key.to_owned()])
+            .collect();
+        let (rt_cites, _rt_bib) = runtime
+            .format_document(
+                CiteRuntimeEngine::Hayagriva,
+                "ieee",
+                &rt_items,
+                &rt_clusters,
+                CiteOutputFormat::Text,
+            )
+            .expect("CiteRuntime IEEE document");
+        assert_eq!(rt_cites.len(), rendered_cites.len());
+        for (i, (_, doc_text)) in rendered_cites.iter().enumerate() {
+            assert_eq!(
+                rt_cites[i], *doc_text,
+                "CiteRuntime and hayagriva_format_doc must agree on citation #{i}"
+            );
+        }
+
+        let http_resp = agent
+            .post(&format!("{api_base}/api/cite/format"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "itemKeys": unique_order,
+                    "style": "ieee",
+                    "engine": "hayagriva",
+                    "format": "text"
+                })
+                .to_string(),
+            )
+            .expect("POST /api/cite/format");
+        assert_eq!(http_resp.status().as_u16(), 200);
+        let http_body: Value = serde_json::from_str(
+            &http_resp.into_body().read_to_string().unwrap(),
+        )
+        .expect("format json");
+        let http_bib = http_body["bibliography"]
+            .as_str()
+            .expect("http bibliography")
+            .to_owned();
+        let http_bib_lines: Vec<&str> = http_bib
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(
+            http_bib_lines.len(),
+            bib_entries.len(),
+            "live HTTP /api/cite/format bibliography count must match document bibliography"
+        );
+
+        (rendered_cites, bib_entries, http_bib)
+    };
+
+    // -------------------------------------------------------------------------
+    // Pass 1 (initial manuscript): 5 citations across 4 distinct papers
+    // (including 1 repeated citation + 1 footnote citation `noteIndex: 1`).
+    // -------------------------------------------------------------------------
+    let pass1_fields = vec![
+        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
+    ];
+    let (p1_cites, p1_bib, p1_http_bib) = format_word_pass(&pass1_fields);
+    assert_eq!(
+        p1_cites,
+        vec![
+            ("c1".to_owned(), "[1]".to_owned()),
+            ("c2".to_owned(), "[2]".to_owned()),
+            ("c3".to_owned(), "[3]".to_owned()),
+            ("c4_repeat".to_owned(), "[1]".to_owned()),
+            ("c5_footnote".to_owned(), "[4]".to_owned()),
+        ],
+        "Pass 1 must format 5 citations across 4 distinct papers (repeated c4=[1], footnote c5=[4])"
+    );
+    assert_eq!(p1_bib.len(), 4, "Pass 1 bibliography must contain 4 distinct entries");
+    let p1_bib_joined = p1_bib.join("\n");
+    assert!(p1_bib_joined.contains("Alpha prospective calibration"));
+    assert!(p1_bib_joined.contains("Beta hepatobiliary enhanced recovery"));
+    assert!(p1_bib_joined.contains("Gamma surgical outcomes"));
+    assert!(p1_bib_joined.contains("Delta footnote methodology"));
+    assert!(!p1_bib_joined.contains("Zeta uncited reference"));
+
+    // -------------------------------------------------------------------------
+    // Pass 2 (Track Changes ON): reviewer deletes citation #2 (`wdRevisionDelete`)
+    // and inserts a new citation (`TC000005`, `wdRevisionInsert`) at the end.
+    // Remaining active citations renumber cleanly `[1]..[4]`, deleted item vanishes
+    // from the bibliography, and no stale/doubled citation text appears.
+    // -------------------------------------------------------------------------
+    let pass2_fields = vec![
+        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_DELETE },
+        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c6_inserted", item_key: "TC000005", note_index: 0, revision: WD_REVISION_INSERT },
+    ];
+    let (p2_cites, p2_bib, p2_http_bib) = format_word_pass(&pass2_fields);
+    assert_eq!(
+        p2_cites,
+        vec![
+            ("c1".to_owned(), "[1]".to_owned()),
+            ("c3".to_owned(), "[2]".to_owned()),
+            ("c4_repeat".to_owned(), "[1]".to_owned()),
+            ("c5_footnote".to_owned(), "[3]".to_owned()),
+            ("c6_inserted".to_owned(), "[4]".to_owned()),
+        ],
+        "Pass 2 must exclude tracked-deleted c2 and cleanly renumber remaining citations [1]..[4]"
+    );
+    for (cid, text) in &p2_cites {
+        assert_eq!(
+            text.matches('[').count(),
+            1,
+            "citation {cid} must never contain doubled/stale bracket text: {text}"
+        );
+    }
+    assert_eq!(p2_bib.len(), 4, "Pass 2 bibliography must have 4 entries");
+    let p2_bib_joined = p2_bib.join("\n");
+    assert!(
+        !p2_bib_joined.contains("Beta hepatobiliary enhanced recovery")
+            && !p2_http_bib.contains("Beta hepatobiliary enhanced recovery"),
+        "tracked-deleted paper TC000002 MUST disappear from bibliography"
+    );
+    assert!(
+        p2_bib_joined.contains("Epsilon reviewer-inserted validation")
+            && p2_http_bib.contains("Epsilon reviewer-inserted validation"),
+        "newly inserted paper TC000005 MUST appear in bibliography"
+    );
+
+    // -------------------------------------------------------------------------
+    // Pass 3 (reviewer rejects the tracked deletion so citation #2 is restored):
+    // 3a: Rejecting deletion while keeping c6 produces clean [1]..[5] + 5 bib entries.
+    // 3b: Rejecting both tracked edits restores Pass 1 numbering & bibliography identically!
+    // -------------------------------------------------------------------------
+    let pass3_keep_insert = vec![
+        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
+        WordTrackedField { citation_id: "c6_inserted", item_key: "TC000005", note_index: 0, revision: WD_REVISION_NONE },
+    ];
+    let (p3a_cites, p3a_bib, _) = format_word_pass(&pass3_keep_insert);
+    assert_eq!(
+        p3a_cites,
+        vec![
+            ("c1".to_owned(), "[1]".to_owned()),
+            ("c2".to_owned(), "[2]".to_owned()),
+            ("c3".to_owned(), "[3]".to_owned()),
+            ("c4_repeat".to_owned(), "[1]".to_owned()),
+            ("c5_footnote".to_owned(), "[4]".to_owned()),
+            ("c6_inserted".to_owned(), "[5]".to_owned()),
+        ]
+    );
+    assert_eq!(p3a_bib.len(), 5);
+    assert!(p3a_bib.join("\n").contains("Beta hepatobiliary enhanced recovery"));
+
+    let (p3b_cites, p3b_bib, p3b_http_bib) = format_word_pass(&pass1_fields);
+    assert_eq!(
+        p3b_cites, p1_cites,
+        "Pass 3 restored citations must match Pass 1 identically"
+    );
+    assert_eq!(
+        p3b_bib, p1_bib,
+        "Pass 3 restored bibliography must match Pass 1 identically"
+    );
+    assert_eq!(
+        p3b_http_bib, p1_http_bib,
+        "Pass 3 live HTTP bibliography must match Pass 1 identically"
+    );
+
+    // -------------------------------------------------------------------------
+    // Corrupted / glued field-code JSON from older locked-tracking bug
+    // (`WordDoc.cs`: old JSON glued beside new JSON -> `{...}{...}`)
+    // Must be rejected gracefully with structured 4xx error without crashing the server,
+    // while subsequent valid requests continue succeeding!
+    // -------------------------------------------------------------------------
+    let glued_field_code = concat!(
+        r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c2","citationItems":[{"id":"TC000002"}]}"#,
+        r#"{"citationID":"c2","citationItems":[{"id":"TC000002","locator":"42"}]}"#
+    );
+    assert!(
+        parse_zotero_word_field_code(glued_field_code).is_none(),
+        "glued tracked-changes field code JSON must be rejected cleanly"
+    );
+
+    let glued_http_body = concat!(
+        r#"{"itemKeys":["TC000001"],"style":"ieee","engine":"hayagriva"}"#,
+        r#"{"itemKeys":["TC000002"],"style":"ieee","engine":"hayagriva"}"#
+    );
+    let bad_resp = agent
+        .post(&format!("{api_base}/api/cite/format"))
+        .header("Content-Type", "application/json")
+        .send(glued_http_body)
+        .expect("POST glued JSON to /api/cite/format");
+    assert_eq!(
+        bad_resp.status().as_u16(),
+        400,
+        "glued JSON payload must return structured HTTP 400"
+    );
+    let bad_json: Value = serde_json::from_str(&bad_resp.into_body().read_to_string().unwrap())
+        .expect("structured 400 JSON error");
+    assert!(
+        bad_json["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "400 response must include structured error message: {bad_json}"
+    );
+
+    // Server remains healthy and immediately serves valid requests after the malformed payload
+    let recovery_resp = agent
+        .post(&format!("{api_base}/api/cite/format"))
+        .header("Content-Type", "application/json")
+        .send(
+            json!({
+                "itemKeys": ["TC000001", "TC000002"],
+                "style": "ieee",
+                "engine": "hayagriva",
+                "format": "text"
+            })
+            .to_string(),
+        )
+        .expect("recovery POST /api/cite/format");
+    assert_eq!(recovery_resp.status().as_u16(), 200);
+    let recovery_json: Value =
+        serde_json::from_str(&recovery_resp.into_body().read_to_string().unwrap()).unwrap();
+    assert!(
+        recovery_json["bibliography"]
+            .as_str()
+            .unwrap()
+            .contains("Alpha prospective calibration")
+    );
+
+    mgr.stop_connector();
+}

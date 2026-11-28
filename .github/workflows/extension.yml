@@ -4,6 +4,8 @@ name: Browser extension
 # its library tab (WebAssembly). Not to be confused with web.yml, which builds the website's read-only demo of the app: that one has a
 # demo library and no extension. This one builds the library page for the extension (gpui-ui/web/build.ts --target extension) and
 # packs it into the connector (scripts/package.ts in the connector repo).
+# Note: for the pure-Rust `zn-gpui-web` extension library bundle (without gpui-ui), build with
+# `gpui-rs/scripts/build-wasm-app.ps1 -Target extension` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --target extension` (macOS/Linux).
 #   - every run: the unpacked zip as the artifact "zinc-connector-unpacked" (unzip it, then "Load unpacked" in chrome://extensions).
 #   - a published release (or release_tag by hand, for a release that exists): also Zinc-Connector-<version>.zip and
 #     Zinc-Connector-<version>-store.zip, attached to the release. The version comes from the tag: v0.2.0 -> 0.2.0, v0.2.0-beta.1 ->
@@ -17,6 +19,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "gpui-rs/**"
+      - "core/native/**"
       - "gpui-ui/**"
       - "core/**"
       - "connector-host/**"

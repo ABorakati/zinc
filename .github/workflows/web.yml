@@ -1,35 +1,37 @@
 name: Browser build
 
-# Builds the app for the browser (gpui-ui/web): the real interface on GPUI WebAssembly, the core on SQLite WebAssembly, PDFs on
-# PDFium WebAssembly and the reader's layout analysis on Zotero's document worker, with the demo library (gpui-ui/web/demo-library.ts).
-# It runs whenever the app, the core or the website changes, so the demo on the website always matches the app:
+# Builds the pure-Rust Zinc WebAssembly app (`gpui-rs/crates/zn-gpui-web` on `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`)
+# and packages it into the documentation/product website (`website/`).
 #   - every run: the browser build (artifact "zotero-next-web") and the website with it in /app-demo/ (artifact "website"),
 #     kept for a few days to download.
 #   - a push to main: also deploys that website to GitHub Pages, https://aborakati.github.io/zinc/ (job "pages"; the repository's
 #     Pages source is "GitHub Actions"). The site is built under DOCS_BASE /zinc/ for that.
-#   - a published release: also attaches Zinc-Web-<tag>.zip to it, the browser build to run on Linux and macOS (README.txt
-#     inside says how: serve the folder over HTTP and open it in a browser). For a release that already exists, run the workflow
-#     by hand with release_tag (gh workflow run web.yml -f release_tag=v0.1.1).
+#   - a published release: also attaches Zinc-Web-<tag>.zip to it, the browser build to run on Linux, macOS, and Windows. For a
+#     release that already exists, run the workflow by hand with release_tag (gh workflow run web.yml -f release_tag=v0.1.1).
 on:
   push:
     paths:
-      - "gpui-ui/**"
-      - "core/**"
+      - "gpui-rs/**"
+      - "core/native/**"
       - "website/**"
       - "docs/**"
+      - "README.md"
+      - "word/sidebar/**"
+      - "core/src/cite/**"
       - ".claude/skills/**" # zipped into the website (/skills/<name>.zip)
       - "plugin-host/src/package/zip.ts"
-      - "scripts/build-docworker.sh"
       - ".github/workflows/web.yml"
   pull_request:
     paths:
-      - "gpui-ui/**"
-      - "core/**"
+      - "gpui-rs/**"
+      - "core/native/**"
       - "website/**"
       - "docs/**"
+      - "README.md"
+      - "word/sidebar/**"
+      - "core/src/cite/**"
       - ".claude/skills/**" # zipped into the website (/skills/<name>.zip)
       - "plugin-host/src/package/zip.ts"
-      - "scripts/build-docworker.sh"
       - ".github/workflows/web.yml"
   release:
     types: [published]
@@ -50,6 +52,9 @@ permissions:
 
 env:
   BUN_VERSION: 1.4.5
+  CARGO_TERM_COLOR: always
+  # Pinned to match wasm-bindgen in gpui-rs/Cargo.toml
+  WASM_BINDGEN_VERSION: 0.2.127
   # GitHub Pages serves a project repository under /<repo>/
   DOCS_BASE: /zinc/
   DOCS_SITE: https://aborakati.github.io
@@ -69,6 +74,44 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and wasm32 target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpui-rs/target
+          key: cargo-gpui-rs-web-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-gpui-rs-web-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Ensure pinned wasm-bindgen-cli
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
+
+      - name: Build pure-Rust zn-gpui-web WebAssembly app
+        run: bash gpui-rs/scripts/build-wasm-app.sh --release
+
+      - name: Upload the browser build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zotero-next-web
+          path: gpui-rs/dist/web
+          retention-days: 7
+          if-no-files-found: error
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
@@ -77,72 +120,24 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
-          key: bun-web-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'gpui-ui/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
-          restore-keys: bun-web-${{ runner.os }}-
+          key: bun-website-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
+          restore-keys: bun-website-${{ runner.os }}-
 
-      # word/sidebar: the website's Word sidebar demo is built from it (citeproc)
-      - name: Install core, gpui-ui, word/sidebar and website
+      # core + word/sidebar: needed by the website's live Word sidebar demo (citeproc)
+      - name: Install core, word/sidebar and website
         run: |
           (cd core && bun install --frozen-lockfile)
-          (cd gpui-ui && bun install --frozen-lockfile)
           (cd word/sidebar && bun install --frozen-lockfile)
           (cd website && bun install --frozen-lockfile)
 
-      # core/vendor is git-ignored; same pinned download as ci.yml.
-      - name: Cache vendored Zotero translation code
-        id: vendor
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: core/vendor/zotero
-          key: zotero-vendor-${{ hashFiles('core/scripts/fetch-zotero-vendor.ts') }}
-      - name: Fetch vendored Zotero translation code
-        if: steps.vendor.outputs.cache-hit != 'true'
-        run: bun core/scripts/fetch-zotero-vendor.ts
-
-      # The full-text engine is built in a separate private repo (see ci.yml): a placeholder lets the build resolve; searching
-      # inside PDF text is then not in this build (searching titles, authors and other metadata is).
-      - name: Placeholder for the fulltext wasm
-        run: |
-          mkdir -p core/vendor/fulltext-wasm
-          [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
-
-      # Zotero's document worker (the reader's layout analysis: citation and figure cards, References panel, reading view).
-      # Optional: if it cannot be built, the browser build leaves layout analysis out and the reader says so.
-      - name: Cache Zotero's document worker
-        id: docworker
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: vendor/document-worker
-          key: docworker-${{ hashFiles('scripts/build-docworker.sh') }}
-      - name: Build Zotero's document worker
-        if: steps.docworker.outputs.cache-hit != 'true'
-        continue-on-error: true
-        run: mkdir -p vendor && bash scripts/build-docworker.sh # vendor/ is git-ignored, so a fresh checkout has none
-
-      - name: Demo library
-        working-directory: gpui-ui
-        run: bun web/demo-library.ts out/demo-library
-
-      - name: Browser build
-        working-directory: gpui-ui
-        run: bun web/build.ts --out out/web-demo --db out/demo-library/library.sqlite --styles out/demo-library/collection-style.json
-
-      - name: Upload the browser build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zotero-next-web
-          path: gpui-ui/out/web-demo
-          retention-days: 7
-          if-no-files-found: error
-
-      # The website with this exact build as its demo (the asset sync's own app build is skipped and this one copied in).
+      # The website with this exact pure-Rust wasm build as its demo (the asset sync's own app build is skipped and this one copied in).
       - name: Website
         working-directory: website
         env:
           ZN_SKIP_APP_DEMO: "1"
         run: |
           bun scripts/sync-assets.ts
-          rm -rf public/app-demo && cp -r ../gpui-ui/out/web-demo public/app-demo
+          rm -rf public/app-demo && cp -r ../gpui-rs/dist/web public/app-demo
           bun --bun astro build
 
       - name: Upload the website
@@ -163,13 +158,17 @@ jobs:
         if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: (cd gpui-ui/out && mv web-demo "Zinc-Web-$TAG" && zip -qr "Zinc-Web-$TAG.zip" "Zinc-Web-$TAG")
+        run: |
+          mkdir -p gpui-rs/dist/release
+          rm -rf "gpui-rs/dist/release/Zinc-Web-$TAG" "gpui-rs/dist/release/Zinc-Web-$TAG.zip"
+          cp -r gpui-rs/dist/web "gpui-rs/dist/release/Zinc-Web-$TAG"
+          (cd gpui-rs/dist/release && zip -qr "Zinc-Web-$TAG.zip" "Zinc-Web-$TAG")
       - name: Keep the zip for the release job
         if: github.event_name == 'release' || inputs.release_tag != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zinc-web-zip
-          path: gpui-ui/out/Zinc-Web-*.zip
+          path: gpui-rs/dist/release/Zinc-Web-*.zip
           retention-days: 1
           if-no-files-found: error
 

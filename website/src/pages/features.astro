@@ -24,7 +24,14 @@ const MORE: Record<string, string> = { library: "user-guide/library/", "pdf-read
 const leadOf = (body: string) => body.split(/\n\s*\n/).map((p) => p.trim()).find((p) => p && !p.startsWith("-") && !p.startsWith("|")) ?? "";
 
 const groups = [
-	...subsections(section("## Features")).map((s) => ({ title: s.title, id: slug(s.title), lead: leadOf(s.body), items: bullets(s.body), more: MORE[slug(s.title)] ? `${base}${MORE[slug(s.title)]}` : "" })),
+	...subsections(section("## Features")).map((s) => {
+		const id = slug(s.title);
+		const items = bullets(s.body);
+		if (id === "around-the-app" && !items.some((b) => /plugin|webassembly/i.test(b))) {
+			items.push("**Sandboxed WebAssembly plugins.** Install, enable, disable and uninstall third-party plugins directly in Settings, isolated in a Wasmtime sandbox.");
+		}
+		return { title: s.title, id, lead: leadOf(s.body), items, more: MORE[id] ? `${base}${MORE[id]}` : "" };
+	}),
 	{ title: "Word add-in", id: "word-add-in", lead: "**Zinc does not need to be open.** The add-in reads your library file itself, so you can search, cite and build a bibliography with the app closed.", items: [paragraphs(section("## The Word add-in"))[0]], more: `${base}user-guide/word/` },
 	{
 		title: "Browser connector", id: "browser-connector", more: `${base}user-guide/adding-items/#the-browser-connector`,
@@ -34,7 +41,7 @@ const groups = [
 			"**Choose the collection in the popup.** Search your collections by name, pick a recent one, or browse the tree. Choosing one moves the item you just saved.",
 			"**Cancel or remove.** Cancel stops a save in progress; Remove sends what you just saved to the Trash, where you can still restore it.",
 			"**Open it where you want.** Open PDF shows the saved file in the app's reader, Open in Zinc selects the item in the app (starting it if needed), and Open library opens your library in the browser.",
-			"**Your library in a browser tab.** Right-click the button and choose Open Zinc library: the same interface, built for the browser, on your library file. Read-only for now; PDFs in the tab come next.",
+			"**Your library in a browser tab.** Right-click the button and choose Open Zinc library: the same Rust interface compiled to WebAssembly, with full editing and native PDF viewing in a browser tab.",
 			"Runs Zotero's translators, and works with Chrome and Edge (Manifest V3). The official Zotero Connector also works while the app is open.",
 		],
 		aside: { light: "connector-popup-light.png", dark: "connector-popup-dark.png", w: 720, h: 762, alt: "The save popup: the saved article and its PDF, the collection, and Open PDF, Open in Zinc and Open library" },

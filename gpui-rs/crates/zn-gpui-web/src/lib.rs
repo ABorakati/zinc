@@ -17,7 +17,66 @@ use zn_gpui_app::{
     ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp,
 };
 use zn_ui_state::AppState;
-use zn_ui_theme::{ZincAssets, bind_text_input_keys, register_bundled_fonts};
+use zn_ui_theme::{ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts};
+
+/// Startup options parsed from the browser URL query string (`?theme=dark|light`, `?open=demo`, `?view=reading`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LaunchQuery {
+    pub theme_mode: Option<ThemeMode>,
+    pub open_demo: bool,
+    pub reading_view: bool,
+}
+
+/// Parse URL query parameters for launching the WebAssembly demo.
+pub fn parse_launch_query(search: &str) -> LaunchQuery {
+    let mut out = LaunchQuery::default();
+    let trimmed = search.trim().trim_start_matches('?');
+    if trimmed.is_empty() {
+        return out;
+    }
+    for pair in trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "theme" => match val.as_str() {
+                "dark" => out.theme_mode = Some(ThemeMode::Dark),
+                "light" => out.theme_mode = Some(ThemeMode::Light),
+                _ => {}
+            },
+            "open" => {
+                if val == "demo" {
+                    out.open_demo = true;
+                }
+            }
+            "view" => {
+                if val == "reading" {
+                    out.reading_view = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn read_launch_query() -> LaunchQuery {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(search) = win.location().search() {
+                return parse_launch_query(&search);
+            }
+        }
+    }
+    LaunchQuery::default()
+}
 
 mod embedded_icons {
     include!(concat!(env!("OUT_DIR"), "/embedded_icons.rs"));
@@ -102,16 +161,17 @@ fn open_web_backend() -> Box<dyn SqlBackend> {
 /// Launch the desktop [`zn_gpui_app::ZincApp`] inside the GPUI WebAssembly host.
 pub fn run_zinc_web() {
     zn_ui_reader::register_memory_pdf(DEMO_PDF_URI, DEMO_PDF_BYTES.to_vec());
+    let launch = read_launch_query();
 
     create_application()
         .with_assets(ZincAssets::from_embedded(embedded_svg_icons()))
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             register_bundled_fonts(cx);
             bind_desktop_keys(cx);
 
             let app_state = cx.new(|_cx| {
                 let db = open_web_backend();
-                let st = AppState::open_with_backend(
+                let mut st = AppState::open_with_backend(
                     db,
                     "web://library.sqlite".to_owned(),
                     true,
@@ -122,11 +182,32 @@ pub fn run_zinc_web() {
                     "UPDATE attachments SET path = ? WHERE path IS NULL AND content_type = 'application/pdf'",
                     &[SqlValue::Text(DEMO_PDF_URI.to_owned())],
                 );
+                if let Some(mode) = launch.theme_mode {
+                    st.theme_mode = mode;
+                }
+                if launch.reading_view {
+                    st.reader_open_reading_view = true;
+                }
                 st
             });
 
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
+
+            if launch.open_demo {
+                app_state.update(cx, |s, cx| {
+                    let first_att = s.items.iter().find_map(|it| {
+                        it.primary_attachment
+                            .as_ref()
+                            .map(|a| (a.key.clone(), it.title.clone(), it.key.clone()))
+                    });
+                    if let Some((att_key, title, item_key)) = first_att {
+                        s.open_attachment_tab(&att_key, &title, &item_key, cx);
+                    } else {
+                        s.open_attachment_tab("DEMO_PDF", "Sample Paper", "ITEM0001", cx);
+                    }
+                });
+            }
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let window = cx.open_window(
@@ -228,5 +309,35 @@ mod tests {
                 "icon {required} should have currentColor normalized to #000"
             );
         }
+    }
+
+    #[test]
+    fn parse_launch_query_handles_demo_params() {
+        assert_eq!(
+            parse_launch_query("?theme=dark&open=demo&view=reading"),
+            LaunchQuery {
+                theme_mode: Some(ThemeMode::Dark),
+                open_demo: true,
+                reading_view: true,
+            }
+        );
+        assert_eq!(
+            parse_launch_query("?theme=light&open=demo"),
+            LaunchQuery {
+                theme_mode: Some(ThemeMode::Light),
+                open_demo: true,
+                reading_view: false,
+            }
+        );
+        assert_eq!(
+            parse_launch_query("theme=DARK&reset=1&view=reading"),
+            LaunchQuery {
+                theme_mode: Some(ThemeMode::Dark),
+                open_demo: false,
+                reading_view: true,
+            }
+        );
+        assert_eq!(parse_launch_query(""), LaunchQuery::default());
+        assert_eq!(parse_launch_query("?theme=sepia&open=other&view=grid"), LaunchQuery::default());
     }
 }

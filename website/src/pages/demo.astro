@@ -11,7 +11,7 @@ const base = import.meta.env.BASE_URL;
 		<div class="wrap">
 			<div class="head" style="margin-bottom: 1.5rem">
 				<h1 class="display" style="margin-bottom: 1rem">Try it in your browser</h1>
-				<p>Both demos run the real code on a demo library of well-known papers. Nothing is installed and nothing is saved.</p>
+				<p>Both demos run the real code on a demo library of well-known papers. Nothing is installed on your computer.</p>
 			</div>
 			<div class="seg demo-tabs" role="tablist" aria-label="Demo">
 				<button type="button" role="tab" aria-selected="true" data-demo-tab="app">The app</button>
@@ -22,7 +22,7 @@ const base = import.meta.env.BASE_URL;
 
 	<section class="room-tight" style="padding-top: 0" data-demo-panel="app">
 		<div class="wrap">
-			<p class="demo-intro">The desktop app's own interface code, drawn by GPUI compiled to WebAssembly, on the same core reading the library through SQLite compiled to WebAssembly, with PDF pages drawn by PDFium compiled to WebAssembly. Browse collections, switch between Cards and Classic, group, sort, search, open an item's details, and open the demo article in the PDF reader.</p>
+			<p class="demo-intro">Compiled directly from the desktop app's Rust codebase via GPUI for the web (<code>gpui_web</code> + <code>gpui_wgpu</code>), backed by SQLite WebAssembly with IndexedDB persistence, pure-Rust <code>hayro</code> PDF rendering, reflowed Reading View, Citations Overlay and <code>hayagriva</code> citations — zero PDFium and zero 30 MB JS document worker. Browse collections, switch between Cards and Classic, group, sort, search, open an item's details, and open the demo article in the PDF reader.</p>
 			<div class="app-demo">
 				<div class="app-start">
 					<img src={`${base}screenshots/library-cards-light.png`} alt="" width="1400" height="857" class="only-light" />
@@ -32,10 +32,10 @@ const base = import.meta.env.BASE_URL;
 						<a class="btn btn-secondary btn-lg" href={`${base}app-demo/index.html?open=demo`} data-app-go="open=demo"><Icon name="file-text" size={18} />Open a PDF in the reader</a>
 						<a class="btn btn-secondary btn-lg" href={`${base}app-demo/index.html?open=demo&view=reading`} data-app-go="open=demo&view=reading"><Icon name="book-open" size={18} />Reading view</a>
 					</div>
-					<p class="app-start-note">Opens the app full page in this tab; your browser's Back button returns here. About 24 MB, mostly the GPUI engine. Works best on a computer, in a recent Chrome, Edge, Firefox or Safari.</p>
+					<p class="app-start-note">Opens the app full page in this tab; your browser's Back button returns here. About 10.4 MB gzipped (30.7 MB unpacked, including fonts, icons, SQLite, PDF engine and Reading View — zero extra 30 MB download when opening a PDF). Works best on a computer, in a recent Chrome, Edge, Firefox or Safari.</p>
 				</div>
 			</div>
-			<p class="fine" style="margin-top: 1rem">In the reader, hover a citation or a figure mention for its card, and try the References panel and the Reading view: Zotero's layout analysis runs in your browser too (about 30 MB more, loaded when you open a PDF). Not in the browser demo: web tabs, sync, importing files and anything else that needs your disk. Changes you make stay in this tab and are gone when you leave.</p>
+			<p class="fine" style="margin-top: 1rem">In the reader, hover an in-text citation or figure mention for its Citations Overlay card, and try the References panel and Reading View — rendered natively in pure Rust WebAssembly with no extra download. Not in the browser demo: web tabs, sync, importing files and anything else that needs your disk. Changes you make persist in your browser via IndexedDB (add <code>?reset=1</code> to reset the demo library).</p>
 		</div>
 	</section>
 
@@ -84,7 +84,7 @@ const base = import.meta.env.BASE_URL;
 		for (const t of tabs) t.addEventListener("click", () => { show(t.dataset.demoTab); history.replaceState(null, "", t.dataset.demoTab === "word" ? "#word" : location.pathname); });
 		if (location.hash === "#word") show("word");
 
-		// the app opens full page in this tab (only on request: it is ~24 MB), in the site's light or dark theme;
+		// the app opens full page in this tab (only on request: ~10.4 MB gzipped), in the site's light or dark theme;
 		// data-app-go carries the extra parameters (open=demo: the demo article in the reader; view=reading: its reading view)
 		const dark = () => document.documentElement.dataset.theme === "dark";
 		for (const go of document.querySelectorAll("[data-app-go]")) go.addEventListener("click", (e) => {
