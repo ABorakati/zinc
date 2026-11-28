@@ -3513,7 +3513,14 @@ impl OverlayHostView {
                 ("Items", st.total_items.to_string()),
                 ("Collections", st.collections.len().to_string()),
                 ("Saved searches", st.saved_searches.len().to_string()),
-                ("Tags", st.tags.len().to_string()),
+                (
+                    "Tags",
+                    if st.tags_loaded {
+                        st.tags.len().to_string()
+                    } else {
+                        "Loaded on demand".into()
+                    },
+                ),
                 ("Sync", sync_summary),
                 (
                     "Integrations",

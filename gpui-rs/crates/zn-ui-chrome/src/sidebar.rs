@@ -288,6 +288,7 @@ impl SidebarView {
                 library_section_open: st.library_section_open,
                 collections_section_open: st.collections_section_open,
                 tags_section_open: st.tags_section_open,
+                tags_loading: st.tags_loading,
                 collections_fraction: st.collections_fraction,
                 show_auto_tags: st.show_auto_tags,
                 duplicate_count: st.duplicate_count,
@@ -296,7 +297,11 @@ impl SidebarView {
                 expanded_collections: st.expanded_collections.clone(),
                 collection_styles: st.collection_styles.clone(),
                 libraries: st.libraries.clone(),
-                tags: st.tags.clone(),
+                tags: if st.tags_section_open {
+                    st.tags.clone()
+                } else {
+                    Vec::new()
+                },
                 tag_colors: st.tag_colors.clone(),
                 tag_filter: st.tag_filter.clone(),
                 tag_search_query: st.tag_search_query.clone(),
@@ -1638,8 +1643,8 @@ impl SidebarView {
             theme,
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
-                    st.tags_section_open = !st.tags_section_open;
-                    cx.notify();
+                    let next = !st.tags_section_open;
+                    st.set_tags_section_open(next, cx);
                 });
             }),
         ));
@@ -1820,7 +1825,9 @@ impl SidebarView {
                     .py(px(2.))
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(if snap.tags.is_empty() {
+                    .child(if snap.tags_loading {
+                        "Loading tags…"
+                    } else if snap.tags.is_empty() {
                         "No tags"
                     } else {
                         "No matching tags"
@@ -2086,6 +2093,7 @@ struct SidebarSnapshot {
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
+    tags_loading: bool,
     collections_fraction: f32,
     show_auto_tags: bool,
     duplicate_count: i64,

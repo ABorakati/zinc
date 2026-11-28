@@ -85,6 +85,10 @@ pub struct AppState {
     pub saved_searches: Vec<SavedSearchInfo>,
     pub saved_search_defs: Vec<SavedSearchDef>,
     pub tags: Vec<TagCount>,
+    pub tags_loaded: bool,
+    pub tags_loading: bool,
+    tags_library_id: Option<i64>,
+    bg_tags_rx: Option<mpsc::Receiver<(i64, Vec<TagCount>)>>,
     pub tag_colors: HashMap<String, TagColor>,
     pub tag_filter: Vec<String>,
     pub tag_search_query: String,
@@ -161,7 +165,6 @@ pub struct AppState {
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     duplicates_loaded: bool,
     duplicates_library_id: Option<i64>,
-    bg_duplicates_rx: Option<mpsc::Receiver<(i64, Vec<DuplicateGroupUi>)>>,
     boot_generation: u64,
     bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
@@ -183,14 +186,6 @@ enum BgHydrateMsg {
         items: Vec<ItemSummary>,
         total: i64,
         groups: Vec<ItemGroup>,
-    },
-    Tags {
-        library_id: i64,
-        tags: Vec<TagCount>,
-    },
-    Duplicates {
-        library_id: i64,
-        groups: Vec<DuplicateGroupUi>,
     },
 }
 
@@ -319,7 +314,7 @@ impl AppState {
             collections_fraction: 0.62,
             library_section_open: true,
             collections_section_open: true,
-            tags_section_open: true,
+            tags_section_open: !fast_boot,
             show_auto_tags: true,
             libraries: Vec::new(),
             library_id: USER_LIBRARY,
@@ -330,6 +325,10 @@ impl AppState {
             saved_searches: Vec::new(),
             saved_search_defs: Vec::new(),
             tags: Vec::new(),
+            tags_loaded: false,
+            tags_loading: false,
+            tags_library_id: None,
+            bg_tags_rx: None,
             tag_colors: HashMap::new(),
             tag_filter: Vec::new(),
             tag_search_query: String::new(),
@@ -407,7 +406,6 @@ impl AppState {
             duplicate_groups: Vec::new(),
             duplicates_loaded: false,
             duplicates_library_id: None,
-            bg_duplicates_rx: None,
             boot_generation: 0,
             bg_hydrate_rx: None,
             bg_services_rx: None,
@@ -437,9 +435,6 @@ impl AppState {
                 state.primary_selected = Some(first.clone());
                 state.load_selected_detail_sync();
             }
-            // Kick off a 1-shot background duplicate count scan so the sidebar badge populates
-            // cleanly after first paint without blocking window startup.
-            state.spawn_background_duplicates_scan(Duration::from_millis(120));
         }
         trace_mark(
             "state_ready",
@@ -606,7 +601,17 @@ impl AppState {
                 name: s.name.clone(),
             })
             .collect();
-        self.tags = list_tags(&self.db, self.library_id).unwrap_or_default();
+        if self.tags_section_open || self.tags_loaded {
+            self.tags = list_tags(&self.db, self.library_id).unwrap_or_default();
+            self.tags_loaded = true;
+            self.tags_loading = false;
+            self.tags_library_id = Some(self.library_id);
+        } else {
+            self.tags.clear();
+            self.tags_loaded = false;
+            self.tags_loading = false;
+            self.tags_library_id = None;
+        }
         self.tag_colors = get_tag_colors(&self.db)
             .unwrap_or_default()
             .into_iter()
@@ -622,8 +627,83 @@ impl AppState {
         self.reload_items_sync();
     }
 
+    /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
+    /// only when the user opens it (never at startup).
+    pub fn set_tags_section_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.tags_section_open = open;
+        if open {
+            self.ensure_tags_loaded_async();
+        }
+        cx.notify();
+    }
+
+    /// Loads tags strictly on demand when the Tags section is opened.
+    /// Uses a 1-shot background read-only SQLite thread for disk libraries so expanding
+    /// Tags never freezes the UI thread even on 36k+ tag libraries.
+    pub fn ensure_tags_loaded_async(&mut self) {
+        if self.tags_loaded && self.tags_library_id == Some(self.library_id) {
+            return;
+        }
+        if self.tags_loading && self.bg_tags_rx.is_some() {
+            return;
+        }
+        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+            self.tags = list_tags(&self.db, self.library_id).unwrap_or_default();
+            self.tags_loaded = true;
+            self.tags_loading = false;
+            self.tags_library_id = Some(self.library_id);
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let lib_id = self.library_id;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zn-bg-tags".into())
+            .spawn(move || {
+                let _span = TraceSpan::start("on_demand_tags", "");
+                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                    return;
+                };
+                if let Ok(tags) = list_tags(&ro_db, lib_id) {
+                    let _ = tx.send((lib_id, tags));
+                }
+            });
+        if spawned.is_ok() {
+            self.tags_loading = true;
+            self.bg_tags_rx = Some(rx);
+        }
+    }
+
+    fn drain_bg_tags(&mut self) -> bool {
+        let Some(rx) = self.bg_tags_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((lib_id, tags)) => {
+                self.bg_tags_rx = None;
+                self.tags_loading = false;
+                if lib_id == self.library_id {
+                    let count = tags.len();
+                    self.tags = tags;
+                    self.tags_loaded = true;
+                    self.tags_library_id = Some(lib_id);
+                    trace_mark("on_demand_tags_ready", &format!("count={count}"));
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bg_tags_rx = None;
+                self.tags_loading = false;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
     /// Synchronously recomputes duplicate groups and updates `duplicate_count` / `duplicate_groups`.
     pub fn refresh_duplicates(&mut self) {
+        let _span = TraceSpan::start("on_demand_duplicates", "");
         let dup_sets =
             zn_services::detect_duplicate_sets(&self.db, Some(self.library_id)).unwrap_or_default();
         self.duplicate_count = dup_sets.len() as i64;
@@ -638,48 +718,22 @@ impl AppState {
             .collect();
         self.duplicates_loaded = true;
         self.duplicates_library_id = Some(self.library_id);
-        self.bg_duplicates_rx = None;
+        trace_mark("on_demand_duplicates_ready", &format!("count={}", self.duplicate_count));
     }
 
-    /// Ensures duplicate groups are populated for the current library, picking up any finished
-    /// background scan first or running a synchronous scan if needed.
+    /// Ensures duplicate groups are populated for the current library strictly on demand
+    /// (called only when the user opens Duplicates or Duplicate Merge).
     pub fn ensure_duplicates_loaded(&mut self) {
-        let _ = self.drain_bg_duplicates();
         if !self.duplicates_loaded || self.duplicates_library_id != Some(self.library_id) {
             self.refresh_duplicates();
         }
     }
 
-    fn drain_bg_duplicates(&mut self) -> bool {
-        let Some(rx) = self.bg_duplicates_rx.as_ref() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok((lib_id, groups)) => {
-                self.bg_duplicates_rx = None;
-                if lib_id == self.library_id {
-                    self.duplicate_count = groups.len() as i64;
-                    self.duplicate_groups = groups;
-                    self.duplicates_loaded = true;
-                    self.duplicates_library_id = Some(lib_id);
-                    trace_mark("bg_duplicates_ready", &format!("count={}", self.duplicate_count));
-                    return true;
-                }
-                false
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.bg_duplicates_rx = None;
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-        }
-    }
-
-    /// Returns true while any one-shot startup background task is still hydrating.
+    /// Returns true while any one-shot startup or on-demand background task is still running.
     pub fn has_pending_startup_work(&self) -> bool {
         self.bg_hydrate_rx.is_some()
             || self.bg_services_rx.is_some()
-            || self.bg_duplicates_rx.is_some()
+            || self.bg_tags_rx.is_some()
             || !self.translators.is_ready()
     }
 
@@ -725,54 +779,21 @@ impl AppState {
                     return;
                 };
 
-                // 1. Hydrate full 500-item page + exact group buckets first
-                {
-                    let _span = TraceSpan::start("bg_items_groups", "");
-                    if let Ok(list) = list_items(&ro_db, &list_opts) {
-                        let groups = if let Some(by) = group_by_key {
-                            list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
-                                .map(|g| g.groups)
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let _ = tx.send(BgHydrateMsg::ItemsAndGroups {
-                            library_id: lib_id,
-                            boot_gen,
-                            items: list.items,
-                            total: list.total,
-                            groups,
-                        });
-                    }
-                }
-
-                // 2. Hydrate full tag list (may be 30k+ tags on large libraries)
-                {
-                    let _span = TraceSpan::start("bg_tags", "");
-                    if let Ok(tags) = list_tags(&ro_db, lib_id) {
-                        let _ = tx.send(BgHydrateMsg::Tags {
-                            library_id: lib_id,
-                            tags,
-                        });
-                    }
-                }
-
-                // 3. Hydrate duplicate sets for sidebar badge
-                {
-                    let _span = TraceSpan::start("bg_duplicates", "");
-                    let groups: Vec<DuplicateGroupUi> =
-                        zn_services::detect_duplicate_sets(&ro_db, Some(lib_id))
+                // Hydrate full 500-item page + exact group buckets (tags & duplicates stay lazy until opened).
+                let _span = TraceSpan::start("bg_items_groups", "");
+                if let Ok(list) = list_items(&ro_db, &list_opts) {
+                    let groups = if let Some(by) = group_by_key {
+                        list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
+                            .map(|g| g.groups)
                             .unwrap_or_default()
-                            .into_iter()
-                            .map(|d| DuplicateGroupUi {
-                                id: d.id,
-                                keys: d.keys,
-                                title: d.title,
-                                reason: d.reason,
-                            })
-                            .collect();
-                    let _ = tx.send(BgHydrateMsg::Duplicates {
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(BgHydrateMsg::ItemsAndGroups {
                         library_id: lib_id,
+                        boot_gen,
+                        items: list.items,
+                        total: list.total,
                         groups,
                     });
                 }
@@ -841,27 +862,6 @@ impl AppState {
                             changed = true;
                         }
                     }
-                    Ok(BgHydrateMsg::Tags { library_id, tags }) => {
-                        if library_id == self.library_id && self.tags.is_empty() {
-                            let count = tags.len();
-                            self.tags = tags;
-                            trace_mark("bg_tags_ready", &format!("count={count}"));
-                            changed = true;
-                        }
-                    }
-                    Ok(BgHydrateMsg::Duplicates { library_id, groups }) => {
-                        if library_id == self.library_id {
-                            self.duplicate_count = groups.len() as i64;
-                            self.duplicate_groups = groups;
-                            self.duplicates_loaded = true;
-                            self.duplicates_library_id = Some(library_id);
-                            trace_mark(
-                                "bg_duplicates_ready",
-                                &format!("count={}", self.duplicate_count),
-                            );
-                            changed = true;
-                        }
-                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
@@ -874,41 +874,6 @@ impl AppState {
             self.bg_hydrate_rx = None;
         }
         changed
-    }
-
-    fn spawn_background_duplicates_scan(&mut self, initial_delay: Duration) {
-        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
-            return;
-        }
-        let db_path = self.db_path.clone();
-        let lib_id = self.library_id;
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("zn-bg-duplicates".into())
-            .spawn(move || {
-                if !initial_delay.is_zero() {
-                    std::thread::sleep(initial_delay);
-                }
-                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
-                    return;
-                };
-                let groups: Vec<DuplicateGroupUi> =
-                    zn_services::detect_duplicate_sets(&ro_db, Some(lib_id))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|d| DuplicateGroupUi {
-                            id: d.id,
-                            keys: d.keys,
-                            title: d.title,
-                            reason: d.reason,
-                        })
-                        .collect();
-                drop(ro_db);
-                let _ = tx.send((lib_id, groups));
-            });
-        if spawned.is_ok() {
-            self.bg_duplicates_rx = Some(rx);
-        }
     }
 
     pub fn refresh_items(&mut self) {
@@ -2636,19 +2601,14 @@ impl AppState {
             should_notify = true;
         }
 
-        // 8. Pick up deferred background hydration (full items/groups, tags, duplicates).
+        // 8. Pick up deferred background hydration (full 500-item page & group buckets).
         if self.drain_bg_hydration() {
             should_notify = true;
         }
 
-        // 9. Pick up 1-shot background duplicate count scan (sync boot path).
-        if self.drain_bg_duplicates() {
+        // 9. Pick up on-demand tags load (triggered only when the user opens Tags).
+        if self.drain_bg_tags() {
             should_notify = true;
-        } else if self.is_demo && !self.duplicates_loaded {
-            self.refresh_duplicates();
-            if self.duplicate_count > 0 {
-                should_notify = true;
-            }
         }
 
         if should_notify {
@@ -4624,25 +4584,45 @@ mod tests {
 
         let mut st =
             AppState::open_fast(Some(db_file.to_string_lossy().into_owned()), false).unwrap();
-        // First paint has real items + collections immediately, without blocking on tags/duplicates.
+        // First paint has real items + collections immediately, without loading tags or duplicates.
         assert!(!st.items.is_empty(), "first paint should have visible items");
         assert!(!st.collections.is_empty(), "first paint should have collections");
-        assert!(st.tags.is_empty(), "tags should be deferred to background hydration");
-        assert!(!st.duplicates_loaded, "duplicates should be deferred to background hydration");
+        assert!(!st.tags_section_open, "tags section starts collapsed on fast boot");
+        assert!(st.tags.is_empty() && !st.tags_loaded, "tags must not load at startup");
+        assert!(!st.duplicates_loaded, "duplicates must not load at startup");
 
-        // Wait up to 3s for background hydration + services to complete
+        // Wait up to 3s for background items/groups + services hydration to finish
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             let _ = st.drain_bg_services();
             let _ = st.drain_bg_hydration();
-            if !st.tags.is_empty() && st.duplicates_loaded && st.bg_services_rx.is_none() {
+            if st.bg_hydrate_rx.is_none() && st.bg_services_rx.is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!st.tags.is_empty(), "background hydration should populate tags");
-        assert!(st.duplicates_loaded, "background hydration should populate duplicates");
-        assert!(st.bg_services_rx.is_none(), "background services should finish cleanly");
+        assert!(st.bg_hydrate_rx.is_none(), "background items hydration should finish");
+        assert!(st.bg_services_rx.is_none(), "background services should finish");
+        // Confirm tags and duplicates STILL did not run automatically at startup!
+        assert!(st.tags.is_empty() && !st.tags_loaded, "tags remain unloaded until opened");
+        assert!(!st.duplicates_loaded, "duplicates remain unloaded until opened");
+
+        // Opening Tags loads tags on demand off-thread
+        st.tags_section_open = true;
+        st.ensure_tags_loaded_async();
+        let tag_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < tag_deadline {
+            let _ = st.drain_bg_tags();
+            if st.tags_loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(st.tags_loaded && !st.tags.is_empty(), "tags load on demand when opened");
+
+        // Opening Duplicates loads duplicates on demand
+        st.ensure_duplicates_loaded();
+        assert!(st.duplicates_loaded, "duplicates load on demand when opened");
 
         drop(st);
         let _ = std::fs::remove_dir_all(&tmp_dir);

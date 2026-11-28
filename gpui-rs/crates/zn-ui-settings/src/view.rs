@@ -1898,8 +1898,8 @@ impl SettingsView {
                 let ctrl = toggle_switch("settings-sidebar-tags", snap.tags_section_open, theme)
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
-                            s.tags_section_open = !s.tags_section_open;
-                            cx.notify();
+                            let next = !s.tags_section_open;
+                            s.set_tags_section_open(next, cx);
                         });
                     })
                     .into_any_element();
@@ -1931,7 +1931,7 @@ impl SettingsView {
                         s.right_open = true;
                         s.library_section_open = true;
                         s.collections_section_open = true;
-                        s.tags_section_open = true;
+                        s.set_tags_section_open(true, cx);
                         s.show_auto_tags = true;
                         s.collapsed_itempane_sections.clear();
                         s.sidebar_width = 244.0;
