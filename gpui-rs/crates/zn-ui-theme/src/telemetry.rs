@@ -1,0 +1,619 @@
+//! Persistent rotating file logging, panic/crash marker capture, and `ZN_TRACE=1` startup/span tracing.
+//!
+//! All logs stay strictly local under `<app_config_dir>/logs/` (or `ZN_LOG_DIR` in tests):
+//! - `zinc.log` (+ rotated `zinc.log.1` .. `zinc.log.3`, 2 MiB per file)
+//! - `last-crash.log` (written synchronously by the panic hook with captured backtrace)
+//! - `.running` (crash marker written on start, removed on clean exit)
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use log::{Level, LevelFilter, Log, Metadata, Record};
+
+use crate::platform;
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ROTATED_FILES: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviousCrash {
+    pub marker_info: String,
+    pub crash_log: Option<String>,
+}
+
+struct FileSink {
+    dir: PathBuf,
+    path: PathBuf,
+    writer: BufWriter<File>,
+    written: u64,
+}
+
+impl FileSink {
+    fn open(dir: PathBuf) -> std::io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("zinc.log");
+        let existing_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if existing_len >= MAX_LOG_BYTES {
+            rotate_logs(&dir);
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            dir,
+            path,
+            writer: BufWriter::new(file),
+            written,
+        })
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        if self.written.saturating_add(bytes.len() as u64 + 1) >= MAX_LOG_BYTES {
+            let _ = self.writer.flush();
+            rotate_logs(&self.dir);
+            if let Ok(file) = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&self.path)
+            {
+                self.writer = BufWriter::new(file);
+                self.written = 0;
+            }
+        }
+        if self.writer.write_all(bytes).is_ok() && self.writer.write_all(b"\n").is_ok() {
+            self.written = self.written.saturating_add(bytes.len() as u64 + 1);
+            let _ = self.writer.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = self.writer.flush();
+    }
+}
+
+struct ZincLogger {
+    file_level: LevelFilter,
+    stderr_level: LevelFilter,
+    sink: Mutex<Option<FileSink>>,
+}
+
+impl Log for ZincLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.level() <= self.file_level || metadata.level() <= self.stderr_level
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let ts = utc_timestamp_iso8601();
+        let raw_msg = format!("{}", record.args());
+        let safe_msg = redact_sensitive(&raw_msg);
+        let line = format!(
+            "{ts} {:<5} [{}] {safe_msg}",
+            record.level(),
+            record.target()
+        );
+        if record.level() <= self.file_level {
+            if let Ok(mut guard) = self.sink.lock() {
+                if let Some(sink) = guard.as_mut() {
+                    sink.write_line(&line);
+                }
+            }
+        }
+        if record.level() <= self.stderr_level {
+            eprintln!("[{} {}] {safe_msg}", record.level(), record.target());
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut guard) = self.sink.lock() {
+            if let Some(sink) = guard.as_mut() {
+                sink.flush();
+            }
+        }
+    }
+}
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static LOGGER: OnceLock<ZincLogger> = OnceLock::new();
+static PREVIOUS_CRASH: OnceLock<Option<PreviousCrash>> = OnceLock::new();
+static TRACE_FLAG: OnceLock<bool> = OnceLock::new();
+
+/// Process-monotonic start instant initialized at startup (or on first trace call).
+pub fn process_start() -> Instant {
+    *PROCESS_START.get_or_init(Instant::now)
+}
+
+/// Directory storing rotating log files (`zinc.log`, `last-crash.log`, `.running`).
+pub fn log_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("ZN_LOG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    platform::app_config_dir().join("logs")
+}
+
+/// Path to the active log file (`logs/zinc.log`).
+pub fn log_file_path() -> PathBuf {
+    log_dir().join("zinc.log")
+}
+
+/// Returns true when `ZN_TRACE` is set to a truthy value (`1`, `true`, etc.).
+pub fn trace_enabled() -> bool {
+    *TRACE_FLAG.get_or_init(|| {
+        std::env::var_os("ZN_TRACE").is_some_and(|v| {
+            let s = v.to_string_lossy();
+            !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+/// Parses `ZN_LOG` / `RUST_LOG` into a `LevelFilter`.
+pub fn parse_log_level(raw: Option<&str>, default: LevelFilter) -> LevelFilter {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "off" | "none" => LevelFilter::Off,
+        "error" | "err" => LevelFilter::Error,
+        "warn" | "warning" => LevelFilter::Warn,
+        "info" => LevelFilter::Info,
+        "debug" => LevelFilter::Debug,
+        "trace" => LevelFilter::Trace,
+        _ => default,
+    }
+}
+
+/// Initializes rotating file logging, crash marker detection, and the panic/crash hook.
+/// Safe to call multiple times (only the first call registers the global logger and panic hook).
+pub fn init_logging() -> Option<PreviousCrash> {
+    let _ = process_start();
+    let dir = log_dir();
+
+    let prev = PREVIOUS_CRASH
+        .get_or_init(|| detect_and_mark_running(&dir))
+        .clone();
+
+    let env_level = std::env::var("ZN_LOG")
+        .ok()
+        .or_else(|| std::env::var("RUST_LOG").ok());
+    let file_level = parse_log_level(env_level.as_deref(), LevelFilter::Info);
+    let stderr_level = parse_log_level(env_level.as_deref(), LevelFilter::Warn);
+    let max_level = if file_level >= stderr_level {
+        file_level
+    } else {
+        stderr_level
+    };
+
+    let logger = LOGGER.get_or_init(|| {
+        let sink = FileSink::open(dir.clone()).ok();
+        ZincLogger {
+            file_level,
+            stderr_level,
+            sink: Mutex::new(sink),
+        }
+    });
+
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(max_level);
+        install_panic_hook(dir);
+        log::info!(
+            target: "zinc::boot",
+            "Zinc starting (pid={}, os={}/{}, log_level={:?})",
+            std::process::id(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            file_level
+        );
+    }
+
+    prev
+}
+
+/// Returns information about a crash from the previous session, if `.running` was left behind.
+pub fn previous_crash() -> Option<PreviousCrash> {
+    PREVIOUS_CRASH.get().cloned().flatten()
+}
+
+/// Flushes logs and removes the `.running` crash marker on clean shutdown.
+pub fn mark_clean_exit() {
+    log::info!(
+        target: "zinc::boot",
+        "Zinc exiting cleanly after {}ms",
+        process_start().elapsed().as_millis()
+    );
+    if let Some(logger) = LOGGER.get() {
+        logger.flush();
+    }
+    let _ = fs::remove_file(log_dir().join(".running"));
+}
+
+/// RAII guard that removes `.running` and flushes logs when `main()` exits normally.
+pub struct CleanExitGuard;
+
+impl Drop for CleanExitGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            mark_clean_exit();
+        }
+    }
+}
+
+/// Records a startup or runtime milestone (`[zn-t] <phase> <elapsed_ms>ms [detail]`).
+/// Always logs to `zinc.log` at `info`, and mirrors to `stderr` when `ZN_TRACE=1`.
+pub fn trace_mark(phase: &str, detail: &str) {
+    let ms = process_start().elapsed().as_millis();
+    if detail.is_empty() {
+        if trace_enabled() {
+            eprintln!("[zn-t] {phase} {ms}ms");
+        }
+        log::info!(target: "zinc::trace", "{phase} {ms}ms");
+    } else {
+        let safe_detail = redact_sensitive(detail);
+        if trace_enabled() {
+            eprintln!("[zn-t] {phase} {ms}ms {safe_detail}");
+        }
+        log::info!(target: "zinc::trace", "{phase} {ms}ms {safe_detail}");
+    }
+}
+
+/// Scoped duration span that logs elapsed time and warns if `warn_threshold` is exceeded.
+pub struct TraceSpan {
+    phase: &'static str,
+    detail: String,
+    started: Instant,
+    warn_threshold: Option<Duration>,
+}
+
+impl TraceSpan {
+    pub fn start(phase: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            phase,
+            detail: detail.into(),
+            started: Instant::now(),
+            warn_threshold: None,
+        }
+    }
+
+    pub fn with_slow_warn(mut self, threshold: Duration) -> Self {
+        self.warn_threshold = Some(threshold);
+        self
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+impl Drop for TraceSpan {
+    fn drop(&mut self) {
+        let dur = self.started.elapsed();
+        let dur_ms = dur.as_millis();
+        let total_ms = process_start().elapsed().as_millis();
+        let slow = self.warn_threshold.is_some_and(|t| dur >= t);
+        let safe_detail = redact_sensitive(&self.detail);
+        let suffix = if safe_detail.is_empty() {
+            String::new()
+        } else {
+            format!(" {safe_detail}")
+        };
+        if trace_enabled() {
+            eprintln!(
+                "[zn-t] span:{} {}ms (t+{}ms){}",
+                self.phase, dur_ms, total_ms, suffix
+            );
+        }
+        if slow {
+            log::warn!(
+                target: "zinc::trace",
+                "slow span {} took {}ms (t+{}ms){}",
+                self.phase,
+                dur_ms,
+                total_ms,
+                suffix
+            );
+        } else {
+            log::debug!(
+                target: "zinc::trace",
+                "span {} {}ms (t+{}ms){}",
+                self.phase,
+                dur_ms,
+                total_ms,
+                suffix
+            );
+        }
+    }
+}
+
+/// Reads the last `max_lines` from `logs/zinc.log` (redacted for safe sharing in Diagnostic Report).
+pub fn read_recent_logs(max_lines: usize) -> String {
+    read_recent_logs_in(&log_dir(), max_lines)
+}
+
+pub fn read_recent_logs_in(dir: &Path, max_lines: usize) -> String {
+    let path = dir.join("zinc.log");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|l| redact_sensitive(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads `logs/last-crash.log` if present (truncated and redacted).
+pub fn read_last_crash() -> Option<String> {
+    read_last_crash_in(&log_dir())
+}
+
+pub fn read_last_crash_in(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("last-crash.log")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed.lines().take(40).collect();
+    Some(redact_sensitive(&lines.join("\n")))
+}
+
+/// Redacts credentials, bearer tokens, API keys, and home-directory usernames from log text.
+pub fn redact_sensitive(input: &str) -> String {
+    let mut out = input.to_owned();
+
+    // Redact Bearer tokens and common key=value secrets
+    for marker in [
+        "Bearer ",
+        "bearer ",
+        "Zotero-API-Key: ",
+        "api_key=",
+        "apikey=",
+        "access_token=",
+        "refresh_token=",
+        "oauth_token=",
+        "password=",
+    ] {
+        let mut start = 0;
+        while let Some(pos) = out[start..].find(marker) {
+            let val_start = start + pos + marker.len();
+            let val_end = out[val_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .map(|rel| val_start + rel)
+                .unwrap_or(out.len());
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                start = val_start + "[REDACTED]".len();
+            } else {
+                start = val_start;
+            }
+        }
+    }
+
+    // Redact home directory path if present
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = std::env::var(env_key) {
+            if home.len() >= 4 && out.contains(&home) {
+                out = out.replace(&home, "~");
+            }
+        }
+    }
+
+    out
+}
+
+fn detect_and_mark_running(dir: &Path) -> Option<PreviousCrash> {
+    let _ = fs::create_dir_all(dir);
+    let marker = dir.join(".running");
+    let prev = if marker.is_file() {
+        let marker_info = fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let crash_log = read_last_crash_in(dir);
+        Some(PreviousCrash {
+            marker_info,
+            crash_log,
+        })
+    } else {
+        None
+    };
+
+    let content = format!(
+        "pid={} started={}\n",
+        std::process::id(),
+        utc_timestamp_iso8601()
+    );
+    let _ = fs::write(&marker, content);
+    prev
+}
+
+fn rotate_logs(dir: &Path) {
+    for idx in (1..MAX_ROTATED_FILES).rev() {
+        let from = dir.join(format!("zinc.log.{idx}"));
+        let to = dir.join(format!("zinc.log.{}", idx + 1));
+        if from.exists() {
+            let _ = fs::rename(&from, &to);
+        }
+    }
+    let current = dir.join("zinc.log");
+    let first = dir.join("zinc.log.1");
+    if current.exists() {
+        let _ = fs::rename(&current, &first);
+    }
+}
+
+fn install_panic_hook(dir: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = utc_timestamp_iso8601();
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".into()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = redact_sensitive(&format!(
+            "timestamp: {ts}\nthread: {thread_name}\nlocation: {location}\nmessage: {payload}\n\nbacktrace:\n{bt}\n"
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("last-crash.log"), &report);
+        if let Some(logger) = LOGGER.get() {
+            if let Ok(mut guard) = logger.sink.lock() {
+                if let Some(sink) = guard.as_mut() {
+                    sink.write_line(&format!(
+                        "{ts} ERROR [zinc::panic] thread={thread_name} at {location}: {}",
+                        redact_sensitive(&payload)
+                    ));
+                    sink.flush();
+                }
+            }
+        }
+        prev_hook(info);
+    }));
+}
+
+/// Formats current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ` without pulling extra datetime crates.
+pub fn utc_timestamp_iso8601() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+/// Formats `Level` cleanly for diagnostic summaries.
+pub fn level_label(level: Level) -> &'static str {
+    match level {
+        Level::Error => "ERROR",
+        Level::Warn => "WARN",
+        Level::Info => "INFO",
+        Level::Debug => "DEBUG",
+        Level::Trace => "TRACE",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_log_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-telemetry-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn parse_log_level_handles_aliases_and_defaults() {
+        assert_eq!(parse_log_level(None, LevelFilter::Info), LevelFilter::Info);
+        assert_eq!(
+            parse_log_level(Some("DEBUG"), LevelFilter::Info),
+            LevelFilter::Debug
+        );
+        assert_eq!(
+            parse_log_level(Some("warning"), LevelFilter::Info),
+            LevelFilter::Warn
+        );
+        assert_eq!(
+            parse_log_level(Some("off"), LevelFilter::Info),
+            LevelFilter::Off
+        );
+        assert_eq!(
+            parse_log_level(Some("bogus"), LevelFilter::Warn),
+            LevelFilter::Warn
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_strips_tokens_keys_and_passwords() {
+        let raw = "Authorization: Bearer secret_tok_12345 url=https://x.test?api_key=abc999&password=pw1";
+        let red = redact_sensitive(raw);
+        assert!(!red.contains("secret_tok_12345"));
+        assert!(!red.contains("abc999"));
+        assert!(!red.contains("pw1"));
+        assert!(red.contains("Bearer [REDACTED]"));
+        assert!(red.contains("api_key=[REDACTED]"));
+        assert!(red.contains("password=[REDACTED]"));
+    }
+
+    #[test]
+    fn crash_marker_detects_unclean_previous_session() {
+        let dir = temp_log_dir("crash");
+        // First start: clean
+        assert!(detect_and_mark_running(&dir).is_none());
+        assert!(dir.join(".running").is_file());
+        // Simulate crash log left behind without clean exit
+        fs::write(dir.join("last-crash.log"), "message: test panic\n").unwrap();
+        let prev = detect_and_mark_running(&dir).expect("should detect previous crash");
+        assert!(prev.marker_info.contains("pid="));
+        assert!(prev.crash_log.unwrap().contains("test panic"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sink_writes_rotates_and_reads_recent_lines() {
+        let dir = temp_log_dir("rotate");
+        let mut sink = FileSink::open(dir.clone()).unwrap();
+        sink.write_line("line 1 Bearer secret_abc");
+        sink.write_line("line 2 ok");
+        sink.flush();
+
+        let tail = read_recent_logs_in(&dir, 5);
+        assert!(tail.contains("line 1 Bearer [REDACTED]"));
+        assert!(tail.contains("line 2 ok"));
+
+        rotate_logs(&dir);
+        assert!(dir.join("zinc.log.1").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_timestamp_is_valid_iso8601() {
+        let ts = utc_timestamp_iso8601();
+        assert_eq!(ts.len(), 24);
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[10..11], "T");
+    }
+}

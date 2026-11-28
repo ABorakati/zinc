@@ -13,6 +13,8 @@ members = [
     "crates/zn-ui-webview",
     "crates/zn-ui-settings",
     "crates/zn-gpui-app",
+    "crates/zn-ui-tests",
+    "crates/zn-bench",
 ]
 
 [workspace.package]

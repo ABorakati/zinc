@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
@@ -40,6 +40,7 @@ use zn_search::{
         types::MatchMode,
     },
 };
+use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode, ThemeTokens};
 
 use crate::collection_style::{
@@ -158,6 +159,12 @@ pub struct AppState {
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
+    duplicates_loaded: bool,
+    duplicates_library_id: Option<i64>,
+    bg_duplicates_rx: Option<mpsc::Receiver<(i64, Vec<DuplicateGroupUi>)>>,
+    boot_generation: u64,
+    bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
+    bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     pub cite_preview_text: String,
     pub pending_drag_out: Option<(String, String)>,
 
@@ -169,8 +176,50 @@ pub struct AppState {
     export_collection_key: Option<String>,
 }
 
+enum BgHydrateMsg {
+    ItemsAndGroups {
+        library_id: i64,
+        boot_gen: u64,
+        items: Vec<ItemSummary>,
+        total: i64,
+        groups: Vec<ItemGroup>,
+    },
+    Tags {
+        library_id: i64,
+        tags: Vec<TagCount>,
+    },
+    Duplicates {
+        library_id: i64,
+        groups: Vec<DuplicateGroupUi>,
+    },
+}
+
+struct BgServicesReady {
+    plugin_host: PluginHostRuntime,
+    services: ServicesManager,
+}
+
 impl AppState {
+    /// Opens library state synchronously (used by tests and callers needing full immediate hydration).
     pub fn open(db_path_opt: Option<String>, demo: bool) -> anyhow::Result<Self> {
+        Self::open_internal(db_path_opt, demo, false)
+    }
+
+    /// Fast first-paint startup for the desktop UI:
+    /// synchronously loads only collections, saved searches, and the first 60 visible items
+    /// (~15–25 ms), then hydrates the full 500-item page, group buckets, all tags, plugins,
+    /// background services, and duplicate count off the GUI thread.
+    pub fn open_fast(db_path_opt: Option<String>, demo: bool) -> anyhow::Result<Self> {
+        Self::open_internal(db_path_opt, demo, !demo)
+    }
+
+    fn open_internal(
+        db_path_opt: Option<String>,
+        demo: bool,
+        fast_boot: bool,
+    ) -> anyhow::Result<Self> {
+        let _open_span = TraceSpan::start("state_open", if fast_boot { "fast" } else { "sync" })
+            .with_slow_warn(Duration::from_millis(250));
         let (db, db_path, attachments_base_dir, is_demo) = if demo {
             let db = RusqliteBackend::open_library(":memory:")?;
             let sample_pdf = find_sample_pdf();
@@ -197,6 +246,7 @@ impl AppState {
                 (db, ":memory:".to_owned(), None, true)
             }
         };
+        trace_mark("db_open", if is_demo { "demo" } else { "local" });
 
         let prefs = load_prefs();
         let collection_styles = CollectionStyleStore::load(collection_style_path(is_demo));
@@ -220,19 +270,34 @@ impl AppState {
         };
 
         let cite_runtime = Arc::new(CiteRuntime::new());
-        let translators = TranslatorCatalog::discover();
-        let plugin_host = PluginHostRuntime::discover();
-        let mut services = ServicesManager::new();
-        let connector_db = if is_demo { None } else { Some(db_path.clone()) };
-        let _ = services.start_default(connector_db);
-        if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
-            services.start_db_watcher(&db_path);
-        }
+        let translators = TranslatorCatalog::discover_background();
+        let defer_services = fast_boot && !is_demo;
+        let (plugin_host, services) = if defer_services {
+            (PluginHostRuntime::empty(), ServicesManager::new())
+        } else {
+            let ph = PluginHostRuntime::discover();
+            let mut svcs = ServicesManager::new();
+            let connector_db = if is_demo { None } else { Some(db_path.clone()) };
+            let _ = svcs.start_default(connector_db);
+            if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
+                svcs.start_db_watcher(&db_path);
+            }
+            (ph, svcs)
+        };
         let svc_st = services.status();
         let sync_conflicts = services.sync_conflicts();
         let fulltext_progress = services.fulltext_progress();
         let citeproc_ready = cite_runtime.citeproc_available();
         let translator_count = translators.count();
+        trace_mark(
+            "services_init",
+            &format!(
+                "deferred={} translators={} plugins={}",
+                defer_services,
+                translator_count,
+                plugin_host.list_plugins().len()
+            ),
+        );
 
         let mut state = Self {
             db,
@@ -340,6 +405,12 @@ impl AppState {
                 webdav_url: None,
             },
             duplicate_groups: Vec::new(),
+            duplicates_loaded: false,
+            duplicates_library_id: None,
+            bg_duplicates_rx: None,
+            boot_generation: 0,
+            bg_hydrate_rx: None,
+            bg_services_rx: None,
             cite_preview_text: String::new(),
             pending_drag_out: None,
             open_menu: None,
@@ -349,13 +420,31 @@ impl AppState {
             export_collection_key: None,
         };
 
-        state.sync_plugins_ui();
-        state.reload_all_sync();
-        if let Some(first) = state.items.first().map(|i| i.key.clone()) {
-            state.selected_keys = vec![first.clone()];
-            state.primary_selected = Some(first.clone());
-            state.load_selected_detail_sync();
+        if fast_boot && !is_demo {
+            state.reload_fast_first_paint_sync();
+            if let Some(first) = state.items.first().map(|i| i.key.clone()) {
+                state.selected_keys = vec![first.clone()];
+                state.primary_selected = Some(first.clone());
+                state.load_selected_detail_sync();
+            }
+            state.spawn_background_services();
+            state.spawn_background_hydration();
+        } else {
+            state.sync_plugins_ui();
+            state.reload_all_sync();
+            if let Some(first) = state.items.first().map(|i| i.key.clone()) {
+                state.selected_keys = vec![first.clone()];
+                state.primary_selected = Some(first.clone());
+                state.load_selected_detail_sync();
+            }
+            // Kick off a 1-shot background duplicate count scan so the sidebar badge populates
+            // cleanly after first paint without blocking window startup.
+            state.spawn_background_duplicates_scan(Duration::from_millis(120));
         }
+        trace_mark(
+            "state_ready",
+            &format!("items={} loaded={} fast={}", state.total_items, state.items.len(), fast_boot),
+        );
         // Defer citation preview formatting until Settings → Citations is opened so startup stays instantaneous.
         Ok(state)
     }
@@ -444,6 +533,48 @@ impl AppState {
         cx.notify();
     }
 
+    /// Minimal first-paint load: fetches libraries, collections, saved searches, tag colors,
+    /// and the first 60 visible items without blocking on full tag enumeration (36k+ tags)
+    /// or group-bucket aggregation.
+    fn reload_fast_first_paint_sync(&mut self) {
+        let _span = TraceSpan::start("first_paint_query", "");
+        self.libraries = list_libraries(&self.db, false).unwrap_or_default();
+        self.collections = list_collections(&self.db, self.library_id).unwrap_or_default();
+        if self
+            .collection_styles
+            .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
+        {
+            let _ = self.collection_styles.save_atomic();
+        }
+        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&self.db)
+            .unwrap_or_default()
+            .into_iter()
+            .map(saved_search_from_db)
+            .collect();
+        self.saved_search_defs = db_searches;
+        self.saved_searches = self
+            .saved_search_defs
+            .iter()
+            .map(|s| SavedSearchInfo {
+                key: s.key.clone(),
+                name: s.name.clone(),
+            })
+            .collect();
+        self.tag_colors = get_tag_colors(&self.db)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect();
+
+        let opts = self.build_list_options(60, 0);
+        if let Ok(list) = list_items(&self.db, &opts) {
+            self.total_items = list.total;
+            self.items = list.items;
+            self.groups = compute_groups_from_items(&self.items, self.group_by);
+        }
+        self.duplicates_loaded = false;
+    }
+
     pub fn reload_all_sync(&mut self) {
         self.libraries = list_libraries(&self.db, false).unwrap_or_default();
         self.collections = list_collections(&self.db, self.library_id).unwrap_or_default();
@@ -481,7 +612,20 @@ impl AppState {
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect();
-        let dup_sets = zn_services::detect_duplicate_sets(&self.db, Some(self.library_id)).unwrap_or_default();
+        let duplicates_active = matches!(self.view, LibraryView::Duplicates)
+            || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+        if duplicates_active {
+            self.refresh_duplicates();
+        } else {
+            self.duplicates_loaded = false;
+        }
+        self.reload_items_sync();
+    }
+
+    /// Synchronously recomputes duplicate groups and updates `duplicate_count` / `duplicate_groups`.
+    pub fn refresh_duplicates(&mut self) {
+        let dup_sets =
+            zn_services::detect_duplicate_sets(&self.db, Some(self.library_id)).unwrap_or_default();
         self.duplicate_count = dup_sets.len() as i64;
         self.duplicate_groups = dup_sets
             .into_iter()
@@ -492,7 +636,279 @@ impl AppState {
                 reason: d.reason,
             })
             .collect();
-        self.reload_items_sync();
+        self.duplicates_loaded = true;
+        self.duplicates_library_id = Some(self.library_id);
+        self.bg_duplicates_rx = None;
+    }
+
+    /// Ensures duplicate groups are populated for the current library, picking up any finished
+    /// background scan first or running a synchronous scan if needed.
+    pub fn ensure_duplicates_loaded(&mut self) {
+        let _ = self.drain_bg_duplicates();
+        if !self.duplicates_loaded || self.duplicates_library_id != Some(self.library_id) {
+            self.refresh_duplicates();
+        }
+    }
+
+    fn drain_bg_duplicates(&mut self) -> bool {
+        let Some(rx) = self.bg_duplicates_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((lib_id, groups)) => {
+                self.bg_duplicates_rx = None;
+                if lib_id == self.library_id {
+                    self.duplicate_count = groups.len() as i64;
+                    self.duplicate_groups = groups;
+                    self.duplicates_loaded = true;
+                    self.duplicates_library_id = Some(lib_id);
+                    trace_mark("bg_duplicates_ready", &format!("count={}", self.duplicate_count));
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bg_duplicates_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// Returns true while any one-shot startup background task is still hydrating.
+    pub fn has_pending_startup_work(&self) -> bool {
+        self.bg_hydrate_rx.is_some()
+            || self.bg_services_rx.is_some()
+            || self.bg_duplicates_rx.is_some()
+            || !self.translators.is_ready()
+    }
+
+    fn spawn_background_services(&mut self) {
+        let db_path = self.db_path.clone();
+        let is_demo = self.is_demo;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zn-bg-services".into())
+            .spawn(move || {
+                let _span = TraceSpan::start("bg_services", "");
+                let plugin_host = PluginHostRuntime::discover();
+                let mut services = ServicesManager::new();
+                let connector_db = if is_demo { None } else { Some(db_path.clone()) };
+                let _ = services.start_default(connector_db);
+                if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
+                    services.start_db_watcher(&db_path);
+                }
+                let _ = tx.send(BgServicesReady {
+                    plugin_host,
+                    services,
+                });
+            });
+        if spawned.is_ok() {
+            self.bg_services_rx = Some(rx);
+        }
+    }
+
+    fn spawn_background_hydration(&mut self) {
+        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let lib_id = self.library_id;
+        let boot_gen = self.boot_generation;
+        let list_opts = self.build_list_options(500, 0);
+        let group_by_key = self.group_by.api_key();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zn-bg-hydrate".into())
+            .spawn(move || {
+                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                    return;
+                };
+
+                // 1. Hydrate full 500-item page + exact group buckets first
+                {
+                    let _span = TraceSpan::start("bg_items_groups", "");
+                    if let Ok(list) = list_items(&ro_db, &list_opts) {
+                        let groups = if let Some(by) = group_by_key {
+                            list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
+                                .map(|g| g.groups)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = tx.send(BgHydrateMsg::ItemsAndGroups {
+                            library_id: lib_id,
+                            boot_gen,
+                            items: list.items,
+                            total: list.total,
+                            groups,
+                        });
+                    }
+                }
+
+                // 2. Hydrate full tag list (may be 30k+ tags on large libraries)
+                {
+                    let _span = TraceSpan::start("bg_tags", "");
+                    if let Ok(tags) = list_tags(&ro_db, lib_id) {
+                        let _ = tx.send(BgHydrateMsg::Tags {
+                            library_id: lib_id,
+                            tags,
+                        });
+                    }
+                }
+
+                // 3. Hydrate duplicate sets for sidebar badge
+                {
+                    let _span = TraceSpan::start("bg_duplicates", "");
+                    let groups: Vec<DuplicateGroupUi> =
+                        zn_services::detect_duplicate_sets(&ro_db, Some(lib_id))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|d| DuplicateGroupUi {
+                                id: d.id,
+                                keys: d.keys,
+                                title: d.title,
+                                reason: d.reason,
+                            })
+                            .collect();
+                    let _ = tx.send(BgHydrateMsg::Duplicates {
+                        library_id: lib_id,
+                        groups,
+                    });
+                }
+            });
+        if spawned.is_ok() {
+            self.bg_hydrate_rx = Some(rx);
+        }
+    }
+
+    fn drain_bg_services(&mut self) -> bool {
+        let Some(rx) = self.bg_services_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(ready) => {
+                self.bg_services_rx = None;
+                self.plugin_host = ready.plugin_host;
+                self.services = ready.services;
+                let svc_st = self.services.status();
+                self.service_status.connector_running = svc_st.running;
+                self.service_status.connector_port = svc_st.port.unwrap_or(23119);
+                self.service_status.mcp_enabled = svc_st.running;
+                self.sync_conflicts = self.services.sync_conflicts();
+                self.fulltext_progress = self.services.fulltext_progress();
+                self.sync_plugins_ui();
+                trace_mark(
+                    "bg_services_ready",
+                    &format!(
+                        "connector={} plugins={}",
+                        svc_st.running,
+                        self.plugin_host.list_plugins().len()
+                    ),
+                );
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bg_services_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn drain_bg_hydration(&mut self) -> bool {
+        let mut changed = false;
+        let mut disconnected = false;
+        if let Some(rx) = self.bg_hydrate_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(BgHydrateMsg::ItemsAndGroups {
+                        library_id,
+                        boot_gen,
+                        items,
+                        total,
+                        groups,
+                    }) => {
+                        if library_id == self.library_id && boot_gen == self.boot_generation {
+                            let loaded_len = items.len();
+                            self.items = items;
+                            self.total_items = total;
+                            self.groups = groups;
+                            trace_mark(
+                                "bg_items_ready",
+                                &format!("loaded={loaded_len} total={total}"),
+                            );
+                            changed = true;
+                        }
+                    }
+                    Ok(BgHydrateMsg::Tags { library_id, tags }) => {
+                        if library_id == self.library_id && self.tags.is_empty() {
+                            let count = tags.len();
+                            self.tags = tags;
+                            trace_mark("bg_tags_ready", &format!("count={count}"));
+                            changed = true;
+                        }
+                    }
+                    Ok(BgHydrateMsg::Duplicates { library_id, groups }) => {
+                        if library_id == self.library_id {
+                            self.duplicate_count = groups.len() as i64;
+                            self.duplicate_groups = groups;
+                            self.duplicates_loaded = true;
+                            self.duplicates_library_id = Some(library_id);
+                            trace_mark(
+                                "bg_duplicates_ready",
+                                &format!("count={}", self.duplicate_count),
+                            );
+                            changed = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.bg_hydrate_rx = None;
+        }
+        changed
+    }
+
+    fn spawn_background_duplicates_scan(&mut self, initial_delay: Duration) {
+        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let lib_id = self.library_id;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zn-bg-duplicates".into())
+            .spawn(move || {
+                if !initial_delay.is_zero() {
+                    std::thread::sleep(initial_delay);
+                }
+                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                    return;
+                };
+                let groups: Vec<DuplicateGroupUi> =
+                    zn_services::detect_duplicate_sets(&ro_db, Some(lib_id))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| DuplicateGroupUi {
+                            id: d.id,
+                            keys: d.keys,
+                            title: d.title,
+                            reason: d.reason,
+                        })
+                        .collect();
+                drop(ro_db);
+                let _ = tx.send((lib_id, groups));
+            });
+        if spawned.is_ok() {
+            self.bg_duplicates_rx = Some(rx);
+        }
     }
 
     pub fn refresh_items(&mut self) {
@@ -500,6 +916,7 @@ impl AppState {
     }
 
     pub fn reload_items_sync(&mut self) {
+        self.boot_generation = self.boot_generation.wrapping_add(1);
         if self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty() {
             let res = search_items(
                 &self.db,
@@ -633,6 +1050,9 @@ impl AppState {
     pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
         self.view = view;
         self.active_tab = ActiveTab::Library;
+        if matches!(self.view, LibraryView::Duplicates) {
+            self.ensure_duplicates_loaded();
+        }
         self.reload_items_sync();
         if let Some(first) = self.items.first().map(|i| i.key.clone()) {
             self.selected_keys = vec![first.clone()];
@@ -1875,6 +2295,7 @@ impl AppState {
         if let Some(s) = section {
             self.settings_section = s.to_owned();
         }
+        self.service_status.translator_count = self.translators.count();
         if self.cite_preview_text.is_empty() && self.settings_section == "cite" {
             self.refresh_cite_preview();
         }
@@ -2200,6 +2621,34 @@ impl AppState {
         // 5. Check pending Zotero OAuth loopback callback.
         if self.check_oauth_callback(cx) {
             should_notify = false; // toast already notified
+        }
+
+        // 6. Sync background translator discovery count once indexing finishes.
+        let next_translator_count = self.translators.count();
+        if next_translator_count != self.service_status.translator_count {
+            self.service_status.translator_count = next_translator_count;
+            trace_mark("bg_translators_ready", &format!("count={next_translator_count}"));
+            should_notify = true;
+        }
+
+        // 7. Pick up deferred background services & plugins (fast first-paint boot).
+        if self.drain_bg_services() {
+            should_notify = true;
+        }
+
+        // 8. Pick up deferred background hydration (full items/groups, tags, duplicates).
+        if self.drain_bg_hydration() {
+            should_notify = true;
+        }
+
+        // 9. Pick up 1-shot background duplicate count scan (sync boot path).
+        if self.drain_bg_duplicates() {
+            should_notify = true;
+        } else if self.is_demo && !self.duplicates_loaded {
+            self.refresh_duplicates();
+            if self.duplicate_count > 0 {
+                should_notify = true;
+            }
         }
 
         if should_notify {
@@ -2593,6 +3042,7 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::OpenDuplicateMerge => {
+                self.ensure_duplicates_loaded();
                 self.open_dialog = Some(ActiveDialog::DuplicateMerge);
                 cx.notify();
             }
@@ -3101,6 +3551,9 @@ impl AppState {
             .collect();
         if !to_trash.is_empty() {
             self.set_items_deleted(&to_trash, true, cx);
+            if !self.duplicates_loaded {
+                self.refresh_duplicates();
+            }
             self.toast(
                 "Merged duplicate set",
                 Some(format!("Kept {keep_key}, trashed {} duplicate(s)", to_trash.len())),
@@ -4138,5 +4591,60 @@ mod tests {
 
         st.library_id = USER_LIBRARY;
         assert!(!st.is_active_library_readonly());
+    }
+
+    #[test]
+    fn open_defers_duplicate_scan_until_explicitly_refreshed() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        assert!(
+            !st.duplicates_loaded,
+            "AppState::open should defer duplicate detection off the startup path"
+        );
+        st.refresh_duplicates();
+        assert!(st.duplicates_loaded);
+        assert_eq!(st.duplicate_count, st.duplicate_groups.len() as i64);
+    }
+
+    #[test]
+    fn open_fast_loads_first_paint_immediately_and_hydrates_in_background() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zinc-open-fast-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_file = tmp_dir.join("library.sqlite");
+        {
+            let db = RusqliteBackend::open_library(db_file.to_str().unwrap()).unwrap();
+            seed_demo_library(&db, None);
+        }
+
+        let mut st =
+            AppState::open_fast(Some(db_file.to_string_lossy().into_owned()), false).unwrap();
+        // First paint has real items + collections immediately, without blocking on tags/duplicates.
+        assert!(!st.items.is_empty(), "first paint should have visible items");
+        assert!(!st.collections.is_empty(), "first paint should have collections");
+        assert!(st.tags.is_empty(), "tags should be deferred to background hydration");
+        assert!(!st.duplicates_loaded, "duplicates should be deferred to background hydration");
+
+        // Wait up to 3s for background hydration + services to complete
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let _ = st.drain_bg_services();
+            let _ = st.drain_bg_hydration();
+            if !st.tags.is_empty() && st.duplicates_loaded && st.bg_services_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!st.tags.is_empty(), "background hydration should populate tags");
+        assert!(st.duplicates_loaded, "background hydration should populate duplicates");
+        assert!(st.bg_services_rx.is_none(), "background services should finish cleanly");
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

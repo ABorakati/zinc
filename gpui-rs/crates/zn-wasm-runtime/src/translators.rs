@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -155,33 +157,15 @@ fn extract_literal_tokens(pattern: &str) -> Vec<String> {
     tokens
 }
 
-/// Catalog of indexed Zotero translators with O(1) ID lookup and priority-sorted URL matching.
-pub struct TranslatorCatalog {
+struct CatalogData {
     source_dir: Option<PathBuf>,
     translators: Vec<TranslatorMeta>,
     by_id: HashMap<String, usize>,
     web_matchers: Vec<(usize, CompiledTarget)>,
 }
 
-impl Default for TranslatorCatalog {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl std::fmt::Debug for TranslatorCatalog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TranslatorCatalog")
-            .field("source_dir", &self.source_dir)
-            .field("count", &self.translators.len())
-            .field("web_matchers", &self.web_matchers.len())
-            .finish()
-    }
-}
-
-impl TranslatorCatalog {
-    /// Creates an empty catalog.
-    pub fn empty() -> Self {
+impl CatalogData {
+    fn empty() -> Self {
         Self {
             source_dir: None,
             translators: Vec::new(),
@@ -190,25 +174,19 @@ impl TranslatorCatalog {
         }
     }
 
-    /// Discovers and indexes Zotero translators from:
-    /// 1. `ZN_TRANSLATORS_DIR` environment variable
-    /// 2. Executable-adjacent `vendor/translators`
-    /// 3. Repository paths (`core/vendor/zotero/translators`, parent/manifest-relative fallbacks)
-    pub fn discover() -> Self {
+    fn discover_sync() -> Self {
         for candidate in candidate_translator_dirs() {
             if candidate.is_dir() {
-                let catalog = Self::from_dir(&candidate);
-                if !catalog.is_empty() {
-                    return catalog;
+                let data = Self::from_dir(&candidate);
+                if !data.translators.is_empty() {
+                    return data;
                 }
             }
         }
         Self::empty()
     }
 
-    /// Indexes all `*.js` translator files in `dir` by parsing their leading JSON headers.
-    pub fn from_dir(dir: impl AsRef<Path>) -> Self {
-        let dir = dir.as_ref();
+    fn from_dir(dir: &Path) -> Self {
         let Ok(entries) = fs::read_dir(dir) else {
             return Self::empty();
         };
@@ -262,25 +240,171 @@ impl TranslatorCatalog {
             web_matchers,
         }
     }
+}
+
+struct LazyCatalogState {
+    data: OnceLock<CatalogData>,
+    done: (Mutex<bool>, Condvar),
+}
+
+impl LazyCatalogState {
+    fn ready(data: CatalogData) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(data);
+        Arc::new(Self {
+            data: cell,
+            done: (Mutex::new(true), Condvar::new()),
+        })
+    }
+
+    fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            data: OnceLock::new(),
+            done: (Mutex::new(false), Condvar::new()),
+        })
+    }
+}
+
+struct NotifyDone<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for NotifyDone<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+/// Catalog of indexed Zotero translators with O(1) ID lookup and priority-sorted URL matching.
+///
+/// Supports both synchronous discovery ([`TranslatorCatalog::discover`]) and instant
+/// background discovery ([`TranslatorCatalog::discover_background`] / [`TranslatorCatalog::lazy`]).
+pub struct TranslatorCatalog {
+    inner: Arc<LazyCatalogState>,
+}
+
+impl Default for TranslatorCatalog {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::fmt::Debug for TranslatorCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(data) = self.inner.data.get() {
+            f.debug_struct("TranslatorCatalog")
+                .field("ready", &true)
+                .field("source_dir", &data.source_dir)
+                .field("count", &data.translators.len())
+                .field("web_matchers", &data.web_matchers.len())
+                .finish()
+        } else {
+            f.debug_struct("TranslatorCatalog")
+                .field("ready", &false)
+                .field("count", &0usize)
+                .finish()
+        }
+    }
+}
+
+impl TranslatorCatalog {
+    /// Creates an empty catalog.
+    pub fn empty() -> Self {
+        Self {
+            inner: LazyCatalogState::ready(CatalogData::empty()),
+        }
+    }
+
+    /// Discovers and indexes Zotero translators synchronously from:
+    /// 1. `ZN_TRANSLATORS_DIR` environment variable
+    /// 2. Executable-adjacent `vendor/translators`
+    /// 3. Repository paths (`core/vendor/zotero/translators`, parent/manifest-relative fallbacks)
+    pub fn discover() -> Self {
+        Self {
+            inner: LazyCatalogState::ready(CatalogData::discover_sync()),
+        }
+    }
+
+    /// Returns immediately (< 0.1 ms) and discovers all Zotero translators in a background thread.
+    ///
+    /// - [`Self::count`] and [`Self::is_empty`] are non-blocking and report `0` / `true` until
+    ///   background indexing completes, after which they return the full indexed count.
+    /// - Query/execution methods ([`Self::match_url`], [`Self::find_by_id`],
+    ///   [`Self::run_web_translator`], [`Self::detect_and_translate_page`], etc.) wait for the
+    ///   background scan only if called before it completes.
+    pub fn discover_background() -> Self {
+        let state = LazyCatalogState::pending();
+        let bg = Arc::clone(&state);
+        let spawn_res = std::thread::Builder::new()
+            .name("zn-translators-discover".into())
+            .spawn(move || {
+                let _notify = NotifyDone(&bg.done);
+                let discovered = CatalogData::discover_sync();
+                let _ = bg.data.set(discovered);
+            });
+        if spawn_res.is_err() {
+            let _notify = NotifyDone(&state.done);
+            let _ = state.data.set(CatalogData::discover_sync());
+        }
+        Self { inner: state }
+    }
+
+    /// Alias for [`Self::discover_background`]: returns immediately and indexes translators off-thread.
+    pub fn lazy() -> Self {
+        Self::discover_background()
+    }
+
+    /// Alias for [`Self::discover_background`]: returns immediately and indexes translators off-thread.
+    pub fn discover_lazy() -> Self {
+        Self::discover_background()
+    }
+
+    /// Indexes all `*.js` translator files in `dir` by parsing their leading JSON headers.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Self {
+        Self {
+            inner: LazyCatalogState::ready(CatalogData::from_dir(dir.as_ref())),
+        }
+    }
+
+    fn wait_ready(&self) -> &CatalogData {
+        if let Some(data) = self.inner.data.get() {
+            return data;
+        }
+        let (lock, cvar) = &self.inner.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
+        self.inner.data.get_or_init(CatalogData::empty)
+    }
+
+    /// Returns `true` if indexing has completed (always `true` for synchronous constructors).
+    pub fn is_ready(&self) -> bool {
+        self.inner.data.get().is_some()
+    }
 
     /// Directory from which translators were loaded, if any.
     pub fn source_dir(&self) -> Option<&Path> {
-        self.source_dir.as_deref()
+        self.wait_ready().source_dir.as_deref()
     }
 
-    /// Number of indexed translators.
+    /// Number of indexed translators (non-blocking: returns `0` until background discovery finishes).
     pub fn count(&self) -> usize {
-        self.translators.len()
+        self.inner
+            .data
+            .get()
+            .map_or(0, |d| d.translators.len())
     }
 
-    /// Returns `true` if no translators are indexed.
+    /// Returns `true` if no translators are indexed yet (non-blocking).
     pub fn is_empty(&self) -> bool {
-        self.translators.is_empty()
+        self.count() == 0
     }
 
     /// Slice of all indexed translators (sorted by priority then label).
     pub fn all(&self) -> &[TranslatorMeta] {
-        &self.translators
+        &self.wait_ready().translators
     }
 
     /// Matches a URL against all web translator `target` regex/substring patterns,
@@ -289,14 +413,15 @@ impl TranslatorCatalog {
         if url.trim().is_empty() {
             return Vec::new();
         }
-        // `self.translators` is already sorted by (priority ASC, label ASC),
-        // and `self.web_matchers` preserves that index order.
-        let mut matched: Vec<&TranslatorMeta> = self
+        let data = self.wait_ready();
+        // `data.translators` is already sorted by (priority ASC, label ASC),
+        // and `data.web_matchers` preserves that index order.
+        let mut matched: Vec<&TranslatorMeta> = data
             .web_matchers
             .iter()
             .filter_map(|(idx, matcher)| {
                 if matcher.is_match(url) {
-                    Some(&self.translators[*idx])
+                    Some(&data.translators[*idx])
                 } else {
                     None
                 }
@@ -312,14 +437,16 @@ impl TranslatorCatalog {
 
     /// Looks up a translator by its `translatorID` (UUID).
     pub fn find_by_id(&self, id: &str) -> Option<&TranslatorMeta> {
-        self.by_id
+        let data = self.wait_ready();
+        data.by_id
             .get(id)
-            .and_then(|&idx| self.translators.get(idx))
+            .and_then(|&idx| data.translators.get(idx))
     }
 
     /// Lists all import and/or export translators, sorted by priority then label.
     pub fn list_import_export(&self) -> Vec<&TranslatorMeta> {
-        self.translators
+        self.wait_ready()
+            .translators
             .iter()
             .filter(|t| t.is_import_export())
             .collect()
@@ -327,7 +454,11 @@ impl TranslatorCatalog {
 
     /// Lists all web translators, sorted by priority then label.
     pub fn list_web(&self) -> Vec<&TranslatorMeta> {
-        self.translators.iter().filter(|t| t.is_web()).collect()
+        self.wait_ready()
+            .translators
+            .iter()
+            .filter(|t| t.is_web())
+            .collect()
     }
 
     /// Reads the full JavaScript source of a translator by ID.
@@ -433,7 +564,33 @@ impl TranslatorCatalog {
 
 /// Parses the leading JSON metadata block of a Zotero translator `.js` file without executing JS.
 pub fn parse_translator_file(path: &Path) -> Result<TranslatorMeta> {
-    let raw = fs::read_to_string(path)
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to read translator {}", path.display()))?;
+    // Zotero translator metadata headers are typically < 1 KiB at the top of the file;
+    // read a 4 KiB prefix first to avoid loading the entire JS body during catalog indexing.
+    let mut prefix_buf = [0u8; 4096];
+    let n = file
+        .read(&mut prefix_buf)
+        .with_context(|| format!("failed to read translator {}", path.display()))?;
+    let valid_prefix = match std::str::from_utf8(&prefix_buf[..n]) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&prefix_buf[..err.valid_up_to()]).unwrap_or(""),
+    };
+    if let Some(json_slice) = extract_leading_json_object(valid_prefix) {
+        let mut meta: TranslatorMeta = serde_json::from_str(json_slice)
+            .with_context(|| format!("failed to parse metadata block in {}", path.display()))?;
+        if meta.translator_id.is_empty() {
+            anyhow::bail!("translator metadata missing translatorID");
+        }
+        meta.path = path.to_path_buf();
+        return Ok(meta);
+    }
+
+    let mut full = Vec::with_capacity(n + 4096);
+    full.extend_from_slice(&prefix_buf[..n]);
+    file.read_to_end(&mut full)
+        .with_context(|| format!("failed to read translator {}", path.display()))?;
+    let raw = String::from_utf8(full)
         .with_context(|| format!("failed to read translator {}", path.display()))?;
     let mut meta = parse_translator_header(&raw)
         .with_context(|| format!("failed to parse metadata block in {}", path.display()))?;
@@ -550,4 +707,45 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
         );
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn discover_background_returns_immediately_and_serves_queries_once_ready() {
+        let start = Instant::now();
+        let catalog = TranslatorCatalog::discover_background();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 200,
+            "discover_background() should return immediately, took {}ms",
+            elapsed.as_millis()
+        );
+
+        let repo_translators = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../core/vendor/zotero/translators");
+        if repo_translators.is_dir() {
+            // Blocking query waits for background indexing to finish and returns matches.
+            let bibtex = catalog
+                .find_by_id("9cb70025-a888-4a29-a210-93ec52da40d4")
+                .expect("BibTeX translator should be found once ready");
+            assert_eq!(bibtex.label, "BibTeX");
+            assert!(catalog.is_ready());
+            assert!(catalog.count() > 100);
+
+            let matches = catalog.match_url("https://www.abc.net.au/news/2024-01-01/example");
+            assert!(matches.iter().any(|t| t.label == "ABC News Australia"));
+        }
+    }
+
+    #[test]
+    fn lazy_alias_matches_discover_background() {
+        let catalog = TranslatorCatalog::lazy();
+        let all = catalog.all();
+        assert_eq!(all.len(), catalog.count());
+        assert!(catalog.is_ready());
+    }
 }

@@ -1,0 +1,26 @@
+[package]
+name = "zn-ui-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+zn-base.workspace = true
+zn-db.workspace = true
+zn-search.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-ui-state = { path = "../zn-ui-state" }
+zn-ui-chrome = { path = "../zn-ui-chrome" }
+zn-ui-list = { path = "../zn-ui-list" }
+zn-ui-itempane = { path = "../zn-ui-itempane" }
+zn-ui-reader = { path = "../zn-ui-reader" }
+zn-ui-settings = { path = "../zn-ui-settings" }
+
+[dev-dependencies]
+zn-ui-webview = { path = "../zn-ui-webview" }
+zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-wasm-runtime = { path = "../zn-wasm-runtime" }
+zn-services = { path = "../zn-services" }

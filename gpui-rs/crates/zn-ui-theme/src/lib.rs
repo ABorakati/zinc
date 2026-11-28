@@ -2,6 +2,7 @@ pub mod assets;
 pub mod bidi;
 pub mod platform;
 pub mod primitives;
+pub mod telemetry;
 pub mod text_input;
 pub mod tokens;
 

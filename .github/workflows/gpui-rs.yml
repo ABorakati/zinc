@@ -1,0 +1,188 @@
+name: GPUI Native Rust
+
+# Cross-platform tests and Bun-free / Node-free standalone release packaging for gpui-rs.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "gpui-rs/**"
+      - "core/native/**"
+      - ".github/workflows/gpui-rs.yml"
+  pull_request:
+    paths:
+      - "gpui-rs/**"
+      - "core/native/**"
+      - ".github/workflows/gpui-rs.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version label (e.g. v0.1.0); defaults to gpui-rs/Cargo.toml version"
+        required: false
+        default: ""
+
+concurrency:
+  group: gpui-rs-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ZN_UPDATE_URL: ${{ vars.ZN_UPDATE_URL }}
+  ZN_UPDATE_PUBKEY: ${{ vars.ZN_UPDATE_PUBKEY }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GTK, WebKitGTK, XKB, and Vulkan development libraries
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libssl-dev
+
+      - name: Cache Cargo registry and workspace target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpui-rs/target
+          key: cargo-gpui-rs-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-gpui-rs-test-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run gpui-rs workspace tests (including zn-ui-tests)
+        shell: bash
+        run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir gpui-rs/target
+
+  package:
+    name: package (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux desktop packaging libraries
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libssl-dev \
+            file
+
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpui-rs/target
+          key: cargo-gpui-rs-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-gpui-rs-pkg-${{ runner.os }}-${{ runner.arch }}-
+
+      # Fetch static Lucide SVG icons and citeproc_commonjs.js directly via curl+tar (zero Bun/Node required).
+      - name: Stage static vendor assets (Lucide SVGs & citeproc_commonjs.js)
+        shell: bash
+        run: |
+          ASSETS_DIR="$RUNNER_TEMP/zinc-static-assets"
+          mkdir -p "$ASSETS_DIR/lucide" "$ASSETS_DIR/citeproc"
+          curl -fsSL https://registry.npmjs.org/lucide-static/-/lucide-static-0.544.0.tgz | tar -xz -C "$ASSETS_DIR/lucide" --strip-components=1 package/icons
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$ASSETS_DIR/citeproc" --strip-components=1 package/citeproc_commonjs.js
+          echo "ZN_ICONS_DIR=$ASSETS_DIR/lucide/icons" >> "$GITHUB_ENV"
+          echo "ZN_CITEPROC_JS=$ASSETS_DIR/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
+
+      - name: Package Windows ZIP & Inno Setup installer
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+        run: |
+          if ($env:TAG) { $env:ZN_RELEASE = $env:TAG.TrimStart('v') }
+          & gpui-rs/scripts/package-windows.ps1
+
+      - name: Package macOS DMG & updater app.zip
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+        run: |
+          if [ -n "$TAG" ]; then export ZN_RELEASE="${TAG#v}"; fi
+          bash gpui-rs/scripts/package-macos.sh
+
+      - name: Download pinned appimagetool (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          TOOL="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" -o "$TOOL"
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $TOOL" | sha256sum -c -
+          chmod +x "$TOOL"
+          echo "ZN_APPIMAGETOOL=$TOOL" >> "$GITHUB_ENV"
+
+      - name: Package Linux AppImage & tar.gz
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+        run: |
+          if [ -n "$TAG" ]; then export ZN_RELEASE="${TAG#v}"; fi
+          bash gpui-rs/scripts/package-linux.sh
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zinc-gpui-rs-${{ matrix.os }}
+          path: |
+            gpui-rs/dist/release/*.zip
+            gpui-rs/dist/release/*.exe
+            gpui-rs/dist/release/*.iss
+            gpui-rs/dist/release/*.dmg
+            gpui-rs/dist/release/*.AppImage
+            gpui-rs/dist/release/*.tar.gz
+            gpui-rs/dist/release/*.sha256
+            gpui-rs/dist/release/*.version
+          retention-days: 14

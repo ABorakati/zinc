@@ -9666,6 +9666,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "zn-base",
+ "zn-cite-runtime",
+ "zn-db",
+ "zn-ops",
+ "zn-search",
+ "zn-ui-reader",
+ "zn-ui-theme",
+ "zn-wasm-runtime",
+]
+
+[[package]]
 name = "zn-cite"
 version = "0.1.0"
 dependencies = [
@@ -9941,6 +9958,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "zn-cite-runtime",
+ "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
 ]
@@ -9966,10 +9984,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-ui-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "serde_json",
+ "zn-base",
+ "zn-cite-runtime",
+ "zn-db",
+ "zn-search",
+ "zn-services",
+ "zn-ui-chrome",
+ "zn-ui-itempane",
+ "zn-ui-list",
+ "zn-ui-reader",
+ "zn-ui-settings",
+ "zn-ui-state",
+ "zn-ui-theme",
+ "zn-ui-webview",
+ "zn-wasm-runtime",
+]
+
+[[package]]
 name = "zn-ui-theme"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "log",
  "serde",
  "serde_json",
  "subsecond",

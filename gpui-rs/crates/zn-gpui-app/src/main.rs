@@ -6,10 +6,10 @@ use gpui::{
     App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, prelude::*, px, size,
 };
-use zn_ui_state::{AppState, ViewMode};
+use zn_ui_state::{AppState, ToastKind, ViewMode};
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
-    register_hot_reload_handler,
+    register_hot_reload_handler, telemetry,
 };
 
 use crate::app::{
@@ -83,29 +83,6 @@ fn parse_args() -> LaunchArgs {
     out
 }
 
-struct StderrLogger;
-
-impl log::Log for StderrLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static STDERR_LOGGER: StderrLogger = StderrLogger;
-
-fn init_logger() {
-    let _ = log::set_logger(&STDERR_LOGGER);
-    log::set_max_level(log::LevelFilter::Warn);
-}
-
 fn hsla_to_rgb24(c: gpui::Hsla) -> u32 {
     let rgba = c.to_rgb();
     let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -164,13 +141,20 @@ fn build_titlebar_options() -> TitlebarOptions {
 }
 
 fn main() {
-    init_logger();
+    let prev_crash = telemetry::init_logging();
+    let _exit_guard = telemetry::CleanExitGuard;
+    telemetry::trace_mark("app_start", "");
     let launch = parse_args();
 
     Application::new()
         .with_assets(ZincAssets::discover())
         .run(move |cx: &mut App| {
-            register_bundled_fonts(cx);
+            telemetry::trace_mark("gpui_ready", "");
+            {
+                let _span = telemetry::TraceSpan::start("fonts_register", "");
+                register_bundled_fonts(cx);
+            }
+            telemetry::trace_mark("fonts_ready", "");
             bind_text_input_keys(cx);
 
             cx.bind_keys([
@@ -195,11 +179,14 @@ fn main() {
                 KeyBinding::new("cmd-alt-m", ToggleMenubar, None),
                 KeyBinding::new("escape", DismissOverlay, None),
             ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| {
+                telemetry::mark_clean_exit();
+                cx.quit();
+            });
 
             let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
             let app_state = cx.new(|_cx| {
-                let mut st = AppState::open(resolved_db_path.clone(), launch.demo)
+                let mut st = AppState::open_fast(resolved_db_path.clone(), launch.demo)
                     .expect("failed to initialize Zinc library state");
                 if let Some(m) = launch.mode {
                     st.theme_mode = m;
@@ -338,11 +325,20 @@ fn main() {
             })
             .detach();
 
-            // Poll in-process Connector / MCP / Word reveal events cleanly on the foreground loop.
+            // Poll background startup hydration (fast 50ms cadence until complete) and
+            // steady-state Connector / MCP / Word reveal events (400ms).
             let state_poll = app_state.clone();
             cx.spawn(async move |cx| {
                 loop {
-                    gpui::Timer::after(std::time::Duration::from_millis(400)).await;
+                    let fast = cx
+                        .update(|cx| state_poll.read(cx).has_pending_startup_work())
+                        .unwrap_or(false);
+                    let delay = if fast {
+                        std::time::Duration::from_millis(50)
+                    } else {
+                        std::time::Duration::from_millis(400)
+                    };
+                    gpui::Timer::after(delay).await;
                     let _ = cx.update(|cx| {
                         state_poll.update(cx, |st, cx| st.poll_service_events(cx));
                     });
@@ -350,6 +346,26 @@ fn main() {
             })
             .detach();
 
+            if !launch.demo && prev_crash.is_some() {
+                app_state.update(cx, |st, cx| {
+                    st.toast(
+                        "Zinc closed unexpectedly last time",
+                        Some("Open Help → Diagnostic Report to view the saved log.".into()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+
+            telemetry::trace_mark(
+                "window_ready",
+                &format!(
+                    "{}x{} {}",
+                    win_w as i32,
+                    win_h as i32,
+                    if launch.demo { "demo" } else { "local" }
+                ),
+            );
             eprintln!(
                 "[zinc-gpui] Window ready ({}x{}, {})",
                 win_w as i32,

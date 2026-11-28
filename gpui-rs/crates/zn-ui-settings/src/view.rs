@@ -137,6 +137,49 @@ enum WebDavTestState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(zn_services::UpdateManifest),
+    Downloading(zn_services::UpdateManifest),
+    Downloaded { version: String, path: PathBuf },
+    NoFeed,
+    Error(String),
+}
+
+fn friendly_update_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("network")
+        || lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("offline")
+        || lower.contains("io error")
+    {
+        "Couldn't connect to check for updates. Check your internet connection and try again."
+            .to_owned()
+    } else if lower.contains("minimum") || lower.contains("manually") {
+        "A newer version of Zinc is available, but it needs to be downloaded from the Zinc website."
+            .to_owned()
+    } else if lower.contains("signature")
+        || lower.contains("sha")
+        || lower.contains("hash")
+        || lower.contains("mismatch")
+        || lower.contains("insecure")
+        || lower.contains("too large")
+        || lower.contains("exceeded")
+    {
+        "The update file could not be verified safely. Please try again later.".to_owned()
+    } else if lower.contains("development build") {
+        "Automatic updates aren't available for this preview build.".to_owned()
+    } else {
+        "Couldn't check for updates right now. Please try again later.".to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExtraSettings {
     sync_conflict_policy: SyncConflictPolicy,
     update_channel: UpdateChannel,
@@ -416,7 +459,7 @@ pub struct SettingsView {
     repo_installing_id: Option<String>,
     extra: ExtraSettings,
     webdav_test_state: WebDavTestState,
-    update_check_status: Option<String>,
+    update_state: UpdateUiState,
     db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
@@ -582,7 +625,7 @@ impl SettingsView {
             repo_installing_id: None,
             extra,
             webdav_test_state: WebDavTestState::Untested,
-            update_check_status: None,
+            update_state: UpdateUiState::Idle,
             db_verify_status: None,
             open_dropdown: None,
             _subscriptions: vec![
@@ -914,17 +957,132 @@ impl SettingsView {
     }
 
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let channel = self.extra.update_channel.label();
-        self.update_check_status = Some(format!("Up to date · {channel}"));
-        self.state.update(cx, |s, cx| {
-            s.toast(
-                "Zinc 0.1.0 is up to date",
-                Some(format!("Running the latest version on the {channel} channel.")),
-                ToastKind::Success,
-                cx,
-            );
-        });
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading(_)
+        ) {
+            return;
+        }
+        let channel_key = self.extra.update_channel.as_str().to_owned();
+        let channel_label = self.extra.update_channel.label();
+        self.update_state = UpdateUiState::Checking;
         cx.notify();
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { zn_services::updater::check_for_update("0.1.0", &channel_key) });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    zn_services::UpdateCheckOutcome::UpToDate => {
+                        view.update_state = UpdateUiState::UpToDate;
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                "You're up to date (Zinc 0.1.0)",
+                                Some(format!(
+                                    "You already have the newest version on the {channel_label} channel."
+                                )),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    zn_services::UpdateCheckOutcome::UpdateAvailable(manifest) => {
+                        let ver = zn_services::updater::display_version(&manifest.version);
+                        view.update_state = UpdateUiState::Available(manifest);
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Update available: Zinc {ver}"),
+                                Some("You can download the update right from Settings.".into()),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                    zn_services::UpdateCheckOutcome::NoFeedConfigured => {
+                        view.update_state = UpdateUiState::NoFeed;
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                "You're up to date (Zinc 0.1.0)",
+                                Some("Automatic updates aren't turned on for this copy of Zinc.".into()),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                    zn_services::UpdateCheckOutcome::Error(err) => {
+                        let friendly = friendly_update_error(&err);
+                        view.update_state = UpdateUiState::Error(friendly.clone());
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                "Couldn't check for updates",
+                                Some(friendly),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_available_update(
+        &mut self,
+        manifest: zn_services::UpdateManifest,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.update_state, UpdateUiState::Downloading(_)) {
+            return;
+        }
+        let display_ver = zn_services::updater::display_version(&manifest.version);
+        self.update_state = UpdateUiState::Downloading(manifest.clone());
+        cx.notify();
+
+        let dest_dir = zn_services::updater::default_updates_dir();
+        let bg = cx.background_executor().spawn(async move {
+            zn_services::updater::download_verified_update(&manifest, &dest_dir)
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(path) => {
+                        view.update_state = UpdateUiState::Downloaded {
+                            version: display_ver.clone(),
+                            path,
+                        };
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Zinc {display_ver} is ready"),
+                                Some("Open the downloads folder to run the installer.".into()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        let friendly = friendly_update_error(&err.to_string());
+                        view.update_state = UpdateUiState::Error(friendly.clone());
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                "Couldn't download update",
+                                Some(friendly),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_data_directory(&mut self, snap: &SettingsSnapshot, cx: &mut Context<Self>) {
@@ -2461,6 +2619,25 @@ impl SettingsView {
 
             // ======================== UPDATES ========================
             "updates.version" => {
+                let version_note = match &self.update_state {
+                    UpdateUiState::Checking => "Checking for updates…".to_owned(),
+                    UpdateUiState::Available(m) => {
+                        format!(
+                            "Update available: Zinc {}",
+                            zn_services::updater::display_version(&m.version)
+                        )
+                    }
+                    UpdateUiState::Downloading(m) => {
+                        format!(
+                            "Downloading Zinc {}…",
+                            zn_services::updater::display_version(&m.version)
+                        )
+                    }
+                    UpdateUiState::Downloaded { version, .. } => {
+                        format!("Zinc {version} downloaded and ready to install.")
+                    }
+                    _ => "You're up to date (Zinc 0.1.0).".to_owned(),
+                };
                 let ctrl = div()
                     .flex()
                     .flex_col()
@@ -2472,7 +2649,7 @@ impl SettingsView {
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Running the latest version."),
+                            .child(version_note),
                     )
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -2491,7 +2668,7 @@ impl SettingsView {
                         view_handle.update(cx, |this, cx| {
                             this.extra.update_channel = channel;
                             this.extra.save();
-                            this.update_check_status = None;
+                            this.update_state = UpdateUiState::Idle;
                             this.state.update(cx, |s, cx| {
                                 s.toast(
                                     format!("Update channel set to {}", channel.label()),
@@ -2521,33 +2698,240 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
-            "updates.check" => {
-                let status_label = self
-                    .update_check_status
-                    .clone()
-                    .unwrap_or_else(|| format!("Up to date · {}", self.extra.update_channel.label()));
-                let ctrl = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(status_badge(status_label, BadgeTone::Success, theme))
-                    .child(
-                        button(
-                            "settings-updates-check",
-                            "Check for Updates",
-                            Some("download"),
-                            ButtonVariant::Outline,
-                            28.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.check_for_updates(cx);
-                        })),
+            "updates.check" => match &self.update_state {
+                UpdateUiState::Available(manifest) => {
+                    let display_ver = zn_services::updater::display_version(&manifest.version);
+                    let notes_text = manifest.notes.trim().to_owned();
+                    let manifest_for_dl = manifest.clone();
+                    let mut panel = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(status_badge(
+                                    format!("Update available: Zinc {display_ver}"),
+                                    BadgeTone::Primary,
+                                    theme,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            button(
+                                                "settings-updates-download",
+                                                "Download Update",
+                                                Some("download"),
+                                                ButtonVariant::Primary,
+                                                28.,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.download_available_update(
+                                                    manifest_for_dl.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                "settings-updates-check",
+                                                "Check Again",
+                                                Some("refresh-cw"),
+                                                ButtonVariant::Outline,
+                                                28.,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.check_for_updates(cx);
+                                            })),
+                                        ),
+                                ),
+                        );
+                    if !notes_text.is_empty() {
+                        panel = panel.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(theme.muted)
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child("What's new"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(notes_text),
+                                ),
+                        );
+                    }
+                    setting_row_block(
+                        meta.label,
+                        meta.description,
+                        last,
+                        panel.into_any_element(),
+                        theme,
                     )
-                    .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
-            }
+                }
+                UpdateUiState::Downloaded { version, path } => {
+                    let version_label = version.clone();
+                    let folder = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| path.clone());
+                    let ctrl = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(status_badge(
+                            format!("Downloaded: Zinc {version_label}"),
+                            BadgeTone::Success,
+                            theme,
+                        ))
+                        .child(
+                            button(
+                                "settings-updates-open-folder",
+                                "Open Folder",
+                                Some("folder-open"),
+                                ButtonVariant::Primary,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                let _ = open_directory_in_file_manager(&folder);
+                                this.state.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Opened update folder",
+                                        None,
+                                        ToastKind::Info,
+                                        cx,
+                                    );
+                                });
+                            })),
+                        )
+                        .into_any_element();
+                    setting_row(meta.label, meta.description, last, ctrl, theme)
+                }
+                UpdateUiState::Error(msg) => {
+                    let err_msg = msg.clone();
+                    let panel = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(status_badge(
+                                    "Could not check for updates",
+                                    BadgeTone::Warning,
+                                    theme,
+                                ))
+                                .child(
+                                    button(
+                                        "settings-updates-check",
+                                        "Check for Updates",
+                                        Some("download"),
+                                        ButtonVariant::Outline,
+                                        28.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.check_for_updates(cx);
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(err_msg),
+                        );
+                    setting_row_block(
+                        meta.label,
+                        meta.description,
+                        last,
+                        panel.into_any_element(),
+                        theme,
+                    )
+                }
+                _ => {
+                    let (badge_text, badge_tone, button_label) = match &self.update_state {
+                        UpdateUiState::Checking => (
+                            "Checking for updates…".to_owned(),
+                            BadgeTone::Primary,
+                            "Checking…",
+                        ),
+                        UpdateUiState::Downloading(m) => (
+                            format!(
+                                "Downloading Zinc {}…",
+                                zn_services::updater::display_version(&m.version)
+                            ),
+                            BadgeTone::Primary,
+                            "Downloading…",
+                        ),
+                        UpdateUiState::UpToDate => (
+                            "You're up to date (Zinc 0.1.0)".to_owned(),
+                            BadgeTone::Success,
+                            "Check for Updates",
+                        ),
+                        UpdateUiState::NoFeed => (
+                            "You're up to date (Zinc 0.1.0)".to_owned(),
+                            BadgeTone::Muted,
+                            "Check for Updates",
+                        ),
+                        _ => (
+                            format!("Up to date · {}", self.extra.update_channel.label()),
+                            BadgeTone::Success,
+                            "Check for Updates",
+                        ),
+                    };
+                    let ctrl = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(status_badge(badge_text, badge_tone, theme))
+                        .child(
+                            button(
+                                "settings-updates-check",
+                                button_label,
+                                Some("download"),
+                                ButtonVariant::Outline,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.check_for_updates(cx);
+                            })),
+                        )
+                        .into_any_element();
+                    setting_row(meta.label, meta.description, last, ctrl, theme)
+                }
+            },
 
             // ======================== ADVANCED & MAINTENANCE ========================
             "advanced.diagnostics" => {
@@ -5089,5 +5473,23 @@ mod tests {
             data_dir.file_name().and_then(|s| s.to_str()),
             Some("zotero-next-gpui")
         );
+    }
+
+    #[test]
+    fn friendly_update_errors_avoid_developer_jargon() {
+        for raw in [
+            "network error: dns failed",
+            "update signature check failed: invalid base64",
+            "downloaded update SHA-256 mismatch",
+            "HTTP 502: bad gateway",
+        ] {
+            let msg = friendly_update_error(raw);
+            let lower = msg.to_ascii_lowercase();
+            assert!(!lower.contains("sha"));
+            assert!(!lower.contains("ed25519"));
+            assert!(!lower.contains("http"));
+            assert!(!lower.contains("manifest"));
+            assert!(!lower.contains("dns"));
+        }
     }
 }

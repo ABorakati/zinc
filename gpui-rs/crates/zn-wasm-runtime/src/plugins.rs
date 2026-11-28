@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -112,8 +113,12 @@ struct LoadedPluginRecord {
 
 /// Host runtime managing discovered Zinc WASM plugins, their permissions,
 /// AOT `.cwasm` cache, and UI/MCP contributions.
+///
+/// The underlying Wasmtime [`WasmSandboxEngine`] is initialized lazily on first
+/// `.wasm` inspection, precompilation, or execution so startup stays fast and
+/// memory-light when no WASM plugin binaries are active.
 pub struct PluginHostRuntime {
-    sandbox: WasmSandboxEngine,
+    sandbox: OnceLock<Result<WasmSandboxEngine, String>>,
     cache_dir: PathBuf,
     state_file: Option<PathBuf>,
     plugins: BTreeMap<String, LoadedPluginRecord>,
@@ -125,11 +130,24 @@ impl std::fmt::Debug for PluginHostRuntime {
         f.debug_struct("PluginHostRuntime")
             .field("cache_dir", &self.cache_dir)
             .field("plugin_count", &self.plugins.len())
+            .field("sandbox_initialized", &self.sandbox.get().is_some())
             .finish()
     }
 }
 
 impl PluginHostRuntime {
+    /// Creates an empty plugin host runtime without touching the filesystem or Wasmtime.
+    /// Used during fast first-paint startup before background plugin discovery completes.
+    pub fn empty() -> Self {
+        Self {
+            sandbox: OnceLock::new(),
+            cache_dir: default_cwasm_cache_dir().join("plugins"),
+            state_file: user_plugins_dir().map(|d| d.join("state.json")),
+            plugins: BTreeMap::new(),
+            runtime_contributions: Vec::new(),
+        }
+    }
+
     /// Discovers plugins from `%APPDATA%\zotero-next\plugins` (or `ZN_PLUGINS_DIR` /
     /// platform config dir) AND workspace `plugin-api/samples` for demo/dev visibility.
     pub fn discover() -> Self {
@@ -144,18 +162,20 @@ impl PluginHostRuntime {
         let cache_dir = default_cwasm_cache_dir().join("plugins");
         let state_file = user_plugins_dir().map(|d| d.join("state.json"));
         Self::discover_with_options(&roots, cache_dir, state_file).unwrap_or_else(|err| {
-            log::error!("PluginHostRuntime::discover failed to initialize Wasmtime: {err:#}");
-            panic!("failed to initialize WasmSandboxEngine: {err:#}");
+            log::error!("PluginHostRuntime::discover failed: {err:#}");
+            panic!("failed to initialize PluginHostRuntime: {err:#}");
         })
     }
 
     /// Discovers plugins from explicit `(directory, is_sample)` roots with a custom `.cwasm` cache dir.
+    ///
+    /// Only reads lightweight `manifest.json` metadata and declared contributions; Wasmtime
+    /// Cranelift is not initialized until a `.wasm` binary is actually inspected or invoked.
     pub fn discover_with_options(
         roots: &[(PathBuf, bool)],
         cache_dir: PathBuf,
         state_file: Option<PathBuf>,
     ) -> Result<Self> {
-        let sandbox = WasmSandboxEngine::new()?;
         let saved_enabled = state_file
             .as_deref()
             .and_then(load_enabled_map)
@@ -204,7 +224,7 @@ impl PluginHostRuntime {
         }
 
         Ok(Self {
-            sandbox,
+            sandbox: OnceLock::new(),
             cache_dir,
             state_file,
             plugins,
@@ -212,9 +232,28 @@ impl PluginHostRuntime {
         })
     }
 
-    /// Returns a reference to the underlying [`WasmSandboxEngine`].
+    fn sandbox_try(&self) -> Result<&WasmSandboxEngine> {
+        match self
+            .sandbox
+            .get_or_init(|| WasmSandboxEngine::new().map_err(|err| format!("{err:#}")))
+        {
+            Ok(engine) => Ok(engine),
+            Err(msg) => bail!("failed to initialize WasmSandboxEngine: {msg}"),
+        }
+    }
+
+    /// Returns whether the underlying Wasmtime [`WasmSandboxEngine`] has been initialized yet.
+    pub fn is_sandbox_initialized(&self) -> bool {
+        self.sandbox.get().is_some()
+    }
+
+    /// Returns a reference to the underlying [`WasmSandboxEngine`], lazily initializing
+    /// Wasmtime on first access.
     pub fn sandbox(&self) -> &WasmSandboxEngine {
-        &self.sandbox
+        self.sandbox_try().unwrap_or_else(|err| {
+            log::error!("PluginHostRuntime::sandbox failed to initialize Wasmtime: {err:#}");
+            panic!("{err:#}");
+        })
     }
 
     /// Lists all discovered plugins sorted by ID.
@@ -267,7 +306,7 @@ impl PluginHostRuntime {
             .with_context(|| format!("failed to read {}", wasm_path.display()))?;
         let cwasm_path = cwasm_path_for(&self.cache_dir, id);
         let artifact = self
-            .sandbox
+            .sandbox_try()?
             .precompile_and_cache(&wasm_bytes, &cwasm_path)?;
 
         if let Some(rec) = self.plugins.get_mut(id) {
@@ -325,7 +364,7 @@ impl PluginHostRuntime {
             .with_context(|| format!("failed to read {}", wasm_path.display()))?;
         let size_bytes = bytes.len() as u64;
         let kind = WasmSandboxEngine::detect_wasm_kind(&bytes)?;
-        let engine = self.sandbox.engine();
+        let engine = self.sandbox_try()?.engine();
 
         let (imports, exports) = match kind {
             WasmArtifactKind::Component => {
@@ -652,9 +691,10 @@ impl PluginHostRuntime {
         if WasmSandboxEngine::detect_wasm_kind(&bytes).ok()? != WasmArtifactKind::Module {
             return None;
         }
-        let module = self.sandbox.load_module_cached(wasm_path, cache_path).ok()?;
-        let mut store = self.sandbox.new_store().ok()?;
-        let linker = Linker::new(self.sandbox.engine());
+        let sandbox = self.sandbox_try().ok()?;
+        let module = sandbox.load_module_cached(wasm_path, cache_path).ok()?;
+        let mut store = sandbox.new_store().ok()?;
+        let linker = Linker::new(sandbox.engine());
         let instance = linker.instantiate(&mut store, &module).ok()?;
         let memory = instance.get_memory(&mut store, "memory")?;
         let alloc = instance
@@ -1028,4 +1068,27 @@ fn find_samples_plugins_dir() -> Option<PathBuf> {
         candidates.push(repo_root.join("plugin-api").join("samples"));
     }
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_defers_wasmtime_sandbox_initialization_until_needed() {
+        let host = PluginHostRuntime::discover();
+        assert!(
+            !host.is_sandbox_initialized(),
+            "PluginHostRuntime::discover() must not eagerly initialize Wasmtime"
+        );
+        let _ = host.list_plugins();
+        let _ = host.contributions();
+        assert!(
+            !host.is_sandbox_initialized(),
+            "Listing manifests and contributions must not initialize Wasmtime"
+        );
+        // Accessing sandbox() lazily initializes Wasmtime on demand.
+        let _engine = host.sandbox();
+        assert!(host.is_sandbox_initialized());
+    }
 }

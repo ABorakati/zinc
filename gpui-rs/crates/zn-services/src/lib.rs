@@ -16,6 +16,7 @@ pub mod http_client;
 pub mod integrations;
 pub mod oauth_and_mendeley;
 pub mod sync_service;
+pub mod updater;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -60,6 +61,15 @@ pub use sync_service::{
     SyncConflictResolutionOutcome, SyncSummary, ZoteroSyncConfig, detect_sync_conflict,
     import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
+};
+pub use updater::{
+    MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256, SignatureVerifier,
+    StructuralEd25519Verifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
+    canonical_json_bytes, canonical_manifest_bytes, check_for_update, compare_versions,
+    configured_feed_url, configured_public_key, current_platform, decode_base64,
+    default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
+    is_newer, manifest_platform, meets_min_version, parse_version, sha256_hex,
+    validate_manifest_shape, verify_manifest, verify_manifest_with,
 };
 
 /// Unified service events drained by the GPUI event loop.

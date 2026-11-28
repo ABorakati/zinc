@@ -3528,11 +3528,30 @@ impl OverlayHostView {
             ]
         };
 
-        let plain_report = rows
+        let log_path = zn_ui_theme::telemetry::log_file_path();
+        let log_dir_path = zn_ui_theme::telemetry::log_dir();
+        let recent_logs = zn_ui_theme::telemetry::read_recent_logs(25);
+        let last_crash = zn_ui_theme::telemetry::read_last_crash();
+
+        let mut rows = rows;
+        rows.push(("Log file", log_path.to_string_lossy().into_owned()));
+        if last_crash.is_some() {
+            rows.push(("Previous crash log", "Saved (included in copied report)".into()));
+        }
+
+        let mut plain_report = rows
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
             .collect::<Vec<_>>()
             .join("\n");
+        if let Some(ref crash) = last_crash {
+            plain_report.push_str("\n\n--- Last Crash Log ---\n");
+            plain_report.push_str(crash);
+        }
+        if !recent_logs.is_empty() {
+            plain_report.push_str("\n\n--- Recent Activity Log ---\n");
+            plain_report.push_str(&recent_logs);
+        }
 
         let mut table = div()
             .flex()
@@ -3573,6 +3592,12 @@ impl OverlayHostView {
             );
         }
 
+        let log_preview_text = if recent_logs.is_empty() {
+            "No recent log entries recorded yet.".to_owned()
+        } else {
+            recent_logs
+        };
+
         div()
             .flex()
             .flex_col()
@@ -3580,43 +3605,111 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Diagnostic Report", theme))
             .child(dialog_description(
-                "Summary of your library and connection status for troubleshooting.",
+                "Summary of your library, connection status, and recent local activity log.",
                 theme,
             ))
             .child(table)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Recent log entries (saved locally only)"),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(130.))
+                            .overflow_hidden()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.canvas)
+                            .p(px(8.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(log_preview_text),
+                    ),
+            )
+            .child(
+                div()
                     .mt(px(4.))
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(8.))
                     .child(
                         button(
-                            "dialog-diag-copy",
-                            "Copy Report",
-                            Some("copy"),
-                            ButtonVariant::Outline,
+                            "dialog-diag-open-logs",
+                            "Open Logs Folder",
+                            Some("folder-open"),
+                            ButtonVariant::Ghost,
                             30.,
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(plain_report.clone()));
-                            this.state.update(cx, |st, cx| {
-                                st.toast("Copied diagnostic report", None, ToastKind::Success, cx);
-                            });
+                            let target = if log_path.is_file() {
+                                log_path.clone()
+                            } else {
+                                let _ = std::fs::create_dir_all(&log_dir_path);
+                                log_dir_path.clone()
+                            };
+                            if let Err(err) = zn_ui_theme::platform::reveal_in_file_manager(&target) {
+                                this.state.update(cx, |st, cx| {
+                                    st.toast(
+                                        "Could not open logs folder",
+                                        Some(err),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
                         })),
                     )
                     .child(
-                        button(
-                            "dialog-diag-close",
-                            "Close",
-                            None,
-                            ButtonVariant::Primary,
-                            30.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "dialog-diag-copy",
+                                    "Copy Report",
+                                    Some("copy"),
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        plain_report.clone(),
+                                    ));
+                                    this.state.update(cx, |st, cx| {
+                                        st.toast(
+                                            "Copied diagnostic report",
+                                            None,
+                                            ToastKind::Success,
+                                            cx,
+                                        );
+                                    });
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "dialog-diag-close",
+                                    "Close",
+                                    None,
+                                    ButtonVariant::Primary,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                            ),
                     ),
             )
     }
