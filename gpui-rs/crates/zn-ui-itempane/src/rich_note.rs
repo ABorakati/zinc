@@ -8,6 +8,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use zn_ui_state::ToastKind;
+use zn_ui_theme::bidi::{BlockAlign, Dir, bidi_isolate, block_align, block_dir};
 use zn_ui_theme::{ThemeTokens, icon, with_alpha};
 
 use crate::ItemPaneView;
@@ -18,22 +19,35 @@ use crate::util::{open_external_url, parse_css_color, percent_encode_component};
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteListItem {
+    pub runs: Vec<NoteInline>,
+    pub dir: Option<String>,
+    pub align: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteBlock {
     Heading {
         level: u8,
         runs: Vec<NoteInline>,
+        dir: Option<String>,
+        align: Option<String>,
     },
     Paragraph {
         runs: Vec<NoteInline>,
+        dir: Option<String>,
+        align: Option<String>,
     },
     BulletList {
-        items: Vec<Vec<NoteInline>>,
+        items: Vec<NoteListItem>,
     },
     OrderedList {
-        items: Vec<Vec<NoteInline>>,
+        items: Vec<NoteListItem>,
     },
     Blockquote {
         runs: Vec<NoteInline>,
+        dir: Option<String>,
+        align: Option<String>,
     },
     CodeBlock {
         lang: Option<String>,
@@ -478,13 +492,95 @@ fn parse_style_colors(style_attr: &str) -> (Option<String>, Option<String>) {
     (text_color, bg_color)
 }
 
+fn parse_block_dir_attr(el: &DomNode) -> Option<String> {
+    match el
+        .attr("dir")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("rtl") => Some("rtl".to_owned()),
+        Some("ltr") => Some("ltr".to_owned()),
+        _ => None,
+    }
+}
+
+fn parse_style_align(style_attr: &str) -> Option<String> {
+    let mut align = None;
+    for decl in style_attr.split(';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("text-align") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "left" | "right" | "center" => align = Some(v.trim().to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+    }
+    align
+}
+
+fn parse_block_align_attr(el: &DomNode) -> Option<String> {
+    if let Some(st) = el.attr("style") {
+        if let Some(a) = parse_style_align(st) {
+            return Some(a);
+        }
+    }
+    match el
+        .attr("align")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("left") => Some("left".to_owned()),
+        Some("right") => Some("right".to_owned()),
+        Some("center") => Some("center".to_owned()),
+        _ => None,
+    }
+}
+
+fn format_block_attrs(dir: Option<&str>, align: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(d) = dir
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("rtl") || s.eq_ignore_ascii_case("ltr"))
+    {
+        out.push_str(&format!(" dir=\"{}\"", d.to_ascii_lowercase()));
+    }
+    if let Some(a) = align.map(str::trim).filter(|s| {
+        s.eq_ignore_ascii_case("left")
+            || s.eq_ignore_ascii_case("right")
+            || s.eq_ignore_ascii_case("center")
+    }) {
+        out.push_str(&format!(" style=\"text-align: {}\"", a.to_ascii_lowercase()));
+    }
+    out
+}
+
+fn runs_plain_text(runs: &[NoteInline]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        match run {
+            NoteInline::Text { text, .. }
+            | NoteInline::Link { text, .. }
+            | NoteInline::Citation { text, .. }
+            | NoteInline::AnnotationBackLink { text, .. } => out.push_str(text),
+            NoteInline::MathInline { tex } => out.push_str(tex),
+        }
+    }
+    out
+}
+
 fn collect_blocks(nodes: &[DomNode], out: &mut Vec<NoteBlock>) {
     let mut pending_inline: Vec<NoteInline> = Vec::new();
 
     let flush_inline = |pending: &mut Vec<NoteInline>, out: &mut Vec<NoteBlock>| {
         let cleaned = normalize_inlines(std::mem::take(pending));
         if !cleaned.is_empty() {
-            out.push(NoteBlock::Paragraph { runs: cleaned });
+            out.push(NoteBlock::Paragraph {
+                runs: cleaned,
+                dir: None,
+                align: None,
+            });
         }
     };
 
@@ -509,11 +605,18 @@ fn collect_blocks(nodes: &[DomNode], out: &mut Vec<NoteBlock>) {
                     flush_inline(&mut pending_inline, out);
                     let raw_lvl = tag[1..].parse::<u8>().unwrap_or(1);
                     let level = raw_lvl.clamp(1, 3);
+                    let dir = parse_block_dir_attr(node);
+                    let align = parse_block_align_attr(node);
                     let mut runs = Vec::new();
                     collect_inlines(children, &InlineStyle::default(), &mut runs);
                     let runs = normalize_inlines(runs);
                     if !runs.is_empty() {
-                        out.push(NoteBlock::Heading { level, runs });
+                        out.push(NoteBlock::Heading {
+                            level,
+                            runs,
+                            dir,
+                            align,
+                        });
                     }
                 }
                 "p" => {
@@ -523,11 +626,13 @@ fn collect_blocks(nodes: &[DomNode], out: &mut Vec<NoteBlock>) {
                         out.push(NoteBlock::Image { src, alt });
                         continue;
                     }
+                    let dir = parse_block_dir_attr(node);
+                    let align = parse_block_align_attr(node);
                     let mut runs = Vec::new();
                     collect_inlines(children, &InlineStyle::default(), &mut runs);
                     let runs = normalize_inlines(runs);
                     if !runs.is_empty() {
-                        out.push(NoteBlock::Paragraph { runs });
+                        out.push(NoteBlock::Paragraph { runs, dir, align });
                     }
                 }
                 "ul" | "ol" => {
@@ -544,11 +649,26 @@ fn collect_blocks(nodes: &[DomNode], out: &mut Vec<NoteBlock>) {
                 }
                 "blockquote" => {
                     flush_inline(&mut pending_inline, out);
+                    let mut dir = parse_block_dir_attr(node);
+                    let mut align = parse_block_align_attr(node);
+                    if dir.is_none() || align.is_none() {
+                        if let Some(p_child) = children
+                            .iter()
+                            .find(|c| matches!(c, DomNode::Element { tag, .. } if tag == "p"))
+                        {
+                            if dir.is_none() {
+                                dir = parse_block_dir_attr(p_child);
+                            }
+                            if align.is_none() {
+                                align = parse_block_align_attr(p_child);
+                            }
+                        }
+                    }
                     let mut runs = Vec::new();
                     collect_inlines(children, &InlineStyle::default(), &mut runs);
                     let runs = normalize_inlines(runs);
                     if !runs.is_empty() {
-                        out.push(NoteBlock::Blockquote { runs });
+                        out.push(NoteBlock::Blockquote { runs, dir, align });
                     }
                 }
                 "pre" => {
@@ -647,7 +767,7 @@ fn single_image_child(children: &[DomNode]) -> Option<(String, String)> {
     found
 }
 
-fn collect_list_items(nodes: &[DomNode], depth: usize, out: &mut Vec<Vec<NoteInline>>) {
+fn collect_list_items(nodes: &[DomNode], depth: usize, out: &mut Vec<NoteListItem>) {
     for node in nodes {
         let DomNode::Element { tag, children, .. } = node else {
             continue;
@@ -655,6 +775,8 @@ fn collect_list_items(nodes: &[DomNode], depth: usize, out: &mut Vec<Vec<NoteInl
         if tag != "li" {
             continue;
         }
+        let mut dir = parse_block_dir_attr(node);
+        let mut align = parse_block_align_attr(node);
         let mut runs = Vec::new();
         if depth > 0 {
             runs.push(NoteInline::plain("  ".repeat(depth)));
@@ -674,6 +796,12 @@ fn collect_list_items(nodes: &[DomNode], depth: usize, out: &mut Vec<Vec<NoteInl
                     children: ckids,
                     ..
                 } if ctag == "p" => {
+                    if dir.is_none() {
+                        dir = parse_block_dir_attr(child);
+                    }
+                    if align.is_none() {
+                        align = parse_block_align_attr(child);
+                    }
                     collect_inlines(ckids, &InlineStyle::default(), &mut runs);
                 }
                 _ => {
@@ -683,7 +811,7 @@ fn collect_list_items(nodes: &[DomNode], depth: usize, out: &mut Vec<Vec<NoteInl
         }
         let runs = normalize_inlines(runs);
         if !runs.is_empty() {
-            out.push(runs);
+            out.push(NoteListItem { runs, dir, align });
         }
         for nl in nested_lists {
             collect_list_items(nl, depth + 1, out);
@@ -1005,22 +1133,30 @@ pub fn serialize_zotero_note_html(blocks: &[NoteBlock]) -> String {
     let mut inner = String::new();
     for block in blocks {
         match block {
-            NoteBlock::Heading { level, runs } => {
+            NoteBlock::Heading {
+                level,
+                runs,
+                dir,
+                align,
+            } => {
                 let lvl = (*level).clamp(1, 3);
-                inner.push_str(&format!("<h{lvl}>"));
+                let attrs = format_block_attrs(dir.as_deref(), align.as_deref());
+                inner.push_str(&format!("<h{lvl}{attrs}>"));
                 serialize_inlines(runs, &mut inner);
                 inner.push_str(&format!("</h{lvl}>"));
             }
-            NoteBlock::Paragraph { runs } => {
-                inner.push_str("<p>");
+            NoteBlock::Paragraph { runs, dir, align } => {
+                let attrs = format_block_attrs(dir.as_deref(), align.as_deref());
+                inner.push_str(&format!("<p{attrs}>"));
                 serialize_inlines(runs, &mut inner);
                 inner.push_str("</p>");
             }
             NoteBlock::BulletList { items } => {
                 inner.push_str("<ul>");
                 for item in items {
-                    inner.push_str("<li>");
-                    serialize_inlines(item, &mut inner);
+                    let attrs = format_block_attrs(item.dir.as_deref(), item.align.as_deref());
+                    inner.push_str(&format!("<li{attrs}>"));
+                    serialize_inlines(&item.runs, &mut inner);
                     inner.push_str("</li>");
                 }
                 inner.push_str("</ul>");
@@ -1028,14 +1164,16 @@ pub fn serialize_zotero_note_html(blocks: &[NoteBlock]) -> String {
             NoteBlock::OrderedList { items } => {
                 inner.push_str("<ol>");
                 for item in items {
-                    inner.push_str("<li>");
-                    serialize_inlines(item, &mut inner);
+                    let attrs = format_block_attrs(item.dir.as_deref(), item.align.as_deref());
+                    inner.push_str(&format!("<li{attrs}>"));
+                    serialize_inlines(&item.runs, &mut inner);
                     inner.push_str("</li>");
                 }
                 inner.push_str("</ol>");
             }
-            NoteBlock::Blockquote { runs } => {
-                inner.push_str("<blockquote><p>");
+            NoteBlock::Blockquote { runs, dir, align } => {
+                let attrs = format_block_attrs(dir.as_deref(), align.as_deref());
+                inner.push_str(&format!("<blockquote{attrs}><p>"));
                 serialize_inlines(runs, &mut inner);
                 inner.push_str("</p></blockquote>");
             }
@@ -1218,6 +1356,9 @@ pub fn is_rich_zotero_html(html: &str) -> bool {
         || lower.contains("<u>")
         || lower.contains("class=\"math\"")
         || lower.contains("<table")
+        || lower.contains("dir=\"rtl\"")
+        || lower.contains("dir=\"ltr\"")
+        || lower.contains("text-align")
 }
 
 /// Parses either Zotero HTML or Markdown (with inline HTML/Zotero tags) into `Vec<NoteBlock>`.
@@ -1362,6 +1503,8 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             blocks.push(NoteBlock::Heading {
                 level: 3,
                 runs: parse_inline_source(rest),
+                dir: None,
+                align: None,
             });
             i += 1;
             continue;
@@ -1370,6 +1513,8 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             blocks.push(NoteBlock::Heading {
                 level: 2,
                 runs: parse_inline_source(rest),
+                dir: None,
+                align: None,
             });
             i += 1;
             continue;
@@ -1378,6 +1523,8 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             blocks.push(NoteBlock::Heading {
                 level: 1,
                 runs: parse_inline_source(rest),
+                dir: None,
+                align: None,
             });
             i += 1;
             continue;
@@ -1400,6 +1547,8 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             }
             blocks.push(NoteBlock::Blockquote {
                 runs: parse_inline_source(&q_lines.join("\n")),
+                dir: None,
+                align: None,
             });
             continue;
         }
@@ -1410,7 +1559,11 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             while i < lines.len() {
                 let l = lines[i].trim();
                 if let Some(rest) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
-                    items.push(parse_inline_source(rest));
+                    items.push(NoteListItem {
+                        runs: parse_inline_source(rest),
+                        dir: None,
+                        align: None,
+                    });
                     i += 1;
                 } else {
                     break;
@@ -1426,7 +1579,11 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
             while i < lines.len() {
                 let l = lines[i].trim();
                 if let Some(rest) = strip_ordered_prefix(l) {
-                    items.push(parse_inline_source(rest));
+                    items.push(NoteListItem {
+                        runs: parse_inline_source(rest),
+                        dir: None,
+                        align: None,
+                    });
                     i += 1;
                 } else {
                     break;
@@ -1439,6 +1596,8 @@ fn parse_markdown_with_inline_html(src: &str) -> Vec<NoteBlock> {
         // Paragraph
         blocks.push(NoteBlock::Paragraph {
             runs: parse_inline_source(s),
+            dir: None,
+            align: None,
         });
         i += 1;
     }
@@ -1669,12 +1828,20 @@ pub fn render_rich_note_blocks(
 
     for (b_idx, block) in blocks.iter().enumerate() {
         match block {
-            NoteBlock::Heading { level, runs } => {
+            NoteBlock::Heading {
+                level,
+                runs,
+                dir,
+                align,
+            } => {
                 let (sz, lh) = match level {
                     1 => (18.0, 24.0),
                     2 => (15.5, 21.0),
                     _ => (14.0, 19.0),
                 };
+                let plain = runs_plain_text(runs);
+                let resolved_dir = block_dir(dir.as_deref(), &plain);
+                let resolved_align = block_align(align.as_deref(), resolved_dir);
                 root = root.child(
                     div()
                         .w_full()
@@ -1684,28 +1851,39 @@ pub fn render_rich_note_blocks(
                         .line_height(px(lh * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
+                        .when(resolved_align == BlockAlign::Right, |d| d.text_right())
+                        .when(resolved_align == BlockAlign::Center, |d| d.text_center())
                         .child(render_inline_runs(
                             runs,
                             parent_item_key,
                             b_idx,
                             sz,
+                            resolved_dir,
+                            resolved_align,
                             theme,
                             cx,
                         )),
                 );
             }
-            NoteBlock::Paragraph { runs } => {
+            NoteBlock::Paragraph { runs, dir, align } => {
+                let plain = runs_plain_text(runs);
+                let resolved_dir = block_dir(dir.as_deref(), &plain);
+                let resolved_align = block_align(align.as_deref(), resolved_dir);
                 root = root.child(
                     div()
                         .w_full()
                         .text_size(px(13. * theme.scale))
                         .line_height(px(19.5 * theme.scale))
                         .text_color(theme.foreground)
+                        .when(resolved_align == BlockAlign::Right, |d| d.text_right())
+                        .when(resolved_align == BlockAlign::Center, |d| d.text_center())
                         .child(render_inline_runs(
                             runs,
                             parent_item_key,
                             b_idx,
                             13.0,
+                            resolved_dir,
+                            resolved_align,
                             theme,
                             cx,
                         )),
@@ -1713,13 +1891,18 @@ pub fn render_rich_note_blocks(
             }
             NoteBlock::BulletList { items } => {
                 let mut list = div().flex().flex_col().w_full().gap(px(3.)).pl(px(4.));
-                for (i_idx, runs) in items.iter().enumerate() {
+                for (i_idx, item) in items.iter().enumerate() {
+                    let plain = runs_plain_text(&item.runs);
+                    let resolved_dir = block_dir(item.dir.as_deref(), &plain);
+                    let resolved_align = block_align(item.align.as_deref(), resolved_dir);
+                    let is_rtl_item = resolved_dir == Dir::Rtl;
                     list = list.child(
                         div()
                             .flex()
                             .items_start()
                             .w_full()
                             .gap(px(6.))
+                            .when(is_rtl_item, |d| d.flex_row_reverse())
                             .child(
                                 div()
                                     .flex_none()
@@ -1727,6 +1910,7 @@ pub fn render_rich_note_blocks(
                                     .text_size(px(13. * theme.scale))
                                     .line_height(px(19. * theme.scale))
                                     .text_color(theme.muted_foreground)
+                                    .when(is_rtl_item, |d| d.text_right())
                                     .child("•"),
                             )
                             .child(
@@ -1736,11 +1920,15 @@ pub fn render_rich_note_blocks(
                                     .text_size(px(13. * theme.scale))
                                     .line_height(px(19. * theme.scale))
                                     .text_color(theme.foreground)
+                                    .when(resolved_align == BlockAlign::Right, |d| d.text_right())
+                                    .when(resolved_align == BlockAlign::Center, |d| d.text_center())
                                     .child(render_inline_runs(
-                                        runs,
+                                        &item.runs,
                                         parent_item_key,
                                         b_idx * 100 + i_idx,
                                         13.0,
+                                        resolved_dir,
+                                        resolved_align,
                                         theme,
                                         cx,
                                     )),
@@ -1751,13 +1939,18 @@ pub fn render_rich_note_blocks(
             }
             NoteBlock::OrderedList { items } => {
                 let mut list = div().flex().flex_col().w_full().gap(px(3.)).pl(px(4.));
-                for (i_idx, runs) in items.iter().enumerate() {
+                for (i_idx, item) in items.iter().enumerate() {
+                    let plain = runs_plain_text(&item.runs);
+                    let resolved_dir = block_dir(item.dir.as_deref(), &plain);
+                    let resolved_align = block_align(item.align.as_deref(), resolved_dir);
+                    let is_rtl_item = resolved_dir == Dir::Rtl;
                     list = list.child(
                         div()
                             .flex()
                             .items_start()
                             .w_full()
                             .gap(px(6.))
+                            .when(is_rtl_item, |d| d.flex_row_reverse())
                             .child(
                                 div()
                                     .flex_none()
@@ -1765,6 +1958,7 @@ pub fn render_rich_note_blocks(
                                     .text_size(px(12.5 * theme.scale))
                                     .line_height(px(19. * theme.scale))
                                     .text_color(theme.muted_foreground)
+                                    .when(is_rtl_item, |d| d.text_right())
                                     .child(format!("{}.", i_idx + 1)),
                             )
                             .child(
@@ -1774,11 +1968,15 @@ pub fn render_rich_note_blocks(
                                     .text_size(px(13. * theme.scale))
                                     .line_height(px(19. * theme.scale))
                                     .text_color(theme.foreground)
+                                    .when(resolved_align == BlockAlign::Right, |d| d.text_right())
+                                    .when(resolved_align == BlockAlign::Center, |d| d.text_center())
                                     .child(render_inline_runs(
-                                        runs,
+                                        &item.runs,
                                         parent_item_key,
                                         b_idx * 100 + i_idx,
                                         13.0,
+                                        resolved_dir,
+                                        resolved_align,
                                         theme,
                                         cx,
                                     )),
@@ -1787,26 +1985,42 @@ pub fn render_rich_note_blocks(
                 }
                 root = root.child(list);
             }
-            NoteBlock::Blockquote { runs } => {
+            NoteBlock::Blockquote { runs, dir, align } => {
+                let plain = runs_plain_text(runs);
+                let resolved_dir = block_dir(dir.as_deref(), &plain);
+                let resolved_align = block_align(align.as_deref(), resolved_dir);
+                let is_rtl_quote = resolved_dir == Dir::Rtl;
                 root = root.child(
                     div()
                         .w_full()
-                        .rounded_r(px(6.))
                         .bg(with_alpha(theme.primary_soft, 0.55))
-                        .border_l_2()
                         .border_color(theme.primary_line)
-                        .pl(px(10.))
-                        .pr(px(8.))
+                        .when(is_rtl_quote, |d| {
+                            d.rounded_l(px(6.))
+                                .border_r_2()
+                                .pr(px(10.))
+                                .pl(px(8.))
+                        })
+                        .when(!is_rtl_quote, |d| {
+                            d.rounded_r(px(6.))
+                                .border_l_2()
+                                .pl(px(10.))
+                                .pr(px(8.))
+                        })
                         .py(px(6.))
                         .text_size(px(13. * theme.scale))
                         .line_height(px(19. * theme.scale))
                         .italic()
                         .text_color(theme.secondary_foreground)
+                        .when(resolved_align == BlockAlign::Right, |d| d.text_right())
+                        .when(resolved_align == BlockAlign::Center, |d| d.text_center())
                         .child(render_inline_runs(
                             runs,
                             parent_item_key,
                             b_idx,
                             13.0,
+                            resolved_dir,
+                            resolved_align,
                             theme,
                             cx,
                         )),
@@ -2042,11 +2256,14 @@ pub fn render_rich_note_blocks(
     root
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inline_runs(
     runs: &[NoteInline],
     parent_item_key: &str,
     block_idx: usize,
     base_size: f32,
+    resolved_dir: Dir,
+    resolved_align: BlockAlign,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> AnyElement {
@@ -2061,7 +2278,7 @@ fn render_inline_runs(
     });
 
     if !has_rich_widgets {
-        return build_styled_text(runs, theme).into_any_element();
+        return build_styled_text(runs, resolved_dir, theme).into_any_element();
     }
 
     let mut row = div()
@@ -2070,14 +2287,17 @@ fn render_inline_runs(
         .items_center()
         .w_full()
         .gap_x(px(4.))
-        .gap_y(px(3.));
+        .gap_y(px(3.))
+        .when(resolved_dir == Dir::Rtl, |d| d.flex_row_reverse())
+        .when(resolved_align == BlockAlign::Right, |d| d.justify_end())
+        .when(resolved_align == BlockAlign::Center, |d| d.justify_center());
 
     let mut text_buf: Vec<NoteInline> = Vec::new();
     let flush_text = |buf: &mut Vec<NoteInline>, row: Div, theme: &ThemeTokens| -> Div {
         if buf.is_empty() {
             return row;
         }
-        let st = build_styled_text(buf, theme);
+        let st = build_styled_text(buf, resolved_dir, theme);
         buf.clear();
         row.child(div().child(st))
     };
@@ -2303,7 +2523,7 @@ fn render_inline_runs(
     row.into_any_element()
 }
 
-fn build_styled_text(runs: &[NoteInline], theme: &ThemeTokens) -> StyledText {
+fn build_styled_text(runs: &[NoteInline], resolved_dir: Dir, theme: &ThemeTokens) -> StyledText {
     let mut plain = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
 
@@ -2385,10 +2605,22 @@ fn build_styled_text(runs: &[NoteInline], theme: &ThemeTokens) -> StyledText {
         }
     }
 
-    if highlights.is_empty() {
-        StyledText::new(plain)
+    let (final_text, final_highlights) = if resolved_dir == Dir::Rtl && !plain.is_empty() {
+        let isolated = bidi_isolate(&plain, Dir::Rtl);
+        let shift = '\u{2067}'.len_utf8();
+        let shifted = highlights
+            .into_iter()
+            .map(|(r, st)| ((r.start + shift)..(r.end + shift), st))
+            .collect();
+        (isolated, shifted)
     } else {
-        StyledText::new(plain).with_highlights(highlights)
+        (plain, highlights)
+    };
+
+    if final_highlights.is_empty() {
+        StyledText::new(final_text)
+    } else {
+        StyledText::new(final_text).with_highlights(final_highlights)
     }
 }
 
@@ -2425,7 +2657,7 @@ mod tests {
         let html = r#"<div data-schema-version="9"><p><span style="color: #2B5FA8">blue text</span> and <span style="background-color: #ffd400">yellow highlight</span> and <span style="color: #C0532E; background-color: #e56eee">both</span></p></div>"#;
         let blocks = parse_zotero_note_html(html);
         assert_eq!(blocks.len(), 1);
-        let NoteBlock::Paragraph { ref runs } = blocks[0] else {
+        let NoteBlock::Paragraph { ref runs, .. } = blocks[0] else {
             panic!("expected paragraph");
         };
         assert!(runs.iter().any(|r| matches!(
@@ -2478,7 +2710,7 @@ mod tests {
         let html = r#"<div data-schema-version="10"><p><span class="highlight" data-annotation="%7B%22attachmentURI%22%3A%22http%3A%2F%2Fzotero.org%2Fusers%2Flocal%2Fsynth001%2Fitems%2FATTA0001%22%2C%22pageLabel%22%3A%224%22%2C%22position%22%3A%7B%22pageIndex%22%3A3%7D%2C%22color%22%3A%22%23ffd400%22%7D">&quot;Key finding from the trial&quot;</span> <span class="citation" data-citation="%7B%22citationItems%22%3A%5B%7B%22locator%22%3A%224%22%7D%5D%7D">(Smith, 2020, p. 4)</span></p></div>"#;
         let blocks = parse_zotero_note_html(html);
         assert_eq!(blocks.len(), 1);
-        let NoteBlock::Paragraph { ref runs } = blocks[0] else {
+        let NoteBlock::Paragraph { ref runs, .. } = blocks[0] else {
             panic!("expected paragraph");
         };
         assert_eq!(runs.len(), 3);
@@ -2519,5 +2751,55 @@ mod tests {
         assert!(html.contains("background-color: #ffd400"));
         assert!(html.contains("class=\"citation\""));
         assert!(html.contains("class=\"math\""));
+    }
+
+    #[test]
+    fn roundtrip_rtl_arabic_hebrew_and_alignment_blocks() {
+        let html = r#"<div data-schema-version="9"><h1 dir="rtl">ملخص الدراسة</h1><p dir="rtl">هذه ملاحظة عربية مع <strong>تأكيد</strong>.</p><p style="text-align: center">Centered caption</p><blockquote dir="rtl"><p>ציטוט בעברית מתוך המאמר</p></blockquote><ul><li dir="rtl">نقطة أولى</li><li dir="rtl" style="text-align: right">نقطة ثانية</li></ul></div>"#;
+        assert!(is_rich_zotero_html(html));
+
+        let blocks = parse_zotero_note_html(html);
+        assert_eq!(blocks.len(), 5);
+
+        assert!(matches!(
+            &blocks[0],
+            NoteBlock::Heading { level: 1, dir: Some(d), align: None, .. } if d == "rtl"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            NoteBlock::Paragraph { dir: Some(d), align: None, .. } if d == "rtl"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            NoteBlock::Paragraph { dir: None, align: Some(a), .. } if a == "center"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            NoteBlock::Blockquote { dir: Some(d), .. } if d == "rtl"
+        ));
+        if let NoteBlock::BulletList { ref items } = blocks[4] {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].dir.as_deref(), Some("rtl"));
+            assert_eq!(items[1].dir.as_deref(), Some("rtl"));
+            assert_eq!(items[1].align.as_deref(), Some("right"));
+        } else {
+            panic!("expected bullet list");
+        }
+
+        // Verify block_dir and block_align resolution for RTL Arabic/Hebrew & centered blocks
+        assert_eq!(block_dir(Some("rtl"), "ملخص الدراسة"), Dir::Rtl);
+        assert_eq!(block_align(None, Dir::Rtl), BlockAlign::Right);
+        assert_eq!(block_align(Some("center"), Dir::Ltr), BlockAlign::Center);
+
+        let serialized = serialize_zotero_note_html(&blocks);
+        assert!(serialized.contains(r#"<h1 dir="rtl">ملخص الدراسة</h1>"#));
+        assert!(serialized.contains(r#"<p dir="rtl">هذه ملاحظة عربية مع <strong>تأكيد</strong>.</p>"#));
+        assert!(serialized.contains(r#"<p style="text-align: center">Centered caption</p>"#));
+        assert!(serialized.contains(r#"<blockquote dir="rtl"><p>ציטוט בעברית מתוך המאמר</p></blockquote>"#));
+        assert!(serialized.contains(r#"<li dir="rtl">نقطة أولى</li>"#));
+        assert!(serialized.contains(r#"<li dir="rtl" style="text-align: right">نقطة ثانية</li>"#));
+
+        let reparsed = parse_zotero_note_html(&serialized);
+        assert_eq!(reparsed, blocks);
     }
 }

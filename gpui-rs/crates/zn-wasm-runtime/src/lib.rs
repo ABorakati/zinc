@@ -18,6 +18,7 @@ pub mod io_bridge;
 pub mod plugin_ui;
 pub mod plugins;
 pub mod sandbox;
+pub mod translator_js;
 pub mod translators;
 
 pub use io_bridge::{
@@ -32,6 +33,10 @@ pub use plugins::{
 pub use sandbox::{
     DEFAULT_FUEL_LIMIT, DEFAULT_MEMORY_LIMIT_BYTES, PrecompileArtifact, SandboxPolicy,
     SandboxState, TranslatorExecResult, WasmArtifactKind, WasmSandboxEngine,
+};
+pub use translator_js::{
+    JsTranslatorResult, extract_embedded_metadata_fallback, is_safe_public_url,
+    run_web_translator_source,
 };
 pub use translators::{
     TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB, TranslatorCatalog,
@@ -256,6 +261,267 @@ mod tests {
                 "expected static MCP tool contribution 'count_tagged'"
             );
             let _ = std::fs::remove_dir_all(&isolated_cache);
+        }
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_private_loopback_and_non_http_urls() {
+        // Allowed public URLs
+        assert!(is_safe_public_url("https://arxiv.org/abs/2401.00001"));
+        assert!(is_safe_public_url("http://doi.org/10.1000/xyz123"));
+        assert!(is_safe_public_url("https://www.nature.com/articles/s41586-024-00001-1"));
+        assert!(is_safe_public_url("https://8.8.8.8/dns-query"));
+        assert!(is_safe_public_url("https://[2606:4700:4700::1111]/"));
+
+        // Rejected schemes
+        assert!(!is_safe_public_url("file:///etc/passwd"));
+        assert!(!is_safe_public_url("ftp://arxiv.org/pub/paper.pdf"));
+        assert!(!is_safe_public_url("javascript:alert(1)"));
+        assert!(!is_safe_public_url("data:text/html,<h1>hi</h1>"));
+
+        // Rejected loopback / localhost / private names
+        assert!(!is_safe_public_url("http://127.0.0.1:23119"));
+        assert!(!is_safe_public_url("http://127.0.1.1/api"));
+        assert!(!is_safe_public_url("http://localhost"));
+        assert!(!is_safe_public_url("http://localhost:8080/items"));
+        assert!(!is_safe_public_url("http://foo.localhost/"));
+        assert!(!is_safe_public_url("http://printer.local/"));
+        assert!(!is_safe_public_url("http://metadata.google.internal/"));
+        assert!(!is_safe_public_url("http://[::1]:8080/"));
+        assert!(!is_safe_public_url("http://[::ffff:127.0.0.1]/"));
+        assert!(!is_safe_public_url("http://0.0.0.0/"));
+
+        // Rejected RFC1918, link-local, CGNAT, IPv6 ULA/link-local
+        assert!(!is_safe_public_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_safe_public_url("http://10.0.0.1/admin"));
+        assert!(!is_safe_public_url("http://172.16.5.10/"));
+        assert!(!is_safe_public_url("http://192.168.1.1/"));
+        assert!(!is_safe_public_url("http://100.64.0.1/"));
+        assert!(!is_safe_public_url("http://[fc00::1]/"));
+        assert!(!is_safe_public_url("http://[fd12:3456::1]/"));
+        assert!(!is_safe_public_url("http://[fe80::1]/"));
+
+        // Rejected obfuscated numeric/userinfo SSRF tricks
+        assert!(!is_safe_public_url("http://2130706433/"));
+        assert!(!is_safe_public_url("http://0x7f.0.0.1/"));
+        assert!(!is_safe_public_url("http://arxiv.org@127.0.0.1/"));
+    }
+
+    #[test]
+    fn quickjs_web_translator_runs_detect_and_do_web_with_dom_xpath_and_zu() {
+        let translator_src = r#"{
+            "translatorID": "11111111-2222-3333-4444-555555555555",
+            "label": "Synthetic Scholar",
+            "target": "^https?://scholar\\.example\\.org/articles/",
+            "priority": 100,
+            "translatorType": 4
+        }
+
+        function detectWeb(doc, url) {
+            if (doc.querySelector("meta[name='citation_title']")) {
+                return "journalArticle";
+            }
+            return false;
+        }
+
+        function doWeb(doc, url) {
+            var item = new Zotero.Item("journalArticle");
+            item.title = ZU.trimInternal(ZU.xpathText(doc, '//meta[@name="citation_title"]/@content'));
+            item.publicationTitle = attr(doc, 'meta[name="citation_journal_title"]', 'content');
+            item.date = ZU.strToISO(ZU.xpathText(doc, '//meta[@name="citation_date"]/@content'));
+            item.DOI = text(doc, '.article-doi a');
+            item.abstractNote = ZU.trimInternal(doc.querySelector('#abstract p').textContent);
+            var authors = doc.querySelectorAll('.authors li');
+            for (var i = 0; i < authors.length; i++) {
+                item.creators.push(ZU.cleanAuthor(authors[i].textContent, "author"));
+            }
+            item.tags = ZU.cleanTags(ZU.xpathText(doc, '//meta[@name="citation_keywords"]/@content'));
+            item.url = url;
+            Z.debug("Scraped synthetic article: " + item.title);
+            item.complete();
+        }
+        "#;
+
+        let html = r#"<!doctype html>
+        <html>
+        <head>
+            <title>Synthetic Scholar Article</title>
+            <meta name="citation_title" content="  Quantum   Error Correction at Scale  ">
+            <meta name="citation_journal_title" content="Journal of Quantum Systems">
+            <meta name="citation_date" content="March 14, 2025">
+            <meta name="citation_keywords" content="quantum computing; error correction">
+        </head>
+        <body>
+            <h1>Quantum Error Correction at Scale</h1>
+            <ul class="authors">
+                <li>Ada Lovelace</li>
+                <li>Turing, Alan M.</li>
+            </ul>
+            <div class="article-doi"><a href="https://doi.org/10.1234/qec.2025.01">10.1234/qec.2025.01</a></div>
+            <section id="abstract"><p>We demonstrate   fault-tolerant logical qubits.</p></section>
+        </body>
+        </html>"#;
+
+        let res = run_web_translator_source(
+            translator_src,
+            "11111111-2222-3333-4444-555555555555",
+            "Synthetic Scholar",
+            "https://scholar.example.org/articles/qec-2025",
+            html,
+            false,
+        )
+        .expect("QuickJS web translator should succeed");
+
+        assert_eq!(res.detected_type.as_deref(), Some("journalArticle"));
+        assert_eq!(res.items.len(), 1);
+        let item = &res.items[0];
+        assert_eq!(item["itemType"], "journalArticle");
+        assert_eq!(item["title"], "Quantum Error Correction at Scale");
+        assert_eq!(item["publicationTitle"], "Journal of Quantum Systems");
+        assert_eq!(item["date"], "2025-03-14");
+        assert_eq!(item["DOI"], "10.1234/qec.2025.01");
+        assert_eq!(item["abstractNote"], "We demonstrate fault-tolerant logical qubits.");
+        assert_eq!(item["creators"][0]["firstName"], "Ada");
+        assert_eq!(item["creators"][0]["lastName"], "Lovelace");
+        assert_eq!(item["creators"][1]["firstName"], "Alan M.");
+        assert_eq!(item["creators"][1]["lastName"], "Turing");
+        assert!(res.logs.iter().any(|l| l.contains("Scraped synthetic article")));
+    }
+
+    #[test]
+    fn embedded_metadata_fallback_extracts_scholarly_meta_tags() {
+        let html = r#"<!doctype html>
+        <html>
+        <head>
+            <title>Fallback Page Title</title>
+            <meta name="citation_title" content="Attention Is All You Need">
+            <meta name="citation_author" content="Vaswani, Ashish">
+            <meta name="citation_author" content="Noam Shazeer">
+            <meta name="citation_journal_title" content="Advances in Neural Information Processing Systems">
+            <meta name="citation_publication_date" content="2017/12/04">
+            <meta name="citation_volume" content="30">
+            <meta name="citation_firstpage" content="5998">
+            <meta name="citation_lastpage" content="6008">
+            <meta name="citation_doi" content="10.48550/arXiv.1706.03762">
+            <meta name="citation_pdf_url" content="/pdf/1706.03762.pdf">
+            <meta name="citation_keywords" content="transformers; self-attention">
+        </head>
+        <body><p>Body</p></body>
+        </html>"#;
+
+        let item = extract_embedded_metadata_fallback("https://arxiv.org/abs/1706.03762", html)
+            .expect("embedded metadata fallback should extract item");
+        assert_eq!(item["itemType"], "journalArticle");
+        assert_eq!(item["title"], "Attention Is All You Need");
+        assert_eq!(item["date"], "2017-12-04");
+        assert_eq!(item["pages"], "5998-6008");
+        assert_eq!(item["DOI"], "10.48550/arXiv.1706.03762");
+        assert_eq!(item["creators"][0]["lastName"], "Vaswani");
+        assert_eq!(item["creators"][0]["firstName"], "Ashish");
+        assert_eq!(item["creators"][1]["lastName"], "Shazeer");
+        assert_eq!(item["attachments"][0]["url"], "https://arxiv.org/pdf/1706.03762.pdf");
+    }
+
+    #[test]
+    fn real_zotero_translators_execute_offline_in_quickjs() {
+        let catalog = TranslatorCatalog::discover();
+        if catalog.is_empty() {
+            return;
+        }
+
+        // 1. Real `arXiv.org.js`: detectWeb works purely from HTML DOM; detect_and_translate_page
+        // falls back cleanly to embedded metadata when allow_network = false.
+        if let Some(arxiv) = catalog.find_by_id("ecddda2e-4fc6-4aea-9f17-ef3b56d7377a") {
+            let arxiv_html = r#"<!doctype html>
+            <html>
+            <head>
+                <title>[2401.00001] Efficient Native Translators</title>
+                <meta name="citation_title" content="Efficient Native Translators">
+                <meta name="citation_author" content="Smith, Jane">
+                <meta name="citation_date" content="2024/01/02">
+                <meta name="citation_arxiv_id" content="2401.00001">
+                <meta name="citation_pdf_url" content="https://arxiv.org/pdf/2401.00001">
+            </head>
+            <body>
+                <h1 class="title">Efficient Native Translators</h1>
+            </body>
+            </html>"#;
+
+            let direct = catalog
+                .run_web_translator(
+                    &arxiv.translator_id,
+                    "https://arxiv.org/abs/2401.00001",
+                    arxiv_html,
+                    false,
+                )
+                .expect("real arXiv.org.js should evaluate cleanly offline");
+            assert_eq!(direct.detected_type.as_deref(), Some("preprint"));
+
+            let translated = catalog
+                .detect_and_translate_page("https://arxiv.org/abs/2401.00001", arxiv_html, false)
+                .expect("detect_and_translate_page should fall back cleanly when offline");
+            assert_eq!(translated.items.len(), 1);
+            assert_eq!(translated.items[0]["title"], "Efficient Native Translators");
+            assert_eq!(translated.items[0]["itemType"], "preprint");
+        }
+
+        // 2. Real `Embedded Metadata.js`: runs full detectWeb + doWeb offline in QuickJS-NG!
+        if let Some(em) = catalog.find_by_id("951c027d-74ac-47d4-a107-9c3069ab7b48") {
+            let scholarly_html = r#"<!doctype html>
+            <html>
+            <head>
+                <title>Direct Embedded Metadata Test</title>
+                <meta name="citation_title" content="Direct Embedded Metadata Test">
+                <meta name="citation_author" content="Curie, Marie">
+                <meta name="citation_journal_title" content="Annales de Chimie et de Physique">
+                <meta name="citation_publication_date" content="1904">
+                <meta name="citation_doi" content="10.1000/curie.1904">
+                <meta name="DC.title" content="Direct Embedded Metadata Test">
+            </head>
+            <body><article><p>Sample paper</p></article></body>
+            </html>"#;
+
+            let em_res = catalog
+                .run_web_translator(
+                    &em.translator_id,
+                    "https://journal.example.org/curie-1904",
+                    scholarly_html,
+                    false,
+                )
+                .expect("real Embedded Metadata.js should succeed offline");
+            assert_eq!(em_res.detected_type.as_deref(), Some("journalArticle"));
+            assert_eq!(em_res.items.len(), 1);
+            assert_eq!(em_res.items[0]["title"], "Direct Embedded Metadata Test");
+            assert_eq!(em_res.items[0]["DOI"], "10.1000/curie.1904");
+            assert_eq!(em_res.items[0]["creators"][0]["lastName"], "Curie");
+        }
+
+        // 3. Real `BAILII.js`: pure-DOM web translator produces a `case` item end-to-end offline!
+        if let Some(bailii) = catalog.find_by_id("5ae63913-669a-4792-9f45-e089a37de9ab") {
+            let bailii_html = r#"<!doctype html>
+            <html>
+            <head>
+                <title>Example Corp v Regulator [2024] EWHC 42 (Comm) (15 January 2024)</title>
+            </head>
+            <body>
+                <PANEL>MR JUSTICE SMITH</PANEL>
+                <p>Judgment body.</p>
+            </body>
+            </html>"#;
+
+            let bailii_res = catalog
+                .run_web_translator(
+                    &bailii.translator_id,
+                    "https://www.bailii.org/ew/cases/EWHC/Comm/2024/42.html",
+                    bailii_html,
+                    false,
+                )
+                .expect("real BAILII.js should succeed offline");
+            assert_eq!(bailii_res.detected_type.as_deref(), Some("case"));
+            assert_eq!(bailii_res.items.len(), 1);
+            assert_eq!(bailii_res.items[0]["itemType"], "case");
+            assert_eq!(bailii_res.items[0]["dateDecided"], "15 January 2024");
+            assert_eq!(bailii_res.items[0]["court"], "EWHC (Comm)");
         }
     }
 }

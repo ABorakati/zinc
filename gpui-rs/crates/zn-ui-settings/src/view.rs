@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui::{
-    App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px, rgb,
+    App, AppContext, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
+    rgb,
 };
+use zn_cite_runtime::RepoStyleEntry;
 use zn_ui_state::{
     ActiveDialog, AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction,
     QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
@@ -271,13 +273,29 @@ const CSL_CATEGORIES: &[(&'static str, &'static str)] = &[
     ("note", "Note"),
 ];
 
-const NATIVE_RUST_ENGINES: &[(&'static str, &'static str)] = &[
-    ("zn-db", "SQLite library store, collections, tags, and attachments"),
-    ("zn-search", "Full-text FTS5 indexing and saved-search query engine"),
-    ("zn-cite", "Hayagriva native Rust CSL citation & bibliography formatter"),
-    ("zn-notes", "HTML/Markdown rich note conversion and backlink indexing"),
-    ("zn-pdf", "Native PDF rendering via Hayro with page caching"),
-    ("zn-pdf-annot", "PDF highlight, underline, and sticky-note annotation store"),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CslPickerTab {
+    Installed,
+    Online,
+}
+
+#[derive(Debug, Clone)]
+enum RepoIndexState {
+    Idle,
+    Loading,
+    Loaded(Vec<RepoStyleEntry>),
+    Error(String),
+}
+
+const CSL_PAGE_SIZE: usize = 60;
+
+const BUILT_IN_CAPABILITIES: &[(&'static str, &'static str)] = &[
+    ("Library Storage", "Local storage for your references, collections, tags, and attachments"),
+    ("Instant Search", "Fast full-text indexing across metadata, notes, and saved searches"),
+    ("Citation Formatter", "Built-in academic citation and bibliography formatting"),
+    ("Notes & Links", "Rich-text notes with Markdown support and item links"),
+    ("PDF Reader", "Fast built-in PDF viewing with smooth page navigation"),
+    ("PDF Annotations", "Highlights, underlines, and sticky notes stored alongside your papers"),
 ];
 
 #[derive(Clone)]
@@ -389,8 +407,13 @@ pub struct SettingsView {
     csl_search_input: Entity<ZnTextInput>,
     csl_install_input: Entity<ZnTextInput>,
     shortcuts_filter_input: Entity<ZnTextInput>,
+    csl_list_scroll: ScrollHandle,
+    csl_picker_tab: CslPickerTab,
     csl_category: &'static str,
+    csl_visible_limit: usize,
     csl_custom_styles: Vec<CslStyleItem>,
+    repo_index_state: RepoIndexState,
+    repo_installing_id: Option<String>,
     extra: ExtraSettings,
     webdav_test_state: WebDavTestState,
     update_check_status: Option<String>,
@@ -429,12 +452,17 @@ impl SettingsView {
                 .with_font_size(12.5)
         });
         let csl_search_input = cx.new(|cx| {
-            ZnTextInput::new("Search 36+ styles (APA, Nature, NEJM, OSCOLA, IEEE…)", cx)
+            ZnTextInput::new("Search installed styles (APA, Nature, NEJM, OSCOLA, IEEE…)", cx)
                 .with_transparent_bg()
                 .with_font_size(12.5)
         });
         let csl_install_input = cx.new(|cx| {
-            ZnTextInput::new("C:\\path\\to\\custom-style.csl", cx)
+            let ph = if cfg!(target_os = "windows") {
+                "C:\\path\\to\\custom-style.csl"
+            } else {
+                "/path/to/custom-style.csl"
+            };
+            ZnTextInput::new(ph, cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -494,8 +522,12 @@ impl SettingsView {
         let csl_search_sub =
             cx.subscribe(&csl_search_input, |this, _, event: &TextInputEvent, cx| {
                 match event {
-                    TextInputEvent::Changed(_) => cx.notify(),
+                    TextInputEvent::Changed(_) => {
+                        this.csl_visible_limit = CSL_PAGE_SIZE;
+                        cx.notify();
+                    }
                     TextInputEvent::Cancel => {
+                        this.csl_visible_limit = CSL_PAGE_SIZE;
                         this.csl_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         cx.notify();
                     }
@@ -541,8 +573,13 @@ impl SettingsView {
             csl_search_input,
             csl_install_input,
             shortcuts_filter_input,
+            csl_list_scroll: ScrollHandle::new(),
+            csl_picker_tab: CslPickerTab::Installed,
             csl_category: "all",
+            csl_visible_limit: CSL_PAGE_SIZE,
             csl_custom_styles,
+            repo_index_state: RepoIndexState::Idle,
+            repo_installing_id: None,
             extra,
             webdav_test_state: WebDavTestState::Untested,
             update_check_status: None,
@@ -666,13 +703,136 @@ impl SettingsView {
         out
     }
 
+    fn switch_csl_picker_tab(&mut self, tab: CslPickerTab, cx: &mut Context<Self>) {
+        if self.csl_picker_tab == tab {
+            return;
+        }
+        self.csl_picker_tab = tab;
+        self.csl_visible_limit = CSL_PAGE_SIZE;
+        let placeholder = match tab {
+            CslPickerTab::Installed => "Search installed styles (APA, Nature, NEJM, OSCOLA, IEEE…)",
+            CslPickerTab::Online => {
+                "Search ~10,000 styles online (Lancet, Nature, BMJ, Oxford…)"
+            }
+        };
+        self.csl_search_input
+            .update(cx, |inp, cx| inp.set_placeholder(placeholder, cx));
+        if tab == CslPickerTab::Online
+            && matches!(self.repo_index_state, RepoIndexState::Idle | RepoIndexState::Error(_))
+        {
+            self.load_repo_index(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_repo_index(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        self.repo_index_state = RepoIndexState::Loading;
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { zn_cite_runtime::fetch_or_load_repo_index(force_refresh) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(entries) => {
+                        view.repo_index_state = RepoIndexState::Loaded(entries);
+                    }
+                    Err(err) => {
+                        view.repo_index_state = RepoIndexState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_and_use_repo_style(
+        &mut self,
+        style_id: String,
+        style_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo_installing_id.is_some() {
+            return;
+        }
+        self.repo_installing_id = Some(style_id.clone());
+        cx.notify();
+
+        let id_for_bg = style_id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { zn_cite_runtime::download_and_install_repo_style(&id_for_bg) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                view.repo_installing_id = None;
+                match result {
+                    Ok(installed) => {
+                        let target_dir = zn_cite_runtime::user_styles_dir();
+                        view.csl_custom_styles = scan_user_csl_styles(&target_dir);
+                        if let RepoIndexState::Loaded(ref mut entries) = view.repo_index_state {
+                            for item in entries.iter_mut() {
+                                if item.id.eq_ignore_ascii_case(&style_id)
+                                    || item.id.eq_ignore_ascii_case(&installed.id)
+                                {
+                                    item.installed = true;
+                                }
+                            }
+                        }
+                        let chosen_id = installed.id.clone();
+                        let chosen_title = installed.title.clone();
+                        view.state.update(cx, |s, cx| {
+                            s.cite_style = chosen_id;
+                            s.refresh_cite_preview();
+                            s.save_prefs_now();
+                            s.toast(
+                                format!("Installed \"{chosen_title}\""),
+                                Some("Now active for citations and bibliography previews.".into()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Could not install \"{style_title}\""),
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_zotero_styles_website(&mut self, cx: &mut Context<Self>) {
+        let url = "https://www.zotero.org/styles";
+        if let Err(err) = zn_ui_theme::platform::open_external_url(url) {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Could not open Zotero Style Repository",
+                    Some(err),
+                    ToastKind::Error,
+                    cx,
+                );
+            });
+        }
+    }
+
     fn install_local_csl(&mut self, raw_path: String, cx: &mut Context<Self>) {
         let cleaned = raw_path.trim().trim_matches('"').trim();
         if cleaned.is_empty() {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Enter a .csl file path",
-                    Some("Paste or type the full path to a local CSL 1.0.2 XML file.".into()),
+                    "Choose a .csl style file",
+                    Some("Browse for or enter the path to a local .csl citation style file.".into()),
                     ToastKind::Error,
                     cx,
                 );
@@ -758,10 +918,8 @@ impl SettingsView {
         self.update_check_status = Some(format!("Up to date · {channel}"));
         self.state.update(cx, |s, cx| {
             s.toast(
-                "Zinc Native 0.1.0 is up to date",
-                Some(format!(
-                    "Checked {channel} channel — running latest GPUI native build."
-                )),
+                "Zinc 0.1.0 is up to date",
+                Some(format!("Running the latest version on the {channel} channel.")),
                 ToastKind::Success,
                 cx,
             );
@@ -772,20 +930,7 @@ impl SettingsView {
     fn open_data_directory(&mut self, snap: &SettingsSnapshot, cx: &mut Context<Self>) {
         let dir = resolve_data_directory(snap);
         let _ = fs::create_dir_all(&dir);
-        let spawn_res = {
-            #[cfg(target_os = "windows")]
-            {
-                Command::new("explorer.exe").arg(&dir).spawn()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Command::new("open").arg(&dir).spawn()
-            }
-            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-            {
-                Command::new("xdg-open").arg(&dir).spawn()
-            }
-        };
+        let spawn_res = open_directory_in_file_manager(&dir);
 
         match spawn_res {
             Ok(_) => {
@@ -811,6 +956,58 @@ impl SettingsView {
         }
     }
 
+    fn open_extensions_target(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = discover_extensions_dir() {
+            match open_directory_in_file_manager(&dir) {
+                Ok(_) => {
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Opened extensions directory",
+                            Some(dir.display().to_string()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Could not open extensions folder",
+                            Some(err.to_string()),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+            }
+            return;
+        }
+
+        let url = "https://www.zotero.org/download/connectors";
+        match open_external_url(url) {
+            Ok(_) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened browser connectors page",
+                        Some(url.to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Could not open extensions page",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
     fn verify_library_database(&mut self, cx: &mut Context<Self>) {
         let (is_demo, db_path) = {
             let s = self.state.read(cx);
@@ -827,11 +1024,11 @@ impl SettingsView {
                     let mut magic = [0u8; 16];
                     match f.read_exact(&mut magic) {
                         Ok(()) if &magic == b"SQLite format 3\0" => Ok(Some(size)),
-                        Ok(()) => Err("File header does not match SQLite format 3".to_owned()),
-                        Err(e) => Err(format!("Could not read SQLite header: {e}")),
+                        Ok(()) => Err("Library file format could not be verified".to_owned()),
+                        Err(e) => Err(format!("Could not read library file: {e}")),
                     }
                 }
-                Err(e) => Err(format!("Could not open database file: {e}")),
+                Err(e) => Err(format!("Could not open library file: {e}")),
             }
         };
 
@@ -857,7 +1054,7 @@ impl SettingsView {
                 self.db_verify_status = Some((true, summary));
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Library database verified",
+                        "Library verified",
                         Some(format!(
                             "{} items, {} collections, {} tags intact.",
                             format_number(items),
@@ -872,7 +1069,7 @@ impl SettingsView {
             Err(err) => {
                 self.db_verify_status = Some((false, "Integrity check failed".to_owned()));
                 self.state.update(cx, |s, cx| {
-                    s.toast("Database verification failed", Some(err), ToastKind::Error, cx);
+                    s.toast("Library verification failed", Some(err), ToastKind::Error, cx);
                 });
             }
         }
@@ -1381,7 +1578,7 @@ impl SettingsView {
                         (
                             QuickSearchMode::Fulltext,
                             "Full text",
-                            Some("FTS5 PDF text"),
+                            Some("Includes PDF text"),
                         ),
                     ],
                     is_open,
@@ -1847,7 +2044,7 @@ impl SettingsView {
                             if connected_user.is_some() {
                                 "Account settings…"
                             } else {
-                                "Sign in with Zotero (OAuth)"
+                                "Sign in with Zotero"
                             },
                             Some("cloud"),
                             if connected_user.is_some() {
@@ -2077,7 +2274,7 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(status_badge("zn-sync (Native)", BadgeTone::Primary, theme))
+                    .child(status_badge("Automatic", BadgeTone::Primary, theme))
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -2119,9 +2316,9 @@ impl SettingsView {
                                     .child(snap.db_path.clone()),
                             )
                             .child(if snap.is_demo {
-                                status_badge("In-memory demo", BadgeTone::Warning, theme)
+                                status_badge("Demo session", BadgeTone::Warning, theme)
                             } else {
-                                status_badge("SQLite WAL", BadgeTone::Success, theme)
+                                status_badge("Healthy", BadgeTone::Success, theme)
                             }),
                     )
                     .child(
@@ -2137,7 +2334,7 @@ impl SettingsView {
                 let path_text = snap
                     .attachments_base_dir
                     .clone()
-                    .unwrap_or_else(|| "In memory (demo session — no files written to disk)".into());
+                    .unwrap_or_else(|| "Temporary demo session — files are not saved to disk".into());
                 let ctrl = div()
                     .flex()
                     .flex_row()
@@ -2174,9 +2371,9 @@ impl SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(if aot_ready {
-                        status_badge("Wasmtime 50 AOT Ready", BadgeTone::Success, theme)
+                        status_badge("Sandbox Active", BadgeTone::Success, theme)
                     } else {
-                        status_badge("Wasmtime 50 Standby", BadgeTone::Muted, theme)
+                        status_badge("Sandbox Standby", BadgeTone::Muted, theme)
                     })
                     .child(
                         button(
@@ -2208,21 +2405,22 @@ impl SettingsView {
                     .into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
+            "integrations.connectors" => {
+                let ctrl = self
+                    .render_word_browser_connector_card(snap, theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
             "integrations.browser" => {
-                let port = snap.service_status.connector_port;
                 let ctrl = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
                     .child(if snap.service_status.connector_running {
-                        status_badge(
-                            format!("Listening on 127.0.0.1:{port}"),
-                            BadgeTone::Success,
-                            theme,
-                        )
+                        status_badge("Connected", BadgeTone::Success, theme)
                     } else {
-                        status_badge(format!("Port {port} Offline"), BadgeTone::Muted, theme)
+                        status_badge("Offline", BadgeTone::Muted, theme)
                     })
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -2233,7 +2431,7 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(status_badge("Word Add-in Ready", BadgeTone::Success, theme))
+                    .child(status_badge("Word Ready", BadgeTone::Success, theme))
                     .child(status_badge("LibreOffice Planned", BadgeTone::Muted, theme))
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -2245,9 +2443,9 @@ impl SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(if snap.service_status.mcp_enabled {
-                        status_badge("MCP Active", BadgeTone::Success, theme)
+                        status_badge("Active", BadgeTone::Success, theme)
                     } else {
-                        status_badge("MCP Available", BadgeTone::Primary, theme)
+                        status_badge("Available", BadgeTone::Primary, theme)
                     })
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -2268,13 +2466,13 @@ impl SettingsView {
                     .flex_col()
                     .items_end()
                     .gap(px(4.))
-                    .child(status_badge("Zinc Native 0.1.0", BadgeTone::Primary, theme))
+                    .child(status_badge("Zinc 0.1.0", BadgeTone::Primary, theme))
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("GPUI 0.2.2 · Rust Edition 2024"),
+                            .child("Running the latest version."),
                     )
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -2427,7 +2625,7 @@ impl SettingsView {
                     .child(
                         button(
                             "settings-advanced-open-data-dir",
-                            "Open Data Directory",
+                            "Open Library Folder",
                             Some("folder-open"),
                             ButtonVariant::Outline,
                             26.,
@@ -2460,7 +2658,7 @@ impl SettingsView {
                 row = row.child(
                     button(
                         "settings-advanced-verify-db",
-                        "Verify Library Database",
+                        "Verify Library",
                         Some("shield-check"),
                         ButtonVariant::Outline,
                         28.,
@@ -2473,9 +2671,9 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, row.into_any_element(), theme)
             }
 
-            // ======================== EXPERIMENTAL ========================
+            // ======================== DEVELOPER TOOLS ========================
             "experimental.hot_reload" => {
-                let ctrl = status_badge("Active (subsecond)", BadgeTone::Success, theme)
+                let ctrl = status_badge("Active", BadgeTone::Success, theme)
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -2810,10 +3008,10 @@ impl SettingsView {
             .w_full()
             .child(make_card(
                 "settings-cite-engine-citeproc",
-                "citeproc-js (QuickJS-NG)",
-                "Default · Native QuickJS-NG",
+                "Standard",
+                "Default · Full Zotero compatibility",
                 BadgeTone::Primary,
-                "Full Zotero CSL 1.0.2 compatibility running in-process via embedded QuickJS-NG.",
+                "Recommended for everyday writing and exact Zotero citation formatting.",
                 is_citeproc,
                 Box::new(move |_window, cx| {
                     state_citeproc.update(cx, |s, cx| {
@@ -2826,10 +3024,10 @@ impl SettingsView {
             ))
             .child(make_card(
                 "settings-cite-engine-hayagriva",
-                "Hayagriva (Rust)",
-                "Fast pure-Rust",
+                "Fast",
+                "Lightweight",
                 BadgeTone::Success,
-                "Zero-overhead pure-Rust CSL engine for instantaneous formatting across large libraries.",
+                "Optimized for very large libraries and rapid bibliography previews.",
                 is_hayagriva,
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
@@ -2849,33 +3047,30 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let all_styles = self.all_csl_styles();
+        let installed_ids: std::collections::HashSet<String> = all_styles
+            .iter()
+            .map(|s| s.id.to_ascii_lowercase())
+            .collect();
         let query = self.csl_search_input.read(cx).text().to_owned();
         let tokens = query_tokens(&query);
         let active_norm = normalize_style_id(&snap.cite_style);
         let active_cat = self.csl_category;
+        let active_tab = self.csl_picker_tab;
+        let visible_limit = self.csl_visible_limit.max(CSL_PAGE_SIZE);
 
-        let matches_query = |s: &CslStyleItem| -> bool {
-            if tokens.is_empty() {
-                return true;
-            }
-            let id_l = s.id.to_ascii_lowercase();
-            let title_l = s.title.to_ascii_lowercase();
-            let cat_l = s.category.to_ascii_lowercase();
-            let kw_l = s.keywords.to_ascii_lowercase();
-            tokens.iter().all(|tok| {
-                id_l.contains(tok)
-                    || title_l.contains(tok)
-                    || cat_l.contains(tok)
-                    || kw_l.contains(tok)
-            })
-        };
-
-        let query_matched: Vec<&CslStyleItem> = all_styles.iter().filter(|s| matches_query(s)).collect();
-        let filtered: Vec<&CslStyleItem> = query_matched
-            .iter()
-            .copied()
-            .filter(|s| active_cat == "all" || s.category == active_cat)
-            .collect();
+        let view_tab = cx.entity();
+        let mode_toggle = segmented(
+            "settings-csl-mode-toggle",
+            active_tab,
+            &[
+                (CslPickerTab::Installed, "Installed"),
+                (CslPickerTab::Online, "Get More Styles (Online)"),
+            ],
+            theme,
+            move |tab, _window, cx| {
+                view_tab.update(cx, |this, cx| this.switch_csl_picker_tab(tab, cx));
+            },
+        );
 
         let has_query = !query.trim().is_empty();
         let mut search_box = div()
@@ -2898,6 +3093,7 @@ impl SettingsView {
             search_box = search_box.child(
                 icon_button("settings-csl-search-clear", "x", 20., 12., false, false, theme)
                     .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.csl_visible_limit = CSL_PAGE_SIZE;
                         this.csl_search_input
                             .update(cx, |inp, cx| inp.set_text("", cx));
                         cx.notify();
@@ -2905,50 +3101,28 @@ impl SettingsView {
             );
         }
 
-        let mut chips = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.));
-
-        for &(cat_id, cat_label) in CSL_CATEGORIES {
-            let count = if cat_id == "all" {
-                query_matched.len()
-            } else {
-                query_matched.iter().filter(|s| s.category == cat_id).count()
-            };
-            let is_active = active_cat == cat_id;
-            let view_handle = cx.entity();
-            chips = chips.child(filter_chip(
-                SharedString::from(format!("settings-csl-cat-{cat_id}")),
-                cat_label,
-                Some(count),
-                is_active,
-                theme,
-                move |_window, cx| {
-                    view_handle.update(cx, |this, cx| {
-                        this.csl_category = cat_id;
-                        cx.notify();
-                    });
-                },
-            ));
-        }
-
-        let count_summary = if filtered.len() == all_styles.len() {
-            format!("{} styles", all_styles.len())
-        } else {
-            format!("{} of {} styles", filtered.len(), all_styles.len())
-        };
+        let browse_link = button(
+            "settings-csl-browse-online",
+            "Browse zotero.org/styles ↗",
+            Some("external-link"),
+            ButtonVariant::Ghost,
+            24.,
+            theme,
+        )
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.open_zotero_styles_website(cx);
+        }));
 
         let hover_bg = with_alpha(theme.accent, 0.65);
+
         let mut list = div()
-            .id("settings-csl-picker-list")
+            .id("settings-csl-scroll")
             .flex()
             .flex_col()
             .w_full()
-            .max_h(px(264.))
+            .h(px(320.))
             .overflow_y_scroll()
+            .track_scroll(&self.csl_list_scroll)
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
@@ -2956,123 +3130,578 @@ impl SettingsView {
             .p(px(4.))
             .gap(px(2.));
 
-        if filtered.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .py(px(24.))
-                    .child(icon("search", 14., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(12.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("No CSL styles match your filter."),
-                    ),
-            );
-        } else {
-            for (idx, style) in filtered.iter().enumerate() {
-                let is_active = active_norm == style.id;
-                let style_id = style.id.clone();
-                let st = self.state.clone();
+        let (count_summary, chips_row) = match active_tab {
+            CslPickerTab::Installed => {
+                let matches_query = |s: &CslStyleItem| -> bool {
+                    if tokens.is_empty() {
+                        return true;
+                    }
+                    let id_l = s.id.to_ascii_lowercase();
+                    let title_l = s.title.to_ascii_lowercase();
+                    let cat_l = s.category.to_ascii_lowercase();
+                    let kw_l = s.keywords.to_ascii_lowercase();
+                    tokens.iter().all(|tok| {
+                        id_l.contains(tok)
+                            || title_l.contains(tok)
+                            || cat_l.contains(tok)
+                            || kw_l.contains(tok)
+                    })
+                };
 
-                let mut badges = div()
+                let query_matched: Vec<&CslStyleItem> =
+                    all_styles.iter().filter(|s| matches_query(s)).collect();
+                let filtered: Vec<&CslStyleItem> = query_matched
+                    .iter()
+                    .copied()
+                    .filter(|s| active_cat == "all" || s.category == active_cat)
+                    .collect();
+
+                let mut chips = div()
                     .flex()
                     .flex_row()
-                    .flex_none()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.));
-                if style.is_custom {
-                    badges = badges.child(status_badge("Custom", BadgeTone::Success, theme));
-                }
-                badges = badges.child(status_badge(
-                    style.category_label(),
-                    style.category_tone(),
-                    theme,
-                ));
-
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("settings-csl-row-{idx}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .rounded(px(6.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .cursor_pointer()
-                        .when(is_active, |d| {
-                            d.bg(theme.primary_tint)
-                                .border_1()
-                                .border_color(theme.primary_line)
-                        })
-                        .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
-                        .on_click(move |_ev, _window, cx| {
-                            let target = style_id.clone();
-                            st.update(cx, |s, cx| {
-                                s.cite_style = target;
-                                s.refresh_cite_preview();
-                                s.save_prefs_now();
+                for &(cat_id, cat_label) in CSL_CATEGORIES {
+                    let count = if cat_id == "all" {
+                        query_matched.len()
+                    } else {
+                        query_matched.iter().filter(|s| s.category == cat_id).count()
+                    };
+                    let is_active = active_cat == cat_id;
+                    let view_handle = cx.entity();
+                    chips = chips.child(filter_chip(
+                        SharedString::from(format!("settings-csl-cat-{cat_id}")),
+                        cat_label,
+                        Some(count),
+                        is_active,
+                        theme,
+                        move |_window, cx| {
+                            view_handle.update(cx, |this, cx| {
+                                this.csl_category = cat_id;
+                                this.csl_visible_limit = CSL_PAGE_SIZE;
                                 cx.notify();
                             });
-                        })
-                        .child(
+                        },
+                    ));
+                }
+
+                let total = filtered.len();
+                let summary = if total == all_styles.len() {
+                    format!("{} installed", all_styles.len())
+                } else {
+                    format!("{} of {} installed", total, all_styles.len())
+                };
+
+                if filtered.is_empty() {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .py(px(36.))
+                            .child(icon("search", 16., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("No installed styles match your search."),
+                            )
+                            .child(
+                                button(
+                                    "settings-csl-empty-try-online",
+                                    "Search Zotero Style Repository Online",
+                                    Some("globe"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.switch_csl_picker_tab(CslPickerTab::Online, cx);
+                                })),
+                            ),
+                    );
+                } else {
+                    let shown = total.min(visible_limit);
+                    for (idx, style) in filtered.iter().take(shown).enumerate() {
+                        let is_active = active_norm == style.id;
+                        let style_id = style.id.clone();
+                        let st = self.state.clone();
+
+                        let mut badges = div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.));
+                        if style.is_custom {
+                            badges =
+                                badges.child(status_badge("Custom", BadgeTone::Success, theme));
+                        }
+                        badges = badges.child(status_badge(
+                            style.category_label(),
+                            style.category_tone(),
+                            theme,
+                        ));
+
+                        list = list.child(
                             div()
+                                .id(SharedString::from(format!("settings-csl-row-{idx}")))
                                 .flex()
                                 .flex_row()
+                                .flex_none()
                                 .items_center()
-                                .gap(px(8.))
-                                .min_w_0()
-                                .flex_1()
-                                .child(if is_active {
-                                    icon("check", 14., theme.primary).into_any_element()
-                                } else {
-                                    div().size(px(14.)).flex_none().into_any_element()
+                                .justify_between()
+                                .gap(px(10.))
+                                .rounded(px(6.))
+                                .px(px(10.))
+                                .py(px(7.))
+                                .cursor_pointer()
+                                .when(is_active, |d| {
+                                    d.bg(theme.primary_tint)
+                                        .border_1()
+                                        .border_color(theme.primary_line)
+                                })
+                                .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
+                                .on_click(move |_ev, _window, cx| {
+                                    let target = style_id.clone();
+                                    st.update(cx, |s, cx| {
+                                        s.cite_style = target;
+                                        s.refresh_cite_preview();
+                                        s.save_prefs_now();
+                                        cx.notify();
+                                    });
                                 })
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_col()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
                                         .min_w_0()
                                         .flex_1()
-                                        .gap(px(1.))
+                                        .child(if is_active {
+                                            icon("check", 14., theme.primary).into_any_element()
+                                        } else {
+                                            div().size(px(14.)).flex_none().into_any_element()
+                                        })
                                         .child(
                                             div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5 * theme.scale))
-                                                .font_weight(if is_active {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if is_active {
-                                                    theme.primary_deep
-                                                } else {
-                                                    theme.foreground
-                                                })
-                                                .child(style.title.clone()),
-                                        )
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.5 * theme.scale))
+                                                        .font_weight(if is_active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if is_active {
+                                                            theme.primary_deep
+                                                        } else {
+                                                            theme.foreground
+                                                        })
+                                                        .child(style.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .font_family(theme.font_mono.clone())
+                                                        .text_size(px(10.5 * theme.scale))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(style.id.clone()),
+                                                ),
+                                        ),
+                                )
+                                .child(badges),
+                        );
+                    }
+
+                    if total > shown {
+                        list = list.child(
+                            div()
+                                .id("settings-csl-show-more-installed")
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .py(px(8.))
+                                .mt(px(4.))
+                                .cursor_pointer()
+                                .bg(theme.muted)
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.csl_visible_limit += CSL_PAGE_SIZE;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary)
+                                        .child(format!(
+                                            "Showing {} of {} · Show more",
+                                            format_number(shown as i64),
+                                            format_number(total as i64),
+                                        )),
+                                ),
+                        );
+                    }
+                }
+
+                (summary, chips)
+            }
+            CslPickerTab::Online => {
+                let mut chips = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.));
+                for &(cat_id, cat_label) in CSL_CATEGORIES {
+                    let is_active = active_cat == cat_id;
+                    let view_handle = cx.entity();
+                    chips = chips.child(filter_chip(
+                        SharedString::from(format!("settings-csl-online-cat-{cat_id}")),
+                        cat_label,
+                        None,
+                        is_active,
+                        theme,
+                        move |_window, cx| {
+                            view_handle.update(cx, |this, cx| {
+                                this.csl_category = cat_id;
+                                this.csl_visible_limit = CSL_PAGE_SIZE;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+
+                let summary = match &self.repo_index_state {
+                    RepoIndexState::Idle | RepoIndexState::Loading => {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .py(px(48.))
+                                .child(icon("loader", 16., theme.primary))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Loading styles from the Zotero Style Repository…"),
+                                ),
+                        );
+                        "Loading…".to_owned()
+                    }
+                    RepoIndexState::Error(err) => {
+                        let err_msg = err.clone();
+                        list = list.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .px(px(16.))
+                                .py(px(36.))
+                                .child(icon("wifi-off", 18., theme.error_foreground))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Could not reach the Zotero Style Repository"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(err_msg),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .mt(px(4.))
                                         .child(
-                                            div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .font_family(theme.font_mono.clone())
-                                                .text_size(px(10.5 * theme.scale))
-                                                .text_color(theme.muted_foreground)
-                                                .child(style.id.clone()),
+                                            button(
+                                                "settings-csl-repo-retry",
+                                                "Try again",
+                                                Some("refresh-cw"),
+                                                ButtonVariant::Outline,
+                                                26.,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.load_repo_index(true, cx);
+                                            })),
                                         ),
                                 ),
-                        )
-                        .child(badges),
-                );
+                        );
+                        "Offline".to_owned()
+                    }
+                    RepoIndexState::Loaded(entries) => {
+                        let cat_filter = if active_cat == "all" {
+                            None
+                        } else {
+                            Some(active_cat)
+                        };
+                        let matched = zn_cite_runtime::search_repo_styles(
+                            entries,
+                            &query,
+                            cat_filter,
+                            usize::MAX,
+                        );
+                        let total_matches = matched.len();
+                        let total_repo = entries.len();
+
+                        if matched.is_empty() {
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .py(px(40.))
+                                    .child(icon("search", 14., theme.muted_foreground))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5 * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child("No styles in the Zotero repository match your search."),
+                                    ),
+                            );
+                        } else {
+                            let shown = total_matches.min(visible_limit);
+                            for (idx, entry) in matched.iter().take(shown).enumerate() {
+                                let is_installed = entry.installed
+                                    || installed_ids.contains(&entry.id.to_ascii_lowercase());
+                                let is_active = active_norm == entry.id;
+                                let is_installing =
+                                    self.repo_installing_id.as_deref() == Some(entry.id.as_str());
+                                let style_id = entry.id.clone();
+                                let style_title = entry.title.clone();
+                                let format_tone = match entry.format.as_str() {
+                                    "numeric" => BadgeTone::Primary,
+                                    "note" => BadgeTone::Warning,
+                                    _ => BadgeTone::Muted,
+                                };
+                                let first_field = entry
+                                    .fields
+                                    .iter()
+                                    .find(|f| f.as_str() != "generic-base")
+                                    .map(|f| format_repo_field(f));
+
+                                let mut subtitle_parts = Vec::new();
+                                subtitle_parts.push(entry.format_label().to_owned());
+                                if let Some(field_label) = first_field {
+                                    subtitle_parts.push(field_label);
+                                }
+                                let subtitle = subtitle_parts.join(" · ");
+
+                                let right_action = if is_active {
+                                    status_badge("In use", BadgeTone::Success, theme)
+                                        .into_any_element()
+                                } else if is_installed {
+                                    let st = self.state.clone();
+                                    let use_id = style_id.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(status_badge("Installed", BadgeTone::Success, theme))
+                                        .child(
+                                            button(
+                                                SharedString::from(format!(
+                                                    "settings-csl-repo-use-{idx}"
+                                                )),
+                                                "Use",
+                                                None,
+                                                ButtonVariant::Outline,
+                                                24.,
+                                                theme,
+                                            )
+                                            .on_click(move |_ev, _window, cx| {
+                                                let target = use_id.clone();
+                                                st.update(cx, |s, cx| {
+                                                    s.cite_style = target;
+                                                    s.refresh_cite_preview();
+                                                    s.save_prefs_now();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let dl_id = style_id.clone();
+                                    let dl_title = style_title.clone();
+                                    button(
+                                        SharedString::from(format!(
+                                            "settings-csl-repo-install-{idx}"
+                                        )),
+                                        if is_installing {
+                                            "Installing…"
+                                        } else {
+                                            "Install & Use"
+                                        },
+                                        Some("download"),
+                                        ButtonVariant::Primary,
+                                        24.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.install_and_use_repo_style(
+                                            dl_id.clone(),
+                                            dl_title.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                                };
+
+                                list = list.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-csl-repo-row-{idx}"
+                                        )))
+                                        .flex()
+                                        .flex_row()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.))
+                                        .rounded(px(6.))
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .when(is_active, |d| {
+                                            d.bg(theme.primary_tint)
+                                                .border_1()
+                                                .border_color(theme.primary_line)
+                                        })
+                                        .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.5 * theme.scale))
+                                                        .font_weight(if is_active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if is_active {
+                                                            theme.primary_deep
+                                                        } else {
+                                                            theme.foreground
+                                                        })
+                                                        .child(entry.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(status_badge(
+                                                            entry.format_label(),
+                                                            format_tone,
+                                                            theme,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_size(px(11. * theme.scale))
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(subtitle),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(right_action),
+                                );
+                            }
+
+                            if total_matches > shown {
+                                list = list.child(
+                                    div()
+                                        .id("settings-csl-show-more-online")
+                                        .flex()
+                                        .flex_row()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .py(px(8.))
+                                        .mt(px(4.))
+                                        .cursor_pointer()
+                                        .bg(theme.muted)
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.csl_visible_limit += CSL_PAGE_SIZE;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary)
+                                                .child(format!(
+                                                    "Showing {} of {} · Show more",
+                                                    format_number(shown as i64),
+                                                    format_number(total_matches as i64),
+                                                )),
+                                        ),
+                                );
+                            }
+                        }
+
+                        if total_matches == total_repo {
+                            format!("{} styles online", format_number(total_repo as i64))
+                        } else {
+                            format!(
+                                "{} of {} styles",
+                                format_number(total_matches as i64),
+                                format_number(total_repo as i64),
+                            )
+                        }
+                    }
+                };
+
+                (summary, chips)
             }
-        }
+        };
+
+        let scroll_wrapper = div()
+            .w_full()
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+            .child(list);
 
         div()
             .flex()
@@ -3083,20 +3712,51 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(10.))
+                    .justify_between()
+                    .gap(px(8.))
                     .w_full()
-                    .child(search_box)
+                    .child(mode_toggle)
                     .child(
                         div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(count_summary),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child(count_summary),
+                            )
+                            .when(
+                                active_tab == CslPickerTab::Online
+                                    && matches!(self.repo_index_state, RepoIndexState::Loaded(_)),
+                                |d| {
+                                    d.child(
+                                        icon_button(
+                                            "settings-csl-repo-refresh",
+                                            "refresh-cw",
+                                            24.,
+                                            12.,
+                                            false,
+                                            false,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.load_repo_index(true, cx);
+                                        })),
+                                    )
+                                },
+                            )
+                            .child(browse_link),
                     ),
             )
-            .child(chips)
-            .child(list)
+            .child(search_box)
+            .child(chips_row)
+            .child(scroll_wrapper)
     }
 
     fn render_csl_install_form(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
@@ -3118,8 +3778,40 @@ impl SettingsView {
                     .child(div().flex_1().min_w_0().child(self.csl_install_input.clone()))
                     .child(
                         button(
+                            "settings-csl-browse-btn",
+                            "Browse .csl…",
+                            Some("folder-open"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|_this, _ev, _window, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("Select a .csl citation style file".into()),
+                            });
+                            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                if let Ok(Ok(Some(paths))) = rx.await {
+                                    if let Some(first) = paths.into_iter().next() {
+                                        let path_str = first.to_string_lossy().into_owned();
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.csl_install_input.update(cx, |inp, cx| {
+                                                inp.set_text(path_str, cx);
+                                            });
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            })
+                            .detach();
+                        })),
+                    )
+                    .child(
+                        button(
                             "settings-csl-install-btn",
-                            "Install local .csl…",
+                            "Install style",
                             Some("upload"),
                             ButtonVariant::Outline,
                             28.,
@@ -3135,7 +3827,7 @@ impl SettingsView {
                     .font_family(theme.font_mono.clone())
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!("User styles folder: {}", styles_dir.display())),
+                    .child(format!("Personal styles folder: {}", styles_dir.display())),
             )
     }
 
@@ -3152,6 +3844,10 @@ impl SettingsView {
             sample_bibliography.to_owned()
         } else {
             snap.cite_preview_text.clone()
+        };
+        let mode_label = match snap.cite_engine {
+            CiteEngine::Citeproc => "Standard",
+            CiteEngine::Hayagriva => "Fast",
         };
 
         div()
@@ -3179,7 +3875,7 @@ impl SettingsView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child(format!("{} · {}", style_label, snap.cite_engine.label())),
+                            .child(format!("{style_label} · {mode_label}")),
                     )
                     .child(
                         div()
@@ -3203,8 +3899,8 @@ impl SettingsView {
                             ))
                             .child(status_badge(
                                 match snap.cite_engine {
-                                    CiteEngine::Citeproc => "citeproc-js · Live",
-                                    CiteEngine::Hayagriva => "Hayagriva · Live",
+                                    CiteEngine::Citeproc => "Standard · Live",
+                                    CiteEngine::Hayagriva => "Fast · Live",
                                 },
                                 match snap.cite_engine {
                                     CiteEngine::Citeproc => BadgeTone::Primary,
@@ -3238,7 +3934,7 @@ impl SettingsView {
                                 in_text.to_owned()
                             } else {
                                 format!(
-                                    "Native GPU rendering eliminates layout thrashing in large reference libraries {}.",
+                                    "Consistent reference management streamlines systematic reviews across large libraries {}.",
                                     in_text
                                 )
                             }),
@@ -3436,7 +4132,7 @@ impl SettingsView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("No WebAssembly plugins installed yet."),
+                            .child("No plugins installed yet."),
                     ),
             );
         }
@@ -3467,7 +4163,7 @@ impl SettingsView {
 
             if plugin.aot_cached {
                 title_row =
-                    title_row.child(status_badge("AOT .cwasm", BadgeTone::Primary, theme));
+                    title_row.child(status_badge("Verified", BadgeTone::Primary, theme));
             }
 
             let mut card = div()
@@ -3525,12 +4221,16 @@ impl SettingsView {
         let svc = &snap.service_status;
         let rows: Vec<(&str, String, String, BadgeTone)> = vec![
             (
-                "Connector HTTP server",
-                format!("127.0.0.1:{} (Zotero Connector protocol)", svc.connector_port),
+                "Browser Connector",
                 if svc.connector_running {
-                    format!("Running :{}", svc.connector_port)
+                    "Local service active".into()
                 } else {
-                    format!("Stopped :{}", svc.connector_port)
+                    "Local service paused".into()
+                },
+                if svc.connector_running {
+                    "Connected".into()
+                } else {
+                    "Offline".into()
                 },
                 if svc.connector_running {
                     BadgeTone::Success
@@ -3539,8 +4239,8 @@ impl SettingsView {
                 },
             ),
             (
-                "MCP server",
-                "Local Model Context Protocol server for AI assistants".into(),
+                "AI Assistant Integration",
+                "Allows compatible AI tools to search your library and citations".into(),
                 if svc.mcp_enabled {
                     "Enabled".into()
                 } else {
@@ -3553,9 +4253,9 @@ impl SettingsView {
                 },
             ),
             (
-                "Zotero translators",
-                "Indexed web, import, and export translators".into(),
-                format!("{} indexed", format_number(svc.translator_count as i64)),
+                "Site Importers",
+                "Web, import, and export translators for saving articles".into(),
+                format!("{} available", format_number(svc.translator_count as i64)),
                 if svc.translator_count > 0 {
                     BadgeTone::Primary
                 } else {
@@ -3563,8 +4263,8 @@ impl SettingsView {
                 },
             ),
             (
-                "citeproc-js (QuickJS-NG)",
-                "Embedded QuickJS-NG CSL 1.0.2 citation runtime".into(),
+                "Citation Formatter",
+                "Built-in citation and bibliography formatting".into(),
                 if svc.citeproc_ready {
                     "Ready".into()
                 } else {
@@ -3577,8 +4277,8 @@ impl SettingsView {
                 },
             ),
             (
-                "Wasmtime 50 AOT",
-                "Precompiled .cwasm WebAssembly plugin host".into(),
+                "Plugin Sandbox",
+                "Isolated security environment for installed plugins".into(),
                 if svc.wasmtime_ready {
                     "Ready".into()
                 } else {
@@ -3634,9 +4334,181 @@ impl SettingsView {
         grid
     }
 
+    fn render_word_browser_connector_card(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let port = snap.service_status.connector_port;
+        let running = snap.service_status.connector_running;
+        let connector_url = format!("http://127.0.0.1:{port}");
+        let connector_url_copy = connector_url.clone();
+
+        let (word_badge, word_tone, word_desc) = if cfg!(target_os = "windows") {
+            (
+                "Ready",
+                BadgeTone::Success,
+                "Insert and format citations directly in Microsoft Word on Windows.".to_owned(),
+            )
+        } else if cfg!(target_os = "macos") {
+            (
+                "Ready",
+                BadgeTone::Success,
+                "Insert and format citations directly in Microsoft Word on macOS.".to_owned(),
+            )
+        } else {
+            (
+                "Available",
+                BadgeTone::Primary,
+                "Insert and format citations in Word for the web and LibreOffice.".to_owned(),
+            )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(10.))
+                    .py(px(9.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5 * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Browser Connector (Chrome / Edge / Firefox)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(if running {
+                                                "Local service active — ready to save papers from your web browser."
+                                            } else {
+                                                "Local service is currently offline."
+                                            }),
+                                    ),
+                            )
+                            .child(status_badge(
+                                if running { "Connected" } else { "Offline" },
+                                if running {
+                                    BadgeTone::Success
+                                } else {
+                                    BadgeTone::Muted
+                                },
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "settings-connector-copy-url",
+                                    "Copy Connection Address",
+                                    Some("copy"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        connector_url_copy.clone(),
+                                    ));
+                                    this.state.update(cx, |s, cx| {
+                                        s.toast(
+                                            "Copied connection address",
+                                            Some(connector_url_copy.clone()),
+                                            ToastKind::Success,
+                                            cx,
+                                        );
+                                    });
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "settings-connector-open-extensions",
+                                    "Browser Extensions",
+                                    Some("external-link"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.open_extensions_target(cx);
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(10.))
+                    .py(px(9.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("Word Processor Add-in"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(word_desc),
+                            ),
+                    )
+                    .child(status_badge(word_badge, word_tone, theme)),
+            )
+    }
+
     fn render_engines_list(&self, theme: &ThemeTokens) -> Div {
         let mut grid = div().flex().flex_col().gap(px(6.)).w_full();
-        for &(crate_name, summary) in NATIVE_RUST_ENGINES {
+        for &(name, summary) in BUILT_IN_CAPABILITIES {
             grid = grid.child(
                 div()
                     .flex()
@@ -3653,30 +4525,28 @@ impl SettingsView {
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
+                            .flex_col()
+                            .gap(px(1.))
                             .min_w_0()
                             .flex_1()
                             .child(
                                 div()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.primary)
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
                                     .whitespace_nowrap()
-                                    .child(crate_name),
+                                    .child(name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12. * theme.scale))
+                                    .text_size(px(11.5 * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .child(summary),
                             ),
                     )
-                    .child(status_badge("Linked", BadgeTone::Success, theme)),
+                    .child(status_badge("Active", BadgeTone::Success, theme)),
             );
         }
         grid
@@ -3727,6 +4597,15 @@ fn render_swatch(
         )
 }
 
+fn format_repo_field(raw: &str) -> String {
+    let clean = raw.trim().replace(['_', '-'], " ");
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 fn normalize_style_id(raw: &str) -> String {
     let lower = raw
         .trim()
@@ -3753,19 +4632,110 @@ fn normalize_style_id(raw: &str) -> String {
     }
 }
 
-fn user_data_dir() -> PathBuf {
-    if let Ok(appdata) = env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("zotero-next-gpui");
+fn open_directory_in_file_manager(dir: &Path) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer").arg(dir).spawn()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(dir).spawn()
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(dir).spawn()
+    }
+}
+
+fn open_external_url(url: &str) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/C", "start", "", url]).spawn()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(url).spawn()
+    }
+}
+
+fn discover_extensions_dir() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                "../Resources/extensions",
+                "../share/zinc/extensions",
+                "extensions",
+            ] {
+                let cand = exe_dir.join(rel);
+                if cand.is_dir() {
+                    return Some(cand);
+                }
+            }
         }
     }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".config")
-                .join("zotero-next-gpui");
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            for rel in ["browser-extension", "connector", "extensions"] {
+                let cand = ancestor.join(rel);
+                if cand.is_dir() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn user_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("zotero-next-gpui");
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("zotero-next-gpui");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("zotero-next-gpui");
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("zotero-next-gpui");
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("zotero-next-gpui");
+            }
         }
     }
     PathBuf::from("zotero-next-gpui")
@@ -3845,10 +4815,10 @@ fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleIt
         .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let trimmed = xml.trim();
     if !trimmed.contains("<style") || !trimmed.contains("</style>") {
-        return Err("Invalid CSL XML: missing <style> root element".to_owned());
+        return Err("This file does not appear to be a valid .csl citation style.".to_owned());
     }
     if !trimmed.contains("<info") && !trimmed.contains("<citation") {
-        return Err("Invalid CSL XML: missing <info> or <citation> section".to_owned());
+        return Err("This .csl file is missing required style metadata.".to_owned());
     }
 
     let fallback_stem = path
@@ -4113,5 +5083,11 @@ mod tests {
         };
         let parsed = ExtraSettings::parse(&orig.serialize());
         assert_eq!(parsed, orig);
+
+        let data_dir = user_data_dir();
+        assert_eq!(
+            data_dir.file_name().and_then(|s| s.to_str()),
+            Some("zotero-next-gpui")
+        );
     }
 }

@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    relative, rgb,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, Collection, CollectionGroupKey, CollectionHeaderRow,
@@ -12,18 +13,34 @@ use zn_ui_state::{
     SavedSearchInfo, TagColor, TagCount, build_collection_rows, palette_hex,
 };
 use zn_ui_theme::{
-    TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, collection_folder_color, count_badge,
-    hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
+    TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    bidi::{auto_bidi, is_rtl},
+    collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
 };
 
 const TAG_LIMIT: usize = 500;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarNavTarget {
+    Special(LibraryView),
+    SavedSearch(String),
+    Collection(String),
+    GroupLibrary(i64),
+}
+
 pub struct SidebarView {
     state: Entity<AppState>,
+    focus_handle: FocusHandle,
     tag_filter_input: Entity<ZnTextInput>,
     searches_section_open: bool,
     groups_section_open: bool,
     split_drag: Option<(f32, f32)>,
+}
+
+impl Focusable for SidebarView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 struct DragCollectionGhost {
@@ -51,7 +68,8 @@ impl Render for DragCollectionGhost {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.popover_foreground)
                     .whitespace_nowrap()
-                    .child(self.name.clone()),
+                    .when(is_rtl(&self.name), |d| d.text_right())
+                    .child(auto_bidi(&self.name)),
             )
     }
 }
@@ -88,12 +106,155 @@ impl SidebarView {
         )
         .detach();
 
+        let focus_handle = cx.focus_handle();
+
         Self {
             state,
+            focus_handle,
             tag_filter_input,
             searches_section_open: true,
             groups_section_open: true,
             split_drag: None,
+        }
+    }
+
+    fn build_nav_targets(&self, st: &AppState) -> Vec<SidebarNavTarget> {
+        let mut targets = Vec::new();
+        if st.library_section_open {
+            targets.push(SidebarNavTarget::Special(LibraryView::MyLibrary));
+            targets.push(SidebarNavTarget::Special(LibraryView::Unfiled));
+            targets.push(SidebarNavTarget::Special(LibraryView::Publications));
+            targets.push(SidebarNavTarget::Special(LibraryView::Trash));
+            targets.push(SidebarNavTarget::Special(LibraryView::Duplicates));
+        }
+        if self.searches_section_open {
+            for s in &st.saved_searches {
+                targets.push(SidebarNavTarget::SavedSearch(s.key.clone()));
+            }
+        }
+        if st.collections_section_open {
+            let rows = build_collection_rows(
+                &st.collections,
+                &st.collection_styles,
+                &st.expanded_collections,
+            );
+            for row in rows {
+                if let CollectionListRow::Item(item) = row {
+                    targets.push(SidebarNavTarget::Collection(item.col.key));
+                }
+            }
+        }
+        if self.groups_section_open && st.libraries.len() > 1 {
+            for lib in &st.libraries {
+                if lib.id != 1 && !lib.removed {
+                    targets.push(SidebarNavTarget::GroupLibrary(lib.id));
+                }
+            }
+        }
+        targets
+    }
+
+    fn current_nav_target(st: &AppState) -> SidebarNavTarget {
+        match &st.view {
+            LibraryView::SavedSearch(k) => SidebarNavTarget::SavedSearch(k.clone()),
+            LibraryView::Collection(k) => SidebarNavTarget::Collection(k.clone()),
+            LibraryView::MyLibrary if st.library_id != 1 => {
+                SidebarNavTarget::GroupLibrary(st.library_id)
+            }
+            other => SidebarNavTarget::Special(other.clone()),
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .tag_filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return;
+        }
+        {
+            let st = self.state.read(cx);
+            if st.open_dialog.is_some() || st.open_menu.is_some() {
+                return;
+            }
+        }
+
+        let mods = &ev.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+
+        match ev.keystroke.key.as_str() {
+            "up" | "down" => {
+                let delta: isize = if ev.keystroke.key == "up" { -1 } else { 1 };
+                let next_target = {
+                    let st = self.state.read(cx);
+                    let targets = self.build_nav_targets(st);
+                    let cur = Self::current_nav_target(st);
+                    step_nav_target(&targets, &cur, delta)
+                };
+                if let Some(target) = next_target {
+                    cx.stop_propagation();
+                    self.state.update(cx, |st, cx| match target {
+                        SidebarNavTarget::Special(view) => {
+                            if st.library_id != 1 {
+                                st.library_id = 1;
+                                st.reload_all_sync();
+                            }
+                            st.set_view(view, cx);
+                        }
+                        SidebarNavTarget::SavedSearch(key) => {
+                            st.set_view(LibraryView::SavedSearch(key), cx);
+                        }
+                        SidebarNavTarget::Collection(key) => {
+                            st.set_view(LibraryView::Collection(key), cx);
+                        }
+                        SidebarNavTarget::GroupLibrary(lib_id) => {
+                            st.library_id = lib_id;
+                            st.view = LibraryView::MyLibrary;
+                            st.active_tab = ActiveTab::Library;
+                            st.reload_all_sync();
+                            if let Some(first) = st.items.first().map(|i| i.key.clone()) {
+                                st.selected_keys = vec![first.clone()];
+                                st.primary_selected = Some(first);
+                                st.focus_index = 0;
+                            } else {
+                                st.selected_keys.clear();
+                                st.primary_selected = None;
+                            }
+                            st.load_selected_detail_sync();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            "right" | "left" => {
+                let expand = ev.keystroke.key == "right";
+                let active_col = match &self.state.read(cx).view {
+                    LibraryView::Collection(k) => Some(k.clone()),
+                    _ => None,
+                };
+                if let Some(col_key) = active_col {
+                    cx.stop_propagation();
+                    self.state.update(cx, |st, cx| {
+                        let has_children = st
+                            .collections
+                            .iter()
+                            .any(|c| c.parent_key.as_deref() == Some(col_key.as_str()));
+                        if has_children {
+                            if expand {
+                                st.expanded_collections.insert(col_key);
+                            } else {
+                                st.expanded_collections.remove(&col_key);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -211,6 +372,8 @@ impl SidebarView {
             .pb(px(4.))
             .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_split_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end))
@@ -384,7 +547,7 @@ impl SidebarView {
                 d.border_color(Hsla::transparent_black())
                     .hover(move |s| s.bg(hover_bg))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 let view = target_view.clone();
                 this.state.update(cx, |st, cx| {
                     if st.library_id != 1 {
@@ -393,6 +556,7 @@ impl SidebarView {
                     }
                     st.set_view(view, cx);
                 });
+                window.focus(&this.focus_handle);
             }))
             .child(icon(icon_name, 16., icon_color))
             .child(
@@ -536,11 +700,12 @@ impl SidebarView {
                             d.border_color(Hsla::transparent_black())
                                 .hover(move |s| s.bg(hover_bg))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let k = key_click.clone();
                             this.state.update(cx, |st, cx| {
                                 st.set_view(LibraryView::SavedSearch(k), cx);
                             });
+                            window.focus(&this.focus_handle);
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -614,7 +779,8 @@ impl SidebarView {
                                     FontWeight::NORMAL
                                 })
                                 .text_color(label_color)
-                                .child(s.name.clone()),
+                                .when(is_rtl(&s.name), |d| d.text_right())
+                                .child(auto_bidi(&s.name)),
                         ),
                 );
             }
@@ -892,7 +1058,8 @@ impl SidebarView {
                     .text_size(px(11. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted_foreground)
-                    .child(hdr.label.clone()),
+                    .when(is_rtl(&hdr.label), |d| d.text_right())
+                    .child(auto_bidi(&hdr.label)),
             )
             .child(
                 div()
@@ -1029,6 +1196,9 @@ impl SidebarView {
                 ));
         }
 
+        let col_rtl = is_rtl(&col.name);
+        let col_display_name = auto_bidi(&col.name);
+
         let mut body = div()
             .id(("col-row", idx))
             .flex()
@@ -1038,11 +1208,12 @@ impl SidebarView {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 let k = key_for_select.clone();
                 this.state.update(cx, |st, cx| {
                     st.set_view(LibraryView::Collection(k), cx);
                 });
+                window.focus(&this.focus_handle);
             }))
             .child(icon(&icon_name, 15., tint))
             .child(
@@ -1059,16 +1230,18 @@ impl SidebarView {
                         FontWeight::NORMAL
                     })
                     .text_color(label_color)
-                    .child(col.name.clone()),
+                    .when(col_rtl, |d| d.text_right())
+                    .child(col_display_name),
             );
 
         if row.pinned_copy {
             let unpin_hover = with_alpha(theme.foreground, 0.08);
+            // Compact subtle unpin icon only taking 14px so pinned names keep maximum width.
             body = body.child(
                 div()
                     .id(("col-pin-badge", idx))
                     .flex()
-                    .size(px(18.))
+                    .size(px(14.))
                     .flex_none()
                     .items_center()
                     .justify_center()
@@ -1081,7 +1254,7 @@ impl SidebarView {
                             st.toggle_pin_collection(&k, cx);
                         });
                     }))
-                    .child(icon("pin", 11., theme.muted_foreground)),
+                    .child(icon("pin", 10., with_alpha(theme.muted_foreground, 0.65))),
             );
         }
 
@@ -1344,7 +1517,7 @@ impl SidebarView {
                         d.border_color(Hsla::transparent_black())
                             .hover(move |s| s.bg(hover_bg))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.state.update(cx, |st, cx| {
                             st.library_id = lib_id;
                             st.view = LibraryView::MyLibrary;
@@ -1361,6 +1534,7 @@ impl SidebarView {
                             st.load_selected_detail_sync();
                             cx.notify();
                         });
+                        window.focus(&this.focus_handle);
                     }))
                     .child(icon("users", 16., icon_color))
                     .child(
@@ -1377,7 +1551,8 @@ impl SidebarView {
                                 FontWeight::NORMAL
                             })
                             .text_color(label_color)
-                            .child(lib.name.clone()),
+                            .when(is_rtl(&lib.name), |d| d.text_right())
+                            .child(auto_bidi(&lib.name)),
                     );
 
                 if !lib.editable {
@@ -1521,7 +1696,8 @@ impl SidebarView {
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
-                            .child(active_tag.clone()),
+                            .when(is_rtl(active_tag), |d| d.text_right())
+                            .child(auto_bidi(active_tag)),
                     )
                     .child(icon("x", 10., theme.primary_deep));
                 active_bar = active_bar.child(chip);
@@ -1780,7 +1956,8 @@ impl SidebarView {
                         } else {
                             theme.secondary_foreground
                         })
-                        .child(tag.tag.clone()),
+                        .when(is_rtl(&tag.tag), |d| d.text_right())
+                        .child(auto_bidi(&tag.tag)),
                 );
 
                 if let Some(slot) = slot_num {
@@ -1846,9 +2023,11 @@ fn section_header(
         .flex()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .items_center()
-        .gap(px(6.))
-        .px(px(10.))
+        .gap(px(5.))
+        .pl(px(8.))
+        .pr(px(4.))
         .py(px(4.))
         .cursor_pointer()
         .on_click(on_toggle)
@@ -1868,7 +2047,11 @@ fn section_header(
 
     toggle = toggle.child(
         div()
-            .text_size(px(11. * theme.scale))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_size(px(10.5 * theme.scale))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.muted_foreground)
             .whitespace_nowrap()
@@ -1881,8 +2064,10 @@ fn section_header(
         .min_h(px(26.))
         .mb(px(4.))
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
+        .gap(px(4.))
         .rounded(px(8.))
         .pr(px(4.))
         .hover(move |s| s.bg(hover_bg))
@@ -1913,4 +2098,68 @@ struct SidebarSnapshot {
     tag_colors: HashMap<String, TagColor>,
     tag_filter: Vec<String>,
     tag_search_query: String,
+}
+
+fn step_nav_target(
+    targets: &[SidebarNavTarget],
+    current: &SidebarNavTarget,
+    delta: isize,
+) -> Option<SidebarNavTarget> {
+    if targets.is_empty() {
+        return None;
+    }
+    let idx = targets
+        .iter()
+        .position(|t| t == current)
+        .unwrap_or(0) as isize;
+    let next = (idx + delta).clamp(0, (targets.len() - 1) as isize) as usize;
+    targets.get(next).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_arrow_navigation_steps_across_views_and_collections() {
+        let targets = vec![
+            SidebarNavTarget::Special(LibraryView::MyLibrary),
+            SidebarNavTarget::Special(LibraryView::Unfiled),
+            SidebarNavTarget::Collection("COL1".into()),
+            SidebarNavTarget::Collection("COL2".into()),
+        ];
+
+        assert_eq!(
+            step_nav_target(
+                &targets,
+                &SidebarNavTarget::Special(LibraryView::MyLibrary),
+                1
+            ),
+            Some(SidebarNavTarget::Special(LibraryView::Unfiled))
+        );
+        assert_eq!(
+            step_nav_target(
+                &targets,
+                &SidebarNavTarget::Special(LibraryView::Unfiled),
+                1
+            ),
+            Some(SidebarNavTarget::Collection("COL1".into()))
+        );
+        assert_eq!(
+            step_nav_target(&targets, &SidebarNavTarget::Collection("COL2".into()), 1),
+            Some(SidebarNavTarget::Collection("COL2".into()))
+        );
+        assert_eq!(
+            step_nav_target(&targets, &SidebarNavTarget::Collection("COL1".into()), -1),
+            Some(SidebarNavTarget::Special(LibraryView::Unfiled))
+        );
+        assert_eq!(
+            step_nav_target(
+                &targets,
+                &SidebarNavTarget::Special(LibraryView::MyLibrary),
+                -1
+            ),
+            Some(SidebarNavTarget::Special(LibraryView::MyLibrary))
+        );
+    }
 }

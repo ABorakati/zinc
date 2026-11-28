@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Stage a 100% self-contained, Bun-free and Node-free Zinc GPUI standalone distribution
+# on macOS and Linux into gpui-rs/dist/zinc/.
+
+set -euo pipefail
+
+RELEASE=0
+OFFLINE=0
+SKIP_BUILD=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --release)
+      RELEASE=1
+      ;;
+    --debug)
+      RELEASE=0
+      ;;
+    --offline)
+      OFFLINE=1
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--release|--debug] [--offline] [--skip-build]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$GPUI_RS_ROOT/.." && pwd)"
+MANIFEST_PATH="$GPUI_RS_ROOT/Cargo.toml"
+TARGET_DIR="$GPUI_RS_ROOT/target"
+
+if [ "$RELEASE" -eq 1 ]; then
+  PROFILE_DIR="release"
+else
+  PROFILE_DIR="debug"
+fi
+
+BUNDLE_DIR="$GPUI_RS_ROOT/dist/zinc"
+VENDOR_DIR="$BUNDLE_DIR/vendor"
+
+echo "[bundle-standalone] Profile: $PROFILE_DIR"
+
+# 1. Build zinc-gpui binary
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  CARGO_ARGS=(
+    build
+    -p zn-gpui-app
+    --bin zinc-gpui
+    --manifest-path "$MANIFEST_PATH"
+    --target-dir "$TARGET_DIR"
+  )
+  if [ "$RELEASE" -eq 1 ]; then
+    CARGO_ARGS+=(--release)
+  fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    CARGO_ARGS+=(--offline)
+  fi
+
+  echo "[bundle-standalone] Running: cargo ${CARGO_ARGS[*]}"
+  cargo "${CARGO_ARGS[@]}"
+fi
+
+BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-gpui"
+if [ ! -f "$BINARY_SRC" ]; then
+  echo "Error: expected built binary not found at: $BINARY_SRC" >&2
+  exit 1
+fi
+
+# 2. Prepare clean bundle directory
+rm -rf "$BUNDLE_DIR"
+mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
+
+# 3. Copy standalone executable
+cp "$BINARY_SRC" "$BUNDLE_DIR/zinc-gpui"
+chmod +x "$BUNDLE_DIR/zinc-gpui"
+
+# 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
+ICONS_SRC=""
+for candidate in \
+  "${ZN_ICONS_DIR:-}" \
+  "$REPO_ROOT/gpui-ui/node_modules/lucide-static/icons" \
+  "$REPO_ROOT/website/node_modules/lucide-static/icons"; do
+  if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+    ICONS_SRC="$candidate"
+    break
+  fi
+done
+
+if [ -z "$ICONS_SRC" ]; then
+  echo "Error: could not find Lucide icons directory (set ZN_ICONS_DIR or install lucide-static in gpui-ui)." >&2
+  exit 1
+fi
+
+ICON_COUNT=0
+for svg in "$ICONS_SRC"/*.svg; do
+  [ -f "$svg" ] || continue
+  cp "$svg" "$VENDOR_DIR/icons/"
+  ICON_COUNT=$((ICON_COUNT + 1))
+done
+echo "[bundle-standalone] Staged $ICON_COUNT icons from $ICONS_SRC"
+
+# 5. Copy the 8 Google Fonts variable TTFs
+FONTS_SRC=""
+for candidate in \
+  "${ZN_FONTS_DIR:-}" \
+  "$REPO_ROOT/gpui-ui/assets/fonts"; do
+  if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+    FONTS_SRC="$candidate"
+    break
+  fi
+done
+
+if [ -z "$FONTS_SRC" ]; then
+  echo "Error: could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-ui/assets/fonts)." >&2
+  exit 1
+fi
+
+REQUIRED_FONTS=(
+  "Inter-Variable.ttf"
+  "SourceSerif4-Variable.ttf"
+  "SourceSerif4-Italic-Variable.ttf"
+  "Manrope-Variable.ttf"
+  "IBMPlexSans-Variable.ttf"
+  "SourceSans3-Variable.ttf"
+  "Literata-Variable.ttf"
+  "Literata-Italic-Variable.ttf"
+)
+FONT_COUNT=0
+for font_name in "${REQUIRED_FONTS[@]}"; do
+  src_path="$FONTS_SRC/$font_name"
+  if [ ! -f "$src_path" ]; then
+    echo "Error: missing required font file: $src_path" >&2
+    exit 1
+  fi
+  cp "$src_path" "$VENDOR_DIR/fonts/$font_name"
+  FONT_COUNT=$((FONT_COUNT + 1))
+done
+echo "[bundle-standalone] Staged $FONT_COUNT variable TTF fonts from $FONTS_SRC"
+
+# 6. Copy citeproc_commonjs.js
+CITEPROC_SRC=""
+for candidate in \
+  "${ZN_CITEPROC_JS:-}" \
+  "$REPO_ROOT/core/node_modules/citeproc/citeproc_commonjs.js"; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+    CITEPROC_SRC="$candidate"
+    break
+  fi
+done
+
+if [ -z "$CITEPROC_SRC" ]; then
+  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check core/node_modules/citeproc)." >&2
+  exit 1
+fi
+cp "$CITEPROC_SRC" "$VENDOR_DIR/citeproc_commonjs.js"
+echo "[bundle-standalone] Staged citeproc_commonjs.js"
+
+# 7. Copy CSL styles (if present)
+STYLES_SRC="$REPO_ROOT/data/styles"
+STYLES_COUNT=0
+if [ -d "$STYLES_SRC" ]; then
+  for csl in "$STYLES_SRC"/*.csl; do
+    [ -f "$csl" ] || continue
+    mkdir -p "$VENDOR_DIR/styles"
+    cp "$csl" "$VENDOR_DIR/styles/"
+    STYLES_COUNT=$((STYLES_COUNT + 1))
+  done
+fi
+echo "[bundle-standalone] Staged $STYLES_COUNT CSL styles"
+
+# 8. Copy Zotero translators (if present)
+TRANSLATORS_SRC="$REPO_ROOT/core/vendor/zotero/translators"
+TRANSLATORS_COUNT=0
+if [ -d "$TRANSLATORS_SRC" ]; then
+  for tr in "$TRANSLATORS_SRC"/*.js; do
+    [ -f "$tr" ] || continue
+    mkdir -p "$VENDOR_DIR/translators"
+    cp "$tr" "$VENDOR_DIR/translators/"
+    TRANSLATORS_COUNT=$((TRANSLATORS_COUNT + 1))
+  done
+fi
+echo "[bundle-standalone] Staged $TRANSLATORS_COUNT translators"
+
+# 9. Copy window icon (icon.ico)
+ICON_ICO_SRC="$REPO_ROOT/gpui-ui/assets/icon.ico"
+if [ -f "$ICON_ICO_SRC" ]; then
+  cp "$ICON_ICO_SRC" "$VENDOR_DIR/icon.ico"
+  echo "[bundle-standalone] Staged vendor/icon.ico"
+else
+  echo "[bundle-standalone] Warning: icon.ico not found at $ICON_ICO_SRC" >&2
+fi
+
+# 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc
+FORBIDDEN_HITS="$(find "$BUNDLE_DIR" \( \
+  -iname 'bun' -o -iname 'bun.exe' -o \
+  -iname 'node' -o -iname 'node.exe' -o \
+  -iname 'node_modules' -o -iname 'bun.lock' -o -iname 'bun.lockb' -o -iname 'package-lock.json' \
+\))"
+if [ -n "$FORBIDDEN_HITS" ]; then
+  echo "Error: forbidden Bun/Node artifacts found in bundle:" >&2
+  echo "$FORBIDDEN_HITS" >&2
+  exit 1
+fi
+
+# 11. Compute exact bundle size (cross-platform macOS + Linux)
+FILE_COUNT="$(find "$BUNDLE_DIR" -type f | wc -l | tr -d ' ')"
+HUMAN_SIZE="$(du -sh "$BUNDLE_DIR" | awk '{print $1}')"
+if du -sb "$BUNDLE_DIR" >/dev/null 2>&1; then
+  TOTAL_BYTES="$(du -sb "$BUNDLE_DIR" | awk '{print $1}')"
+else
+  # BSD/macOS fallback using stat
+  TOTAL_BYTES="$(find "$BUNDLE_DIR" -type f -exec stat -f '%z' {} + | awk '{sum+=$1} END {print sum+0}')"
+fi
+
+echo ""
+echo "[bundle-standalone] SUCCESS: $BUNDLE_DIR"
+echo "[bundle-standalone] Files: $FILE_COUNT | Total size: $HUMAN_SIZE ($TOTAL_BYTES bytes)"
+echo "[bundle-standalone] Verified: ZERO bun, node, or node_modules artifacts in gpui-rs/dist/zinc/"

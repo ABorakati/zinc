@@ -3,7 +3,10 @@
 //!
 //! 100%-compatible Rust implementation of `gpui-ui/src/sidebar/collectionStyle.ts`
 //! and `gpui-ui/src/sidebar/collectionRows.ts`.
-//! Sidecar path: `%APPDATA%\zotero-next-gpui\collection-style.json`
+//! Sidecar path:
+//! - Windows: `%APPDATA%\zotero-next-gpui\collection-style.json`
+//! - macOS: `$HOME/Library/Application Support/zotero-next-gpui/collection-style.json`
+//! - Linux: `$XDG_CONFIG_HOME/zotero-next-gpui/collection-style.json` (or `$HOME/.config/zotero-next-gpui/collection-style.json`)
 //! (overridable via `ZN_COLLECTION_STYLE`; `"off"` disables disk persistence).
 
 use std::cmp::Ordering;
@@ -213,7 +216,11 @@ impl Default for CollectionStyleStore {
     }
 }
 
-/// Resolve the sidecar path (`%APPDATA%\zotero-next-gpui\collection-style.json`).
+/// Resolve the sidecar path:
+/// - Windows: `%APPDATA%\zotero-next-gpui\collection-style.json`
+/// - macOS: `$HOME/Library/Application Support/zotero-next-gpui/collection-style.json`
+/// - Linux: `$XDG_CONFIG_HOME/zotero-next-gpui/collection-style.json` or `$HOME/.config/zotero-next-gpui/collection-style.json`
+///
 /// `ZN_COLLECTION_STYLE="off"` disables persistence; another non-empty value redirects it.
 /// In demo mode, returns `None` unless `ZN_COLLECTION_STYLE` is explicitly set.
 pub fn collection_style_path(is_demo: bool) -> Option<PathBuf> {
@@ -229,31 +236,63 @@ pub fn collection_style_path(is_demo: bool) -> Option<PathBuf> {
     if is_demo {
         return None;
     }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("zotero-next-gpui")
-                    .join("collection-style.json"),
-            );
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("zotero-next-gpui")
+                        .join("collection-style.json"),
+                );
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("zotero-next-gpui")
+                        .join("collection-style.json"),
+                );
+            }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("zotero-next-gpui")
+                        .join("collection-style.json"),
+                );
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
                 return Some(
-                    PathBuf::from(xdg)
+                    PathBuf::from(trimmed)
                         .join("zotero-next-gpui")
                         .join("collection-style.json"),
                 );
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
                 return Some(
-                    PathBuf::from(home)
+                    PathBuf::from(trimmed)
                         .join(".config")
                         .join("zotero-next-gpui")
                         .join("collection-style.json"),

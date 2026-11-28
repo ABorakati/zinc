@@ -68,7 +68,7 @@ struct SessionStore {
 }
 
 fn sessions_file_path() -> Option<PathBuf> {
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
@@ -78,9 +78,16 @@ fn sessions_file_path() -> Option<PathBuf> {
                     .filter(|v| !v.is_empty())
                     .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
             })?;
-        Some(base.join("zotero-next-gpui-rs").join("reader_sessions.json"))
+        Some(base.join("zotero-next-gpui").join("reader_sessions.json"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let base = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("Library").join("Application Support"))?;
+        Some(base.join("zotero-next-gpui").join("reader_sessions.json"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
@@ -90,7 +97,7 @@ fn sessions_file_path() -> Option<PathBuf> {
                     .filter(|v| !v.is_empty())
                     .map(|p| PathBuf::from(p).join(".config"))
             })?;
-        Some(base.join("zotero-next-gpui-rs").join("reader_sessions.json"))
+        Some(base.join("zotero-next-gpui").join("reader_sessions.json"))
     }
 }
 
@@ -608,6 +615,19 @@ mod tests {
         assert_eq!(store.entries.len(), MAX_RECENT_SESSIONS);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_file_path_uses_zotero_next_gpui_config_dir() {
+        let p = sessions_file_path().expect("resolved sessions path");
+        assert_eq!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("reader_sessions.json")
+        );
+        assert_eq!(
+            p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+            Some("zotero-next-gpui")
+        );
     }
 
     #[test]

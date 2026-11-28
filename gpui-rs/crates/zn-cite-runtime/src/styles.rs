@@ -1,13 +1,48 @@
 //! Discovery, catalogue, custom installer, and loading of `citeproc_commonjs.js`,
 //! CSL styles, and CSL locales.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Zotero Style Repository index URL (~10,000 CSL styles).
+pub const ZOTERO_STYLES_INDEX_URL: &str = "https://www.zotero.org/styles-files/styles.json";
+
+/// Base URL for downloading an individual `.csl` file from the Zotero Style Repository.
+pub const ZOTERO_STYLE_DOWNLOAD_BASE: &str = "https://www.zotero.org/styles/";
+
+/// Cached Zotero Style Repository index lifetime (24 hours).
+const REPO_INDEX_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Public metadata for an entry in the Zotero Style Repository (~10,000 CSL styles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoStyleEntry {
+    pub id: String,
+    pub title: String,
+    pub format: String,
+    pub fields: Vec<String>,
+    pub updated: Option<String>,
+    pub installed: bool,
+}
+
+impl RepoStyleEntry {
+    /// Human-readable citation format label for UI badges.
+    pub fn format_label(&self) -> &'static str {
+        match self.format.as_str() {
+            "numeric" => "Numeric",
+            "note" => "Note",
+            "author" => "Author",
+            "label" => "Label",
+            _ => "Author-Date",
+        }
+    }
+}
 
 /// Public metadata for an entry in the CSL style catalogue (built-in or user-installed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +76,10 @@ impl StyleCatalogEntry {
 ///
 /// Search order:
 /// 1. `ZN_CITEPROC_JS` environment variable
-/// 2. Executable-adjacent `vendor/citeproc_commonjs.js` (or `vendor/citeproc/citeproc_commonjs.js`)
+/// 2. Packaged app/install vendor directories relative to the executable:
+///    - `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
+///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
+///    - `<exe_dir>/vendor/` (Windows / portable bundle)
 /// 3. Workspace `core/node_modules/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
 pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     if let Ok(p) = env::var("ZN_CITEPROC_JS") {
@@ -54,6 +92,10 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             for rel in [
+                "../Resources/vendor/citeproc_commonjs.js",
+                "../Resources/vendor/citeproc/citeproc_commonjs.js",
+                "../share/zinc/vendor/citeproc_commonjs.js",
+                "../share/zinc/vendor/citeproc/citeproc_commonjs.js",
                 "vendor/citeproc_commonjs.js",
                 "vendor/citeproc/citeproc_commonjs.js",
             ] {
@@ -83,10 +125,75 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     None
 }
 
+/// Platform configuration directory for Zinc GPUI (parent of `styles/`).
+fn app_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("zotero-next-gpui");
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("zotero-next-gpui");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("zotero-next-gpui");
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("zotero-next-gpui");
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("zotero-next-gpui");
+            }
+        }
+    }
+    PathBuf::from("zotero-next-gpui")
+}
+
+/// Cache path for the Zotero Style Repository index (`<app_config_dir>/styles-index.json`).
+pub fn styles_index_cache_path() -> PathBuf {
+    if let Ok(custom) = env::var("ZN_STYLES_INDEX_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    app_config_dir().join("styles-index.json")
+}
+
 /// Default directory where user-installed custom `.csl` files are stored.
 ///
-/// Respects `ZN_STYLES_DIR` when set; otherwise `%APPDATA%/zotero-next-gpui/styles` on Windows
-/// (or `$HOME/.config/zotero-next-gpui/styles` on Unix).
+/// Respects `ZN_STYLES_DIR` when set; otherwise:
+/// - Windows: `%APPDATA%\zotero-next-gpui\styles`
+/// - macOS: `~/Library/Application Support/zotero-next-gpui/styles`
+/// - Linux/other: `$XDG_CONFIG_HOME/zotero-next-gpui/styles` or `~/.config/zotero-next-gpui/styles`
 pub fn user_styles_dir() -> PathBuf {
     if let Ok(custom) = env::var("ZN_STYLES_DIR") {
         let trimmed = custom.trim();
@@ -94,24 +201,386 @@ pub fn user_styles_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(appdata) = env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("zotero-next-gpui")
-                .join("styles");
+    app_config_dir().join("styles")
+}
+
+fn is_valid_repo_style_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    if trimmed.contains("..") || trimmed.starts_with('.') || trimmed.starts_with('-') {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn collect_installed_style_ids() -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for spec in BUILTIN_CATALOG {
+        ids.insert(spec.id.to_ascii_lowercase());
+    }
+    for (dir, _) in candidate_style_dirs() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(stem) = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_suffix(".csl"))
+                    {
+                        ids.insert(stem.to_ascii_lowercase());
+                    }
+                }
+            }
         }
     }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".config")
-                .join("zotero-next-gpui")
-                .join("styles");
+    ids
+}
+
+/// Parse the Zotero Style Repository `styles.json` payload into sorted `RepoStyleEntry` records.
+///
+/// Independent styles are ordered before dependent journal styles, then alphabetically by title.
+pub fn parse_zotero_styles_index(
+    json_str: &str,
+    installed_ids: &HashSet<String>,
+) -> std::result::Result<Vec<RepoStyleEntry>, String> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed to parse Zotero styles index JSON: {e}"))?;
+    let Some(items) = root.as_array() else {
+        return Err("Invalid Zotero styles index: expected a JSON array".to_owned());
+    };
+
+    let mut parsed: Vec<(bool, RepoStyleEntry)> = Vec::with_capacity(items.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_id = obj
+            .get("name")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_valid_repo_style_id(raw_id) {
+            continue;
+        }
+        let id = raw_id.to_ascii_lowercase();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_id)
+            .to_owned();
+
+        let categories = obj.get("categories").and_then(Value::as_object);
+        let format = categories
+            .and_then(|c| c.get("format"))
+            .or_else(|| obj.get("format"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "author-date".to_owned());
+
+        let fields = categories
+            .and_then(|c| c.get("fields"))
+            .or_else(|| obj.get("fields"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let updated = obj.get("updated").and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+
+        let dependent = match obj.get("dependent") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        };
+
+        let installed = installed_ids.contains(&id);
+
+        parsed.push((
+            dependent,
+            RepoStyleEntry {
+                id,
+                title,
+                format,
+                fields,
+                updated,
+                installed,
+            },
+        ));
+    }
+
+    parsed.sort_by(|(dep_a, a), (dep_b, b)| {
+        dep_a
+            .cmp(dep_b)
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+    });
+
+    Ok(parsed.into_iter().map(|(_, entry)| entry).collect())
+}
+
+fn build_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .user_agent("Zinc/0.1 (CSL Style Repository Client)")
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn cache_is_fresh(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = SystemTime::now().duration_since(modified) else {
+        return false;
+    };
+    age < Duration::from_secs(REPO_INDEX_TTL_SECS)
+}
+
+/// Fetch or load the cached Zotero Style Repository index (~10,000 styles).
+///
+/// The raw JSON index is cached at `<app_config_dir>/styles-index.json` for 24 hours.
+/// When `force_refresh` is `false` and a fresh cache exists, no network request is made.
+/// If a network fetch fails while a stale cache is available on disk, falls back to the cache.
+pub fn fetch_or_load_repo_index(force_refresh: bool) -> std::result::Result<Vec<RepoStyleEntry>, String> {
+    let cache_path = styles_index_cache_path();
+    let installed_ids = collect_installed_style_ids();
+
+    if !force_refresh && cache_path.is_file() && cache_is_fresh(&cache_path) {
+        if let Ok(cached_json) = fs::read_to_string(&cache_path) {
+            if let Ok(entries) = parse_zotero_styles_index(&cached_json, &installed_ids) {
+                if !entries.is_empty() {
+                    return Ok(entries);
+                }
+            }
         }
     }
-    PathBuf::from("styles")
+
+    let agent = build_http_agent();
+    let fetch_res = agent
+        .get(ZOTERO_STYLES_INDEX_URL)
+        .call()
+        .map_err(|e| format!("Could not reach the Zotero Style Repository: {e}"))
+        .and_then(|mut resp| {
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| format!("Failed to read Zotero styles index response: {e}"))
+        });
+
+    match fetch_res {
+        Ok(body) => {
+            let entries = parse_zotero_styles_index(&body, &installed_ids)?;
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&cache_path, &body);
+            Ok(entries)
+        }
+        Err(net_err) => {
+            // Fall back to a stale on-disk cache if available so offline searches still work.
+            if cache_path.is_file() {
+                if let Ok(cached_json) = fs::read_to_string(&cache_path) {
+                    if let Ok(entries) = parse_zotero_styles_index(&cached_json, &installed_ids) {
+                        if !entries.is_empty() {
+                            return Ok(entries);
+                        }
+                    }
+                }
+            }
+            Err(net_err)
+        }
+    }
+}
+
+/// Filter and rank entries from the Zotero Style Repository index by search text and optional
+/// citation format (`"author-date"`, `"numeric"`, `"note"`, `"author"`, `"label"`, or `"all"`).
+pub fn search_repo_styles(
+    entries: &[RepoStyleEntry],
+    query: &str,
+    format: Option<&str>,
+    limit: usize,
+) -> Vec<RepoStyleEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let trimmed_query = query.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = trimmed_query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let normalized_fmt = format
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty() && f != "all");
+
+    let mut ranked: Vec<(u8, usize, &RepoStyleEntry)> = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(ref fmt) = normalized_fmt {
+            if entry.format != *fmt {
+                continue;
+            }
+        }
+        if tokens.is_empty() {
+            ranked.push((3, idx, entry));
+            continue;
+        }
+
+        let id_l = entry.id.to_ascii_lowercase();
+        let title_l = entry.title.to_ascii_lowercase();
+        let fmt_l = entry.format.to_ascii_lowercase();
+
+        let all_match = tokens.iter().all(|tok| {
+            id_l.contains(tok)
+                || title_l.contains(tok)
+                || fmt_l.contains(tok)
+                || entry
+                    .fields
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(tok))
+        });
+        if !all_match {
+            continue;
+        }
+
+        let rank = if id_l == trimmed_query || title_l == trimmed_query {
+            0
+        } else if title_l.starts_with(&trimmed_query) || id_l.starts_with(&trimmed_query) {
+            1
+        } else if title_l.contains(&trimmed_query) || id_l.contains(&trimmed_query) {
+            2
+        } else {
+            3
+        };
+        ranked.push((rank, idx, entry));
+    }
+
+    if !tokens.is_empty() {
+        ranked.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    }
+
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, entry)| entry.clone())
+        .collect()
+}
+
+/// Validate raw CSL XML and install it into `target_dir`, returning its `StyleCatalogEntry`.
+pub fn install_csl_xml_to_dir(
+    id_hint: &str,
+    xml: &str,
+    target_dir: &Path,
+) -> std::result::Result<StyleCatalogEntry, String> {
+    validate_csl_xml(xml)?;
+
+    let extracted_id = extract_style_id(xml);
+    let raw_id = if is_valid_repo_style_id(id_hint) {
+        id_hint.trim()
+    } else {
+        extracted_id
+            .as_deref()
+            .and_then(|uri| uri.rsplit('/').find(|seg| !seg.trim().is_empty()))
+            .unwrap_or("custom-style")
+    };
+    let slug = sanitize_style_slug(raw_id);
+    if slug.is_empty() {
+        return Err("Could not derive a valid style identifier from the .csl XML".to_owned());
+    }
+
+    let title = extract_style_title(xml).unwrap_or_else(|| slug.clone());
+    let category = extract_style_category(xml);
+    let default_locale = extract_default_locale(xml).unwrap_or_else(|| "en-US".to_owned());
+
+    fs::create_dir_all(target_dir).map_err(|e| {
+        format!(
+            "Failed to create styles directory '{}': {e}",
+            target_dir.display()
+        )
+    })?;
+
+    let dest = target_dir.join(format!("{slug}.csl"));
+    fs::write(&dest, xml)
+        .map_err(|e| format!("Failed to write CSL style to '{}': {e}", dest.display()))?;
+
+    Ok(StyleCatalogEntry {
+        id: slug,
+        title,
+        category,
+        default_locale,
+        is_custom: true,
+        path: Some(dest),
+    })
+}
+
+/// Download a `.csl` style from `https://www.zotero.org/styles/{id}`, validate its XML,
+/// install it into `user_styles_dir()/{id}.csl`, and return its `StyleCatalogEntry`.
+///
+/// For dependent journal styles (those linking to an `independent-parent`), also downloads
+/// and installs the independent parent style so citations can be formatted immediately.
+pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCatalogEntry, String> {
+    let trimmed = id.trim().strip_suffix(".csl").unwrap_or(id.trim());
+    if !is_valid_repo_style_id(trimmed) {
+        return Err(format!("Invalid citation style identifier: '{id}'"));
+    }
+
+    let target_dir = user_styles_dir();
+    let agent = build_http_agent();
+    let url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{trimmed}");
+
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("Could not download style '{trimmed}' from zotero.org: {e}"))?;
+    let xml = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed to read style '{trimmed}' response: {e}"))?;
+
+    let entry = install_csl_xml_to_dir(trimmed, &xml, &target_dir)?;
+
+    // If this is a dependent journal style, also fetch its independent parent so formatting works.
+    if let Some(parent_id) = extract_independent_parent(&xml) {
+        let parent_slug = sanitize_style_slug(&parent_id);
+        if !parent_slug.is_empty()
+            && parent_slug != entry.id
+            && !target_dir.join(format!("{parent_slug}.csl")).is_file()
+        {
+            let parent_url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{parent_slug}");
+            if let Ok(mut parent_resp) = agent.get(&parent_url).call() {
+                if let Ok(parent_xml) = parent_resp.body_mut().read_to_string() {
+                    let _ = install_csl_xml_to_dir(&parent_slug, &parent_xml, &target_dir);
+                }
+            }
+        }
+    }
+
+    Ok(entry)
 }
 
 /// Search the CSL style catalogue (built-in 36+ academic styles plus any discovered/user-installed
@@ -649,12 +1118,28 @@ impl StyleRegistry {
 
     /// Resolve a `style_id` (or raw XML string starting with `<`) into `(style_xml, default_locale)`.
     pub fn resolve_style(&self, style_id: &str) -> Result<(String, String)> {
+        self.resolve_style_depth(style_id, 0)
+    }
+
+    fn resolve_style_depth(&self, style_id: &str, depth: usize) -> Result<(String, String)> {
+        if depth > 3 {
+            bail!("CSL style '{style_id}' has too many independent-parent indirections");
+        }
         let trimmed = style_id.trim();
         if trimmed.is_empty() {
-            return self.resolve_style("apa");
+            return self.resolve_style_depth("apa", depth + 1);
         }
         if trimmed.starts_with('<') {
             let loc = extract_default_locale(trimmed).unwrap_or_else(|| "en-US".to_owned());
+            if !trimmed.contains("<citation") {
+                if let Some(parent) = extract_independent_parent(trimmed) {
+                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    {
+                        let chosen_loc = extract_default_locale(trimmed).unwrap_or(parent_loc);
+                        return Ok((parent_xml, chosen_loc));
+                    }
+                }
+            }
             return Ok((trimmed.to_owned(), loc));
         }
 
@@ -665,11 +1150,29 @@ impl StyleRegistry {
 
         // Check user styles directory dynamically first so newly installed `.csl` files work
         // immediately without restarting the runtime.
-        if let Some(found) = load_dynamic_user_style(&normalized) {
-            return Ok(found);
+        if let Some((xml, loc)) = load_dynamic_user_style(&normalized) {
+            if !xml.contains("<citation") {
+                if let Some(parent) = extract_independent_parent(&xml) {
+                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    {
+                        let chosen_loc = extract_default_locale(&xml).unwrap_or(parent_loc);
+                        return Ok((parent_xml, chosen_loc));
+                    }
+                }
+            }
+            return Ok((xml, loc));
         }
 
         if let Some(rec) = self.styles.get(&normalized) {
+            if !rec.xml.contains("<citation") {
+                if let Some(parent) = extract_independent_parent(&rec.xml) {
+                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    {
+                        let chosen_loc = extract_default_locale(&rec.xml).unwrap_or(parent_loc);
+                        return Ok((parent_xml, chosen_loc));
+                    }
+                }
+            }
             return Ok((rec.xml.clone(), rec.default_locale.clone()));
         }
 
@@ -746,6 +1249,54 @@ fn load_dynamic_user_style(normalized_id: &str) -> Option<(String, String)> {
     Some((xml, loc))
 }
 
+/// Candidate bundled style/locale directories in priority search order:
+/// 1. `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
+/// 2. `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
+/// 3. `<exe_dir>/vendor/`, `<exe_dir>/styles`, `<exe_dir>/locales` (Windows / portable bundle)
+/// 4. Workspace `core/vendor/zotero/styles` & `core/test/cite/fixtures` fallback
+pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.iter().any(|d| same_dir(d, &p)) {
+            dirs.push(p);
+        }
+    };
+
+    // 1. Packaged app bundle / install prefix / exe-adjacent vendor directories FIRST.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                "../Resources/vendor/styles",
+                "../Resources/vendor/zotero/styles",
+                "../Resources/vendor/locales",
+                "../share/zinc/vendor/styles",
+                "../share/zinc/vendor/zotero/styles",
+                "../share/zinc/vendor/locales",
+                "vendor/styles",
+                "vendor/zotero/styles",
+                "vendor/locales",
+                "styles",
+                "locales",
+            ] {
+                push_unique(exe_dir.join(rel));
+            }
+        }
+    }
+
+    // 2. Workspace vendor & fixture fallback.
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            push_unique(ancestor.join("core/vendor/zotero/styles"));
+            push_unique(ancestor.join("core/test/cite/fixtures"));
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    push_unique(manifest_dir.join("../../../core/vendor/zotero/styles"));
+    push_unique(manifest_dir.join("../../../core/test/cite/fixtures"));
+
+    dirs
+}
+
 fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
 
@@ -755,36 +1306,37 @@ fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
         }
     };
 
-    // 1. Bundled vendor styles & workspace fixtures (lowest priority among disk sources).
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    push_unique(manifest_dir.join("../../../core/vendor/zotero/styles"), false);
-    push_unique(manifest_dir.join("../../../core/test/cite/fixtures"), false);
-
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors().take(6) {
-            push_unique(ancestor.join("core/vendor/zotero/styles"), false);
-            push_unique(ancestor.join("core/test/cite/fixtures"), false);
-        }
+    // Note: StyleRegistry::load() inserts styles sequentially so later directories override earlier ones.
+    // Iterate bundled search dirs in reverse priority order so packaged bundle/install vendor dirs
+    // take precedence over workspace fixtures.
+    for dir in style_search_dirs().into_iter().rev() {
+        push_unique(dir, false);
     }
 
-    // 2. Exe-adjacent styles/locales directories.
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in ["styles", "locales", "vendor/styles"] {
-                push_unique(exe_dir.join(rel), false);
-            }
-        }
-    }
-
-    // 3. User styles directories (highest priority, override defaults or add custom styles).
+    // User styles directories (highest priority, override defaults or add custom styles).
     if let Ok(profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
         let home = PathBuf::from(profile);
         for rel in [".zinc/styles", ".zinc/locales", "Zotero/styles"] {
             push_unique(home.join(rel), true);
         }
+        #[cfg(target_os = "macos")]
+        {
+            push_unique(home.join("Library/Application Support/zinc/styles"), true);
+            push_unique(
+                home.join("Library/Application Support/zotero-next-gpui/styles"),
+                true,
+            );
+        }
     }
+    #[cfg(target_os = "windows")]
     if let Ok(appdata) = env::var("APPDATA") {
         let base = PathBuf::from(&appdata);
+        push_unique(base.join("zinc/styles"), true);
+        push_unique(base.join("zotero-next-gpui/styles"), true);
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let base = PathBuf::from(&xdg);
         push_unique(base.join("zinc/styles"), true);
         push_unique(base.join("zotero-next-gpui/styles"), true);
     }
@@ -939,6 +1491,47 @@ fn infer_style_category(xml: &str) -> String {
 
 fn extract_style_category(xml: &str) -> String {
     extract_style_category_explicit(xml).unwrap_or_else(|| infer_style_category(xml))
+}
+
+/// Extract the parent style slug from a dependent CSL style's `<link rel="independent-parent" href="..."/>`.
+pub(crate) fn extract_independent_parent(xml: &str) -> Option<String> {
+    let info_start = xml.find("<info")?;
+    let info_slice = &xml[info_start..];
+    let info_end = info_slice.find("</info>")?;
+    let info = &info_slice[..info_end];
+
+    let mut search = info;
+    while let Some(pos) = search.find("<link") {
+        let after = &search[pos..];
+        let gt = after.find('>')?;
+        let tag = &after[..gt];
+        if tag.contains("rel=\"independent-parent\"") || tag.contains("rel='independent-parent'") {
+            let href = extract_attr(tag, "href")?;
+            let slug = href
+                .rsplit('/')
+                .find(|seg| !seg.trim().is_empty())
+                .map(|s| s.trim().strip_suffix(".csl").unwrap_or(s.trim()))?;
+            let clean = sanitize_style_slug(slug);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        search = &after[gt + 1..];
+    }
+    None
+}
+
+fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&needle) {
+            let rest = &tag[pos + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(&rest[..end]);
+            }
+        }
+    }
+    None
 }
 
 fn extract_default_locale(xml: &str) -> Option<String> {
@@ -1579,3 +2172,37 @@ const FALLBACK_LOCALE_EN_US: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <term name="month-12" form="short">Dec.</term>
   </terms>
 </locale>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_search_dirs_prioritizes_packaged_vendor_before_workspace() {
+        let dirs = style_search_dirs();
+        let norm: Vec<String> = dirs
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let macos_idx = norm
+            .iter()
+            .position(|p| p.ends_with("/Resources/vendor/styles"))
+            .expect("macOS .app Resources/vendor/styles entry");
+        let linux_idx = norm
+            .iter()
+            .position(|p| p.ends_with("/share/zinc/vendor/styles"))
+            .expect("Linux share/zinc/vendor/styles entry");
+        let workspace_idx = norm
+            .iter()
+            .position(|p| p.ends_with("core/vendor/zotero/styles"))
+            .expect("workspace vendor styles entry");
+        assert!(macos_idx < workspace_idx);
+        assert!(linux_idx < workspace_idx);
+    }
+
+    #[test]
+    fn user_styles_dir_ends_with_styles() {
+        let dir = user_styles_dir();
+        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("styles"));
+    }
+}

@@ -275,6 +275,66 @@ impl AreaDraft {
     }
 }
 
+/// Sanitize an arbitrary string into a safe single-segment ASCII filename.
+///
+/// Strips path separators (`/`, `\`), drive colons, `..` traversal sequences, leading dots,
+/// control characters, and non-ASCII/unsafe symbols while keeping ASCII alphanumerics, `-`, `_`,
+/// and `.` and collapsing whitespace runs into `_`. Always returns a non-empty safe filename.
+pub fn sanitize_export_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(128));
+    let mut prev_was_sep = false;
+
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch);
+            prev_was_sep = false;
+        } else if ch == '.' {
+            // Only keep dots that follow an ASCII alphanumeric (preserves extensions like `.png`
+            // and labels like `S1.2` while eliminating `..`, `/.`, and leading hidden-file dots).
+            if out.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric) {
+                out.push('.');
+                prev_was_sep = false;
+            }
+        } else if ch == '_' || ch.is_whitespace() || ch == '/' || ch == '\\' {
+            if !out.is_empty() && !prev_was_sep {
+                out.push('_');
+                prev_was_sep = true;
+            }
+        }
+        // All other characters (`:`, `*`, `?`, `"`, `<`, `>`, `|`, control, non-ASCII) are stripped.
+    }
+
+    // Remove any `._` or `_.` edge artifacts and trim leading/trailing dots/underscores.
+    let cleaned = out.trim_matches(|c| c == '.' || c == '_');
+    if cleaned.is_empty() {
+        return "area_crop".to_owned();
+    }
+
+    // Cap length to 120 ASCII characters while preserving a short file extension like `.png`.
+    const MAX_LEN: usize = 120;
+    if cleaned.len() <= MAX_LEN {
+        return cleaned.to_owned();
+    }
+    if let Some(dot) = cleaned.rfind('.') {
+        let ext = &cleaned[dot..];
+        if ext.len() >= 2 && ext.len() <= 10 && dot > 0 {
+            let keep = MAX_LEN.saturating_sub(ext.len());
+            let prefix = cleaned[..keep].trim_end_matches(['.', '_']);
+            if !prefix.is_empty() {
+                return format!("{prefix}{ext}");
+            }
+        }
+    }
+    cleaned[..MAX_LEN].trim_end_matches(['.', '_']).to_owned()
+}
+
+/// Build a safe default PNG filename for an exported Area annotation on `page_index`.
+pub fn default_area_export_filename(page_index: usize, ann_id: &str) -> String {
+    let stem = sanitize_export_filename(&format!("zinc_area_p{}_{ann_id}", page_index + 1));
+    let stem = stem.strip_suffix(".png").unwrap_or(&stem);
+    format!("{stem}.png")
+}
+
 /// Crop `rect` (top-left normalized `[0.0, 1.0]`) from a rendered BGRA8 page bitmap,
 /// swizzle BGRA -> RGBA, and export a PNG to `out_path`.
 ///
@@ -779,5 +839,45 @@ mod tests {
         assert!((ink_paths[0][1] - (1.0 - 0.40) * ph as f64).abs() < 0.05);
 
         let _ = std::fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn sanitize_export_filename_strips_separators_and_unsafe_chars() {
+        assert_eq!(
+            sanitize_export_filename("zinc_area_p2_ANN-01.png"),
+            "zinc_area_p2_ANN-01.png"
+        );
+        assert_eq!(
+            sanitize_export_filename("  my   area   crop.png  "),
+            "my_area_crop.png"
+        );
+
+        // Path traversal, drive letters, null bytes, and bidi overrides cannot escape the folder.
+        for bad in [
+            "../../etc/passwd",
+            "..\\..\\windows\\evil.png",
+            "C:\\Users\\evil:file*?\"<>|.png",
+            "...hidden...",
+            "a\0b/c",
+            "\u{202e}gnp.live",
+        ] {
+            let safe = sanitize_export_filename(bad);
+            assert!(!safe.is_empty());
+            assert!(!safe.contains('/'));
+            assert!(!safe.contains('\\'));
+            assert!(!safe.contains(':'));
+            assert!(!safe.contains(".."));
+            assert!(!safe.starts_with('.'));
+            assert!(safe.is_ascii());
+        }
+
+        assert_eq!(sanitize_export_filename("   /\\::***   "), "area_crop");
+        assert_eq!(
+            default_area_export_filename(2, "../../evil:id"),
+            "zinc_area_p3_evilid.png"
+        );
+        let long_name = default_area_export_filename(0, &"A".repeat(300));
+        assert!(long_name.ends_with(".png"));
+        assert!(long_name.len() <= 124);
     }
 }

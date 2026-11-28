@@ -1,19 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use gpui::{
     App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString,
-    Window, actions, div, prelude::*, px, rgba,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    SharedString, Window, actions, div, prelude::*, px, rgba,
 };
 use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{ActiveDialog, ActiveTab, AppState, MenuAction, SyncState};
+use zn_ui_state::{ActiveDialog, ActiveTab, AppState, MenuAction, SyncState, ToastKind};
 use zn_ui_theme::{ThemeTokens, format_number, hot_call, icon, mix_hsla, with_alpha};
+use zn_ui_webview::{WebTabKind, WebTabView, is_web_tab_content_type};
 
-use crate::layout_editor::{DockLayoutState, PaneLayoutPreset, PaneSlot, PresetPaneEffect};
+use crate::layout_editor::{
+    DockDropTarget, DockLayoutState, DragPanePayload, PaneLayoutPreset, PaneSlot, PaneStack,
+    PresetPaneEffect,
+};
 
 actions!(
     zinc_app,
@@ -45,6 +50,60 @@ struct DragSplit {
     start_w: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnWidthKind {
+    Flex,
+    Sidebar,
+    Inspector,
+}
+
+/// Floating Quiet Paper ghost pill rendered under the pointer while dragging a pane.
+struct DragPaneGhost(String);
+
+impl Render for DragPaneGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.primary)
+            .bg(theme.popover)
+            .px(px(10.))
+            .py(px(6.))
+            .shadow(theme.raised_shadow())
+            .font_family(theme.font_sans.clone())
+            .child(icon("grip-vertical", 14., theme.primary))
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.popover_foreground)
+                    .whitespace_nowrap()
+                    .child(self.0.clone()),
+            )
+    }
+}
+
+fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(mime.as_str(), "application/epub+zip" | "application/epub") {
+        return true;
+    }
+    file_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
+}
+
 pub struct ZincApp {
     state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
@@ -54,8 +113,12 @@ pub struct ZincApp {
     settings_view: Entity<SettingsView>,
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
+    web_views: HashMap<String, Entity<WebTabView>>,
     focus_handle: FocusHandle,
+    inspector_focus_handle: FocusHandle,
+    last_focused_slot: Option<PaneSlot>,
     drag_split: Option<DragSplit>,
+    dragging_pane: Option<PaneSlot>,
     dock_layout: DockLayoutState,
 }
 
@@ -89,8 +152,12 @@ impl ZincApp {
             settings_view,
             overlay_host,
             reader_views: HashMap::new(),
+            web_views: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            inspector_focus_handle: cx.focus_handle(),
+            last_focused_slot: None,
             drag_split: None,
+            dragging_pane: None,
             dock_layout: DockLayoutState::new(is_demo),
         };
         app.sync_reader_views(&state, cx);
@@ -98,19 +165,154 @@ impl ZincApp {
     }
 
     fn sync_reader_views(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let tabs = state.read(cx).reader_tabs.clone();
-        let live_ids: std::collections::HashSet<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
-        self.reader_views.retain(|k, _| live_ids.contains(k.as_str()));
+        let (active_tab, tabs, connector_port, overlay_open) = {
+            let st = state.read(cx);
+            let port = if st.service_status.connector_port > 0 {
+                st.service_status.connector_port
+            } else {
+                23119
+            };
+            (
+                st.active_tab.clone(),
+                st.reader_tabs.clone(),
+                port,
+                st.open_dialog.is_some() || st.open_menu.is_some(),
+            )
+        };
 
-        for tab in tabs {
-            if !self.reader_views.contains_key(&tab.id) {
-                let st = state.clone();
-                let id = tab.id.clone();
-                let title = tab.title.clone();
-                let path = tab.file_path.clone();
-                let rv = cx.new(|cx| ReaderView::new(id.clone(), title, path, st, cx));
-                self.reader_views.insert(tab.id, rv);
+        let active_reader_id = match &active_tab {
+            ActiveTab::Reader(id) => Some(id.as_str()),
+            _ => None,
+        };
+
+        // Sync embedded WebTabViews (HTML snapshots & EPUBs) for open web tabs.
+        let mut open_web_ids: HashSet<String> = HashSet::new();
+        for tab in &tabs {
+            if is_web_tab_content_type(&tab.content_type, tab.file_path.as_deref()) {
+                open_web_ids.insert(tab.id.clone());
+                if !self.web_views.contains_key(&tab.id) {
+                    let kind = if is_epub_attachment(&tab.content_type, tab.file_path.as_deref()) {
+                        WebTabKind::Epub {
+                            title: tab.title.clone(),
+                            file_path: tab.file_path.clone().unwrap_or_default(),
+                        }
+                    } else {
+                        WebTabKind::Snapshot {
+                            title: tab.title.clone(),
+                            file_path: tab.file_path.clone(),
+                            url: None,
+                        }
+                    };
+                    let id = tab.id.clone();
+                    let st = state.clone();
+                    let wv = cx.new(|cx| WebTabView::new(id, kind, connector_port, st, cx));
+                    self.web_views.insert(tab.id.clone(), wv);
+                }
             }
+        }
+        self.web_views.retain(|k, _| open_web_ids.contains(k));
+
+        // Ensure native child WebViews are ONLY visible when their tab is active AND no popup/dialog is open.
+        for (id, wv) in &self.web_views {
+            let is_this_active = active_reader_id == Some(id.as_str()) && !overlay_open;
+            wv.update(cx, |view, _cx| {
+                view.set_active(is_this_active);
+            });
+        }
+
+        // Keep memory lean by releasing inactive PDF reader views (and their decoded page
+        // bitmap caches); active PDF tabs restore their persisted ReaderSession on demand.
+        let active_pdf_id = active_reader_id.filter(|id| !open_web_ids.contains(*id));
+        self.reader_views
+            .retain(|k, _| active_pdf_id == Some(k.as_str()));
+
+        if let Some(active_id) = active_pdf_id {
+            if !self.reader_views.contains_key(active_id) {
+                if let Some(tab) = tabs.into_iter().find(|t| t.id == active_id) {
+                    let st = state.clone();
+                    let id = tab.id.clone();
+                    let title = tab.title.clone();
+                    let path = tab.file_path.clone();
+                    let rv = cx.new(|cx| ReaderView::new(id.clone(), title, path, st, cx));
+                    self.reader_views.insert(tab.id, rv);
+                }
+            }
+        }
+    }
+
+    fn visible_pane_slots(&self, left_open: bool, right_open: bool) -> Vec<PaneSlot> {
+        let mut out = Vec::with_capacity(3);
+        for col in &self.dock_layout.columns {
+            for stack in col {
+                if let Some(active) = stack.active_visible(left_open, right_open) {
+                    out.push(active);
+                }
+            }
+        }
+        out
+    }
+
+    fn focus_handle_for_slot(&self, slot: PaneSlot, cx: &App) -> FocusHandle {
+        match slot {
+            PaneSlot::Sidebar => self.sidebar.read(cx).focus_handle(cx),
+            PaneSlot::ItemList => self.items_pane.read(cx).focus_handle(cx),
+            PaneSlot::Inspector => self.inspector_focus_handle.clone(),
+        }
+    }
+
+    fn cycle_pane_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (is_library, has_overlay, left_open, right_open) = {
+            let st = self.state.read(cx);
+            (
+                st.active_tab == ActiveTab::Library,
+                st.open_dialog.is_some() || st.open_menu.is_some(),
+                st.left_open,
+                st.right_open,
+            )
+        };
+        if !is_library || has_overlay {
+            return;
+        }
+        let visible = self.visible_pane_slots(left_open, right_open);
+        if visible.is_empty() {
+            return;
+        }
+        let current = visible
+            .iter()
+            .copied()
+            .find(|&slot| {
+                let fh = self.focus_handle_for_slot(slot, cx);
+                fh.is_focused(window) || fh.contains_focused(window, cx)
+            })
+            .or(self.last_focused_slot);
+        if let Some(target) = next_pane_slot(&visible, current, reverse) {
+            let fh = self.focus_handle_for_slot(target, cx);
+            window.focus(&fh);
+            self.last_focused_slot = Some(target);
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = &ev.keystroke.modifiers;
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && ev.keystroke.key.eq_ignore_ascii_case("f6")
+        {
+            self.cycle_pane_focus(mods.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if (mods.control || mods.platform)
+            && !mods.shift
+            && !mods.alt
+            && ev.keystroke.key.eq_ignore_ascii_case("z")
+            && self.dock_layout.edit_mode
+            && self.dock_layout.can_undo()
+        {
+            self.undo_layout(cx);
+            cx.stop_propagation();
         }
     }
 
@@ -133,8 +335,84 @@ impl ZincApp {
         });
     }
 
+    fn handle_pane_drop(
+        &mut self,
+        dragged: PaneSlot,
+        target: DockDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_pane = None;
+        if self.dock_layout.apply_drop(dragged, target) {
+            let label = dragged.label();
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            cx.notify();
+        }
+    }
+
+    fn undo_layout(&mut self, cx: &mut Context<Self>) {
+        if self.dock_layout.undo() {
+            self.state.update(cx, |s, cx| {
+                s.toast("Undid layout change", None, ToastKind::Info, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn move_pane_left(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
+        if self.dock_layout.move_left(slot) {
+            let label = slot.label();
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            cx.notify();
+        }
+    }
+
+    fn move_pane_right(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
+        if self.dock_layout.move_right(slot) {
+            let label = slot.label();
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            cx.notify();
+        }
+    }
+
+    fn set_pane_visible(&mut self, slot: PaneSlot, visible: bool, cx: &mut Context<Self>) {
+        if slot.is_required() {
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            match slot {
+                PaneSlot::Sidebar => s.left_open = visible,
+                PaneSlot::Inspector => s.right_open = visible,
+                PaneSlot::ItemList => {}
+            }
+            s.save_prefs_now();
+            cx.notify();
+        });
+    }
+
     fn toggle_layout_edit(&mut self, cx: &mut Context<Self>) {
         self.dock_layout.edit_mode = !self.dock_layout.edit_mode;
+        self.dragging_pane = None;
         if self.dock_layout.edit_mode {
             self.state.update(cx, |s, cx| {
                 s.active_tab = ActiveTab::Library;
@@ -220,6 +498,7 @@ impl ZincApp {
         });
         if !closed_overlay && self.dock_layout.edit_mode {
             self.dock_layout.edit_mode = false;
+            self.dragging_pane = None;
             cx.notify();
         }
     }
@@ -288,12 +567,14 @@ impl ZincApp {
         let active_preset = self
             .dock_layout
             .active_preset(left_open, right_open, itempane_w);
+        let can_undo = self.dock_layout.can_undo();
         let pill_hover = with_alpha(theme.foreground, 0.06);
         let active_pill_bg = theme.primary;
         let active_pill_fg = theme.primary_foreground;
         let chip_bg = theme.card;
-        let chip_border = with_alpha(theme.primary, 0.24);
         let bar_bg = mix_hsla(theme.primary, 0.08, theme.card);
+        let btn_hover = with_alpha(theme.foreground, 0.08);
+        let done_hover = with_alpha(theme.primary, 0.88);
 
         let mut presets_row = div()
             .flex()
@@ -349,153 +630,43 @@ impl ZincApp {
             );
         }
 
-        let mut panes_row = div().flex().flex_wrap().items_center().gap(px(6.));
-        for (idx, &slot) in self.dock_layout.order.iter().enumerate() {
-            let can_left = idx > 0;
-            let can_right = idx + 1 < self.dock_layout.order.len();
-            let visible = match slot {
-                PaneSlot::Sidebar => left_open,
-                PaneSlot::ItemList => true,
-                PaneSlot::Inspector => right_open,
-            };
-
-            let mut chip = div()
-                .flex()
-                .flex_none()
-                .h(px(26.))
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if visible { chip_border } else { theme.border })
-                .bg(if visible {
-                    chip_bg
-                } else {
-                    with_alpha(theme.muted, 0.70)
-                })
-                .px(px(6.))
-                .child(
+        // Hidden pane restore pills so users can easily bring back hidden panes while editing.
+        let mut hidden_row = div().flex().flex_none().items_center().gap(px(4.));
+        let mut has_hidden = false;
+        for &slot in &PaneSlot::DEFAULT_ORDER {
+            if !DockLayoutState::is_slot_visible(slot, left_open, right_open) {
+                has_hidden = true;
+                let id: SharedString = format!("layout-restore-{}", slot.id()).into();
+                hidden_row = hidden_row.child(
                     div()
-                        .id(("layout-move-left", idx))
+                        .id(id)
                         .flex()
-                        .size(px(18.))
+                        .flex_none()
+                        .h(px(24.))
                         .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .when(can_left, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(pill_hover))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    if this.dock_layout.move_left(slot) {
-                                        cx.notify();
-                                    }
-                                }))
-                        })
-                        .when(!can_left, |d| d.opacity(0.30))
-                        .child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("←"),
-                        ),
-                )
-                .child(icon(
-                    slot.icon(),
-                    12.,
-                    if visible {
-                        theme.primary_deep
-                    } else {
-                        theme.muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if visible {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child(slot.label()),
-                )
-                .child(
-                    div()
-                        .id(("layout-move-right", idx))
-                        .flex()
-                        .size(px(18.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .when(can_right, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(pill_hover))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    if this.dock_layout.move_right(slot) {
-                                        cx.notify();
-                                    }
-                                }))
-                        })
-                        .when(!can_right, |d| d.opacity(0.30))
-                        .child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("→"),
-                        ),
-                );
-
-            if slot != PaneSlot::ItemList {
-                let toggle_label = if visible { "Hide" } else { "Show" };
-                chip = chip.child(
-                    div()
-                        .id(("layout-vis-toggle", idx))
-                        .flex()
-                        .h(px(18.))
-                        .items_center()
-                        .rounded(px(4.))
-                        .bg(if visible {
-                            with_alpha(theme.muted, 0.85)
-                        } else {
-                            with_alpha(theme.primary, 0.14)
-                        })
-                        .px(px(5.))
+                        .gap(px(4.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(with_alpha(theme.primary, 0.30))
+                        .bg(with_alpha(theme.primary, 0.12))
+                        .px(px(9.))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(pill_hover))
+                        .hover(move |s| s.bg(with_alpha(theme.primary, 0.20)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            this.state.update(cx, |s, cx| {
-                                match slot {
-                                    PaneSlot::Sidebar => s.left_open = !s.left_open,
-                                    PaneSlot::Inspector => s.right_open = !s.right_open,
-                                    PaneSlot::ItemList => {}
-                                }
-                                s.save_prefs_now();
-                                cx.notify();
-                            });
+                            this.set_pane_visible(slot, true, cx);
                         }))
+                        .child(icon(slot.icon(), 11., theme.primary_deep))
                         .child(
                             div()
-                                .text_size(px(10.5 * theme.scale))
+                                .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if visible {
-                                    theme.muted_foreground
-                                } else {
-                                    theme.primary_deep
-                                })
+                                .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
-                                .child(toggle_label),
+                                .child(format!("Show {}", slot.label())),
                         ),
                 );
             }
-
-            panes_row = panes_row.child(chip);
         }
-
-        let reset_hover = with_alpha(theme.foreground, 0.08);
-        let done_hover = with_alpha(theme.primary, 0.88);
 
         div()
             .flex()
@@ -508,7 +679,7 @@ impl ZincApp {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .gap(px(8.))
+                    .gap(px(7.))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(with_alpha(theme.primary, 0.28))
@@ -516,7 +687,7 @@ impl ZincApp {
                     .px(px(12.))
                     .py(px(8.))
                     .shadow(theme.sm_shadow())
-                    // Row 1: Title + Presets + Reset / Done
+                    // Row 1: Instruction banner + Undo / Reset / Done
                     .child(
                         div()
                             .flex()
@@ -528,18 +699,19 @@ impl ZincApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .items_center()
                                     .gap(px(8.))
                                     .child(icon("layout-dashboard", 15., theme.primary_deep))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(12.5 * theme.scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.primary_deep)
-                                            .whitespace_nowrap()
-                                            .child("Customize Layout"),
-                                    )
-                                    .child(presets_row),
+                                            .child("Editing layout: drag any pane by its header to move, stack as tabs, or split above/below."),
+                                    ),
                             )
                             .child(
                                 div()
@@ -547,6 +719,36 @@ impl ZincApp {
                                     .flex_none()
                                     .items_center()
                                     .gap(px(6.))
+                                    .when(can_undo, |row| {
+                                        row.child(
+                                            div()
+                                                .id("layout-undo-btn")
+                                                .flex()
+                                                .h(px(26.))
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(with_alpha(theme.primary, 0.35))
+                                                .bg(theme.card)
+                                                .px(px(10.))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(btn_hover))
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _w, cx| {
+                                                        this.undo_layout(cx);
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5 * theme.scale))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.primary_deep)
+                                                        .whitespace_nowrap()
+                                                        .child("Undo"),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("layout-reset-btn")
@@ -559,7 +761,7 @@ impl ZincApp {
                                             .bg(theme.card)
                                             .px(px(10.))
                                             .cursor_pointer()
-                                            .hover(move |s| s.bg(reset_hover))
+                                            .hover(move |s| s.bg(btn_hover))
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, _w, cx| {
                                                     let eff = this.dock_layout.reset();
@@ -572,7 +774,7 @@ impl ZincApp {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.foreground)
                                                     .whitespace_nowrap()
-                                                    .child("Reset Layout"),
+                                                    .child("Reset"),
                                             ),
                                     )
                                     .child(
@@ -589,6 +791,7 @@ impl ZincApp {
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, _w, cx| {
                                                     this.dock_layout.edit_mode = false;
+                                                    this.dragging_pane = None;
                                                     cx.notify();
                                                 },
                                             ))
@@ -603,22 +806,624 @@ impl ZincApp {
                                     ),
                             ),
                     )
-                    // Row 2: Per-pane order & visibility chips
+                    // Row 2: Preset pills + hidden pane restore pills
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .w_full()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .whitespace_nowrap()
-                                    .child("Pane order:"),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .whitespace_nowrap()
+                                            .child("Presets:"),
+                                    )
+                                    .child(presets_row),
                             )
-                            .child(panes_row),
+                            .when(has_hidden, |row| row.child(hidden_row)),
                     ),
+            )
+    }
+
+    fn render_pane_content(&self, slot: PaneSlot) -> impl IntoElement + use<> {
+        match slot {
+            PaneSlot::Sidebar => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(self.sidebar.clone())
+                .into_any_element(),
+            PaneSlot::ItemList => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(self.items_pane.clone())
+                .into_any_element(),
+            PaneSlot::Inspector => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .track_focus(&self.inspector_focus_handle)
+                .child(self.item_pane.clone())
+                .into_any_element(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_drop_zone_band(
+        &self,
+        id: SharedString,
+        label: String,
+        target: DockDropTarget,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let base_bg = with_alpha(theme.primary, 0.06);
+        let base_border = with_alpha(theme.primary, 0.32);
+        let hover_bg = with_alpha(theme.primary, 0.22);
+        let hover_border = theme.primary;
+        let badge_bg = with_alpha(theme.primary, 0.90);
+        let badge_fg = theme.primary_foreground;
+
+        div()
+            .id(id)
+            .flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(base_border)
+            .bg(base_bg)
+            .overflow_hidden()
+            .drag_over::<DragPanePayload>(move |style, _payload, _window, _cx| {
+                style.bg(hover_bg).border_2().border_color(hover_border)
+            })
+            .on_drop::<DragPanePayload>(cx.listener(
+                move |this, payload: &DragPanePayload, _window, cx| {
+                    this.handle_pane_drop(payload.slot, target, cx);
+                },
+            ))
+            .child(
+                div()
+                    .rounded(px(6.))
+                    .bg(badge_bg)
+                    .px(px(8.))
+                    .py(px(3.))
+                    .shadow(theme.sm_shadow())
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_fg)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_stack(
+        &self,
+        col_idx: usize,
+        stack_idx: usize,
+        stack: &PaneStack,
+        visible_panes: &[PaneSlot],
+        active_slot: PaneSlot,
+        edit_mode: bool,
+        dragging_pane: Option<PaneSlot>,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let show_edit_header = edit_mode;
+        let show_normal_tabs = !edit_mode && visible_panes.len() >= 2;
+        let is_being_dragged = dragging_pane == Some(active_slot);
+        let edit_outline = with_alpha(theme.primary, 0.38);
+        let header_bg = mix_hsla(theme.primary, 0.08, theme.card);
+        let tab_hover = with_alpha(theme.foreground, 0.06);
+        let btn_hover = with_alpha(theme.foreground, 0.08);
+        let app_weak = cx.entity().downgrade();
+
+        let alone_in_col = self
+            .dock_layout
+            .columns
+            .get(col_idx)
+            .is_some_and(|c| c.len() == 1 && c[0].panes.len() == 1);
+        let can_move_left = !alone_in_col || col_idx > 0;
+        let can_move_right = !alone_in_col || col_idx + 1 < self.dock_layout.columns.len();
+
+        let header_el = if show_edit_header {
+            let mut left_strip = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .gap(px(4.));
+
+            if visible_panes.len() == 1 {
+                let slot = active_slot;
+                let weak_drag = app_weak.clone();
+                left_strip = left_strip.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "pane-drag-hdr-{col_idx}-{stack_idx}-{}",
+                            slot.id()
+                        )))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .px(px(6.))
+                        .cursor(CursorStyle::OpenHand)
+                        .hover(move |s| s.bg(tab_hover))
+                        .on_drag(
+                            DragPanePayload {
+                                slot,
+                                label: slot.label().to_owned(),
+                            },
+                            move |payload: &DragPanePayload, _pos, _w, cx| {
+                                let dragged = payload.slot;
+                                let _ = weak_drag.update(cx, |this, cx| {
+                                    this.dragging_pane = Some(dragged);
+                                    cx.notify();
+                                });
+                                cx.new(|_| DragPaneGhost(payload.label.clone()))
+                            },
+                        )
+                        .child(icon("grip-vertical", 14., theme.primary_deep))
+                        .child(icon(slot.icon(), 12.5, theme.primary_deep))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(slot.label()),
+                        ),
+                );
+            } else {
+                for &tab_slot in visible_panes {
+                    let is_active = tab_slot == active_slot;
+                    let weak_drag = app_weak.clone();
+                    left_strip = left_strip.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "pane-edit-tab-{col_idx}-{stack_idx}-{}",
+                                tab_slot.id()
+                            )))
+                            .flex()
+                            .flex_none()
+                            .h(px(24.))
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .cursor(CursorStyle::OpenHand)
+                            .when(is_active, |d| {
+                                d.bg(theme.card)
+                                    .border_b_2()
+                                    .border_color(theme.primary)
+                            })
+                            .when(!is_active, |d| d.hover(move |s| s.bg(tab_hover)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                if this
+                                    .dock_layout
+                                    .activate_stack_tab(col_idx, stack_idx, tab_slot)
+                                {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_drag(
+                                DragPanePayload {
+                                    slot: tab_slot,
+                                    label: tab_slot.label().to_owned(),
+                                },
+                                move |payload: &DragPanePayload, _pos, _w, cx| {
+                                    let dragged = payload.slot;
+                                    let _ = weak_drag.update(cx, |this, cx| {
+                                        this.dragging_pane = Some(dragged);
+                                        cx.notify();
+                                    });
+                                    cx.new(|_| DragPaneGhost(payload.label.clone()))
+                                },
+                            )
+                            .child(icon(
+                                "grip-vertical",
+                                12.,
+                                if is_active {
+                                    theme.primary_deep
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .child(icon(
+                                tab_slot.icon(),
+                                12.,
+                                if is_active {
+                                    theme.primary_deep
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(tab_slot.label()),
+                            ),
+                    );
+                }
+            }
+
+            let mut quick_actions = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "pane-hdr-left-{col_idx}-{stack_idx}"
+                        )))
+                        .flex()
+                        .size(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .when(can_move_left, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| s.bg(btn_hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.move_pane_left(active_slot, cx);
+                                }))
+                        })
+                        .when(!can_move_left, |d| d.opacity(0.30))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("←"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "pane-hdr-right-{col_idx}-{stack_idx}"
+                        )))
+                        .flex()
+                        .size(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .when(can_move_right, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| s.bg(btn_hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.move_pane_right(active_slot, cx);
+                                }))
+                        })
+                        .when(!can_move_right, |d| d.opacity(0.30))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("→"),
+                        ),
+                );
+
+            if !active_slot.is_required() {
+                quick_actions = quick_actions.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "pane-hdr-hide-{col_idx}-{stack_idx}-{}",
+                            active_slot.id()
+                        )))
+                        .flex()
+                        .h(px(20.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .px(px(6.))
+                        .bg(with_alpha(theme.muted, 0.85))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(btn_hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            this.set_pane_visible(active_slot, false, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .child("Hide"),
+                        ),
+                );
+            }
+
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(32.))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .px(px(6.))
+                    .bg(header_bg)
+                    .border_b_1()
+                    .border_color(with_alpha(theme.primary, 0.22))
+                    .child(left_strip)
+                    .child(quick_actions)
+                    .into_any_element(),
+            )
+        } else if show_normal_tabs {
+            let mut tab_strip = div()
+                .flex()
+                .flex_none()
+                .h(px(28.))
+                .w_full()
+                .items_center()
+                .gap(px(2.))
+                .px(px(8.))
+                .bg(with_alpha(theme.muted, 0.40))
+                .border_b_1()
+                .border_color(theme.border_soft);
+
+            for &tab_slot in visible_panes {
+                let is_active = tab_slot == active_slot;
+                tab_strip = tab_strip.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "pane-stack-tab-{col_idx}-{stack_idx}-{}",
+                            tab_slot.id()
+                        )))
+                        .flex()
+                        .flex_none()
+                        .h_full()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(8.))
+                        .border_b_2()
+                        .border_color(if is_active {
+                            theme.primary
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .cursor_pointer()
+                        .when(!is_active, |d| d.hover(move |s| s.bg(tab_hover)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            if this
+                                .dock_layout
+                                .activate_stack_tab(col_idx, stack_idx, tab_slot)
+                            {
+                                cx.notify();
+                            }
+                        }))
+                        .child(icon(
+                            tab_slot.icon(),
+                            12.,
+                            if is_active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child(tab_slot.label()),
+                        ),
+                );
+            }
+
+            Some(tab_strip.into_any_element())
+        } else {
+            None
+        };
+
+        // Visual drop-target bands overlay rendered only while actively dragging a pane in edit mode.
+        let drop_overlay = if edit_mode {
+            dragging_pane.and_then(|dragged| {
+                let top_target = DockDropTarget::SplitAbove {
+                    col: col_idx,
+                    stack: stack_idx,
+                };
+                let bottom_target = DockDropTarget::SplitBelow {
+                    col: col_idx,
+                    stack: stack_idx,
+                };
+                let left_target = DockDropTarget::BeforeColumn(col_idx);
+                let right_target = DockDropTarget::AfterColumn(col_idx);
+                let center_target = DockDropTarget::StackTab {
+                    col: col_idx,
+                    stack: stack_idx,
+                };
+
+                let can_top = self.dock_layout.can_apply_drop(dragged, top_target);
+                let can_bottom = self.dock_layout.can_apply_drop(dragged, bottom_target);
+                let can_left = self.dock_layout.can_apply_drop(dragged, left_target);
+                let can_right = self.dock_layout.can_apply_drop(dragged, right_target);
+                let can_center = self.dock_layout.can_apply_drop(dragged, center_target);
+
+                if !(can_top || can_bottom || can_left || can_right || can_center) {
+                    return None;
+                }
+
+                let active_label = stack.active.label();
+
+                let top_band = can_top.then(|| {
+                    div().flex().flex_none().h(px(46.)).w_full().child(
+                        self.render_drop_zone_band(
+                            SharedString::from(format!("drop-top-{col_idx}-{stack_idx}")),
+                            format!("Place above {active_label}"),
+                            top_target,
+                            theme,
+                            cx,
+                        ),
+                    )
+                });
+
+                let bottom_band = can_bottom.then(|| {
+                    div().flex().flex_none().h(px(46.)).w_full().child(
+                        self.render_drop_zone_band(
+                            SharedString::from(format!("drop-bottom-{col_idx}-{stack_idx}")),
+                            format!("Place below {active_label}"),
+                            bottom_target,
+                            theme,
+                            cx,
+                        ),
+                    )
+                });
+
+                let left_band = can_left.then(|| {
+                    div().flex().flex_none().w(px(86.)).h_full().child(
+                        self.render_drop_zone_band(
+                            SharedString::from(format!("drop-left-{col_idx}-{stack_idx}")),
+                            "Move left".to_owned(),
+                            left_target,
+                            theme,
+                            cx,
+                        ),
+                    )
+                });
+
+                let center_band = can_center.then(|| {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_drop_zone_band(
+                            SharedString::from(format!("drop-center-{col_idx}-{stack_idx}")),
+                            format!("Stack with {active_label} as a tab"),
+                            center_target,
+                            theme,
+                            cx,
+                        ))
+                });
+
+                let right_band = can_right.then(|| {
+                    div().flex().flex_none().w(px(86.)).h_full().child(
+                        self.render_drop_zone_band(
+                            SharedString::from(format!("drop-right-{col_idx}-{stack_idx}")),
+                            "Move right".to_owned(),
+                            right_target,
+                            theme,
+                            cx,
+                        ),
+                    )
+                });
+
+                let middle_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap(px(4.))
+                    .when_some(left_band, |row, el| row.child(el))
+                    .when_some(center_band, |row, el| row.child(el))
+                    .when(!can_center, |row| row.child(div().flex_1().min_w_0()))
+                    .when_some(right_band, |row, el| row.child(el));
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p(px(4.))
+                        .bg(with_alpha(theme.canvas, 0.42))
+                        .when_some(top_band, |ov, el| ov.child(el))
+                        .child(middle_row)
+                        .when_some(bottom_band, |ov, el| ov.child(el)),
+                )
+            })
+        } else {
+            None
+        };
+
+        let is_framed = edit_mode || show_normal_tabs;
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_hidden()
+            .when(edit_mode, |d| {
+                d.rounded(px(12.))
+                    .border_1()
+                    .border_color(edit_outline)
+            })
+            .when(!edit_mode && show_normal_tabs, |d| {
+                d.rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+            })
+            .when(is_being_dragged, |d| d.opacity(0.55))
+            .when_some(header_el, |d, hdr| d.child(hdr))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .when(is_framed, |d| d.overflow_hidden())
+                    .child(self.render_pane_content(active_slot))
+                    .when_some(drop_overlay, |d, ov| d.child(ov)),
             )
     }
 
@@ -626,8 +1431,7 @@ impl ZincApp {
         &self,
         total_items: i64,
         selected_count: usize,
-        connector_running: bool,
-        connector_port: u16,
+        services_connected: bool,
         sync_status: &SyncState,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -662,12 +1466,16 @@ impl ZincApp {
             SyncState::Error(_) => ("Sync error".to_owned(), theme.destructive),
         };
 
-        let conn_dot_color = if connector_running {
-            theme.success
+        let conn_dot_color = if services_connected {
+            theme.success_foreground
         } else {
             with_alpha(theme.muted_foreground, 0.45)
         };
-        let conn_label = format!("127.0.0.1:{connector_port}");
+        let conn_label = if services_connected {
+            "Connected"
+        } else {
+            "Offline"
+        };
 
         div()
             .flex()
@@ -689,14 +1497,14 @@ impl ZincApp {
                     .whitespace_nowrap()
                     .child(count_text),
             )
-            // Right: Connector/MCP status, Sync state, Customize Layout, Shortcut Help (?)
+            // Right: Integrations status, Sync state, Customize Layout, Shortcut Help (?)
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    // Local Connector / MCP pill
+                    // Subtle local integrations indicator (click opens Integrations settings)
                     .child(
                         div()
                             .id("status-connector-pill")
@@ -710,8 +1518,7 @@ impl ZincApp {
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.state.update(cx, |s, cx| {
-                                    s.open_dialog = Some(ActiveDialog::DiagnosticReport);
-                                    cx.notify();
+                                    s.open_settings(Some("integrations"), cx);
                                 });
                             }))
                             .child(
@@ -722,8 +1529,7 @@ impl ZincApp {
                             )
                             .child(
                                 div()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(10.5 * theme.scale))
+                                    .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .whitespace_nowrap()
                                     .child(conn_label),
@@ -831,6 +1637,15 @@ impl ZincApp {
     }
 
     fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        if !cx.has_active_drag() && self.dragging_pane.is_some() {
+            self.dragging_pane = None;
+        }
+        let dragging_pane = if cx.has_active_drag() {
+            self.dragging_pane
+        } else {
+            None
+        };
+
         let theme = cx.global::<ThemeTokens>().clone();
         let (
             active_tab,
@@ -840,8 +1655,7 @@ impl ZincApp {
             itempane_w,
             total_items,
             selected_count,
-            connector_running,
-            connector_port,
+            services_connected,
             sync_status,
         ) = {
             let st = self.state.read(cx);
@@ -853,36 +1667,91 @@ impl ZincApp {
                 st.itempane_width,
                 st.total_items,
                 st.selected_keys.len(),
-                st.service_status.connector_running,
-                st.service_status.connector_port,
+                st.service_status.connector_running || st.service_status.mcp_enabled,
                 st.sync_status.clone(),
             )
         };
 
         let is_library = active_tab == ActiveTab::Library;
         let is_settings = active_tab == ActiveTab::Settings;
+        let active_web_view = match &active_tab {
+            ActiveTab::Reader(id) => self.web_views.get(id).cloned(),
+            _ => None,
+        };
         let active_reader = match &active_tab {
-            ActiveTab::Reader(id) => self.reader_views.get(id).cloned(),
+            ActiveTab::Reader(id) if active_web_view.is_none() => {
+                self.reader_views.get(id).cloned()
+            }
             _ => None,
         };
 
         let handle_hover = with_alpha(theme.primary, 0.55);
         let edit_mode = self.dock_layout.edit_mode;
 
-        let visible_slots: Vec<PaneSlot> = self
-            .dock_layout
-            .order
-            .iter()
-            .copied()
-            .filter(|slot| match slot {
-                PaneSlot::Sidebar => left_open,
-                PaneSlot::ItemList => true,
-                PaneSlot::Inspector => right_open,
-            })
-            .collect();
+        // Collect all visible columns and their visible vertical stacks.
+        struct VisibleStack {
+            stack_idx: usize,
+            stack: PaneStack,
+            visible_panes: Vec<PaneSlot>,
+            active_slot: PaneSlot,
+        }
+        struct VisibleColumn {
+            col_idx: usize,
+            width_kind: ColumnWidthKind,
+            is_pure_sidebar: bool,
+            stacks: Vec<VisibleStack>,
+        }
 
-        let first_is_sidebar = visible_slots.first() == Some(&PaneSlot::Sidebar);
-        let last_is_sidebar = visible_slots.last() == Some(&PaneSlot::Sidebar);
+        let mut visible_cols: Vec<VisibleColumn> = Vec::with_capacity(self.dock_layout.columns.len());
+        for (col_idx, col) in self.dock_layout.columns.iter().enumerate() {
+            let mut stacks = Vec::new();
+            let mut has_item_list = false;
+            let mut has_inspector = false;
+            let mut has_sidebar = false;
+            for (stack_idx, st) in col.iter().enumerate() {
+                let vis = st.visible_panes(left_open, right_open);
+                if let Some(active_slot) = st.active_visible(left_open, right_open) {
+                    for &s in &vis {
+                        match s {
+                            PaneSlot::ItemList => has_item_list = true,
+                            PaneSlot::Inspector => has_inspector = true,
+                            PaneSlot::Sidebar => has_sidebar = true,
+                        }
+                    }
+                    stacks.push(VisibleStack {
+                        stack_idx,
+                        stack: st.clone(),
+                        visible_panes: vis,
+                        active_slot,
+                    });
+                }
+            }
+            if !stacks.is_empty() {
+                let width_kind = if has_item_list {
+                    ColumnWidthKind::Flex
+                } else if has_inspector {
+                    ColumnWidthKind::Inspector
+                } else {
+                    ColumnWidthKind::Sidebar
+                };
+                let is_pure_sidebar = has_sidebar
+                    && !has_item_list
+                    && !has_inspector
+                    && stacks.len() == 1
+                    && stacks[0].visible_panes.len() == 1;
+                visible_cols.push(VisibleColumn {
+                    col_idx,
+                    width_kind,
+                    is_pure_sidebar,
+                    stacks,
+                });
+            }
+        }
+
+        let first_is_flush_sidebar =
+            !edit_mode && visible_cols.first().is_some_and(|c| c.is_pure_sidebar);
+        let last_is_flush_sidebar =
+            !edit_mode && visible_cols.last().is_some_and(|c| c.is_pure_sidebar);
 
         let mut library_row = div()
             .flex()
@@ -892,18 +1761,18 @@ impl ZincApp {
             .w_full()
             .pt(px(12.))
             .pb(px(12.))
-            .pl(px(if first_is_sidebar { 0. } else { 12. }))
-            .pr(px(if last_is_sidebar { 0. } else { 12. }));
+            .pl(px(if first_is_flush_sidebar { 0. } else { 12. }))
+            .pr(px(if last_is_flush_sidebar { 0. } else { 12. }));
 
-        for (v_idx, &slot) in visible_slots.iter().enumerate() {
+        for (v_idx, vcol) in visible_cols.iter().enumerate() {
             if v_idx > 0 {
-                let prev = visible_slots[v_idx - 1];
-                let (target, sign) = match (prev, slot) {
-                    (PaneSlot::Sidebar, _) => (DragTarget::Sidebar, 1.0),
-                    (_, PaneSlot::Sidebar) => (DragTarget::Sidebar, -1.0),
-                    (PaneSlot::Inspector, _) => (DragTarget::Inspector, 1.0),
-                    (_, PaneSlot::Inspector) => (DragTarget::Inspector, -1.0),
-                    (PaneSlot::ItemList, PaneSlot::ItemList) => (DragTarget::Sidebar, 1.0),
+                let prev_kind = visible_cols[v_idx - 1].width_kind;
+                let (target, sign) = match (prev_kind, vcol.width_kind) {
+                    (ColumnWidthKind::Sidebar, _) => (DragTarget::Sidebar, 1.0),
+                    (_, ColumnWidthKind::Sidebar) => (DragTarget::Sidebar, -1.0),
+                    (ColumnWidthKind::Inspector, _) => (DragTarget::Inspector, 1.0),
+                    (_, ColumnWidthKind::Inspector) => (DragTarget::Inspector, -1.0),
+                    (ColumnWidthKind::Flex, ColumnWidthKind::Flex) => (DragTarget::Sidebar, 1.0),
                 };
                 library_row = library_row.child(
                     div()
@@ -931,49 +1800,59 @@ impl ZincApp {
                 );
             }
 
-            let edit_outline = with_alpha(theme.primary, 0.35);
-            let pane_el = match slot {
-                PaneSlot::Sidebar => div()
+            let mut col_div = match vcol.width_kind {
+                ColumnWidthKind::Flex => div()
                     .flex()
-                    .flex_none()
-                    .h_full()
-                    .w(px(sidebar_w))
-                    .min_w(px(170.))
-                    .when(edit_mode, |d| {
-                        d.rounded(px(10.))
-                            .border_1()
-                            .border_color(edit_outline)
-                    })
-                    .child(self.sidebar.clone())
-                    .into_any_element(),
-                PaneSlot::ItemList => div()
-                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w(px(320.))
                     .min_h_0()
-                    .h_full()
-                    .when(edit_mode, |d| {
-                        d.rounded(px(14.))
-                            .border_1()
-                            .border_color(edit_outline)
-                    })
-                    .child(self.items_pane.clone())
-                    .into_any_element(),
-                PaneSlot::Inspector => div()
+                    .h_full(),
+                ColumnWidthKind::Sidebar => div()
                     .flex()
+                    .flex_col()
                     .flex_none()
                     .h_full()
+                    .min_h_0()
+                    .w(px(sidebar_w))
+                    .min_w(px(170.)),
+                ColumnWidthKind::Inspector => div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .h_full()
+                    .min_h_0()
                     .w(px(itempane_w))
-                    .min_w(px(260.))
-                    .when(edit_mode, |d| {
-                        d.rounded(px(14.))
-                            .border_1()
-                            .border_color(edit_outline)
-                    })
-                    .child(self.item_pane.clone())
-                    .into_any_element(),
+                    .min_w(px(260.)),
             };
-            library_row = library_row.child(pane_el);
+
+            for (vs_idx, vstack) in vcol.stacks.iter().enumerate() {
+                if vs_idx > 0 {
+                    col_div = col_div.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .w_full()
+                            .h(px(10.))
+                            .items_center()
+                            .px(px(6.))
+                            .child(div().w_full().h(px(1.)).bg(theme.border_soft)),
+                    );
+                }
+                col_div = col_div.child(self.render_pane_stack(
+                    vcol.col_idx,
+                    vstack.stack_idx,
+                    &vstack.stack,
+                    &vstack.visible_panes,
+                    vstack.active_slot,
+                    edit_mode,
+                    dragging_pane,
+                    &theme,
+                    cx,
+                ));
+            }
+
+            library_row = library_row.child(col_div);
         }
 
         let edit_bar = if is_library && edit_mode {
@@ -985,8 +1864,7 @@ impl ZincApp {
         let status_bar = self.render_status_bar(
             total_items,
             selected_count,
-            connector_running,
-            connector_port,
+            services_connected,
             &sync_status,
             &theme,
             cx,
@@ -1003,6 +1881,7 @@ impl ZincApp {
             .text_size(px(13. * theme.scale))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_item_pane))
@@ -1017,10 +1896,23 @@ impl ZincApp {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_drag_end))
             // Top bar (menubar + tab strip)
             .child(self.top_bar.clone())
-            // Floating Customize Layout toolbar when edit_mode is active
+            // Floating Edit Layout banner when edit_mode is active
             .when_some(edit_bar, |root, bar| root.child(bar))
-            // Library 3-column canvas rendered dynamically in dock_layout.order
+            // Library multi-column / vertical-split / stacked-tab canvas
             .when(is_library, |root| root.child(library_row))
+            // Active Embedded Web Tab (HTML snapshot / EPUB)
+            .when_some(active_web_view, |root, wv| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.canvas)
+                        .child(wv),
+                )
+            })
             // Active PDF Reader tab
             .when_some(active_reader, |root, rv| {
                 root.child(
@@ -1073,5 +1965,67 @@ impl Focusable for ZincApp {
 impl Render for ZincApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+fn next_pane_slot(
+    visible: &[PaneSlot],
+    current: Option<PaneSlot>,
+    reverse: bool,
+) -> Option<PaneSlot> {
+    if visible.is_empty() {
+        return None;
+    }
+    let idx = current.and_then(|c| visible.iter().position(|&s| s == c));
+    let next_idx = match idx {
+        Some(i) if reverse => (i + visible.len() - 1) % visible.len(),
+        Some(i) => (i + 1) % visible.len(),
+        None if reverse => visible.len() - 1,
+        None => 0,
+    };
+    visible.get(next_idx).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f6_pane_cycling_moves_forward_and_backward() {
+        let slots = [PaneSlot::Sidebar, PaneSlot::ItemList, PaneSlot::Inspector];
+        assert_eq!(next_pane_slot(&slots, None, false), Some(PaneSlot::Sidebar));
+        assert_eq!(
+            next_pane_slot(&slots, Some(PaneSlot::Sidebar), false),
+            Some(PaneSlot::ItemList)
+        );
+        assert_eq!(
+            next_pane_slot(&slots, Some(PaneSlot::ItemList), false),
+            Some(PaneSlot::Inspector)
+        );
+        assert_eq!(
+            next_pane_slot(&slots, Some(PaneSlot::Inspector), false),
+            Some(PaneSlot::Sidebar)
+        );
+        assert_eq!(
+            next_pane_slot(&slots, Some(PaneSlot::Sidebar), true),
+            Some(PaneSlot::Inspector)
+        );
+        assert_eq!(
+            next_pane_slot(&slots, Some(PaneSlot::ItemList), true),
+            Some(PaneSlot::Sidebar)
+        );
+    }
+
+    #[test]
+    fn f6_pane_cycling_skips_hidden_panes() {
+        let only_list = [PaneSlot::ItemList];
+        assert_eq!(
+            next_pane_slot(&only_list, Some(PaneSlot::Sidebar), false),
+            Some(PaneSlot::ItemList)
+        );
+        assert_eq!(
+            next_pane_slot(&only_list, Some(PaneSlot::ItemList), false),
+            Some(PaneSlot::ItemList)
+        );
     }
 }

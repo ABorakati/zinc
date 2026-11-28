@@ -559,7 +559,7 @@ fn attachment_extension(att: &ChildSummary) -> String {
     }
 }
 
-/// Generates a canonical Windows-safe Zotero attachment filename:
+/// Generates a canonical cross-platform-safe Zotero attachment filename:
 /// `FirstAuthor - Year - ShortTitle.ext`.
 pub fn canonical_attachment_filename(detail: &ItemDetail, att: &ChildSummary) -> String {
     let author = first_author_lastname(detail);
@@ -913,7 +913,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)
@@ -923,7 +923,29 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
-pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+/// Platform-appropriate compact button label for revealing an attachment on disk.
+pub fn file_manager_button_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Reveal"
+    } else {
+        "Show in Files"
+    }
+}
+
+/// Platform-appropriate file manager display name for user-facing status toasts.
+pub fn file_manager_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "Files"
+    }
+}
+
+pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("No file path available".into());
@@ -945,18 +967,26 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let target = Path::new(trimmed)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or(trimmed);
+        let p = Path::new(trimmed);
+        let target = if p.is_dir() {
+            trimmed
+        } else {
+            p.parent().and_then(|parent| parent.to_str()).unwrap_or(trimmed)
+        };
         std::process::Command::new("xdg-open")
             .arg(target)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+}
+
+/// Backward-compatible alias for [`reveal_in_file_manager`].
+#[allow(dead_code)]
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    reveal_in_file_manager(path)
 }
 
 #[cfg(test)]

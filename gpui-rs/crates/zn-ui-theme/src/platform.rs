@@ -1,0 +1,752 @@
+//! Zero-dependency cross-platform OS helpers for Windows, macOS, and Linux/Unix.
+//!
+//! Centralizes standard application directories, vendor asset search paths,
+//! external URL launching, and file-manager reveal/open actions so the GPUI
+//! workspace has no platform-specific ad-hoc shell calls or Bun/Node assumptions.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Application folder name used under OS config and data directories.
+pub const APP_DIR_NAME: &str = "zotero-next-gpui";
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn config_dir_windows(appdata: Option<&str>, userprofile: Option<&str>) -> PathBuf {
+    if let Some(dir) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(APP_DIR_NAME);
+    }
+    if let Some(home) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join(".config").join(APP_DIR_NAME);
+    }
+    PathBuf::from(APP_DIR_NAME)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn config_dir_macos(home: Option<&str>) -> PathBuf {
+    if let Some(dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir)
+            .join("Library")
+            .join("Application Support")
+            .join(APP_DIR_NAME);
+    }
+    PathBuf::from(APP_DIR_NAME)
+}
+
+#[cfg_attr(
+    not(any(all(not(target_os = "windows"), not(target_os = "macos")), test)),
+    allow(dead_code)
+)]
+fn config_dir_unix(xdg_config_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(dir) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(APP_DIR_NAME);
+    }
+    if let Some(dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(".config").join(APP_DIR_NAME);
+    }
+    PathBuf::from(APP_DIR_NAME)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn data_dir_windows(
+    local_appdata: Option<&str>,
+    appdata: Option<&str>,
+    userprofile: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(APP_DIR_NAME);
+    }
+    if let Some(dir) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(APP_DIR_NAME);
+    }
+    if let Some(home) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join(APP_DIR_NAME);
+    }
+    PathBuf::from(APP_DIR_NAME)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn data_dir_macos(home: Option<&str>) -> PathBuf {
+    config_dir_macos(home)
+}
+
+#[cfg_attr(
+    not(any(all(not(target_os = "windows"), not(target_os = "macos")), test)),
+    allow(dead_code)
+)]
+fn data_dir_unix(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(dir) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(APP_DIR_NAME);
+    }
+    if let Some(dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir)
+            .join(".local")
+            .join("share")
+            .join(APP_DIR_NAME);
+    }
+    PathBuf::from(APP_DIR_NAME)
+}
+
+/// Platform-standard configuration directory for Zinc GPUI:
+/// - Windows: `%APPDATA%\zotero-next-gpui`
+/// - macOS: `$HOME/Library/Application Support/zotero-next-gpui`
+/// - Linux/Unix: `$XDG_CONFIG_HOME/zotero-next-gpui` or `$HOME/.config/zotero-next-gpui`
+pub fn app_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = non_empty_env("APPDATA");
+        let userprofile = non_empty_env("USERPROFILE");
+        config_dir_windows(appdata.as_deref(), userprofile.as_deref())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = non_empty_env("HOME");
+        config_dir_macos(home.as_deref())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let xdg = non_empty_env("XDG_CONFIG_HOME");
+        let home = non_empty_env("HOME");
+        config_dir_unix(xdg.as_deref(), home.as_deref())
+    }
+}
+
+/// Platform-standard application data directory for Zinc GPUI:
+/// - Windows: `%LOCALAPPDATA%\zotero-next-gpui`
+/// - macOS: `$HOME/Library/Application Support/zotero-next-gpui`
+/// - Linux/Unix: `$XDG_DATA_HOME/zotero-next-gpui` or `$HOME/.local/share/zotero-next-gpui`
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let local = non_empty_env("LOCALAPPDATA");
+        let appdata = non_empty_env("APPDATA");
+        let userprofile = non_empty_env("USERPROFILE");
+        data_dir_windows(local.as_deref(), appdata.as_deref(), userprofile.as_deref())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = non_empty_env("HOME");
+        data_dir_macos(home.as_deref())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let xdg = non_empty_env("XDG_DATA_HOME");
+        let home = non_empty_env("HOME");
+        data_dir_unix(xdg.as_deref(), home.as_deref())
+    }
+}
+
+/// Validate an external URL before handing it to the OS launcher.
+///
+/// Permits `http://`, `https://`, and `mailto:` URLs with a non-empty target,
+/// and rejects whitespace, control characters, and raw shell/HTML metacharacters.
+pub fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '^' | '`'))
+    {
+        return Err(format!("Invalid characters in URL: {trimmed}"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("mailto:") {
+        r
+    } else {
+        return Err(format!(
+            "Unsupported URL scheme (allowed: http, https, mailto): {trimmed}"
+        ));
+    };
+
+    if rest.is_empty() {
+        return Err(format!("Incomplete URL: {trimmed}"));
+    }
+
+    Ok(trimmed)
+}
+
+/// Open a validated external URL (`http://`, `https://`, `mailto:`) in the user's default handler.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let valid = validate_external_url(url)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        // Escape `&` so `cmd /C start` preserves query parameters instead of chaining commands.
+        let safe_for_cmd = valid.replace('&', "^&");
+        Command::new("cmd")
+            .args(["/C", "start", "", &safe_for_cmd])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open URL: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(valid)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open URL: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(valid)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open URL: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = valid;
+        Err("Opening external URLs is not supported on this platform".to_owned())
+    }
+}
+
+/// Reveal a file or directory in the OS file manager:
+/// - Windows: `explorer /select,<path>` (or `explorer <dir>` if directory)
+/// - macOS: `open -R <path>` (or `open <dir>` if directory)
+/// - Linux/Unix: `xdg-open <parent_or_dir>`
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Empty path".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            let normalized = path.to_string_lossy().replace('/', "\\");
+            cmd.arg(format!("/select,{normalized}"));
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to reveal path in Explorer: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if !path.is_dir() {
+            cmd.arg("-R");
+        }
+        cmd.arg(path);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to reveal path in Finder: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(path)
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to reveal path in file manager: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = path;
+        Err("File manager reveal is not supported on this platform".to_owned())
+    }
+}
+
+const EXECUTABLE_OR_INSTALLER_EXTENSIONS: &[&str] = &[
+    // Windows executables, installers, and scripts
+    "exe",
+    "msi",
+    "msp",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "com",
+    "scr",
+    "pif",
+    "cpl",
+    "hta",
+    "wsf",
+    "wsh",
+    "jse",
+    "lnk",
+    "reg",
+    "msc",
+    "jar",
+    "jnlp",
+    "chm",
+    // macOS bundles, disk images, packages, and scripts
+    "app",
+    "dmg",
+    "pkg",
+    "mpkg",
+    "command",
+    "workflow",
+    "action",
+    "scpt",
+    "scptd",
+    "applescript",
+    "prefpane",
+    "mobileconfig",
+    // Linux / Unix scripts, packages, and installers
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "ksh",
+    "fish",
+    "appimage",
+    "deb",
+    "rpm",
+    "run",
+    "desktop",
+    "flatpakref",
+    // Disk images that can mount installers
+    "iso",
+    "img",
+];
+
+/// Returns `true` when opening `path` via the OS default launcher could execute a program,
+/// script, or installer (matching `core/src/io/dangerous.ts`).
+///
+/// Ordinary folders and document files (`.pdf`, `.docx`, `.png`, `.bib`, etc.) return `false`.
+pub fn is_executable_or_installer_path(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    // Strip trailing dots/spaces the way Windows normalises extensions.
+    let trimmed = file_name.trim_end_matches(|c| c == '.' || c == ' ');
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    if let Some(ref e) = ext {
+        if EXECUTABLE_OR_INSTALLER_EXTENSIONS.contains(&e.as_str()) {
+            return true;
+        }
+    }
+
+    // On Unix/macOS, a regular file with no extension (or only a trailing numeric version like `.1`)
+    // that has an executable bit set will be executed directly by `open` / `xdg-open`.
+    // A directory's execute bit only grants traversal, so directories are explicitly excluded.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let has_non_numeric_ext = ext
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && !e.bytes().all(|b| b.is_ascii_digit()));
+        if !has_non_numeric_ext {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Open a local file or folder with the operating system's default application.
+///
+/// Refuses to silently launch executables, scripts, or installers; users should open
+/// those manually from their file manager.
+pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Empty path".to_owned());
+    }
+    if is_executable_or_installer_path(path) {
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("This file");
+        return Err(format!(
+            "For your safety, Zinc won't open \"{display_name}\" automatically because it is a program, script, or installer. Reveal it in your file manager if you want to run it."
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open file: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open file: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open file: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = path;
+        Err("Opening files is not supported on this platform".to_owned())
+    }
+}
+
+fn push_unique(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !roots.iter().any(|existing| existing == &candidate) {
+        roots.push(candidate);
+    }
+}
+
+fn collect_vendor_search_roots(
+    env_vendor_dir: Option<&str>,
+    exe_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    // 1. Explicit override via `ZN_VENDOR_DIR`
+    if let Some(dir) = env_vendor_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(&mut roots, PathBuf::from(dir));
+    }
+
+    // 2. Installed / standalone bundle paths relative to the executable
+    if let Some(dir) = exe_dir {
+        // Standalone zip / portable layout (`<exe_dir>/vendor`)
+        push_unique(&mut roots, dir.join("vendor"));
+        // macOS `.app` bundle (`Contents/MacOS/zinc-gpui` -> `Contents/Resources/vendor`)
+        if let Some(parent) = dir.parent() {
+            push_unique(&mut roots, parent.join("Resources").join("vendor"));
+            // Linux FHS install (`/usr/bin/zinc-gpui` -> `/usr/share/zinc/vendor`)
+            push_unique(
+                &mut roots,
+                parent.join("share").join("zinc").join("vendor"),
+            );
+        }
+    }
+
+    // 3. Workspace development fallbacks
+    if let Some(manifest) = manifest_dir {
+        // `gpui-rs/crates/zn-ui-theme` -> `gpui-rs`
+        if let Some(gpui_rs_root) = manifest.parent().and_then(|p| p.parent()) {
+            push_unique(&mut roots, gpui_rs_root.join("dist").join("zinc").join("vendor"));
+            push_unique(&mut roots, gpui_rs_root.join("vendor"));
+            if let Some(repo_root) = gpui_rs_root.parent() {
+                push_unique(
+                    &mut roots,
+                    repo_root
+                        .join("gpui-ui")
+                        .join("out")
+                        .join("package-aot")
+                        .join("zotero-next-gpui")
+                        .join("vendor"),
+                );
+            }
+        }
+    }
+
+    if let Some(dir) = cwd {
+        push_unique(&mut roots, dir.join("vendor"));
+        push_unique(&mut roots, dir.join("gpui-rs").join("dist").join("zinc").join("vendor"));
+        push_unique(&mut roots, dir.join("gpui-rs").join("vendor"));
+    }
+
+    roots
+}
+
+/// Ordered candidate roots for bundled `vendor/` assets (icons, fonts, citeproc, styles, translators).
+///
+/// Priority order:
+/// 1. `ZN_VENDOR_DIR` environment variable
+/// 2. `<exe_dir>/vendor` (standalone distribution)
+/// 3. `<exe_dir>/../Resources/vendor` (macOS `.app` bundle)
+/// 4. `<exe_dir>/../share/zinc/vendor` (Linux FHS install)
+/// 5. Workspace development fallbacks (`gpui-rs/dist/zinc/vendor`, `gpui-rs/vendor`, CWD `vendor/`)
+pub fn vendor_search_roots() -> Vec<PathBuf> {
+    let env_vendor = non_empty_env("ZN_VENDOR_DIR");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cwd = std::env::current_dir().ok();
+
+    collect_vendor_search_roots(
+        env_vendor.as_deref(),
+        exe_dir.as_deref(),
+        Some(manifest_dir.as_path()),
+        cwd.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_dir_follows_platform_conventions() {
+        let live = app_config_dir();
+        assert_eq!(
+            live.file_name().and_then(|s| s.to_str()),
+            Some(APP_DIR_NAME),
+            "app_config_dir should end with {APP_DIR_NAME}: {live:?}"
+        );
+
+        assert_eq!(
+            config_dir_windows(Some(r"C:\Users\alice\AppData\Roaming"), None),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming").join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            config_dir_windows(Some("   "), Some(r"C:\Users\alice")),
+            PathBuf::from(r"C:\Users\alice")
+                .join(".config")
+                .join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            config_dir_macos(Some("/Users/alice")),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            config_dir_unix(Some("/custom/xdg"), Some("/home/alice")),
+            PathBuf::from("/custom/xdg").join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            config_dir_unix(Some(""), Some("/home/alice")),
+            PathBuf::from("/home/alice")
+                .join(".config")
+                .join(APP_DIR_NAME)
+        );
+    }
+
+    #[test]
+    fn app_data_dir_follows_platform_conventions() {
+        let live = app_data_dir();
+        assert_eq!(
+            live.file_name().and_then(|s| s.to_str()),
+            Some(APP_DIR_NAME),
+            "app_data_dir should end with {APP_DIR_NAME}: {live:?}"
+        );
+
+        assert_eq!(
+            data_dir_windows(
+                Some(r"C:\Users\alice\AppData\Local"),
+                Some(r"C:\Users\alice\AppData\Roaming"),
+                None,
+            ),
+            PathBuf::from(r"C:\Users\alice\AppData\Local").join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            data_dir_windows(None, Some(r"C:\Users\alice\AppData\Roaming"), None),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming").join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            data_dir_macos(Some("/Users/alice")),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            data_dir_unix(Some("/srv/xdg-data"), Some("/home/alice")),
+            PathBuf::from("/srv/xdg-data").join(APP_DIR_NAME)
+        );
+        assert_eq!(
+            data_dir_unix(None, Some("/home/alice")),
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("share")
+                .join(APP_DIR_NAME)
+        );
+    }
+
+    #[test]
+    fn vendor_search_roots_prioritizes_env_and_bundle_layouts() {
+        let exe_dir = PathBuf::from("/opt/Zinc.app/Contents/MacOS");
+        let manifest_dir = PathBuf::from("/repo/gpui-rs/crates/zn-ui-theme");
+        let cwd = PathBuf::from("/work");
+
+        let roots = collect_vendor_search_roots(
+            Some("/override/vendor"),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            Some(&cwd),
+        );
+
+        assert_eq!(roots[0], PathBuf::from("/override/vendor"));
+        assert_eq!(roots[1], exe_dir.join("vendor"));
+        assert_eq!(
+            roots[2],
+            PathBuf::from("/opt/Zinc.app/Contents")
+                .join("Resources")
+                .join("vendor")
+        );
+        assert_eq!(
+            roots[3],
+            PathBuf::from("/opt/Zinc.app/Contents")
+                .join("share")
+                .join("zinc")
+                .join("vendor")
+        );
+        assert!(roots.contains(&PathBuf::from("/repo/gpui-rs/dist/zinc/vendor")));
+        assert!(roots.contains(&PathBuf::from("/work/vendor")));
+
+        // Verify live call returns non-empty unique roots
+        let live_roots = vendor_search_roots();
+        assert!(!live_roots.is_empty());
+        let mut unique = live_roots.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), live_roots.len());
+    }
+
+    #[test]
+    fn open_external_url_validates_schemes_and_rejects_unsafe_inputs() {
+        // Valid URLs pass validation
+        assert_eq!(
+            validate_external_url("https://doi.org/10.1038/s41586-024-00001-1"),
+            Ok("https://doi.org/10.1038/s41586-024-00001-1")
+        );
+        assert_eq!(
+            validate_external_url("  http://localhost:23119/connector/ping?a=1&b=2  "),
+            Ok("http://localhost:23119/connector/ping?a=1&b=2")
+        );
+        assert_eq!(
+            validate_external_url("mailto:researcher@example.org"),
+            Ok("mailto:researcher@example.org")
+        );
+        assert_eq!(
+            validate_external_url("HTTPS://EXAMPLE.COM/paper"),
+            Ok("HTTPS://EXAMPLE.COM/paper")
+        );
+
+        // Invalid / unsafe URLs are rejected before spawning any process
+        for bad in [
+            "",
+            "   ",
+            "https://",
+            "http://",
+            "mailto:",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "https://example.com/path with spaces",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+            "https://example.com/\"quoted\"",
+            "https://example.com/|whoami",
+            "https://example.com/^calc",
+            "https://example.com/`id`",
+            "example.com/no-scheme",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected validate_external_url to reject {bad:?}"
+            );
+            assert!(
+                open_external_url(bad).is_err(),
+                "expected open_external_url to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_helpers_reject_empty_paths() {
+        assert!(reveal_in_file_manager(Path::new("")).is_err());
+        assert!(open_file_with_default_app(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn executable_and_installer_paths_are_blocked() {
+        for dangerous in [
+            "setup.exe",
+            "INSTALLER.MSI",
+            "script.bat",
+            "launch.cmd",
+            "deploy.ps1",
+            "macro.vbs",
+            "old.com",
+            "saver.scr",
+            "/Applications/Tool.app",
+            "Zinc.dmg",
+            "Zinc.pkg",
+            "run.command",
+            "install.sh",
+            "Zinc-x86_64.AppImage",
+            "zinc_0.1.0_amd64.deb",
+            "zinc-0.1.0.rpm",
+            "installer.run",
+            "payload.EXE.",
+            "script.bat   ",
+        ] {
+            let p = Path::new(dangerous);
+            assert!(
+                is_executable_or_installer_path(p),
+                "expected {dangerous:?} to be flagged as executable/installer"
+            );
+            let err = open_file_with_default_app(p)
+                .expect_err("open_file_with_default_app must refuse dangerous files");
+            assert!(
+                err.contains("safety") || err.contains("file manager"),
+                "expected friendly error message for {dangerous:?}, got: {err}"
+            );
+        }
+
+        for safe in [
+            "paper.pdf",
+            "manuscript.docx",
+            "figure.png",
+            "references.bib",
+            "style.csl",
+            "book.epub",
+            "notes.txt",
+            "report.v2.pdf",
+            "/Users/alice/Documents",
+            r"C:\Users\alice\Zotero\storage",
+        ] {
+            assert!(
+                !is_executable_or_installer_path(Path::new(safe)),
+                "expected {safe:?} to be allowed"
+            );
+        }
+
+        // Real directory on disk is always allowed
+        assert!(!is_executable_or_installer_path(&std::env::temp_dir()));
+    }
+}

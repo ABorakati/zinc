@@ -1,8 +1,10 @@
 //! In-process local HTTP server (`tiny_http`) for Zotero Browser Connector,
 //! Better BibTeX JSON-RPC, MCP (`/mcp`), library API (`/api/items`), and UI reveal triggers.
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -12,18 +14,24 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{HttpBackend, SqlBackend};
 use zn_base::types::{ApiRequest, ApiResponse};
+use zn_cite_runtime::{
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, search_styles,
+};
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
 use zn_connector::connector::items::save_translated_item;
 use zn_connector::connector::session::SessionManager;
 use zn_connector::connector::state::ConnectorState;
 use zn_core::http::route_core_api;
-use zn_db::db::items::{ListOptions, list_items};
+use zn_db::db::items::{ListOptions, get_item_detail, list_items};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
 use zn_mcp::mcp::http::handle_mcp;
 use zn_zport::bbt_rpc::{NoopBbtHost, handle_bbt_request, handle_rpc, rpc_parse_error};
+
+use crate::http_client::UreqHttpBackend;
+use crate::integrations::handle_integrations_api;
 
 /// Standard Zotero / Zinc local connector port.
 pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;
@@ -220,6 +228,8 @@ fn run_server_loop(
     };
     let connector_state = ConnectorState::new();
     let sessions = SessionManager::new();
+    let http_backend = UreqHttpBackend::web();
+    let cite_runtime: OnceCell<CiteRuntime> = OnceCell::new();
 
     while !stop.load(Ordering::Relaxed) {
         let request = match server.recv_timeout(Duration::from_millis(150)) {
@@ -239,6 +249,8 @@ fn run_server_loop(
             &connector_state,
             &sessions,
             &events,
+            &http_backend,
+            &cite_runtime,
             request,
         );
         if let Err(e) = response {
@@ -247,12 +259,15 @@ fn run_server_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_http_request(
     db: &RusqliteBackend,
     db_path: Option<&str>,
     connector_state: &ConnectorState,
     sessions: &SessionManager,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
+    http_backend: &UreqHttpBackend,
+    cite_runtime: &OnceCell<CiteRuntime>,
     mut req: Request,
 ) -> std::io::Result<()> {
     let method = req.method().as_str().to_ascii_uppercase();
@@ -286,15 +301,22 @@ fn dispatch_http_request(
         },
     };
 
-    let api_res = route_request(
-        db,
-        db_path,
-        connector_state,
-        sessions,
-        events,
-        &api_req,
-        raw_query.as_deref(),
-    );
+    let mut api_res = if let Some(preflight) = handle_cors_preflight(&api_req) {
+        preflight
+    } else {
+        route_request(
+            db,
+            db_path,
+            connector_state,
+            sessions,
+            events,
+            http_backend,
+            cite_runtime,
+            &api_req,
+            raw_query.as_deref(),
+        )
+    };
+    attach_cors_headers(&api_req, &mut api_res);
 
     let mut resp = Response::from_data(api_res.body).with_status_code(StatusCode(api_res.status));
     for (k, v) in api_res.headers {
@@ -305,12 +327,155 @@ fn dispatch_http_request(
     req.respond(resp)
 }
 
+const DEFAULT_TASKPANE_ORIGINS: &[&str] = &[
+    "https://localhost:44321",
+    "https://127.0.0.1:44321",
+    "https://[::1]:44321",
+];
+
+const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, X-Zotero-Connector-API-Version";
+
+fn is_allowed_cors_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if DEFAULT_TASKPANE_ORIGINS.contains(&trimmed) {
+        return true;
+    }
+    if trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("https://localhost")
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("https://127.0.0.1")
+        || trimmed.starts_with("http://[::1]")
+        || trimmed.starts_with("https://[::1]")
+    {
+        // Guard against origins like `http://localhost.evil.com`: host must end at EOL or `:port`.
+        let host_rest = trimmed
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or("");
+        let valid_loopback = host_rest == "localhost"
+            || host_rest.starts_with("localhost:")
+            || host_rest == "127.0.0.1"
+            || host_rest.starts_with("127.0.0.1:")
+            || host_rest == "[::1]"
+            || host_rest.starts_with("[::1]:");
+        if valid_loopback {
+            return true;
+        }
+    }
+    if trimmed.starts_with("chrome-extension://")
+        || trimmed.starts_with("moz-extension://")
+        || trimmed.starts_with("ms-browser-extension://")
+    {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("ZINC_TASKPANE_ORIGINS") {
+        if extra.split(',').any(|o| o.trim() == trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {
+    if req.method != "OPTIONS" {
+        return None;
+    }
+    let allow_origin = match req.headers.get("origin") {
+        Some(origin) => {
+            if is_allowed_cors_origin(origin) {
+                origin.clone()
+            } else {
+                let mut headers = BTreeMap::new();
+                headers.insert("vary".to_owned(), "Origin".to_owned());
+                return Some(ApiResponse {
+                    status: 403,
+                    headers,
+                    body: Vec::new(),
+                });
+            }
+        }
+        None => DEFAULT_TASKPANE_ORIGINS[0].to_owned(),
+    };
+
+    if let Some(req_method) = req.headers.get("access-control-request-method") {
+        let m = req_method.trim().to_ascii_uppercase();
+        if !matches!(m.as_str(), "GET" | "HEAD" | "POST" | "OPTIONS") {
+            let mut headers = BTreeMap::new();
+            headers.insert("vary".to_owned(), "Origin".to_owned());
+            return Some(ApiResponse {
+                status: 403,
+                headers,
+                body: Vec::new(),
+            });
+        }
+    }
+
+    let mut headers = BTreeMap::new();
+    headers.insert("access-control-allow-origin".to_owned(), allow_origin);
+    headers.insert(
+        "access-control-allow-methods".to_owned(),
+        CORS_ALLOW_METHODS.to_owned(),
+    );
+    headers.insert(
+        "access-control-allow-headers".to_owned(),
+        CORS_ALLOW_HEADERS.to_owned(),
+    );
+    headers.insert("access-control-max-age".to_owned(), "600".to_owned());
+    headers.insert("vary".to_owned(), "Origin".to_owned());
+    if req
+        .headers
+        .get("access-control-request-private-network")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        headers.insert(
+            "access-control-allow-private-network".to_owned(),
+            "true".to_owned(),
+        );
+    }
+    Some(ApiResponse {
+        status: 204,
+        headers,
+        body: Vec::new(),
+    })
+}
+
+fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
+    if req.method == "OPTIONS" {
+        return;
+    }
+    let Some(origin) = req.headers.get("origin") else {
+        return;
+    };
+    if !is_allowed_cors_origin(origin) {
+        return;
+    }
+    res.headers
+        .entry("access-control-allow-origin".to_owned())
+        .or_insert_with(|| origin.clone());
+    res.headers
+        .entry("access-control-allow-methods".to_owned())
+        .or_insert_with(|| CORS_ALLOW_METHODS.to_owned());
+    res.headers
+        .entry("access-control-allow-headers".to_owned())
+        .or_insert_with(|| CORS_ALLOW_HEADERS.to_owned());
+    res.headers
+        .entry("vary".to_owned())
+        .or_insert_with(|| "Origin".to_owned());
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_request(
     db: &RusqliteBackend,
     db_path: Option<&str>,
     connector_state: &ConnectorState,
     sessions: &SessionManager,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
+    http_backend: &UreqHttpBackend,
+    cite_runtime: &OnceCell<CiteRuntime>,
     req: &ApiRequest,
     raw_query: Option<&str>,
 ) -> ApiResponse {
@@ -353,13 +518,15 @@ fn route_request(
         return handle_save_items(db, events, req);
     }
 
-    // 3. Other /connector/* endpoints delegated to zn-connector
+    // 3. Other /connector/* endpoints delegated to zn-connector with live outbound HTTP
     if path.starts_with("/connector/") {
-        let http = DisabledHttpBackend;
+        let offline = std::env::var("ZN_OFFLINE").as_deref() == Ok("1");
+        let disabled = DisabledHttpBackend;
+        let http_ref: &dyn HttpBackend = if offline { &disabled } else { http_backend };
         let ctx = ConnectorCtx {
             db,
             fs: &NativeFs,
-            http: &http,
+            http: http_ref,
             state: connector_state,
             sessions,
             db_file: db_path,
@@ -377,12 +544,30 @@ fn route_request(
         }
     }
 
-    // 4. Library Items listing (`GET /api/items?q=...&limit=...`)
+    // 4. Word / Office.js / Chrome / Edge integrations (`/api/integrations*`)
+    if path == "/api/integrations" || path.starts_with("/api/integrations/") {
+        if let Some(res) = handle_integrations_api(req) {
+            return res;
+        }
+    }
+
+    // 5. Citation HTTP endpoints (`/api/cite/styles`, `/api/cite/format`, `/api/cite/search`)
+    if path == "/api/cite/styles" && method == "GET" {
+        return handle_cite_styles(req);
+    }
+    if path == "/api/cite/format" && method == "POST" {
+        return handle_cite_format(db, cite_runtime, req);
+    }
+    if path == "/api/cite/search" && method == "GET" {
+        return handle_cite_search(db, req);
+    }
+
+    // 6. Library Items listing (`GET /api/items?q=...&limit=...`)
     if path == "/api/items" && method == "GET" {
         return handle_list_items(db, req);
     }
 
-    // 5. Better BibTeX JSON-RPC (`POST /api/bbt/rpc` and `/better-bibtex/*`)
+    // 7. Better BibTeX JSON-RPC (`POST /api/bbt/rpc` and `/better-bibtex/*`)
     if path == "/api/bbt/rpc" && method == "POST" {
         return handle_bbt_json_rpc(db, req);
     }
@@ -393,24 +578,300 @@ fn route_request(
         }
     }
 
-    // 6. UI Reveal trigger (`POST /api/ui/reveal`)
+    // 8. UI Reveal trigger (`POST /api/ui/reveal`)
     if path == "/api/ui/reveal" && method == "POST" {
         return handle_ui_reveal(events, req);
     }
 
-    // 7. MCP Streamable HTTP (`POST /mcp`)
+    // 8b. Local embedded reader endpoints (`GET /reader/snapshot`, `/reader/asset`, `/reader/epub`)
+    if method == "GET" || method == "HEAD" {
+        if path == "/reader/snapshot" {
+            let mut res = handle_reader_snapshot(req);
+            if method == "HEAD" {
+                res.body.clear();
+            }
+            return res;
+        }
+        if path == "/reader/asset" {
+            let mut res = handle_reader_asset(req);
+            if method == "HEAD" {
+                res.body.clear();
+            }
+            return res;
+        }
+        if path == "/reader/epub" {
+            let mut res = handle_reader_epub(req);
+            if method == "HEAD" {
+                res.body.clear();
+            }
+            return res;
+        }
+    }
+
+    // 9. MCP Streamable HTTP (`POST /mcp`)
     if path == "/mcp" {
         if let Some(res) = handle_mcp(db, req) {
             return res;
         }
     }
 
-    // 8. Remaining core library API routes (`/api/collections`, `/api/tags`, `/api/search`, `/api/duplicates`, etc.)
+    // 10. Remaining core library API routes (`/api/collections`, `/api/tags`, `/api/search`, `/api/duplicates`, etc.)
     if let Some(res) = route_core_api(db, req) {
         return res;
     }
 
     json_resp(404, &json!({ "error": "not found", "path": path }))
+}
+
+fn handle_cite_styles(req: &ApiRequest) -> ApiResponse {
+    let q = req.query.get("q").map(String::as_str).unwrap_or("");
+    let category = req
+        .query
+        .get("category")
+        .or_else(|| req.query.get("format"))
+        .map(String::as_str);
+
+    let all = search_styles(q, category);
+    let total = all.len();
+    let offset = req
+        .query
+        .get("offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = req
+        .query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 500));
+
+    let iter = all.into_iter().skip(offset);
+    let styles: Vec<Value> = match limit {
+        Some(n) => iter.take(n).map(style_entry_to_json).collect(),
+        None => iter.map(style_entry_to_json).collect(),
+    };
+
+    let mut res = json_resp(200, &styles);
+    res.headers
+        .insert("x-total".to_owned(), total.to_string());
+    res.headers
+        .insert("x-styles-index".to_owned(), "bundled".to_owned());
+    res
+}
+
+fn style_entry_to_json(entry: zn_cite_runtime::StyleCatalogEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "title": entry.title,
+        "format": entry.category,
+        "category": entry.category,
+        "defaultLocale": entry.default_locale,
+        "dependent": false,
+        "installed": true,
+        "bundled": !entry.is_custom,
+        "isCustom": entry.is_custom,
+    })
+}
+
+fn handle_cite_format(
+    db: &dyn SqlBackend,
+    cite_runtime: &OnceCell<CiteRuntime>,
+    req: &ApiRequest,
+) -> ApiResponse {
+    let raw_bytes = req.body.as_deref().unwrap_or(&[]);
+    let body: Value = match serde_json::from_slice(raw_bytes) {
+        Ok(v) => v,
+        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+    };
+    let Some(obj) = body.as_object() else {
+        return json_resp(400, &json!({ "error": "request body must be a JSON object" }));
+    };
+
+    let style = obj
+        .get("style")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("apa");
+
+    let engine = match obj
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
+        _ => CiteRuntimeEngine::CiteprocJs,
+    };
+
+    let format = match obj
+        .get("format")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => arr.first().and_then(Value::as_str),
+            _ => None,
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => CiteOutputFormat::Html,
+        _ => CiteOutputFormat::Text,
+    };
+
+    let mut resolved_keys: Vec<String> = Vec::new();
+    let mut resolved_items: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    if let Some(key_arr) = obj
+        .get("itemKeys")
+        .or_else(|| obj.get("keys"))
+        .and_then(Value::as_array)
+    {
+        for raw_k in key_arr {
+            let Some(k) = raw_k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let detail = match get_item_detail(db, k) {
+                Ok(Some(det)) => {
+                    let parent_key = det
+                        .data
+                        .get("parentItem")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty());
+                    if let Some(pk) = parent_key {
+                        get_item_detail(db, pk).ok().flatten().unwrap_or(det)
+                    } else {
+                        det
+                    }
+                }
+                _ => continue,
+            };
+            let resolved_key = detail
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(k)
+                .to_owned();
+            if !seen_keys.insert(resolved_key.clone()) {
+                continue;
+            }
+            let mut item_map = detail.data.clone();
+            item_map.insert("key".to_owned(), Value::String(resolved_key.clone()));
+            resolved_keys.push(resolved_key);
+            resolved_items.push(Value::Object(item_map));
+        }
+    }
+
+    if resolved_items.is_empty() {
+        if let Some(inline_items) = obj.get("items").and_then(Value::as_array) {
+            for item in inline_items {
+                if let Some(k) = item
+                    .get("key")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    resolved_keys.push(k.to_owned());
+                }
+                resolved_items.push(item.clone());
+            }
+        }
+    }
+
+    let rt = cite_runtime.get_or_init(CiteRuntime::new);
+    match rt.format_items(engine, style, &resolved_items, format) {
+        Ok(formatted) => {
+            let engine_name = match formatted.engine_used {
+                CiteRuntimeEngine::CiteprocJs => "citeproc-js",
+                CiteRuntimeEngine::Hayagriva => "hayagriva",
+            };
+            let format_name = match format {
+                CiteOutputFormat::Text => "text",
+                CiteOutputFormat::Html => "html",
+            };
+            let mut payload = json!({
+                "style": style,
+                "engine": engine_name,
+                "format": format_name,
+                "keys": resolved_keys,
+                "citation": formatted.citation,
+                "bibliography": formatted.bibliography,
+                "elapsedMs": formatted.elapsed_ms,
+            });
+            if let Some(map) = payload.as_object_mut() {
+                match format {
+                    CiteOutputFormat::Text => {
+                        map.insert(
+                            "text".to_owned(),
+                            Value::String(formatted.bibliography.clone()),
+                        );
+                    }
+                    CiteOutputFormat::Html => {
+                        map.insert(
+                            "html".to_owned(),
+                            Value::String(formatted.bibliography.clone()),
+                        );
+                    }
+                }
+            }
+            json_resp(200, &payload)
+        }
+        Err(e) => json_resp(422, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_cite_search(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let q = req.query.get("q").cloned().unwrap_or_default();
+    let limit = req
+        .query
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|n| n.clamp(1, 200))
+        .unwrap_or(20);
+
+    let opts = ListOptions {
+        q: if q.trim().is_empty() {
+            None
+        } else {
+            Some(q.clone())
+        },
+        limit: Some(limit),
+        include: vec!["creators".to_owned()],
+        ..Default::default()
+    };
+
+    match list_items(db, &opts) {
+        Ok(list) => {
+            let matches: Vec<Value> = list
+                .items
+                .into_iter()
+                .map(|item| {
+                    let citekey = get_item_detail(db, &item.key)
+                        .ok()
+                        .flatten()
+                        .map(|det| generate_bbt_citekey(&Value::Object(det.data), None))
+                        .unwrap_or_else(|| item.key.to_ascii_lowercase());
+                    json!({
+                        "key": item.key,
+                        "title": item.title,
+                        "itemType": item.item_type,
+                        "creators": item.creators_summary,
+                        "year": item.year,
+                        "publication": item.publication,
+                        "citekey": citekey,
+                    })
+                })
+                .collect();
+            json_resp(
+                200,
+                &json!({
+                    "query": q,
+                    "total": list.total,
+                    "items": matches,
+                }),
+            )
+        }
+        Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+    }
 }
 
 fn handle_save_items(
@@ -625,4 +1086,1104 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Maximum size for a local snapshot or EPUB file served to the embedded reader (128 MiB).
+const MAX_READER_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("xhtml" | "xht") => "application/xhtml+xml; charset=utf-8",
+        Some("mhtml" | "mht") => "multipart/related",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs" | "cjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("xml" | "opf" | "ncx") => "application/xml; charset=utf-8",
+        Some("txt" | "md") => "text/plain; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("pdf") => "application/pdf",
+        Some("epub") => "application/epub+zip",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn binary_resp(status: u16, content_type: &str, body: Vec<u8>) -> ApiResponse {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), content_type.to_owned());
+    headers.insert("cache-control".to_owned(), "no-store".to_owned());
+    ApiResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
+    let Some(raw_path) = req
+        .query
+        .get("path")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_resp(400, &json!({ "error": "missing path query parameter" }));
+    };
+
+    let path = PathBuf::from(raw_path);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return json_resp(404, &json!({ "error": "snapshot file not found" })),
+    };
+    if !meta.is_file() {
+        return json_resp(404, &json!({ "error": "path is not a regular file" }));
+    }
+    if meta.len() > MAX_READER_FILE_BYTES {
+        return json_resp(413, &json!({ "error": "snapshot file is too large" }));
+    }
+
+    let canon = std::fs::canonicalize(&path).unwrap_or(path);
+    let mime = mime_type_for_path(&canon);
+    let bytes = match std::fs::read(&canon) {
+        Ok(b) => b,
+        Err(e) => return json_resp(500, &json!({ "error": format!("failed to read snapshot: {e}") })),
+    };
+
+    if mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") {
+        if let Some(parent_dir) = canon.parent() {
+            let base_str = parent_dir.to_string_lossy();
+            let html = String::from_utf8_lossy(&bytes);
+            let rewritten = rewrite_html_relative_urls(&html, |rel| {
+                let (clean_rel, frag) = split_url_fragment(rel);
+                let (path_only, _q) = clean_rel.split_once('?').unwrap_or((clean_rel, ""));
+                if path_only.is_empty() || is_unsafe_relative_asset(path_only) {
+                    return None;
+                }
+                let encoded = format!(
+                    "/reader/asset?base={}&rel={}",
+                    percent_encode_query_value(&base_str),
+                    percent_encode_query_value(path_only)
+                );
+                if let Some(f) = frag {
+                    Some(format!("{encoded}#{f}"))
+                } else {
+                    Some(encoded)
+                }
+            });
+            return binary_resp(200, mime, rewritten.into_bytes());
+        }
+    }
+
+    binary_resp(200, mime, bytes)
+}
+
+fn is_unsafe_relative_asset(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return true;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut chars = normalized.chars();
+    if matches!((chars.next(), chars.next()), (Some(c), Some(':')) if c.is_ascii_alphabetic()) {
+        return true;
+    }
+    for seg in normalized.split('/') {
+        let stripped = seg.trim_end_matches(['.', ' ']);
+        if seg == ".." || stripped == ".." || seg.contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_relative_asset_path(rel: &str) -> Option<PathBuf> {
+    let (without_frag, _) = split_url_fragment(rel);
+    let (path_only, _) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+    let decoded = percent_decode(path_only);
+    if is_unsafe_relative_asset(&decoded) {
+        return None;
+    }
+    let normalized = decoded.replace('\\', "/");
+    let mut rel_buf = PathBuf::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.trim_end_matches(['.', ' ']) == ".." {
+            return None;
+        }
+        rel_buf.push(seg);
+    }
+    if rel_buf.as_os_str().is_empty() {
+        return None;
+    }
+    Some(rel_buf)
+}
+
+fn handle_reader_asset(req: &ApiRequest) -> ApiResponse {
+    let Some(raw_base) = req
+        .query
+        .get("base")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_resp(400, &json!({ "error": "missing base query parameter" }));
+    };
+    let Some(raw_rel) = req
+        .query
+        .get("rel")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_resp(400, &json!({ "error": "missing rel query parameter" }));
+    };
+
+    let Some(clean_rel) = clean_relative_asset_path(raw_rel) else {
+        return json_resp(403, &json!({ "error": "invalid relative asset path" }));
+    };
+
+    let canon_base = match std::fs::canonicalize(raw_base) {
+        Ok(p) if p.is_dir() => p,
+        _ => return json_resp(404, &json!({ "error": "base directory not found" })),
+    };
+
+    let candidate = canon_base.join(&clean_rel);
+    let canon_target = match std::fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(_) => return json_resp(404, &json!({ "error": "asset not found" })),
+    };
+
+    if !canon_target.starts_with(&canon_base) {
+        return json_resp(403, &json!({ "error": "asset path escapes base directory" }));
+    }
+
+    let meta = match std::fs::metadata(&canon_target) {
+        Ok(m) if m.is_file() => m,
+        _ => return json_resp(404, &json!({ "error": "asset is not a regular file" })),
+    };
+    if meta.len() > MAX_READER_FILE_BYTES {
+        return json_resp(413, &json!({ "error": "asset file is too large" }));
+    }
+
+    let mime = mime_type_for_path(&canon_target);
+    match std::fs::read(&canon_target) {
+        Ok(bytes) => binary_resp(200, mime, bytes),
+        Err(e) => json_resp(500, &json!({ "error": format!("failed to read asset: {e}") })),
+    }
+}
+
+fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
+    let Some(raw_path) = req
+        .query
+        .get("path")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_resp(400, &json!({ "error": "missing path query parameter" }));
+    };
+
+    let path = PathBuf::from(raw_path);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        _ => return json_resp(404, &json!({ "error": "EPUB file not found" })),
+    };
+    if meta.len() > MAX_READER_FILE_BYTES {
+        return json_resp(413, &json!({ "error": "EPUB file is too large" }));
+    }
+
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return json_resp(500, &json!({ "error": format!("failed to read EPUB: {e}") })),
+    };
+
+    let limits = zn_sync::websync::zip::ZipLimits {
+        max_entry: 32 * 1024 * 1024,
+        max_total: 128 * 1024 * 1024,
+        max_entries: 10_000,
+    };
+    let entries = match zn_sync::websync::zip::read_zip_with_limits(&bytes, limits) {
+        Ok(list) => list,
+        Err(e) => {
+            return json_resp(
+                422,
+                &json!({ "error": format!("unable to unpack EPUB archive: {e}") }),
+            );
+        }
+    };
+
+    let mut by_name: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
+    let mut lower_index: HashMap<String, String> = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        lower_index.insert(entry.name.to_ascii_lowercase(), entry.name.clone());
+        by_name.insert(entry.name, entry.data);
+    }
+
+    // Serve embedded resources (images, CSS, fonts) referenced by chapters.
+    if let Some(res_raw) = req
+        .query
+        .get("resource")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_zip_path(res_raw);
+        let Some(norm) = norm else {
+            return json_resp(403, &json!({ "error": "invalid EPUB resource path" }));
+        };
+        let found = by_name.get(&norm).or_else(|| {
+            lower_index
+                .get(&norm.to_ascii_lowercase())
+                .and_then(|actual| by_name.get(actual))
+        });
+        return match found {
+            Some(data) => binary_resp(200, mime_type_for_path(Path::new(&norm)), data.clone()),
+            None => json_resp(404, &json!({ "error": "EPUB resource not found" })),
+        };
+    }
+
+    let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
+    let epub_path_str = canon_path.to_string_lossy().into_owned();
+    let fallback_title = canon_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Book")
+        .to_owned();
+
+    let html = render_epub_quiet_paper_html(&by_name, &lower_index, &epub_path_str, &fallback_title);
+    binary_resp(200, "text/html; charset=utf-8", html.into_bytes())
+}
+
+fn normalize_zip_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => {
+                if other.contains('\0') {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn resolve_zip_relative(base_dir: &str, href: &str) -> Option<String> {
+    let (without_frag, _) = split_url_fragment(href);
+    let (path_only, _) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+    let decoded = percent_decode(path_only.trim());
+    if decoded.is_empty() {
+        return None;
+    }
+    let combined = if base_dir.is_empty() {
+        decoded
+    } else {
+        format!("{base_dir}/{decoded}")
+    };
+    normalize_zip_path(&combined)
+}
+
+fn zip_parent_dir(entry_path: &str) -> &str {
+    match entry_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn lookup_zip_entry<'a>(
+    by_name: &'a HashMap<String, Vec<u8>>,
+    lower_index: &HashMap<String, String>,
+    name: &str,
+) -> Option<&'a [u8]> {
+    by_name
+        .get(name)
+        .or_else(|| {
+            lower_index
+                .get(&name.to_ascii_lowercase())
+                .and_then(|actual| by_name.get(actual))
+        })
+        .map(Vec::as_slice)
+}
+
+fn render_epub_quiet_paper_html(
+    by_name: &HashMap<String, Vec<u8>>,
+    lower_index: &HashMap<String, String>,
+    epub_path_str: &str,
+    fallback_title: &str,
+) -> String {
+    // 1. Locate .opf package document via META-INF/container.xml, fallback to any .opf entry.
+    let opf_path = lookup_zip_entry(by_name, lower_index, "META-INF/container.xml")
+        .and_then(|data| {
+            let xml = String::from_utf8_lossy(data);
+            find_xml_tag_attrs(&xml, "rootfile")
+                .into_iter()
+                .find_map(|attrs| get_attr(&attrs, "full-path"))
+                .and_then(|p| normalize_zip_path(&percent_decode(&p)))
+        })
+        .or_else(|| {
+            let mut opfs: Vec<&String> = by_name
+                .keys()
+                .filter(|k| k.to_ascii_lowercase().ends_with(".opf"))
+                .collect();
+            opfs.sort();
+            opfs.first().cloned().cloned()
+        });
+
+    let mut book_title = fallback_title.to_owned();
+    let mut book_author = String::new();
+    let mut spine_paths: Vec<String> = Vec::new();
+
+    if let Some(ref opf) = opf_path {
+        if let Some(opf_bytes) = lookup_zip_entry(by_name, lower_index, opf) {
+            let opf_xml = String::from_utf8_lossy(opf_bytes);
+            let opf_dir = zip_parent_dir(opf);
+
+            if let Some(t) = extract_xml_tag_text(&opf_xml, "dc:title")
+                .or_else(|| extract_xml_tag_text(&opf_xml, "title"))
+            {
+                let clean = strip_html_tags(&t).trim().to_owned();
+                if !clean.is_empty() {
+                    book_title = clean;
+                }
+            }
+            if let Some(c) = extract_xml_tag_text(&opf_xml, "dc:creator")
+                .or_else(|| extract_xml_tag_text(&opf_xml, "creator"))
+            {
+                let clean = strip_html_tags(&c).trim().to_owned();
+                if !clean.is_empty() {
+                    book_author = clean;
+                }
+            }
+
+            let mut manifest: HashMap<String, String> = HashMap::new();
+            for attrs in find_xml_tag_attrs(&opf_xml, "item") {
+                if let (Some(id), Some(href)) = (get_attr(&attrs, "id"), get_attr(&attrs, "href")) {
+                    if let Some(resolved) = resolve_zip_relative(opf_dir, &href) {
+                        manifest.insert(id, resolved);
+                    }
+                }
+            }
+
+            for attrs in find_xml_tag_attrs(&opf_xml, "itemref") {
+                if let Some(idref) = get_attr(&attrs, "idref") {
+                    if let Some(entry_path) = manifest.get(&idref) {
+                        if lookup_zip_entry(by_name, lower_index, entry_path).is_some()
+                            && !spine_paths.contains(entry_path)
+                        {
+                            spine_paths.push(entry_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: sorted .xhtml / .html / .htm entries.
+    if spine_paths.is_empty() {
+        let mut html_entries: Vec<String> = by_name
+            .keys()
+            .filter(|k| {
+                let lower = k.to_ascii_lowercase();
+                lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+            })
+            .cloned()
+            .collect();
+        html_entries.sort();
+        spine_paths = html_entries;
+    }
+
+    let enc_epub = percent_encode_query_value(epub_path_str);
+    let mut chapters_html = String::new();
+    let mut toc_options = String::new();
+
+    for (idx, chapter_path) in spine_paths.iter().enumerate() {
+        let Some(raw) = lookup_zip_entry(by_name, lower_index, chapter_path) else {
+            continue;
+        };
+        let raw_str = String::from_utf8_lossy(raw);
+        let ch_dir = zip_parent_dir(chapter_path);
+        let ch_num = idx + 1;
+
+        let ch_title = extract_xml_tag_text(&raw_str, "h1")
+            .or_else(|| extract_xml_tag_text(&raw_str, "h2"))
+            .or_else(|| extract_xml_tag_text(&raw_str, "title"))
+            .map(|t| strip_html_tags(&t).trim().to_owned())
+            .filter(|t| !t.is_empty() && t.len() <= 120)
+            .unwrap_or_else(|| format!("Chapter {ch_num}"));
+
+        let body_inner = extract_html_body(&raw_str);
+        let no_scripts = strip_script_tags(body_inner);
+        let rewritten = rewrite_html_relative_urls(&no_scripts, |rel| {
+            let (clean_rel, frag) = split_url_fragment(rel);
+            let resolved = resolve_zip_relative(ch_dir, clean_rel)?;
+            // If it points to another spine chapter, jump to its anchor in this page.
+            if let Some(target_idx) = spine_paths.iter().position(|p| p == &resolved) {
+                return Some(format!("#ch-{}", target_idx + 1));
+            }
+            let url = format!(
+                "/reader/epub?path={enc_epub}&resource={}",
+                percent_encode_query_value(&resolved)
+            );
+            if let Some(f) = frag {
+                Some(format!("{url}#{f}"))
+            } else {
+                Some(url)
+            }
+        });
+
+        let escaped_ch_title = escape_html(&ch_title);
+        toc_options.push_str(&format!(
+            "<option value=\"ch-{ch_num}\">{ch_num}. {escaped_ch_title}</option>"
+        ));
+        chapters_html.push_str(&format!(
+            "<article class=\"chapter\" id=\"ch-{ch_num}\" data-chapter=\"{ch_num}\" dir=\"auto\">{rewritten}</article>"
+        ));
+    }
+
+    if chapters_html.is_empty() {
+        chapters_html.push_str(
+            "<article class=\"chapter\" dir=\"auto\"><p class=\"empty\">No readable chapters were found in this book.</p></article>",
+        );
+    }
+
+    let escaped_title = escape_html(&book_title);
+    let escaped_author = escape_html(&book_author);
+    let author_html = if book_author.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"book-author\" dir=\"auto\">{escaped_author}</div>")
+    };
+    let chapter_count = spine_paths.len().max(1);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escaped_title}</title>
+<style>
+  :root {{
+    --canvas: #F7F6F3;
+    --sheet: #FFFFFF;
+    --ink: #23221F;
+    --muted: #6B675F;
+    --border: #E4E1DA;
+    --accent: #2B5FA8;
+    --accent-soft: #EEF3FA;
+    --bar: #F1EFEA;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --canvas: #171716;
+      --sheet: #1F1F1D;
+      --ink: #EAE7E1;
+      --muted: #A39E95;
+      --border: #32312E;
+      --accent: #7BA3E6;
+      --accent-soft: #222B3B;
+      --bar: #1B1B19;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: "Source Serif 4", "Literata", Georgia, Cambria, "Times New Roman", serif;
+    font-size: 18px;
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .reader-nav {{
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 20px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+  }}
+  .nav-meta {{ min-width: 0; flex: 1; }}
+  .book-title {{
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .book-author {{
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .nav-controls {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }}
+  select.toc-select {{
+    max-width: 260px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--sheet);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-family: inherit;
+  }}
+  button.nav-btn {{
+    padding: 5px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--sheet);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-family: inherit;
+    cursor: pointer;
+  }}
+  button.nav-btn:hover {{
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }}
+  main.book-sheet {{
+    max-width: 740px;
+    margin: 28px auto 64px auto;
+    padding: 44px 52px;
+    background: var(--sheet);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  }}
+  @media (max-width: 760px) {{
+    main.book-sheet {{
+      margin: 0;
+      border-radius: 0;
+      border-left: none;
+      border-right: none;
+      padding: 24px 20px;
+    }}
+  }}
+  article.chapter {{
+    padding-bottom: 36px;
+    margin-bottom: 36px;
+    border-bottom: 1px solid var(--border);
+  }}
+  article.chapter:last-child {{
+    border-bottom: none;
+    margin-bottom: 0;
+    padding-bottom: 0;
+  }}
+  article.chapter h1, article.chapter h2, article.chapter h3 {{
+    line-height: 1.3;
+    margin-top: 1.4em;
+    margin-bottom: 0.6em;
+    font-weight: 600;
+  }}
+  article.chapter p {{ margin: 0 0 1em 0; }}
+  article.chapter img, article.chapter svg {{
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 1.2em auto;
+    border-radius: 6px;
+  }}
+  article.chapter blockquote {{
+    margin: 1.2em 0;
+    padding: 0.4em 1.2em;
+    border-inline-start: 3px solid var(--accent);
+    color: var(--muted);
+  }}
+  article.chapter a {{ color: var(--accent); }}
+  article.chapter pre, article.chapter code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.88em;
+  }}
+  article.chapter table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1.2em 0;
+  }}
+  article.chapter th, article.chapter td {{
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+  }}
+  .empty {{ color: var(--muted); text-align: center; padding: 32px 0; }}
+</style>
+</head>
+<body>
+  <header class="reader-nav">
+    <div class="nav-meta">
+      <div class="book-title" dir="auto">{escaped_title}</div>
+      {author_html}
+    </div>
+    <div class="nav-controls">
+      <button class="nav-btn" type="button" id="prev-ch" title="Previous chapter">Previous</button>
+      <select class="toc-select" id="toc-select" aria-label="Chapters">{toc_options}</select>
+      <button class="nav-btn" type="button" id="next-ch" title="Next chapter">Next</button>
+    </div>
+  </header>
+  <main class="book-sheet">
+    {chapters_html}
+  </main>
+  <script>
+    (function() {{
+      var total = {chapter_count};
+      var current = 1;
+      var select = document.getElementById('toc-select');
+      function jumpTo(n) {{
+        var clamped = Math.max(1, Math.min(total, n));
+        current = clamped;
+        if (select) select.value = 'ch-' + clamped;
+        var el = document.getElementById('ch-' + clamped);
+        if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+      }}
+      if (select) {{
+        select.addEventListener('change', function() {{
+          var m = /^ch-(\d+)$/.exec(select.value);
+          if (m) jumpTo(parseInt(m[1], 10));
+        }});
+      }}
+      var prev = document.getElementById('prev-ch');
+      var next = document.getElementById('next-ch');
+      if (prev) prev.addEventListener('click', function() {{ jumpTo(current - 1); }});
+      if (next) next.addEventListener('click', function() {{ jumpTo(current + 1); }});
+    }})();
+  </script>
+</body>
+</html>"#
+    )
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn split_url_fragment(url: &str) -> (&str, Option<&str>) {
+    match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    }
+}
+
+fn is_external_or_special_url(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('#') || t.starts_with('/') || t.starts_with("//") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("about:")
+}
+
+/// Rewrites relative `src="..."` and `href="..."` attribute values inside HTML using `rewrite_fn`.
+fn rewrite_html_relative_urls(html: &str, rewrite_fn: impl Fn(&str) -> Option<String>) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &html[i..];
+        let matched_attr = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("src=") {
+            Some(4usize)
+        } else if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("href=") {
+            Some(5usize)
+        } else {
+            None
+        };
+
+        if let Some(attr_len) = matched_attr {
+            let prev_ok = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'<' | b'/');
+            if prev_ok && i + attr_len < bytes.len() {
+                let quote = bytes[i + attr_len];
+                if quote == b'"' || quote == b'\'' {
+                    let val_start = i + attr_len + 1;
+                    if let Some(rel_end) = html[val_start..].find(quote as char) {
+                        let val_end = val_start + rel_end;
+                        let orig_val = &html[val_start..val_end];
+                        out.push_str(&html[i..val_start]);
+                        if !is_external_or_special_url(orig_val) {
+                            if let Some(replaced) = rewrite_fn(orig_val) {
+                                out.push_str(&replaced);
+                            } else {
+                                out.push_str(orig_val);
+                            }
+                        } else {
+                            out.push_str(orig_val);
+                        }
+                        out.push(quote as char);
+                        i = val_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn find_xml_tag_attrs(xml: &str, tag_name: &str) -> Vec<String> {
+    let lower = xml.to_ascii_lowercase();
+    let needle = format!("<{}", tag_name.to_ascii_lowercase());
+    let mut results = Vec::new();
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find(&needle) {
+        let start = pos + found;
+        let after_name = start + needle.len();
+        let boundary_ok = lower
+            .as_bytes()
+            .get(after_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if boundary_ok {
+            if let Some(end_rel) = xml[after_name..].find('>') {
+                let end = after_name + end_rel;
+                results.push(xml[after_name..end].to_owned());
+                pos = end + 1;
+                continue;
+            }
+        }
+        pos = after_name;
+    }
+    results
+}
+
+fn get_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{}=", name.to_ascii_lowercase());
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find(&needle) {
+        let start = pos + found;
+        let prev_ok = start == 0 || attrs.as_bytes()[start - 1].is_ascii_whitespace();
+        let val_pos = start + needle.len();
+        if prev_ok && val_pos < attrs.len() {
+            let quote = attrs.as_bytes()[val_pos];
+            if quote == b'"' || quote == b'\'' {
+                let inner_start = val_pos + 1;
+                if let Some(rel_end) = attrs[inner_start..].find(quote as char) {
+                    return Some(attrs[inner_start..inner_start + rel_end].to_owned());
+                }
+            }
+        }
+        pos = val_pos;
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, tag_name: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{}", tag_name.to_ascii_lowercase());
+    let close = format!("</{}>", tag_name.to_ascii_lowercase());
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find(&open) {
+        let start = pos + found;
+        let after_name = start + open.len();
+        let boundary_ok = lower
+            .as_bytes()
+            .get(after_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if boundary_ok {
+            if let Some(gt_rel) = xml[after_name..].find('>') {
+                let content_start = after_name + gt_rel + 1;
+                if let Some(close_rel) = lower[content_start..].find(&close) {
+                    return Some(xml[content_start..content_start + close_rel].to_owned());
+                }
+            }
+        }
+        pos = after_name;
+    }
+    None
+}
+
+fn extract_html_body(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    if let Some(body_start) = lower.find("<body") {
+        if let Some(gt_rel) = html[body_start..].find('>') {
+            let inner_start = body_start + gt_rel + 1;
+            if let Some(end_rel) = lower[inner_start..].rfind("</body>") {
+                return &html[inner_start..inner_start + end_rel];
+            }
+            return &html[inner_start..];
+        }
+    }
+    html
+}
+
+fn strip_script_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find("<script") {
+        let start = pos + found;
+        out.push_str(&html[pos..start]);
+        if let Some(end_rel) = lower[start..].find("</script>") {
+            pos = start + end_rel + "</script>".len();
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&html[pos..]);
+    out
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
+
+    #[test]
+    fn serves_temp_html_snapshot_and_sibling_assets_and_blocks_traversal() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zn-reader-snapshot-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let html_path = tmp_dir.join("index.html");
+        let css_path = tmp_dir.join("style.css");
+        std::fs::write(
+            &html_path,
+            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><h1>Quiet Paper</h1></body></html>",
+        )
+        .unwrap();
+        std::fs::write(&css_path, "body { color: #23221F; }").unwrap();
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            db_path: None,
+        })
+        .expect("start connector server");
+
+        let enc_html = percent_encode_query_value(&html_path.to_string_lossy());
+        let snap_url = format!("{}/reader/snapshot?path={enc_html}", server.base_url());
+        let resp = ureq::get(&snap_url).call().expect("GET /reader/snapshot");
+        assert_eq!(resp.status().as_u16(), 200);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            content_type.starts_with("text/html"),
+            "expected text/html content-type, got: {content_type}"
+        );
+        let body = resp.into_body().read_to_string().unwrap();
+        assert!(body.contains("<h1>Quiet Paper</h1>"));
+        assert!(
+            body.contains("/reader/asset?base=") && body.contains("&rel=style.css"),
+            "expected relative stylesheet href to rewrite to /reader/asset, got: {body}"
+        );
+
+        // Fetch sibling CSS via /reader/asset
+        let enc_base = percent_encode_query_value(&tmp_dir.to_string_lossy());
+        let asset_url = format!(
+            "{}/reader/asset?base={enc_base}&rel=style.css",
+            server.base_url()
+        );
+        let asset_resp = ureq::get(&asset_url).call().expect("GET /reader/asset");
+        assert_eq!(asset_resp.status().as_u16(), 200);
+        let asset_ct = asset_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(asset_ct.starts_with("text/css"), "got {asset_ct}");
+        assert!(asset_resp
+            .into_body()
+            .read_to_string()
+            .unwrap()
+            .contains("#23221F"));
+
+        // Block path traversal (`..`)
+        let traversal_url = format!(
+            "{}/reader/asset?base={enc_base}&rel=..%2Fsecret.txt",
+            server.base_url()
+        );
+        let traversal_err = ureq::get(&traversal_url).call();
+        assert!(
+            traversal_err.is_err(),
+            "expected path traversal to be rejected with 4xx"
+        );
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn serves_epub_archive_as_quiet_paper_html() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zn-reader-epub-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let container_xml = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Sample Monograph</dc:title>
+    <dc:creator>Ada Lovelace</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+        let ch1_xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml">
+<body><h1>Introduction</h1><p>Hello from an EPUB chapter.</p><script>alert(1)</script></body>
+</html>"#;
+
+        let epub_bytes = write_zip(&[
+            ZipWriteEntry {
+                name: "META-INF/container.xml",
+                data: container_xml,
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/content.opf",
+                data: opf_xml,
+                deflate: true,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/ch1.xhtml",
+                data: ch1_xhtml,
+                deflate: true,
+            },
+        ])
+        .expect("write epub zip");
+
+        let epub_path = tmp_dir.join("book.epub");
+        std::fs::write(&epub_path, &epub_bytes).unwrap();
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            db_path: None,
+        })
+        .expect("start connector server");
+
+        let enc_epub = percent_encode_query_value(&epub_path.to_string_lossy());
+        let url = format!("{}/reader/epub?path={enc_epub}", server.base_url());
+        let resp = ureq::get(&url).call().expect("GET /reader/epub");
+        assert_eq!(resp.status().as_u16(), 200);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(ct.starts_with("text/html"), "expected text/html, got {ct}");
+        let html = resp.into_body().read_to_string().unwrap();
+        assert!(html.contains("Sample Monograph"));
+        assert!(html.contains("Ada Lovelace"));
+        assert!(html.contains("Hello from an EPUB chapter."));
+        assert!(html.contains("dir=\"auto\""));
+        assert!(!html.contains("alert(1)"), "script tags must be stripped");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

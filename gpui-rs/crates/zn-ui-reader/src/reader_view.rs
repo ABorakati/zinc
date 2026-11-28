@@ -12,6 +12,7 @@ use gpui::{
     Subscription, WeakEntity, Window, div, img, point, px, relative, rgba,
 };
 use zn_ui_state::{AppState, MenuAction, ToastKind};
+use zn_ui_theme::bidi::safe_truncate_chars;
 use zn_ui_theme::{
     TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, hot_call, icon, icon_button,
     parse_hex_color, v_divider, with_alpha,
@@ -26,8 +27,8 @@ use crate::citations_overlay::{
     place_floating_card, render_citation_popover,
 };
 use crate::ink_and_area::{
-    AreaDraft, InkDraft, append_ink_point, erase_ink_near, export_area_crop_png, ink_bounding_rect,
-    render_ink_canvas, save_annotations_to_pdf,
+    AreaDraft, InkDraft, append_ink_point, default_area_export_filename, erase_ink_near,
+    export_area_crop_png, ink_bounding_rect, render_ink_canvas, save_annotations_to_pdf,
 };
 use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch, TextWord,
@@ -84,6 +85,38 @@ fn unrotate_point(dx: f32, dy: f32, rot_deg: u16) -> (f32, f32) {
         270 => ((1.0 - dy).clamp(0.0, 1.0), dx.clamp(0.0, 1.0)),
         _ => (dx.clamp(0.0, 1.0), dy.clamp(0.0, 1.0)),
     }
+}
+
+/// Validate and clamp a normalized `[0.0, 1.0]` overlay rectangle so NaN, infinite,
+/// or negative coordinates never panic or render off-canvas.
+fn sanitize_overlay_rect(r: NormalizedRect) -> Option<NormalizedRect> {
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+        return None;
+    }
+    let x = r.x.clamp(0.0, 1.0);
+    let y = r.y.clamp(0.0, 1.0);
+    let w = r.w.max(0.0).min(1.0 - x);
+    let h = r.h.max(0.0).min(1.0 - y);
+    Some(NormalizedRect { x, y, w, h })
+}
+
+/// Resolve drawable overlay rects for `ann`. Annotations with `rects.is_empty()` (such as
+/// foreign sticky notes without a bounding box) return an empty list instead of panicking;
+/// freehand ink annotations with empty rects fall back to their polyline bounds.
+fn overlay_rects_for_annotation(ann: &ReaderAnnotation) -> Vec<NormalizedRect> {
+    if ann.rects.is_empty() {
+        if ann.annotation_type.eq_ignore_ascii_case("ink") && !ann.ink_paths.is_empty() {
+            return sanitize_overlay_rect(anchor_rect_for_annotation(ann))
+                .into_iter()
+                .collect();
+        }
+        return Vec::new();
+    }
+    ann.rects
+        .iter()
+        .copied()
+        .filter_map(sanitize_overlay_rect)
+        .collect()
 }
 
 fn merge_words_to_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
@@ -486,6 +519,7 @@ pub struct ReaderView {
 
     rendered_pages: HashMap<RenderKey, Arc<RenderImage>>,
     pending_pages: HashSet<RenderKey>,
+    cache_generation: u64,
     thumb_cache: HashMap<ThumbKey, Arc<RenderImage>>,
     pending_thumbs: HashSet<ThumbKey>,
 
@@ -862,6 +896,7 @@ impl ReaderView {
             active_match_idx: 0,
             rendered_pages: HashMap::new(),
             pending_pages: HashSet::new(),
+            cache_generation: 0,
             thumb_cache: HashMap::new(),
             pending_thumbs: HashSet::new(),
             canvas_scroll: ScrollHandle::new(),
@@ -888,6 +923,15 @@ impl ReaderView {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Release full-resolution rendered page bitmaps and clear in-flight page render tracking
+    /// when this tab is inactive or under memory pressure, keeping lightweight thumbnails,
+    /// outline, and annotations intact.
+    pub fn evict_inactive_caches(&mut self) {
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+        self.rendered_pages.clear();
+        self.pending_pages.clear();
     }
 
     pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1374,21 +1418,20 @@ impl ReaderView {
         let Some(ann) = self.annotations.iter().find(|a| a.id == ann_id).cloned() else {
             return;
         };
-        let Some(rect) = ann.rects.first().copied() else {
+        let Some(rect) = ann.rects.first().copied().and_then(sanitize_overlay_rect) else {
             return;
         };
         let page_idx = ann.page_index;
+        if page_idx >= doc.page_count() {
+            return;
+        }
         let out_dir = self
             .file_path
             .as_deref()
             .filter(|_| !doc.is_demo)
             .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(std::env::temp_dir);
-        let safe_id: String = ann_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let out_path = out_dir.join(format!("zinc_area_p{}_{safe_id}.png", page_idx + 1));
+        let out_path = out_dir.join(default_area_export_filename(page_idx, &ann_id));
         let bytes = Arc::clone(&doc.bytes);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1402,7 +1445,7 @@ impl ReaderView {
                         0,
                         PageAppearance::Normal,
                     )
-                    .ok_or_else(|| anyhow::anyhow!("failed to rasterize page for crop"))?;
+                    .ok_or_else(|| anyhow::anyhow!("could not render page for image export"))?;
                     export_area_crop_png(&bgra, w, h, rect, &out_path)?;
                     Ok::<_, anyhow::Error>(out_path)
                 })
@@ -1634,7 +1677,7 @@ impl ReaderView {
             return;
         }
         if self.active_tool == Some(AnnotationTool::Eraser) {
-            let page_index = self.current_page;
+            let page_index = self.raw_page_index(self.current_page);
             if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
                 if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
                     cx.notify();
@@ -1858,7 +1901,7 @@ impl ReaderView {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        let preview: String = text.chars().take(64).collect();
+        let preview = safe_truncate_chars(&text, 64);
         self.state.update(cx, |s, cx| {
             s.toast("Copied selected text", Some(preview), ToastKind::Success, cx);
         });
@@ -2004,8 +2047,8 @@ impl ReaderView {
         if doc.is_demo {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    format!("{} annotation(s) active in demo", self.annotations.len()),
-                    Some("Attach a local PDF file to write back via zn-pdf-annot.".into()),
+                    format!("{} annotation(s) in sample document", self.annotations.len()),
+                    Some("Attach a local PDF file to save annotations into the document.".into()),
                     ToastKind::Info,
                     cx,
                 );
@@ -2023,7 +2066,7 @@ impl ReaderView {
                 self.state.update(cx, |s, cx| {
                     s.toast(
                         format!("Saved {n} annotation(s) into PDF"),
-                        Some("Incremental update preserved original PDF bytes.".into()),
+                        Some("Original document formatting was preserved.".into()),
                         ToastKind::Success,
                         cx,
                     );
@@ -2043,16 +2086,36 @@ impl ReaderView {
             return;
         }
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
+        let spawn_res = std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
             .spawn();
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(trimmed).spawn();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
-        self.state.update(cx, |s, cx| {
-            s.toast("Opened link in browser", Some(trimmed.to_owned()), ToastKind::Info, cx);
-        });
+        let spawn_res = std::process::Command::new("open").arg(trimmed).spawn();
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let spawn_res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+
+        match spawn_res {
+            Ok(_) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened link in browser",
+                        Some(trimmed.to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Could not open URL",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
     }
 
     fn add_reference_to_library(&mut self, r: ExtractedReference, cx: &mut Context<Self>) {
@@ -2062,7 +2125,7 @@ impl ReaderView {
             });
         } else {
             let title = if r.title.trim().is_empty() {
-                r.raw.chars().take(120).collect::<String>()
+                safe_truncate_chars(r.raw.trim(), 120)
             } else {
                 r.title.clone()
             };
@@ -2104,7 +2167,7 @@ impl ReaderView {
             self.state.update(cx, |s, cx| {
                 s.toast(
                     "Using PDF-extracted references",
-                    Some("Add a DOI to this item to fetch Crossref/OpenAlex enrichment.".into()),
+                    Some("Add a DOI to this item to look up online references and citations.".into()),
                     ToastKind::Info,
                     cx,
                 );
@@ -2392,43 +2455,48 @@ impl ReaderView {
             if let Some(ref path) = self.file_path {
                 if std::path::Path::new(path).is_file() {
                     #[cfg(target_os = "windows")]
-                    let launched = std::process::Command::new("cmd")
+                    let spawn_res = std::process::Command::new("cmd")
                         .args(["/C", "start", "", path.as_str()])
-                        .spawn()
-                        .is_ok();
+                        .spawn();
                     #[cfg(target_os = "macos")]
-                    let launched = std::process::Command::new("open")
-                        .arg(path)
-                        .spawn()
-                        .is_ok();
-                    #[cfg(all(unix, not(target_os = "macos")))]
-                    let launched = std::process::Command::new("xdg-open")
-                        .arg(path)
-                        .spawn()
-                        .is_ok();
+                    let spawn_res = std::process::Command::new("open").arg(path).spawn();
+                    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                    let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
 
-                    if launched {
-                        let name = std::path::Path::new(path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| self.title.clone());
-                        self.state.update(cx, |s, cx| {
-                            s.toast(
-                                "Opened PDF for printing",
-                                Some(name),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        });
-                        return;
+                    match spawn_res {
+                        Ok(_) => {
+                            let name = std::path::Path::new(path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| self.title.clone());
+                            self.state.update(cx, |s, cx| {
+                                s.toast(
+                                    "Opened PDF for printing",
+                                    Some(name),
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            self.state.update(cx, |s, cx| {
+                                s.toast(
+                                    "Could not open PDF for printing",
+                                    Some(err.to_string()),
+                                    ToastKind::Error,
+                                    cx,
+                                );
+                            });
+                        }
                     }
+                    return;
                 }
             }
         }
         self.state.update(cx, |s, cx| {
             s.toast(
                 "Print PDF",
-                Some("Demo document — attach a local PDF file to print via system viewer.".into()),
+                Some("Sample document — attach a local PDF file to print.".into()),
                 ToastKind::Info,
                 cx,
             );
@@ -2541,6 +2609,7 @@ impl ReaderView {
         }
         self.pending_pages.insert(key);
         let bytes = Arc::clone(&doc.bytes);
+        let cache_gen = self.cache_generation;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
@@ -2550,6 +2619,9 @@ impl ReaderView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.pending_pages.remove(&key);
+                if view.cache_generation != cache_gen {
+                    return;
+                }
                 if let Some(image) = result {
                     view.rendered_pages.insert(key, image);
                     view.trim_page_cache();
@@ -3368,13 +3440,10 @@ impl ReaderView {
             format!("Sticky Note · p. {}", sel.page_index + 1)
         } else {
             let trimmed = sel.text.trim();
-            if trimmed.chars().count() > 34 {
-                let short: String = trimmed.chars().take(34).collect();
-                format!("“{short}…”")
-            } else if trimmed.is_empty() {
+            if trimmed.is_empty() {
                 format!("Selection · p. {}", sel.page_index + 1)
             } else {
-                format!("“{trimmed}”")
+                format!("“{}”", safe_truncate_chars(trimmed, 34))
             }
         };
 
@@ -3867,18 +3936,12 @@ impl ReaderView {
                 {
                     let base_col = parse_hex_color(&ann.color).unwrap_or(theme.amber);
                     let is_selected = selected_ann_id.as_deref() == Some(ann.id.as_str());
-                    let rects_to_draw: Vec<NormalizedRect> = if ann.rects.is_empty()
-                        && ann.annotation_type == "ink"
-                    {
-                        vec![anchor_rect_for_annotation(ann)]
-                    } else {
-                        ann.rects.clone()
-                    };
+                    let rects_to_draw = overlay_rects_for_annotation(ann);
 
                     for (r_idx, raw_rect) in rects_to_draw.iter().enumerate() {
                         let r = raw_rect.rotate(rot);
-                        let lx = r.x * disp_w;
-                        let ty = r.y * disp_h;
+                        let lx = (r.x * disp_w).clamp(0.0, disp_w);
+                        let ty = (r.y * disp_h).clamp(0.0, disp_h);
                         let rw = (r.w * disp_w).max(6.0);
                         let rh = (r.h * disp_h).max(6.0);
                         let click_ann_id = ann.id.clone();
@@ -4362,7 +4425,10 @@ impl ReaderView {
                     }
                     let is_active = match_idx == self.active_match_idx;
                     for raw_rect in &m.rects {
-                        let r = raw_rect.rotate(rot);
+                        let Some(safe_rect) = sanitize_overlay_rect(*raw_rect) else {
+                            continue;
+                        };
+                        let r = safe_rect.rotate(rot);
                         let lx = (r.x * disp_w - 2.0).max(0.0);
                         let ty = (r.y * disp_h - 1.5).max(0.0);
                         let rw = (r.w * disp_w + 4.0).max(8.0);
@@ -4412,7 +4478,7 @@ impl ReaderView {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Demo document — attach a local PDF file to view it natively"),
+                            .child("Sample document — attach a local PDF file to view your own paper"),
                     ),
             );
         }
@@ -4431,10 +4497,15 @@ impl ReaderView {
             .map(|b| f32::from(b.size.height).max(240.0))
             .unwrap_or(est_pane_h);
 
+        let total_raw_pages = self.doc.as_deref().map_or(0, PdfDocumentData::page_count);
         let anchor_to_pane = |raw_page: usize, raw_rect: NormalizedRect| -> Option<(NormalizedRect, f32, f32)> {
+            if raw_page >= total_raw_pages {
+                return None;
+            }
+            let safe_rect = sanitize_overlay_rect(raw_rect)?;
             let (row_top, disp_w, disp_h) = page_layout.get(&raw_page).copied()?;
             let rot = self.effective_page_rotation(raw_page);
-            let r = raw_rect.rotate(rot);
+            let r = safe_rect.rotate(rot);
 
             let page_left_in_pane = match (self.page_bounds.borrow().get(&raw_page).copied(), pane_b_opt) {
                 (Some(pb), Some(paneb)) => f32::from(pb.left()) - f32::from(paneb.left()),
@@ -4447,6 +4518,9 @@ impl ReaderView {
             let ay = page_top_in_pane + r.y * disp_h;
             let aw = (r.w * disp_w).max(12.0);
             let ah = (r.h * disp_h).max(12.0);
+            if !ax.is_finite() || !ay.is_finite() || !aw.is_finite() || !ah.is_finite() {
+                return None;
+            }
 
             // Hide card if the anchor has scrolled completely outside the visible PDF pane.
             if ay + ah < -8.0 || ay > pane_h + 8.0 {
@@ -4907,5 +4981,86 @@ impl ReaderView {
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_rect_sticky_notes_and_non_finite_rects_are_handled_safely() {
+        // Sticky note with no bounding box (foreign record) produces zero overlay rects without panicking.
+        let empty_note = ReaderAnnotation {
+            id: "NOTE_EMPTY".into(),
+            annotation_type: "note".into(),
+            text: None,
+            comment: "Foreign sticky note without rects".into(),
+            color: "#ffd400".into(),
+            page_index: 99, // out-of-range page index
+            rects: Vec::new(),
+            author_name: "External".into(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        assert!(overlay_rects_for_annotation(&empty_note).is_empty());
+        let fallback_anchor = anchor_rect_for_annotation(&empty_note);
+        assert!(sanitize_overlay_rect(fallback_anchor).is_some());
+
+        // Highlight with NaN/Infinity/negative coordinates filters bad rects and clamps valid ones.
+        let bad_hl = ReaderAnnotation {
+            id: "HL_BAD".into(),
+            annotation_type: "highlight".into(),
+            text: Some("Passage".into()),
+            comment: String::new(),
+            color: "#ffd400".into(),
+            page_index: 0,
+            rects: vec![
+                NormalizedRect {
+                    x: f32::NAN,
+                    y: 0.2,
+                    w: 0.3,
+                    h: 0.02,
+                },
+                NormalizedRect {
+                    x: f32::INFINITY,
+                    y: 0.2,
+                    w: 0.3,
+                    h: 0.02,
+                },
+                NormalizedRect {
+                    x: -0.25,
+                    y: -0.10,
+                    w: 1.50,
+                    h: 0.05,
+                },
+            ],
+            author_name: "External".into(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        let safe = overlay_rects_for_annotation(&bad_hl);
+        assert_eq!(safe.len(), 1);
+        assert_eq!(safe[0].x, 0.0);
+        assert_eq!(safe[0].y, 0.0);
+        assert!(safe[0].w >= 0.0 && safe[0].w <= 1.0);
+        assert!(safe[0].h >= 0.0 && safe[0].h <= 1.0);
+
+        // Ink annotation with empty rects but valid stroke falls back to finite clamped bounds.
+        let ink = ReaderAnnotation {
+            id: "INK_OK".into(),
+            annotation_type: "ink".into(),
+            text: None,
+            comment: String::new(),
+            color: "#ff6666".into(),
+            page_index: 0,
+            rects: Vec::new(),
+            author_name: "You".into(),
+            tags: Vec::new(),
+            ink_paths: vec![vec![(0.10, 0.20), (0.35, 0.40)]],
+        };
+        let ink_rects = overlay_rects_for_annotation(&ink);
+        assert_eq!(ink_rects.len(), 1);
+        assert!((ink_rects[0].x - 0.10).abs() < 1e-4);
     }
 }

@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable, FontWeight, Hsla,
-    ObjectFit, SharedString, Stateful, div, img, prelude::*, px,
+    AnyElement, AsyncApp, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable,
+    FontWeight, Hsla, ObjectFit, PathPromptOptions, SharedString, Stateful, WeakEntity, div, img,
+    prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
@@ -11,6 +12,7 @@ use zn_db::db::items::get_item_detail;
 use zn_ui_state::{
     ChildSummary, ItemDetail, ItemTag, LibraryView, PluginSectionDef, RelatedItem, ToastKind,
 };
+use zn_ui_theme::bidi::{Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{
     ThemeTokens, collection_folder_color, count_badge, icon, icon_button, item_type_icon,
     item_type_label, parse_hex_color, with_alpha,
@@ -20,8 +22,9 @@ use crate::plugin_view::render_plugin_section;
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, citation_key_of, collection_path,
-    data_str, extract_creators, first_note_title, fmt_timestamp, format_file_size,
-    is_image_attachment, open_external_url, parse_css_color, reveal_in_explorer,
+    data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
+    format_file_size, is_image_attachment, open_external_url, parse_css_color,
+    reveal_in_file_manager,
 };
 use crate::views::render_note_editor_box;
 use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
@@ -250,7 +253,59 @@ pub fn render_info_section(
         .lines()
         .any(|l| l.trim_start().starts_with("Citation Key:"));
     let item_type_str = item_type_label(data_str(detail, "itemType"));
-    let creators = extract_creators(detail);
+    let item_lang = {
+        let l = data_str(detail, "language").trim();
+        (!l.is_empty()).then_some(l)
+    };
+    let raw_creators: Vec<(usize, crate::util::CreatorDisplay)> = detail
+        .data
+        .get("creators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, c)| {
+                    let ctype = c
+                        .get("creatorType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("author")
+                        .to_owned();
+                    let full_name = if let Some(name) = c.get("name").and_then(Value::as_str) {
+                        name.trim().to_owned()
+                    } else {
+                        let first = c
+                            .get("firstName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        let last = c
+                            .get("lastName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        match (first.is_empty(), last.is_empty()) {
+                            (false, false) => format!("{first} {last}"),
+                            (false, true) => first.to_owned(),
+                            (true, false) => last.to_owned(),
+                            (true, true) => String::new(),
+                        }
+                    };
+                    if full_name.is_empty() {
+                        return None;
+                    }
+                    let label = crate::util::creator_type_label(&ctype).to_owned();
+                    Some((
+                        idx,
+                        crate::util::CreatorDisplay {
+                            creator_type: ctype,
+                            label,
+                            full_name,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let expanded_creators = view.expanded_creators;
 
     let plugin_header_badge = if !plugin_sections.is_empty() {
@@ -457,71 +512,281 @@ pub fn render_info_section(
                 ));
             }
 
-            // Creators list
-            if creators.is_empty() {
+            // Creators list (inline add, edit name, click-to-cycle role, remove)
+            let is_adding_creator = editing_field.as_deref() == Some("creator:new");
+            let total_creators = raw_creators.len();
+            let limit = if total_creators <= COLLAPSE_CREATORS_AT || expanded_creators {
+                total_creators
+            } else {
+                SHOW_CREATORS_WHEN_COLLAPSED
+            };
+
+            for (raw_idx, creator) in raw_creators.iter().take(limit) {
+                let raw_idx = *raw_idx;
+                let role_label = &creator.label;
+                let full_name = &creator.full_name;
+                let edit_field_id = format!("creator:{raw_idx}");
+                let is_editing_creator = editing_field.as_deref() == Some(edit_field_id.as_str());
+                let key_role = item_key.clone();
+                let key_rm = item_key.clone();
+                let role_hover = theme.accent;
+                let name_hover = with_alpha(theme.muted, 0.6);
+
+                let role_pill = div()
+                    .id(SharedString::from(format!("ip-creator-role-{raw_idx}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(5.))
+                    .py(px(1.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(role_hover))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.cycle_creator_role(&key_role, raw_idx, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(role_label.clone()),
+                    )
+                    .child(icon("chevrons-up-down", 10., theme.muted_foreground));
+
+                let value_el: AnyElement = if is_editing_creator {
+                    div()
+                        .w_full()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.ring)
+                        .bg(theme.background)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .child(view.field_input.clone())
+                        .into_any_element()
+                } else {
+                    let c_dir = field_direction("creator", None, item_lang).resolve(full_name);
+                    let c_rtl = c_dir == Dir::Rtl;
+                    let display_name = if c_rtl {
+                        bidi_isolate(full_name, Dir::Rtl)
+                    } else {
+                        full_name.clone()
+                    };
+                    let edit_name = full_name.clone();
+                    let edit_key = edit_field_id.clone();
+
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .w_full()
+                        .border_b_1()
+                        .border_color(theme.border_soft)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ip-creator-name-{raw_idx}")))
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(4.))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .cursor(CursorStyle::IBeam)
+                                .hover(move |s| s.bg(name_hover))
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.begin_field_edit(
+                                        &edit_key,
+                                        edit_name.clone(),
+                                        13.0,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(13. * theme.scale))
+                                        .line_height(px(18. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .when(c_rtl, |d| d.text_right())
+                                        .child(display_name),
+                                ),
+                        )
+                        .child(
+                            icon_button(
+                                SharedString::from(format!("ip-creator-rm-{raw_idx}")),
+                                "x",
+                                18.,
+                                11.,
+                                false,
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_creator(&key_rm, raw_idx, cx);
+                            })),
+                        )
+                        .into_any_element()
+                };
+
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_x(px(12.))
+                        .py(px(2.))
+                        .w_full()
+                        .child(
+                            div()
+                                .w(px(104.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .pt(px(2.))
+                                .overflow_hidden()
+                                .child(role_pill),
+                        )
+                        .child(div().flex_1().min_w_0().child(value_el)),
+                );
+            }
+
+            if total_creators > COLLAPSE_CREATORS_AT {
+                let hidden = total_creators.saturating_sub(limit);
+                let primary = theme.primary;
+                let toggle_label = if hidden > 0 {
+                    format!("Show {hidden} more…")
+                } else {
+                    "Show fewer".to_owned()
+                };
+                col = col.child(render_meta_row(
+                    "",
+                    None,
+                    div()
+                        .id("ip-creators-toggle")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(primary)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.expanded_creators = !this.expanded_creators;
+                            cx.notify();
+                        }))
+                        .child(toggle_label)
+                        .into_any_element(),
+                    theme,
+                ));
+            }
+
+            if is_adding_creator {
                 col = col.child(render_meta_row(
                     "Author",
                     None,
                     div()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .text_size(px(13. * theme.scale))
-                        .text_color(with_alpha(theme.muted_foreground, 0.7))
-                        .child("—")
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .w_full()
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.ring)
+                                .bg(theme.background)
+                                .px(px(6.))
+                                .py(px(2.))
+                                .child(view.field_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .id("ip-creator-add-save")
+                                        .flex()
+                                        .h(px(22.))
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .bg(theme.primary)
+                                        .px(px(8.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.commit_field_edit(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary_foreground)
+                                                .child("Add"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ip-creator-add-cancel")
+                                        .flex()
+                                        .h(px(22.))
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .px(px(7.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.cancel_field_edit(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Cancel"),
+                                        ),
+                                ),
+                        )
                         .into_any_element(),
                     theme,
                 ));
             } else {
-                let total = creators.len();
-                let limit = if total <= COLLAPSE_CREATORS_AT || expanded_creators {
-                    total
-                } else {
-                    SHOW_CREATORS_WHEN_COLLAPSED
-                };
-                for c in creators.iter().take(limit) {
-                    col = col.child(render_meta_row(
-                        &c.label,
-                        None,
-                        div()
-                            .px(px(6.))
-                            .py(px(3.))
-                            .border_b_1()
-                            .border_color(theme.border_soft)
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(18. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(c.full_name.clone())
-                            .into_any_element(),
-                        theme,
-                    ));
-                }
-                if total > COLLAPSE_CREATORS_AT {
-                    let hidden = total.saturating_sub(limit);
-                    let primary = theme.primary;
-                    let toggle_label = if hidden > 0 {
-                        format!("Show {hidden} more…")
-                    } else {
-                        "Show fewer".to_owned()
-                    };
-                    col = col.child(render_meta_row(
-                        "",
-                        None,
-                        div()
-                            .id("ip-creators-toggle")
-                            .px(px(6.))
-                            .py(px(2.))
-                            .cursor_pointer()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(primary)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.expanded_creators = !this.expanded_creators;
-                                cx.notify();
-                            }))
-                            .child(toggle_label)
-                            .into_any_element(),
-                        theme,
-                    ));
-                }
+                let add_label = if total_creators == 0 { "Author" } else { "" };
+                let hover_add = theme.accent;
+                col = col.child(render_meta_row(
+                    add_label,
+                    None,
+                    div()
+                        .id("ip-creator-add")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .w(px(110.))
+                        .rounded(px(5.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_add))
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.begin_field_edit("creator:new", String::new(), 13.0, window, cx);
+                        }))
+                        .child(icon("plus", 12., theme.primary))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary)
+                                .whitespace_nowrap()
+                                .child("Add creator"),
+                        )
+                        .into_any_element(),
+                    theme,
+                ));
             }
 
             // Metadata fields (click-to-edit)
@@ -558,8 +823,27 @@ pub fn render_info_section(
                         .into_any_element()
                 } else {
                     let is_empty = raw_val.is_empty();
+                    let f_dir = field_direction(field_key, None, item_lang).resolve(&raw_val);
+                    let f_rtl = !is_empty && f_dir == Dir::Rtl;
+                    let strict_ltr = matches!(
+                        field_key,
+                        "DOI"
+                            | "ISBN"
+                            | "ISSN"
+                            | "url"
+                            | "pages"
+                            | "citationKey"
+                            | "volume"
+                            | "issue"
+                            | "language"
+                            | "extra"
+                    );
                     let display = if is_empty {
                         "—".to_owned()
+                    } else if f_rtl {
+                        bidi_isolate(&raw_val, Dir::Rtl)
+                    } else if strict_ltr {
+                        bidi_isolate(&raw_val, Dir::Ltr)
                     } else {
                         raw_val.clone()
                     };
@@ -590,6 +874,7 @@ pub fn render_info_section(
                                 .text_size(px(13. * theme.scale))
                                 .line_height(px(18. * theme.scale))
                                 .text_color(text_color)
+                                .when(f_rtl, |d| d.text_right())
                                 .child(display),
                         )
                         .into_any_element()
@@ -598,7 +883,7 @@ pub fn render_info_section(
                 col = col.child(render_meta_row(label, field_icon, val_el, theme));
             }
 
-            // Read-only timestamps: Date Added & Date Modified
+            // Read-only timestamps: Date Added & Date Modified (strictly LTR)
             let date_added = fmt_timestamp(data_str(detail, "dateAdded"));
             let date_modified = fmt_timestamp(data_str(detail, "dateModified"));
 
@@ -613,7 +898,7 @@ pub fn render_info_section(
                     .child(if date_added.is_empty() {
                         "—".to_owned()
                     } else {
-                        date_added
+                        bidi_isolate(&date_added, Dir::Ltr)
                     })
                     .into_any_element(),
                 theme,
@@ -629,7 +914,7 @@ pub fn render_info_section(
                     .child(if date_modified.is_empty() {
                         "—".to_owned()
                     } else {
-                        date_modified
+                        bidi_isolate(&date_modified, Dir::Ltr)
                     })
                     .into_any_element(),
                 theme,
@@ -651,6 +936,10 @@ pub fn render_abstract_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let abstract_text = data_str(detail, "abstractNote").to_owned();
+    let item_lang = {
+        let l = data_str(detail, "language").trim();
+        (!l.is_empty()).then_some(l)
+    };
     let is_editing = view.state.read(cx).editing_field.as_deref() == Some("abstractNote");
 
     render_section_frame(
@@ -731,8 +1020,12 @@ pub fn render_abstract_section(
                     )
             } else {
                 let is_empty = abstract_text.is_empty();
+                let abs_dir = field_direction("abstractNote", None, item_lang).resolve(&abstract_text);
+                let abs_rtl = !is_empty && abs_dir == Dir::Rtl;
                 let display = if is_empty {
                     "Add abstract…".to_owned()
+                } else if abs_rtl {
+                    bidi_isolate(&abstract_text, Dir::Rtl)
                 } else {
                     abstract_text.clone()
                 };
@@ -768,6 +1061,7 @@ pub fn render_abstract_section(
                                 .text_size(px(13. * theme.scale))
                                 .line_height(px(19. * theme.scale))
                                 .text_color(fg)
+                                .when(abs_rtl, |d| d.text_right())
                                 .child(display),
                         ),
                 )
@@ -893,11 +1187,7 @@ pub fn render_notes_section(
                         let pill_bg = with_alpha(accent, if theme.dark { 0.22 } else { 0.18 });
                         let pill_hover = with_alpha(accent, if theme.dark { 0.34 } else { 0.30 });
                         let pill_border = with_alpha(accent, 0.50);
-                        let snippet_display: String = if bl.text.chars().count() > 38 {
-                            format!("{}…", bl.text.chars().take(38).collect::<String>())
-                        } else {
-                            bl.text.clone()
-                        };
+                        let snippet_display = safe_truncate_chars(&bl.text, 38);
                         let page_tag = bl
                             .page_label
                             .as_deref()
@@ -1000,7 +1290,9 @@ pub fn render_notes_section(
                                 }
                             }))
                             .child(icon("sticky-note", 15., theme.amber))
-                            .child(
+                            .child({
+                                let note_rtl = is_rtl(&display_title);
+                                let note_title_display = auto_bidi(&display_title);
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -1008,8 +1300,9 @@ pub fn render_notes_section(
                                     .whitespace_nowrap()
                                     .text_size(px(13. * theme.scale))
                                     .text_color(theme.foreground)
-                                    .child(display_title),
-                            )
+                                    .when(note_rtl, |d| d.text_right())
+                                    .child(note_title_display)
+                            })
                             .child(
                                 icon_button(
                                     SharedString::from(format!("ip-note-edit-btn-{nk}")),
@@ -1170,7 +1463,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-uri",
                         "link",
-                        "Attach URI…",
+                        "Attach Web Link…",
                         theme,
                     )
                     .when(attach_mode == AttachFormMode::LinkedUrl, |d| {
@@ -1233,10 +1526,73 @@ pub fn render_attachments_section(
                                 .child(if is_file {
                                     "ATTACH LOCAL FILE"
                                 } else {
-                                    "ATTACH LINK TO URI"
+                                    "ATTACH WEB LINK"
                                 }),
                         )
-                        .child(div().w_full().child(view.attach_path_input.clone()))
+                        .child(if is_file {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .w_full()
+                                .child(div().flex_1().min_w_0().child(view.attach_path_input.clone()))
+                                .child(
+                                    render_small_action_btn(
+                                        "ip-att-form-browse",
+                                        "folder-open",
+                                        "Browse…",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: true,
+                                            directories: false,
+                                            multiple: false,
+                                            prompt: Some("Select a file to attach".into()),
+                                        });
+                                        cx.spawn(async move |this: WeakEntity<ItemPaneView>, cx: &mut AsyncApp| {
+                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                if let Some(first) = paths.into_iter().next() {
+                                                    let path_str =
+                                                        first.to_string_lossy().into_owned();
+                                                    let filename = first
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .map(str::to_owned);
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        view.attach_path_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_text(path_str, cx);
+                                                            },
+                                                        );
+                                                        if view
+                                                            .attach_title_input
+                                                            .read(cx)
+                                                            .text()
+                                                            .trim()
+                                                            .is_empty()
+                                                        {
+                                                            if let Some(name) = filename {
+                                                                view.attach_title_input.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        inp.set_text(name, cx);
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                                )
+                        } else {
+                            div().w_full().child(view.attach_path_input.clone())
+                        })
                         .child(div().w_full().child(view.attach_title_input.clone()))
                         .child(
                             div()
@@ -1581,11 +1937,11 @@ pub fn render_attachments_section(
                     "linked_file"
                 };
                 let mode_badge = if is_url {
-                    "URL"
+                    "Web Link"
                 } else if is_linked_file {
-                    "Linked"
+                    "Linked File"
                 } else {
-                    "Stored"
+                    "Stored Copy"
                 };
 
                 list = list.child(
@@ -1794,18 +2150,19 @@ pub fn render_attachments_section(
                                                     "ip-att-act-reveal-{att_key}"
                                                 )),
                                                 "folder-open",
-                                                "Explorer",
+                                                file_manager_button_label(),
                                                 theme,
                                             )
                                             .on_click(cx.listener(
                                                 move |this, _ev, _window, cx| {
                                                     cx.stop_propagation();
+                                                    let fm = file_manager_name();
                                                     match reveal_path.as_deref() {
-                                                        Some(p) => match reveal_in_explorer(p) {
+                                                        Some(p) => match reveal_in_file_manager(p) {
                                                             Ok(()) => {
                                                                 this.state.update(cx, |s, cx| {
                                                                     s.toast(
-                                                                        "Revealed in Explorer",
+                                                                        format!("Revealed in {fm}"),
                                                                         Some(p.to_owned()),
                                                                         ToastKind::Info,
                                                                         cx,
@@ -1815,7 +2172,7 @@ pub fn render_attachments_section(
                                                             Err(e) => {
                                                                 this.state.update(cx, |s, cx| {
                                                                     s.toast(
-                                                                        "Could not open Explorer",
+                                                                        format!("Could not open {fm}"),
                                                                         Some(e),
                                                                         ToastKind::Error,
                                                                         cx,
@@ -1844,9 +2201,9 @@ pub fn render_attachments_section(
                                                 )),
                                                 "arrow-left-right",
                                                 if is_linked_file {
-                                                    "→ Stored"
+                                                    "→ Stored Copy"
                                                 } else {
-                                                    "→ Linked"
+                                                    "→ Linked File"
                                                 },
                                                 theme,
                                             )
@@ -1871,9 +2228,9 @@ pub fn render_attachments_section(
                                                             "Updated storage mode",
                                                             Some(
                                                                 if next_mode == "linked_file" {
-                                                                    "Switched to Linked file"
+                                                                    "Switched to Linked File"
                                                                 } else {
-                                                                    "Switched to Stored file"
+                                                                    "Switched to Stored Copy"
                                                                 }
                                                                 .into(),
                                                             ),
@@ -2054,6 +2411,7 @@ fn render_tag_chip(
     item_key: &str,
     tag: &ItemTag,
     hex_color: Option<&str>,
+    item_lang: Option<&str>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
@@ -2082,6 +2440,13 @@ fn render_tag_chip(
 
     let key_owned = item_key.to_owned();
     let tag_owned = tag.tag.clone();
+    let tag_dir = field_direction("tags", None, item_lang).resolve(&tag.tag);
+    let tag_rtl = tag_dir == Dir::Rtl;
+    let tag_display = if tag_rtl {
+        bidi_isolate(&tag.tag, Dir::Rtl)
+    } else {
+        tag.tag.clone()
+    };
 
     div()
         .flex()
@@ -2101,7 +2466,8 @@ fn render_tag_chip(
                 .text_size(px(12. * theme.scale))
                 .text_color(fg)
                 .whitespace_nowrap()
-                .child(tag.tag.clone()),
+                .when(tag_rtl, |d| d.text_right())
+                .child(tag_display),
         )
         .child(
             icon_button(
@@ -2128,6 +2494,10 @@ pub fn render_tags_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let item_key = data_str(detail, "key").to_owned();
+    let item_lang = {
+        let l = data_str(detail, "language").trim();
+        (!l.is_empty()).then_some(l)
+    };
     let tag_colors = view.state.read(cx).tag_colors.clone();
     let mut tags = detail.tags.clone();
     tags.sort_by(|a, b| a.tag.to_ascii_lowercase().cmp(&b.tag.to_ascii_lowercase()));
@@ -2147,7 +2517,7 @@ pub fn render_tags_section(
             let mut chips = Vec::with_capacity(tags.len());
             for t in &tags {
                 let hex = tag_colors.get(&t.tag).map(|tc| tc.color.as_str());
-                chips.push(render_tag_chip(&item_key, t, hex, theme, cx));
+                chips.push(render_tag_chip(&item_key, t, hex, item_lang, theme, cx));
             }
 
             div()
@@ -2465,11 +2835,11 @@ fn collect_annotation_backlinks(blocks: &[NoteBlock]) -> Vec<AnnotationBackLinkI
     for block in blocks {
         match block {
             NoteBlock::Heading { runs, .. }
-            | NoteBlock::Paragraph { runs }
-            | NoteBlock::Blockquote { runs } => scan_runs(runs),
+            | NoteBlock::Paragraph { runs, .. }
+            | NoteBlock::Blockquote { runs, .. } => scan_runs(runs),
             NoteBlock::BulletList { items } | NoteBlock::OrderedList { items } => {
                 for item in items {
-                    scan_runs(item);
+                    scan_runs(&item.runs);
                 }
             }
             _ => {}

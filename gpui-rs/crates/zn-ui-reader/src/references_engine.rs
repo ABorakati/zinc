@@ -10,9 +10,10 @@ use ureq::http::{Method, Request as HttpCrateRequest};
 use zn_connector::references::ids::{item_doi, normalize_doi, normalize_title, word_overlap};
 use zn_connector::references::parse::{parse_entry, split_entries};
 use zn_connector::references::sources::{
-    RefCore, USER_AGENT, crossref_ref_to_core, doi_in_path, oa_work_to_ref, short_oa_id,
+    RefCore, USER_AGENT, crossref_ref_to_core, oa_work_to_ref, short_oa_id,
 };
 use zn_db::db::items::ItemSummary;
+use zn_ui_theme::bidi::safe_truncate_chars;
 
 use crate::pdf_engine::{NormalizedRect, PdfDocumentData, TextWord};
 
@@ -776,18 +777,7 @@ fn parse_reference_chunk(
         .title
         .filter(|t| !t.trim().is_empty())
         .or_else(|| extract_quoted_title(&raw))
-        .unwrap_or_else(|| {
-            let trimmed = raw.trim();
-            if trimmed.len() > 180 {
-                let mut end = 180;
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}…", trimmed[..end].trim_end())
-            } else {
-                trimmed.to_owned()
-            }
-        });
+        .unwrap_or_else(|| safe_truncate_chars(raw.trim(), 180));
 
     let venue = extract_venue(&raw, &title);
 
@@ -1135,37 +1125,38 @@ pub fn match_cited_by_to_library(entries: &mut [CitedByEntry], library_items: &[
 // Demo Cited-By & Online OpenAlex / Crossref fetchers
 // ------------------------------------------------------------------------------------------------
 
-/// Provides 3 realistic citing papers for the built-in demo PDF.
+/// Provides 3 realistic citing papers for the built-in sample manuscript.
 pub fn demo_cited_by_for_title(title: &str) -> Vec<CitedByEntry> {
     let topic = if title.trim().is_empty() {
-        "Pure-Rust PDF Rendering"
+        "Enhanced Recovery After Surgery Protocols"
     } else {
         title.trim()
     };
     vec![
         CitedByEntry {
             title: format!(
-                "Zero-Copy GPU Rasterization for Scholarly PDF Readers: Extending {topic}"
+                "Multicentre Implementation of {topic}: Prospective Adherence and 90-Day Outcomes"
             ),
             authors: vec!["Nakamura H".into(), "Patel R".into(), "Lindqvist E".into()],
             year: Some("2026".into()),
-            venue: Some("ACM Symposium on Document Engineering (DocEng)".into()),
-            doi: Some("10.1145/3681204.3681219".into()),
+            venue: Some("Annals of Surgery".into()),
+            doi: Some("10.1097/sla.0000000000006219".into()),
             citation_count: Some(18),
             in_library_key: None,
         },
         CitedByEntry {
-            title: "Perceptual Contrast Preservation in Color-Inverting Dark Mode Typography"
+            title: "Opioid-Sparing Multimodal Analgesia in Major Hepatic Resection: A Randomized Trial"
                 .into(),
             authors: vec!["Okafor C".into(), "Sorensen M".into()],
             year: Some("2025".into()),
-            venue: Some("IEEE Transactions on Visualization and Computer Graphics".into()),
-            doi: Some("10.1109/tvcg.2025.3398412".into()),
+            venue: Some("British Journal of Surgery".into()),
+            doi: Some("10.1093/bjs/znaf142".into()),
             citation_count: Some(42),
             in_library_key: None,
         },
         CitedByEntry {
-            title: "Local-First Bibliographic Graphs and Incremental PDF Annotation Storage".into(),
+            title: "Prehabilitation and Early Mobilization in Orthotopic Liver Transplantation Cohorts"
+                .into(),
             authors: vec![
                 "Alvarez S".into(),
                 "Chen W".into(),
@@ -1173,12 +1164,44 @@ pub fn demo_cited_by_for_title(title: &str) -> Vec<CitedByEntry> {
                 "Bhattacharya A".into(),
             ],
             year: Some("2025".into()),
-            venue: Some("International Journal on Digital Libraries".into()),
-            doi: Some("10.1007/s00799-025-00412-8".into()),
+            venue: Some("Liver Transplantation".into()),
+            doi: Some("10.1097/lvt.0000000000000412".into()),
             citation_count: Some(27),
             in_library_key: None,
         },
     ]
+}
+
+/// Percent-encode a DOI for safe embedding in Crossref and OpenAlex API URLs.
+///
+/// Encodes every byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`),
+/// including `/`, `;`, `(`, `)`, `<`, `>`, `#`, `?`, `%`, spaces, and UTF-8 bytes, so complex SICI
+/// or multi-slash DOIs never produce malformed URLs or truncated paths.
+pub fn percent_encode_doi(doi: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = doi.trim();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    for &byte in trimmed.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn crossref_work_url(doi: &str) -> String {
+    format!("{CROSSREF_API}/works/{}", percent_encode_doi(doi))
+}
+
+fn openalex_work_url(doi: &str, select: &str) -> String {
+    format!(
+        "{OPENALEX_API}/works/doi:{}?select={select}",
+        percent_encode_doi(doi)
+    )
 }
 
 fn build_http_agent() -> Agent {
@@ -1221,10 +1244,7 @@ pub fn fetch_openalex_cited_by(doi: &str) -> Result<Vec<CitedByEntry>> {
         bail!("invalid DOI: {doi}");
     };
     let agent = build_http_agent();
-    let work_url = format!(
-        "{OPENALEX_API}/works/doi:{}?select=id,cited_by_count",
-        doi_in_path(&clean_doi)
-    );
+    let work_url = openalex_work_url(&clean_doi, "id,cited_by_count");
     let work = http_get_json(&agent, &work_url)?;
     let Some(oa_id) = work.get("id").and_then(Value::as_str).map(short_oa_id) else {
         return Ok(Vec::new());
@@ -1318,7 +1338,7 @@ pub fn fetch_online_references(doi: &str) -> Result<Vec<ExtractedReference>> {
     let agent = build_http_agent();
 
     // 1. Crossref works endpoint.
-    let cr_url = format!("{CROSSREF_API}/works/{}", doi_in_path(&clean_doi));
+    let cr_url = crossref_work_url(&clean_doi);
     if let Ok(cr_json) = http_get_json(&agent, &cr_url) {
         if let Some(refs) = cr_json
             .get("message")
@@ -1338,10 +1358,7 @@ pub fn fetch_online_references(doi: &str) -> Result<Vec<ExtractedReference>> {
     }
 
     // 2. Fallback to OpenAlex referenced_works.
-    let oa_work_url = format!(
-        "{OPENALEX_API}/works/doi:{}?select=id,referenced_works",
-        doi_in_path(&clean_doi)
-    );
+    let oa_work_url = openalex_work_url(&clean_doi, "id,referenced_works");
     let work = http_get_json(&agent, &oa_work_url)?;
     let ids: Vec<String> = work
         .get("referenced_works")
@@ -1774,5 +1791,44 @@ mod tests {
         let entries = demo_cited_by_for_title("Quiet Paper Demo");
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().all(|e| !e.title.is_empty() && !e.authors.is_empty()));
+    }
+
+    #[test]
+    fn percent_encodes_complex_sici_and_special_char_dois() {
+        let sici = "10.1002/(SICI)1097-0142(19990515)85:10<2105::AID-CNCR2>3.0.CO;2-A";
+        let enc = percent_encode_doi(sici);
+        assert_eq!(
+            enc,
+            "10.1002%2F%28SICI%291097-0142%2819990515%2985%3A10%3C2105%3A%3AAID-CNCR2%3E3.0.CO%3B2-A"
+        );
+        assert!(!enc.contains('/'));
+        assert!(!enc.contains(';'));
+        assert!(!enc.contains('('));
+        assert!(!enc.contains(')'));
+        assert!(!enc.contains('<'));
+        assert!(!enc.contains('>'));
+
+        let tricky = "10.1000/a/b;c?q=1#frag 50%";
+        let enc_tricky = percent_encode_doi(tricky);
+        assert_eq!(
+            enc_tricky,
+            "10.1000%2Fa%2Fb%3Bc%3Fq%3D1%23frag%2050%25"
+        );
+        assert!(!enc_tricky.contains('?'));
+        assert!(!enc_tricky.contains('#'));
+        assert!(!enc_tricky.contains(' '));
+
+        // Verify built Crossref & OpenAlex URLs are valid HTTP URIs with no unencoded special chars.
+        let cr_url = crossref_work_url(sici);
+        let oa_url = openalex_work_url(tricky, "id,referenced_works");
+        assert!(
+            HttpCrateRequest::builder().uri(&cr_url).body(()).is_ok(),
+            "Crossref URL must parse cleanly: {cr_url}"
+        );
+        assert!(
+            HttpCrateRequest::builder().uri(&oa_url).body(()).is_ok(),
+            "OpenAlex URL must parse cleanly: {oa_url}"
+        );
+        assert!(oa_url.ends_with("?select=id,referenced_works"));
     }
 }

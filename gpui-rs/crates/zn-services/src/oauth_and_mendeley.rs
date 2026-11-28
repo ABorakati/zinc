@@ -341,41 +341,82 @@ pub struct MendeleyImportReport {
     pub message: String,
 }
 
-/// Scans default OS locations (on Windows `%LOCALAPPDATA%/Mendeley Ltd/Mendeley Desktop/`)
-/// for Mendeley Desktop SQLite library databases.
+/// Scans default OS locations across Windows, macOS, and Linux for Mendeley Desktop SQLite
+/// library databases:
+/// - Windows: `%LOCALAPPDATA%/Mendeley Ltd/Mendeley Desktop`
+/// - macOS: `~/Library/Application Support/Mendeley Desktop`
+/// - Linux: `~/.local/share/data/Mendeley Ltd./Mendeley Desktop`
 pub fn detect_default_mendeley_databases() -> Vec<PathBuf> {
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let home = std::env::var("HOME").ok();
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+    let roots = default_mendeley_roots(
+        local_app_data.as_deref(),
+        user_profile.as_deref(),
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+    );
+    detect_mendeley_databases_in_roots(&roots)
+}
+
+/// Computes the candidate Mendeley Desktop database directories for Windows, macOS, and Linux.
+pub fn default_mendeley_roots(
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        if !local_app_data.trim().is_empty() {
-            roots.push(
-                PathBuf::from(local_app_data)
-                    .join("Mendeley Ltd")
-                    .join("Mendeley Desktop"),
-            );
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let h = PathBuf::from(home);
-            roots.push(
-                h.join(".local")
-                    .join("share")
-                    .join("data")
-                    .join("Mendeley Ltd")
-                    .join("Mendeley Desktop"),
-            );
-            roots.push(
-                h.join("Library")
-                    .join("Application Support")
-                    .join("Mendeley Desktop"),
-            );
-        }
+
+    // Windows: %LOCALAPPDATA%/Mendeley Ltd/Mendeley Desktop
+    if let Some(local) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(
+            PathBuf::from(local)
+                .join("Mendeley Ltd")
+                .join("Mendeley Desktop"),
+        );
+    } else if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("Mendeley Ltd")
+                .join("Mendeley Desktop"),
+        );
     }
 
+    // Linux XDG override: $XDG_DATA_HOME/data/Mendeley Ltd./Mendeley Desktop
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(xdg).join("data");
+        roots.push(base.join("Mendeley Ltd.").join("Mendeley Desktop"));
+        roots.push(base.join("Mendeley Ltd").join("Mendeley Desktop"));
+    }
+
+    // macOS & Linux home-relative defaults
+    if let Some(h_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let h = PathBuf::from(h_raw);
+        // macOS: ~/Library/Application Support/Mendeley Desktop
+        roots.push(
+            h.join("Library")
+                .join("Application Support")
+                .join("Mendeley Desktop"),
+        );
+        // Linux: ~/.local/share/data/Mendeley Ltd./Mendeley Desktop (and non-dotted fallback)
+        let linux_data = h.join(".local").join("share").join("data");
+        roots.push(linux_data.join("Mendeley Ltd.").join("Mendeley Desktop"));
+        roots.push(linux_data.join("Mendeley Ltd").join("Mendeley Desktop"));
+    }
+
+    roots
+}
+
+/// Scans an explicit list of candidate directories for Mendeley `.sqlite` library databases.
+pub fn detect_mendeley_databases_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for dir in roots {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -397,7 +438,8 @@ pub fn detect_default_mendeley_databases() -> Vec<PathBuf> {
             if fname == "monitor.sqlite" || fname.contains("cache") {
                 continue;
             }
-            if seen.insert(path.clone()) {
+            let dedup_key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(dedup_key) {
                 found.push(path);
             }
         }
@@ -1082,5 +1124,68 @@ mod tests {
         assert_eq!(cs.item_count, 1);
 
         let _ = std::fs::remove_file(&mendeley_path);
+    }
+
+    #[test]
+    fn default_mendeley_roots_cover_windows_macos_and_linux() {
+        let roots = default_mendeley_roots(
+            Some(r"C:\Users\alice\AppData\Local"),
+            None,
+            Some("/home/alice"),
+            Some("/home/alice/.xdg-data"),
+        );
+
+        let normalized: Vec<String> = roots
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        assert!(
+            normalized
+                .iter()
+                .any(|p| p.ends_with("Mendeley Ltd/Mendeley Desktop")),
+            "expected Windows %LOCALAPPDATA%/Mendeley Ltd/Mendeley Desktop in {normalized:?}"
+        );
+        assert!(
+            normalized
+                .iter()
+                .any(|p| p.ends_with("Library/Application Support/Mendeley Desktop")),
+            "expected macOS ~/Library/Application Support/Mendeley Desktop in {normalized:?}"
+        );
+        assert!(
+            normalized
+                .iter()
+                .any(|p| p.ends_with(".local/share/data/Mendeley Ltd./Mendeley Desktop")),
+            "expected Linux ~/.local/share/data/Mendeley Ltd./Mendeley Desktop in {normalized:?}"
+        );
+
+        // Verify scanning a synthetic cross-platform directory picks up user DBs and ignores monitor/cache DBs.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-mendeley-roots-{}-{nanos}",
+            std::process::id()
+        ));
+        let linux_dir = tmp
+            .join(".local")
+            .join("share")
+            .join("data")
+            .join("Mendeley Ltd.")
+            .join("Mendeley Desktop");
+        std::fs::create_dir_all(&linux_dir).expect("create synthetic linux mendeley dir");
+        let user_db = linux_dir.join("alice@example.org@www.mendeley.com.sqlite");
+        let monitor_db = linux_dir.join("monitor.sqlite");
+        let cache_db = linux_dir.join("pdf-cache.sqlite");
+        std::fs::write(&user_db, b"").unwrap();
+        std::fs::write(&monitor_db, b"").unwrap();
+        std::fs::write(&cache_db, b"").unwrap();
+
+        let roots_tmp = default_mendeley_roots(None, None, Some(&tmp.to_string_lossy()), None);
+        let detected = detect_mendeley_databases_in_roots(&roots_tmp);
+        assert_eq!(detected, vec![user_db]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

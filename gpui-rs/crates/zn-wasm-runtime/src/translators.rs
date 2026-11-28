@@ -13,6 +13,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::translator_js::{
+    JsTranslatorResult, extract_embedded_metadata_fallback, run_web_translator_source,
+};
+
 /// Zotero translatorType bitmask: Import translator.
 pub const TRANSLATOR_IMPORT: u32 = 1;
 /// Zotero translatorType bitmask: Export translator.
@@ -334,6 +338,97 @@ impl TranslatorCatalog {
         fs::read_to_string(&meta.path)
             .with_context(|| format!("failed to read translator {}", meta.path.display()))
     }
+
+    /// Executes a specific Zotero web translator (by UUID) in QuickJS-NG against `(url, html)`.
+    pub fn run_web_translator(
+        &self,
+        translator_id: &str,
+        url: &str,
+        html: &str,
+        allow_network: bool,
+    ) -> Result<JsTranslatorResult> {
+        let meta = self
+            .find_by_id(translator_id)
+            .with_context(|| format!("translator not found: {translator_id}"))?;
+        let source = fs::read_to_string(&meta.path)
+            .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
+        run_web_translator_source(
+            &source,
+            &meta.translator_id,
+            &meta.label,
+            url,
+            html,
+            allow_network,
+        )
+    }
+
+    /// Matches candidate web translators by `target` regex in priority order, runs `detectWeb` +
+    /// `doWeb` in QuickJS-NG, and falls back to `extract_embedded_metadata_fallback` if no
+    /// site-specific translator yields items.
+    pub fn detect_and_translate_page(
+        &self,
+        url: &str,
+        html: &str,
+        allow_network: bool,
+    ) -> Result<JsTranslatorResult> {
+        let candidates = self.match_url(url);
+        let mut combined_logs = Vec::new();
+        let mut last_detected_type: Option<String> = None;
+
+        for meta in candidates {
+            let source = match fs::read_to_string(&meta.path) {
+                Ok(s) => s,
+                Err(err) => {
+                    combined_logs.push(format!("failed reading {}: {err}", meta.label));
+                    continue;
+                }
+            };
+            match run_web_translator_source(
+                &source,
+                &meta.translator_id,
+                &meta.label,
+                url,
+                html,
+                allow_network,
+            ) {
+                Ok(mut res) => {
+                    if !res.items.is_empty() {
+                        return Ok(res);
+                    }
+                    if res.detected_type.is_some() && last_detected_type.is_none() {
+                        last_detected_type = res.detected_type.take();
+                    }
+                    combined_logs.extend(res.logs);
+                }
+                Err(err) => {
+                    combined_logs.push(format!("{} failed: {err}", meta.label));
+                }
+            }
+        }
+
+        if let Some(item) = extract_embedded_metadata_fallback(url, html) {
+            let detected = item
+                .get("itemType")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(last_detected_type);
+            return Ok(JsTranslatorResult {
+                translator_id: "951c027d-74ac-47d4-a107-9c3069ab7b48".to_owned(),
+                translator_label: "Embedded Metadata".to_owned(),
+                detected_type: detected,
+                items: vec![item],
+                logs: combined_logs,
+            });
+        }
+
+        Ok(JsTranslatorResult {
+            translator_id: String::new(),
+            translator_label: String::new(),
+            detected_type: last_detected_type,
+            items: Vec::new(),
+            logs: combined_logs,
+        })
+    }
 }
 
 /// Parses the leading JSON metadata block of a Zotero translator `.js` file without executing JS.
@@ -407,6 +502,23 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             dirs.push(exe_dir.join("vendor").join("translators"));
+            dirs.push(exe_dir.join("vendor").join("zotero").join("translators"));
+            // macOS `.app/Contents/MacOS/<exe>` -> `.app/Contents/Resources/vendor/translators`
+            if let Some(contents_dir) = exe_dir.parent() {
+                dirs.push(
+                    contents_dir
+                        .join("Resources")
+                        .join("vendor")
+                        .join("translators"),
+                );
+                dirs.push(
+                    contents_dir
+                        .join("Resources")
+                        .join("vendor")
+                        .join("zotero")
+                        .join("translators"),
+                );
+            }
             dirs.push(exe_dir.join("translators"));
         }
     }

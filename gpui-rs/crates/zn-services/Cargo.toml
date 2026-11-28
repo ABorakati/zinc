@@ -22,3 +22,4 @@ zn-sync.workspace = true
 zn-connector.workspace = true
 zn-mcp.workspace = true
 zn-core.workspace = true
+zn-cite-runtime = { path = "../zn-cite-runtime" }

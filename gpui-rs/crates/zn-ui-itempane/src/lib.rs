@@ -86,6 +86,7 @@ pub struct ItemPaneView {
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
     pub(crate) bulk_collection_picker_open: bool,
+    active_edit: Option<(String, String, String)>,
     last_item_key: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -154,6 +155,7 @@ impl ItemPaneView {
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
             bulk_collection_picker_open: false,
+            active_edit: None,
             last_item_key: initial_key,
             _subscriptions: vec![
                 sub_state,
@@ -173,12 +175,26 @@ impl ItemPaneView {
     }
 
     fn on_state_changed(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (cur_key, editing_note) = {
+        let (cur_key, cur_editing_field, editing_note, multi_select) = {
             let s = state.read(cx);
-            (s.primary_selected.clone(), s.editing_note_key.clone())
+            (
+                s.primary_selected.clone(),
+                s.editing_field.clone(),
+                s.editing_note_key.clone(),
+                s.selected_keys.len() > 1,
+            )
         };
 
-        if cur_key != self.last_item_key {
+        let switching_item = cur_key != self.last_item_key || multi_select;
+        if switching_item {
+            let prev_key = self.last_item_key.clone();
+            // Auto-save any pending field or creator edit for `self.last_item_key` BEFORE switching items.
+            let pending = self.active_edit.take().or_else(|| {
+                match (prev_key.clone(), cur_editing_field.clone()) {
+                    (Some(k), Some(f)) => Some((k, f, String::new())),
+                    _ => None,
+                }
+            });
             self.last_item_key = cur_key;
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
@@ -188,6 +204,22 @@ impl ItemPaneView {
             self.locate_menu_open = false;
             self.attach_form_mode = AttachFormMode::None;
             self.adding_related = false;
+
+            if let Some((edit_item_key, edit_field, initial_val)) = pending {
+                if prev_key.as_deref() == Some(edit_item_key.as_str()) {
+                    let typed = self.field_input.read(cx).text().to_owned();
+                    if should_autosave_edit(&typed, &initial_val) {
+                        self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
+                    }
+                }
+            }
+        } else if cur_editing_field.is_none() && self.active_edit.is_some() {
+            if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
+                let typed = self.field_input.read(cx).text().to_owned();
+                if should_autosave_edit(&typed, &initial_val) {
+                    self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
+                }
+            }
         }
 
         // If `create_child_note` set `editing_note_key`, automatically open that note in Split mode.
@@ -325,8 +357,32 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Auto-save any previously open inline edit before switching to another field.
+        if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
+            if prev_field != field {
+                let typed = self.field_input.read(cx).text().to_owned();
+                if should_autosave_edit(&typed, &prev_initial) {
+                    self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
+                }
+            }
+        }
+
+        let placeholder = match field {
+            "date" => "e.g. 2024-05, Spring 2020, c. 1890…",
+            "creator:new" => "First Last or Last, First…",
+            f if f.starts_with("creator:") => "Creator name…",
+            _ => "",
+        };
+
+        let item_key = self
+            .last_item_key
+            .clone()
+            .or_else(|| self.state.read(cx).primary_selected.clone());
+        self.active_edit = item_key.map(|k| (k, field.to_owned(), initial.clone()));
+
         self.field_input.update(cx, |inp, cx| {
             inp.font_size = font_size;
+            inp.set_placeholder(placeholder, cx);
             inp.set_text(initial, cx);
         });
         let fh = self.field_input.read(cx).focus_handle(cx);
@@ -338,26 +394,153 @@ impl ItemPaneView {
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_edit.take();
         let (item_key, field) = {
             let s = self.state.read(cx);
-            (s.primary_selected.clone(), s.editing_field.clone())
+            (
+                active
+                    .as_ref()
+                    .map(|(k, _, _)| k.clone())
+                    .or_else(|| s.primary_selected.clone()),
+                active
+                    .as_ref()
+                    .map(|(_, f, _)| f.clone())
+                    .or_else(|| s.editing_field.clone()),
+            )
         };
         let value = self.field_input.read(cx).text().to_owned();
         self.state.update(cx, |s, cx| {
             s.editing_field = None;
-            if let (Some(key), Some(field_name)) = (item_key, field) {
-                let api_field = field_name.strip_prefix("header:").unwrap_or(&field_name);
-                s.patch_item_field(&key, api_field, Value::String(value), cx);
-            } else {
-                cx.notify();
-            }
+            cx.notify();
         });
+        if let (Some(key), Some(field_name)) = (item_key, field) {
+            self.apply_field_or_creator_patch(&key, &field_name, value, cx);
+        }
     }
 
     pub(crate) fn cancel_field_edit(&mut self, cx: &mut Context<Self>) {
+        self.active_edit = None;
         self.state.update(cx, |s, cx| {
             s.editing_field = None;
             cx.notify();
+        });
+    }
+
+    fn load_creators_array(&self, item_key: &str, cx: &Context<Self>) -> Vec<Value> {
+        let s = self.state.read(cx);
+        if let Some(det) = s.selected_detail.as_ref() {
+            if data_str(det, "key") == item_key {
+                if let Some(arr) = det.data.get("creators").and_then(Value::as_array) {
+                    return arr.clone();
+                }
+            }
+        }
+        zn_db::db::items::get_item_detail(s.db(), item_key)
+            .ok()
+            .flatten()
+            .and_then(|d| d.data.get("creators").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
+    fn apply_field_or_creator_patch(
+        &mut self,
+        item_key: &str,
+        field_name: &str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        if field_name == "creator:new" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let mut creators = self.load_creators_array(item_key, cx);
+            creators.push(parse_creator_name_to_json(trimmed, "author"));
+            self.state.update(cx, |s, cx| {
+                s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+            });
+            return;
+        }
+        if let Some(idx_str) = field_name.strip_prefix("creator:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                let mut creators = self.load_creators_array(item_key, cx);
+                let trimmed = value.trim();
+                if idx < creators.len() {
+                    if trimmed.is_empty() {
+                        creators.remove(idx);
+                    } else {
+                        let role = creators[idx]
+                            .get("creatorType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("author")
+                            .to_owned();
+                        creators[idx] = parse_creator_name_to_json(trimmed, &role);
+                    }
+                    self.state.update(cx, |s, cx| {
+                        s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+                    });
+                }
+                return;
+            }
+        }
+
+        let api_field = field_name.strip_prefix("header:").unwrap_or(field_name);
+        // Free-text scholarly dates ("Spring 2020", "c. 1890", "Feb 2026", "2024-05") and all
+        // metadata fields are persisted verbatim as plain strings.
+        self.state.update(cx, |s, cx| {
+            s.patch_item_field(item_key, api_field, Value::String(value), cx);
+        });
+    }
+
+    pub(crate) fn cycle_creator_role(
+        &mut self,
+        item_key: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut creators = self.load_creators_array(item_key, cx);
+        let Some(entry) = creators.get_mut(index) else {
+            return;
+        };
+        if let Some(obj) = entry.as_object_mut() {
+            let cur = obj
+                .get("creatorType")
+                .and_then(Value::as_str)
+                .unwrap_or("author");
+            let next = next_creator_role(cur);
+            obj.insert("creatorType".into(), Value::String(next.to_owned()));
+        }
+        self.state.update(cx, |s, cx| {
+            s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+        });
+    }
+
+    pub(crate) fn remove_creator(
+        &mut self,
+        item_key: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut creators = self.load_creators_array(item_key, cx);
+        if index >= creators.len() {
+            return;
+        }
+        creators.remove(index);
+        if self
+            .active_edit
+            .as_ref()
+            .is_some_and(|(_, f, _)| f.starts_with("creator:"))
+        {
+            self.active_edit = None;
+        }
+        self.state.update(cx, |s, cx| {
+            if s.editing_field
+                .as_deref()
+                .is_some_and(|f| f.starts_with("creator:"))
+            {
+                s.editing_field = None;
+            }
+            s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
         });
     }
 
@@ -502,7 +685,7 @@ impl ItemPaneView {
             self.state.update(cx, |s, cx| {
                 s.patch_item_field(&nk, "note", Value::String(html), cx);
                 s.editing_note_key = None;
-                s.toast("Note saved (Zotero v9 HTML)", None, ToastKind::Success, cx);
+                s.toast("Note saved", None, ToastKind::Success, cx);
             });
         }
     }
@@ -926,5 +1109,91 @@ fn append_block(src: &str, block: &str) -> String {
         block.to_owned()
     } else {
         format!("{}\n\n{block}", src.trim_end())
+    }
+}
+
+pub(crate) fn should_autosave_edit(typed: &str, initial: &str) -> bool {
+    !typed.trim().is_empty() && typed != initial
+}
+
+pub(crate) fn next_creator_role(current: &str) -> &'static str {
+    match current {
+        "author" => "editor",
+        "editor" => "translator",
+        "translator" => "contributor",
+        _ => "author",
+    }
+}
+
+/// Parse a free-text creator string into a Zotero creator JSON object:
+/// - `"Last, First"` -> `{ creatorType, firstName: "First", lastName: "Last" }`
+/// - `"First Last"` -> `{ creatorType, firstName: "First", lastName: "Last" }`
+/// - Single token (`"Aristotle"`, `"WHO"`) -> `{ creatorType, name: "..." }`
+pub(crate) fn parse_creator_name_to_json(raw: &str, creator_type: &str) -> Value {
+    let trimmed = raw.trim();
+    if let Some((last, first)) = trimmed.split_once(',') {
+        let l = last.trim();
+        let f = first.trim();
+        if !l.is_empty() && !f.is_empty() {
+            return json!({
+                "creatorType": creator_type,
+                "firstName": f,
+                "lastName": l,
+            });
+        }
+    }
+    if let Some(split_pos) = trimmed.rfind(char::is_whitespace) {
+        let first = trimmed[..split_pos].trim();
+        let last = trimmed[split_pos..].trim();
+        if !first.is_empty() && !last.is_empty() {
+            return json!({
+                "creatorType": creator_type,
+                "firstName": first,
+                "lastName": last,
+            });
+        }
+    }
+    json!({
+        "creatorType": creator_type,
+        "name": trimmed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autosave_guard_skips_empty_or_unchanged_and_saves_edits() {
+        assert!(!should_autosave_edit("", "Old Title"));
+        assert!(!should_autosave_edit("   ", "Old Title"));
+        assert!(!should_autosave_edit("Old Title", "Old Title"));
+        assert!(should_autosave_edit("New Title", "Old Title"));
+        assert!(should_autosave_edit("Spring 2020", ""));
+        assert!(should_autosave_edit("c. 1890", "1890"));
+        assert!(should_autosave_edit("Feb 2026", "2026"));
+        assert!(should_autosave_edit("2024-05", ""));
+    }
+
+    #[test]
+    fn creator_role_cycles_and_name_parses_cleanly() {
+        assert_eq!(next_creator_role("author"), "editor");
+        assert_eq!(next_creator_role("editor"), "translator");
+        assert_eq!(next_creator_role("translator"), "contributor");
+        assert_eq!(next_creator_role("contributor"), "author");
+        assert_eq!(next_creator_role("bookAuthor"), "author");
+
+        assert_eq!(
+            parse_creator_name_to_json("Ada Lovelace", "author"),
+            json!({ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" })
+        );
+        assert_eq!(
+            parse_creator_name_to_json("Curie, Marie", "editor"),
+            json!({ "creatorType": "editor", "firstName": "Marie", "lastName": "Curie" })
+        );
+        assert_eq!(
+            parse_creator_name_to_json("Aristotle", "translator"),
+            json!({ "creatorType": "translator", "name": "Aristotle" })
+        );
     }
 }

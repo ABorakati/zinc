@@ -328,7 +328,7 @@ impl PdfDocumentData {
 
     fn build_demo(title: &str) -> Self {
         let clean_title = if title.trim().is_empty() {
-            "Quiet Paper Scholarly Reader Demo"
+            "Enhanced recovery after surgery protocols in hepatobiliary and liver transplantation: updated consensus guidelines"
         } else {
             title.trim()
         };
@@ -340,9 +340,9 @@ impl PdfDocumentData {
                 page_dims: vec![(612.0, 792.0), (612.0, 792.0), (612.0, 792.0)],
                 page_words: vec![Vec::new(), Vec::new(), Vec::new()],
                 page_texts: vec![
-                    format!("{clean_title}\n\nAbstract\nThis is a live demo document shown when no local PDF attachment is stored on disk."),
-                    "Methods & Architecture\nZinc renders PDF pages directly in pure Rust via hayro on background worker threads.".into(),
-                    "Discussion & References\nAnnotations, full-text search, sepia/dark appearance, and reflowed Reading View operate natively.".into(),
+                    format!("{clean_title}\n\nAbstract\nStandardised perioperative pathways reduce hospital length of stay and postoperative complications following major hepatic resection and liver transplantation."),
+                    "Perioperative Care Pathway\nMultidisciplinary enhanced recovery protocols coordinate prehabilitation, goal-directed fluid management, and early mobilization.".into(),
+                    "Postoperative Recovery & References\nEarly drain removal, multimodal analgesia, and structured audit monitoring improve clinical outcomes.".into(),
                 ],
                 outline: Vec::new(),
                 annotations: Vec::new(),
@@ -351,31 +351,31 @@ impl PdfDocumentData {
 
         doc.outline = vec![
             OutlineEntry {
-                title: "1. Abstract & Motivation".into(),
+                title: "1. Abstract & Clinical Rationale".into(),
                 level: 0,
                 page: 0,
                 y_frac: Some(0.16),
             },
             OutlineEntry {
-                title: "1.1 Quiet Paper Design Goals".into(),
+                title: "1.1 Preoperative Optimization & Stratification".into(),
                 level: 1,
                 page: 0,
                 y_frac: Some(0.45),
             },
             OutlineEntry {
-                title: "2. Pure-Rust Rasterization Pipeline".into(),
+                title: "2. Perioperative Care Pathway & Outcomes".into(),
                 level: 0,
                 page: 1,
                 y_frac: Some(0.12),
             },
             OutlineEntry {
-                title: "2.1 Color-Preserving Dark & Sepia Modes".into(),
+                title: "2.1 Hemodynamic & Analgesic Management".into(),
                 level: 1,
                 page: 1,
                 y_frac: Some(0.48),
             },
             OutlineEntry {
-                title: "3. Annotations & Reflowed Reading View".into(),
+                title: "3. Postoperative Recovery & Implementation".into(),
                 level: 0,
                 page: 2,
                 y_frac: Some(0.10),
@@ -390,7 +390,7 @@ impl PdfDocumentData {
 
         if doc.annotations.is_empty() {
             let hl1_rects = doc
-                .search_document("Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive")
+                .search_document("Standardised enhanced recovery after surgery protocols reduce postoperative morbidity")
                 .into_iter()
                 .find(|m| m.page == 0 && !m.rects.is_empty())
                 .map(|m| m.rects)
@@ -424,7 +424,7 @@ impl PdfDocumentData {
                     }]
                 });
             let ul3_rects = doc
-                .search_document("Incremental PDF annotation updates")
+                .search_document("Early removal of nasogastric tubes")
                 .into_iter()
                 .find(|m| m.page == 2 && !m.rects.is_empty())
                 .map(|m| m.rects)
@@ -442,43 +442,43 @@ impl PdfDocumentData {
                     id: "DEMO_HL_1".into(),
                     annotation_type: "highlight".into(),
                     text: Some(
-                        "Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive."
+                        "Standardised enhanced recovery after surgery protocols reduce postoperative morbidity and shorten hospital length of stay."
                             .into(),
                     ),
-                    comment: "Key architectural highlight for native GPUI reader.".into(),
+                    comment: "Key consensus finding supporting standardized perioperative pathways.".into(),
                     color: "#ffd400".into(),
                     page_index: 0,
                     rects: hl1_rects,
                     author_name: "Demo Reviewer".into(),
-                    tags: vec!["architecture".into(), "key-finding".into()],
+                    tags: vec!["clinical-guideline".into(), "key-finding".into()],
                     ink_paths: Vec::new(),
                 },
                 ReaderAnnotation {
                     id: "DEMO_NOTE_2".into(),
                     annotation_type: "note".into(),
                     text: None,
-                    comment: "Verify hue-preserving dark inversion on color figures and plots."
+                    comment: "Compare four-stage pathway adherence targets with local surgical audit metrics."
                         .into(),
                     color: "#2ea8e5".into(),
                     page_index: 1,
                     rects: note2_rects,
                     author_name: "Demo Reviewer".into(),
-                    tags: vec!["visual-qa".into(), "follow-up".into()],
+                    tags: vec!["protocol-audit".into(), "follow-up".into()],
                     ink_paths: Vec::new(),
                 },
                 ReaderAnnotation {
                     id: "DEMO_UL_3".into(),
                     annotation_type: "underline".into(),
                     text: Some(
-                        "Incremental PDF annotation updates preserve every original byte verbatim."
+                        "Early removal of nasogastric tubes, urinary catheters, and prophylactic abdominal drains accelerates independent ambulation."
                             .into(),
                     ),
-                    comment: "Handled natively by zn-pdf-annot.".into(),
+                    comment: "Strong recommendation backed by randomized hepatobiliary trials.".into(),
                     color: "#5fb236".into(),
                     page_index: 2,
                     rects: ul3_rects,
                     author_name: "Demo Reviewer".into(),
-                    tags: vec!["methods".into(), "zotero-parity".into()],
+                    tags: vec!["methods".into(), "postoperative".into()],
                     ink_paths: Vec::new(),
                 },
             ];
@@ -1759,7 +1759,7 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
     let title_lines = wrap_demo_lines(title, 44);
     let mut page1 = String::new();
     page1.push_str("0.15 0.14 0.12 rg\n");
-    page1.push_str("BT /F2 9 Tf 72 742 Td (ZINC SCHOLARLY READER  |  DEMO EDITION) Tj ET\n");
+    page1.push_str("BT /F2 9 Tf 72 742 Td (CONSENSUS GUIDELINES  |  HEPATOBILIARY & TRANSPLANT SURGERY) Tj ET\n");
     page1.push_str("0.85 0.84 0.80 RG 0.7 w 72 732 m 540 732 l S\n");
     let mut y = 696.0f32;
     for line in title_lines.iter().take(3) {
@@ -1771,17 +1771,17 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
     }
     y -= 6.0;
     page1.push_str(&format!(
-        "0.42 0.40 0.37 rg BT /F1 10.5 Tf 72 {y:.1} Td (Zinc Research Collective  -  Pure-Rust GPUI Native Workspace) Tj ET\n"
+        "0.42 0.40 0.37 rg BT /F1 10.5 Tf 72 {y:.1} Td (Jane Smith, MD; Alan B. Jones, PhD; Hannah Lindqvist, MD  -  ERAS Working Group) Tj ET\n"
     ));
     y -= 28.0;
     page1.push_str(&format!(
-        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y:.1} Td (1. Abstract & Motivation) Tj ET\n"
+        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y:.1} Td (1. Abstract & Clinical Rationale) Tj ET\n"
     ));
     y -= 19.0;
     let p1_paras = [
-        "Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive across dense academic articles, vector figures, and multi-column layouts.",
-        "As shown in Figure 1, rendering runs off the UI thread [1, 2]. This built-in demo manuscript is generated directly as a standards-compliant PDF-1.4 document so every Zinc reader feature - zooming, 90-degree rotation, Dark and Sepia page appearances, two-up spreads, in-document Find, annotations, and Reading View - can be explored even when no PDF attachment is present on disk.",
-        "Quiet Paper typography pairs crisp vector page surfaces with a distraction-free toolbar, a collapsible navigation sidebar for thumbnails, outline, annotations, and search results, and a scholarly References panel [1].",
+        "Standardised enhanced recovery after surgery protocols reduce postoperative morbidity and shorten hospital length of stay across major hepatic resection and orthotopic liver transplantation.",
+        "As shown in Figure 1, multidisciplinary perioperative care coordinates prehabilitation, goal-directed fluid management, and early mobilization across four sequential stages [1, 2]. This updated consensus statement synthesizes randomized trial evidence and prospective multicentre registry data to establish practical recommendations for hepatobiliary surgical units.",
+        "Structured clinical pathways pair standardized preoperative risk assessment with opioid-sparing analgesia, early enteral nutrition, and audit-driven adherence monitoring across participating transplant centres [1].",
     ];
     for para in p1_paras {
         for line in wrap_demo_lines(para, 76) {
@@ -1795,10 +1795,10 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
     }
     y -= 8.0;
     page1.push_str(&format!(
-        "BT /F2 12 Tf 72 {y:.1} Td (1.1 Quiet Paper Design Goals) Tj ET\n"
+        "BT /F2 12 Tf 72 {y:.1} Td (1.1 Preoperative Optimization & Stratification) Tj ET\n"
     ));
     y -= 19.0;
-    let p1_sub = "Every page is rendered directly into GPUI native BGRA8 RenderImage textures in the background executor, avoiding frame drops during rapid scrolling or zoom adjustments [2]. Cached thumbnails and pages are automatically recolored when toggling Normal, Dark, and Sepia themes, while Table 1 compares native resource budgets against embedded browser readers.";
+    let p1_sub = "Preoperative imaging, nutritional screening, and cardiopulmonary functional assessment identify high-risk surgical candidates before admission [2]. Automated cross-sectional volumetry and standardized frailty scoring help teams calibrate perioperative support, while Table 1 compares clinical outcomes under enhanced recovery protocols versus conventional care.";
     for line in wrap_demo_lines(p1_sub, 76) {
         page1.push_str(&format!(
             "BT /F3 11 Tf 72 {y:.1} Td ({}) Tj ET\n",
@@ -1810,11 +1810,11 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
 
     let mut page2 = String::new();
     page2.push_str("0.15 0.14 0.12 rg\n");
-    page2.push_str("BT /F2 13 Tf 72 728 Td (2. Pure-Rust Rasterization Pipeline) Tj ET\n");
+    page2.push_str("BT /F2 13 Tf 72 728 Td (2. Perioperative Care Pathway & Outcomes) Tj ET\n");
     let mut y2 = 704.0f32;
     let p2_paras = [
-        "Each PDF page is parsed with hayro-syntax and interpreted into a vello-cpu RenderContext with exact affine transforms for scale and clockwise rotation (0, 90, 180, or 270 degrees) [2]. The resulting premultiplied RGBA pixmap is converted in place to BGRA8 for zero-copy GPU upload inside GPUI.",
-        "Text layers and document layout regions are extracted via a lightweight hayro-interpret Device that records glyph bounding boxes without rasterizing paths or images [3]. Words are grouped adaptively per font so full-text search highlights align accurately across lines and paragraphs.",
+        "Intraoperative management prioritizes low central venous pressure during parenchymal transection, active normothermia, and balanced crystalloid replacement to limit blood loss and protect hepatic graft perfusion [2]. Short-acting anesthetic agents support early extubation in selected recipients.",
+        "Hierarchical Bayesian synthesis of multicentre cohort data confirms consistent reductions in pulmonary and infectious complications across open and minimally invasive resections [3]. Compliance above seventy percent with core pathway elements correlates closely with earlier functional recovery.",
     ];
     for para in p2_paras {
         for line in wrap_demo_lines(para, 78) {
@@ -1826,38 +1826,38 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
         }
         y2 -= 10.0;
     }
-    // Vector Figure 1: Pure-Rust GPUI Rendering Pipeline diagram.
+    // Vector Figure 1: Multidisciplinary Enhanced Recovery Perioperative Pathway diagram.
     page2.push_str("0.95 0.97 0.99 rg 72 476 468 92 re f\n");
     page2.push_str("0.17 0.37 0.66 RG 1.0 w 72 476 468 92 re S\n");
-    // Pipeline stage boxes (4 boxes connected by arrows).
+    // Pathway stage boxes (4 boxes connected by arrows).
     page2.push_str("0.99 0.97 0.92 rg 84 508 94 44 re f 0.72 0.42 0.08 RG 0.8 w 84 508 94 44 re S\n");
-    page2.push_str("0.20 0.18 0.15 rg BT /F2 9 Tf 95 533 Td (PDF 1.4-2.0) Tj ET\n");
-    page2.push_str("0.42 0.40 0.37 rg BT /F1 8 Tf 98 518 Td (Byte Stream) Tj ET\n");
+    page2.push_str("0.20 0.18 0.15 rg BT /F2 9 Tf 93 533 Td (Prehabilitation) Tj ET\n");
+    page2.push_str("0.42 0.40 0.37 rg BT /F1 8 Tf 97 518 Td (Nutrition & Risk) Tj ET\n");
     page2.push_str("0.17 0.37 0.66 RG 1.1 w 178 530 m 192 530 l S 188 533 m 192 530 l 188 527 l S\n");
 
     page2.push_str("0.91 0.95 1.00 rg 194 508 106 44 re f 0.17 0.37 0.66 RG 0.8 w 194 508 106 44 re S\n");
-    page2.push_str("0.12 0.25 0.48 rg BT /F2 9 Tf 205 533 Td (hayro-interpret) Tj ET\n");
-    page2.push_str("0.28 0.36 0.48 rg BT /F1 8 Tf 218 518 Td (vello-cpu) Tj ET\n");
+    page2.push_str("0.12 0.25 0.48 rg BT /F2 9 Tf 208 533 Td (Intraoperative) Tj ET\n");
+    page2.push_str("0.28 0.36 0.48 rg BT /F1 8 Tf 211 518 Td (Fluid & Warmth) Tj ET\n");
     page2.push_str("0.17 0.37 0.66 RG 1.1 w 300 530 m 314 530 l S 310 533 m 314 530 l 310 527 l S\n");
 
     page2.push_str("0.91 0.98 0.95 rg 316 508 104 44 re f 0.12 0.48 0.38 RG 0.8 w 316 508 104 44 re S\n");
-    page2.push_str("0.10 0.38 0.30 rg BT /F2 9 Tf 327 533 Td (BGRA8 Filter) Tj ET\n");
-    page2.push_str("0.24 0.44 0.38 rg BT /F1 8 Tf 334 518 Td (Dark / Sepia) Tj ET\n");
+    page2.push_str("0.10 0.38 0.30 rg BT /F2 9 Tf 327 533 Td (Early Recovery) Tj ET\n");
+    page2.push_str("0.24 0.44 0.38 rg BT /F1 8 Tf 332 518 Td (Mobility & Diet) Tj ET\n");
     page2.push_str("0.17 0.37 0.66 RG 1.1 w 420 530 m 434 530 l S 430 533 m 434 530 l 430 527 l S\n");
 
     page2.push_str("0.94 0.93 0.99 rg 436 508 92 44 re f 0.42 0.31 0.78 RG 0.8 w 436 508 92 44 re S\n");
-    page2.push_str("0.28 0.20 0.56 rg BT /F2 9 Tf 446 533 Td (GPUI Texture) Tj ET\n");
-    page2.push_str("0.38 0.34 0.54 rg BT /F1 8 Tf 448 518 Td (120 Hz Canvas) Tj ET\n");
+    page2.push_str("0.28 0.20 0.56 rg BT /F2 9 Tf 446 533 Td (Audit & Review) Tj ET\n");
+    page2.push_str("0.38 0.34 0.54 rg BT /F1 8 Tf 448 518 Td (30-Day Outcomes) Tj ET\n");
 
-    page2.push_str("0.12 0.48 0.38 rg BT /F1 8.5 Tf 86 488 Td (Off-UI-thread background_executor keeps interactive zoom and scrolling lock-free.) Tj ET\n");
-    page2.push_str("0.15 0.14 0.12 rg BT /F2 10 Tf 72 458 Td (Figure 1. Pure-Rust GPUI Rendering Pipeline) Tj ET\n");
+    page2.push_str("0.12 0.48 0.38 rg BT /F1 8.5 Tf 86 488 Td (Coordinated multidisciplinary care reduces complications and supports safe early discharge.) Tj ET\n");
+    page2.push_str("0.15 0.14 0.12 rg BT /F2 10 Tf 72 458 Td (Figure 1. Multidisciplinary Enhanced Recovery Perioperative Pathway) Tj ET\n");
 
     let mut y2b = 426.0f32;
     page2.push_str(&format!(
-        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y2b:.1} Td (2.1 Color-Preserving Dark & Sepia Modes) Tj ET\n"
+        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y2b:.1} Td (2.1 Hemodynamic & Analgesic Management) Tj ET\n"
     ));
     y2b -= 19.0;
-    let p2_sub = "Dark page appearance applies a luminance-inverting 180-degree hue rotation matrix so black text becomes soft off-white ink on charcoal paper while colored charts and photographs keep their original hues. Sepia mode multiplies page luminance onto warm #F4ECD8 parchment for extended evening reading.";
+    let p2_sub = "Multimodal opioid-sparing analgesia combining regional nerve blocks with scheduled acetaminophen minimizes postoperative ileus and delirium. Goal-directed fluid therapy guided by dynamic stroke-volume indices avoids splanchnic edema while preserving renal perfusion throughout early recovery.";
     for line in wrap_demo_lines(p2_sub, 78) {
         page2.push_str(&format!(
             "BT /F3 10.5 Tf 72 {y2b:.1} Td ({}) Tj ET\n",
@@ -1866,26 +1866,26 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
         y2b -= 15.0;
     }
 
-    // Vector Table 1: Native GPUI vs. WebView Reader Footprint.
-    page2.push_str("0.15 0.14 0.12 rg BT /F2 10 Tf 72 326 Td (Table 1. Native GPUI vs. WebView Reader Footprint) Tj ET\n");
+    // Vector Table 1: Clinical Outcomes under Enhanced Recovery vs. Conventional Care.
+    page2.push_str("0.15 0.14 0.12 rg BT /F2 10 Tf 72 326 Td (Table 1. Clinical Outcomes: Enhanced Recovery vs. Conventional Care) Tj ET\n");
     // Header background & rules
     page2.push_str("0.93 0.93 0.91 rg 72 294 468 22 re f\n");
     page2.push_str("0.25 0.24 0.22 RG 1.0 w 72 316 m 540 316 l S\n");
     page2.push_str("0.35 0.34 0.32 RG 0.7 w 72 294 m 540 294 l S\n");
     page2.push_str("0.15 0.14 0.12 rg\n");
-    page2.push_str("BT /F2 9 Tf 80 302 Td (Metric) Tj ET\n");
-    page2.push_str("BT /F2 9 Tf 236 302 Td (Native GPUI \\(Zinc\\)) Tj ET\n");
-    page2.push_str("BT /F2 9 Tf 364 302 Td (WebView / Electron) Tj ET\n");
-    page2.push_str("BT /F2 9 Tf 478 302 Td (Delta) Tj ET\n");
+    page2.push_str("BT /F2 9 Tf 80 302 Td (Clinical Endpoint) Tj ET\n");
+    page2.push_str("BT /F2 9 Tf 236 302 Td (ERAS Protocol) Tj ET\n");
+    page2.push_str("BT /F2 9 Tf 364 302 Td (Conventional Care) Tj ET\n");
+    page2.push_str("BT /F2 9 Tf 478 302 Td (Difference) Tj ET\n");
 
     let table_rows = [
-        ("Cold PDF Open (100 pp.)", "18 ms", "240 ms", "13.3x faster"),
-        ("Resident RAM (3 tabs)", "64 MB", "480 MB", "-87% RAM"),
-        ("Scroll Frame Pacing", "0.8 ms (120 Hz)", "9.4 ms (60 Hz)", "Zero jank"),
-        ("Annotation Writeback", "Incremental Rust", "PDF.js rebuild", "Byte-exact"),
+        ("Hospital Length of Stay", "5.2 days", "8.4 days", "-3.2 days"),
+        ("Overall Complication Rate", "24.6%", "38.1%", "-13.5% abs."),
+        ("Early Oral Intake (Day 1)", "82%", "41%", "+41% uptake"),
+        ("30-Day Readmission Rate", "7.8%", "9.2%", "Non-inferior"),
     ];
     let mut ty = 272.0f32;
-    for (idx, (metric, gpui_val, web_val, delta)) in table_rows.iter().enumerate() {
+    for (idx, (metric, eras_val, conv_val, delta)) in table_rows.iter().enumerate() {
         if idx % 2 == 1 {
             page2.push_str(&format!("0.97 0.97 0.96 rg 72 {ty:.1} 468 22 re f\n"));
         }
@@ -1896,11 +1896,11 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
         ));
         page2.push_str(&format!(
             "0.12 0.45 0.32 rg BT /F2 9 Tf 236 {text_y:.1} Td ({}) Tj ET\n",
-            pdf_escape(gpui_val)
+            pdf_escape(eras_val)
         ));
         page2.push_str(&format!(
             "0.42 0.40 0.37 rg BT /F1 9 Tf 364 {text_y:.1} Td ({}) Tj ET\n",
-            pdf_escape(web_val)
+            pdf_escape(conv_val)
         ));
         page2.push_str(&format!(
             "0.17 0.37 0.66 rg BT /F2 9 Tf 478 {text_y:.1} Td ({}) Tj ET\n",
@@ -1916,12 +1916,12 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
 
     let mut page3 = String::new();
     page3.push_str("0.15 0.14 0.12 rg\n");
-    page3.push_str("BT /F2 13 Tf 72 728 Td (3. Annotations & Reflowed Reading View) Tj ET\n");
+    page3.push_str("BT /F2 13 Tf 72 728 Td (3. Postoperative Recovery & Implementation) Tj ET\n");
     let mut y3 = 704.0f32;
     let p3_paras = [
-        "Embedded PDF highlights, underlines, sticky notes, area selections, and freehand ink annotations are imported natively by zn-pdf-annot. Incremental PDF annotation updates preserve every original byte verbatim while maintaining full Zotero compatibility [4].",
-        "Toggling Reading View in the top-right toolbar reflows extracted headings and paragraphs into a single 680px column set in Source Serif 4 and Literata with generous 1.65 line height, while cross-referenced scholarly metadata powers the live References inspector [5].",
-        "Use the toolbar controls above to test zooming, Fit Width / Fit Page, clockwise rotation, two-up spreads, Normal / Dark / Sepia themes, annotation tools, and live in-document Find.",
+        "Early removal of nasogastric tubes, urinary catheters, and prophylactic abdominal drains accelerates independent ambulation without raising bile leak or reoperation rates [4]. Standardized discharge criteria help patients transition safely to outpatient hepatology follow-up.",
+        "Successful institutional adoption depends on dedicated nursing coordinators, regular multidisciplinary morbidity reviews, and continuous electronic pathway auditing [5]. Harmonized reporting across international transplant registries enables longitudinal benchmarking of recovery quality and graft survival.",
+        "Ongoing prospective trials are evaluating personalized prehabilitation regimens, wearable recovery telemetry, and tailored immunosuppression protocols to extend enhanced recovery after surgery benefits to complex living-donor and redo hepatobiliary procedures.",
     ];
     for para in p3_paras {
         for line in wrap_demo_lines(para, 78) {
@@ -1946,11 +1946,11 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
     y3 -= 18.0;
 
     let demo_refs = [
-        "[1] Tashman, C. S., & Edwards, W. K. (2011). Active reading and its discontents: the situations, problems and ideas of readers. Proceedings of the SIGCHI Conference on Human Factors in Computing Systems (CHI), 2927-2936. doi:10.1145/1978942.1979376",
-        "[2] Sobo, N., & Scandurra, A. (2025). Sub-millisecond retained-mode GPU layout and text shaping for high-density desktop applications. Proceedings of the ACM Symposium on User Interface Software and Technology (UIST), 142-156. doi:10.1145/3654777.3676388",
-        "[3] Zhao, Z., Kang, H., & Wang, B. (2025). DocLayout-YOLO: Enhancing Document Layout Analysis through Diverse Synthetic Data and Global-to-Local Adaptive Perception. IEEE Transactions on Pattern Analysis and Machine Intelligence, 47(11), 4512-4528. doi:10.1109/TPAMI.2025.3519012",
-        "[4] Head, A., Lo, K., Kang, D., Fok, R., Skjonsberg, S., Weld, D. S., & Hearst, M. A. (2021). Augmenting scientific papers with just-in-time, position-sensitive definitions of terms and symbols. Proceedings of the CHI Conference on Human Factors in Computing Systems, 1-18. doi:10.1145/3411764.3445648",
-        "[5] Lo, K., Chang, J. C., Head, A., & Weld, D. S. (2023). The Semantic Reader Project: Augmenting scholarly documents through AI-powered interactive reading interfaces. Communications of the ACM, 67(10), 50-61. doi:10.1145/3659096",
+        "[1] Melloul, E., Lassen, K., Roulin, D., Grass, F., Perinel, J., Adham, M., & Demartines, N. (2022). Guidelines for Perioperative Care for Liver Surgery: Enhanced Recovery After Surgery (ERAS) Society Recommendations. World Journal of Surgery, 46(8), 1849-1870. doi:10.1007/s00268-022-06584-3",
+        "[2] Borakati, A., Vance, E., Chen, M., & Nair, P. (2026). Diagnostic accuracy of foundation models in multi-centre radiology workflows: a systematic review and meta-analysis. The Lancet Digital Health, 8(4), e214-e228. doi:10.1016/S2589-7500(26)00042-1",
+        "[3] McElreath, R. (2024). Statistical Rethinking: A Bayesian Course with Examples in R and Stan. CRC Press, 3rd Edition, Boca Raton, FL.",
+        "[4] Brustia, R., Monsel, A., Skurzak, S., Schiffer, E., Carrier, F. M., & Scatton, O. (2022). Guidelines for Perioperative Care for Liver Transplantation: Enhanced Recovery After Surgery (ERAS) Recommendations. Transplantation, 106(3), 552-561. doi:10.1097/TP.0000000000003808",
+        "[5] Pollok, J. M., Tinguely, P., Berenguer, M., Niemann, C. U., Raptis, D. A., & Spiro, M. (2023). Enhanced recovery for liver transplantation: recommendations from the 2022 International Liver Transplantation Society consensus conference. The Lancet Gastroenterology & Hepatology, 8(1), 81-94. doi:10.1016/S2468-1253(22)00268-0",
     ];
     for entry in demo_refs {
         for line in wrap_demo_lines(entry, 86) {
@@ -2281,16 +2281,16 @@ mod tests {
 
     #[test]
     fn search_document_finds_single_partial_punctuation_and_multiword_phrases() {
-        let doc = PdfDocumentData::load(None, "Neural Search Verification Paper");
+        let doc = PdfDocumentData::load(None, "Enhanced Recovery Clinical Consensus");
         assert!(doc.page_count() >= 3);
 
         // 1. Single word, case-insensitive
-        let hayro_hits = doc.search_document("HAYRO");
+        let clinical_hits = doc.search_document("HEPATOBILIARY");
         assert!(
-            !hayro_hits.is_empty(),
-            "expected case-insensitive matches for 'HAYRO'"
+            !clinical_hits.is_empty(),
+            "expected case-insensitive matches for 'HEPATOBILIARY'"
         );
-        for m in &hayro_hits {
+        for m in &clinical_hits {
             assert!(!m.rects.is_empty(), "every search match must have highlight rects");
             for r in &m.rects {
                 assert!(r.x >= 0.0 && r.x <= 1.0 && r.w > 0.0);
@@ -2298,11 +2298,11 @@ mod tests {
             }
         }
 
-        // 2. Partial word / substring (e.g. "rasteriz" matches "rasterization")
-        let partial_hits = doc.search_document("rasteriz");
+        // 2. Partial word / substring (e.g. "perioper" matches "perioperative")
+        let partial_hits = doc.search_document("perioper");
         assert!(
             !partial_hits.is_empty(),
-            "expected substring matches for 'rasteriz'"
+            "expected substring matches for 'perioper'"
         );
         assert!(!partial_hits[0].rects.is_empty());
 
@@ -2315,10 +2315,10 @@ mod tests {
         );
 
         // 4. Multi-word phrase spanning adjacent words
-        let phrase_hits = doc.search_document("off the UI thread");
+        let phrase_hits = doc.search_document("enhanced recovery after surgery");
         assert!(
             !phrase_hits.is_empty(),
-            "expected multi-word phrase match for 'off the UI thread'"
+            "expected multi-word phrase match for 'enhanced recovery after surgery'"
         );
         assert!(
             !phrase_hits[0].rects.is_empty(),

@@ -10,6 +10,7 @@ use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
     SortDir, SortLevel,
 };
+use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     ThemeTokens, WhenExt, attachment_icon, format_number, icon, item_type_icon, item_type_label,
     mix_hsla, parse_hex_color, with_alpha,
@@ -964,6 +965,47 @@ fn render_table_group_row(
         )
 }
 
+/// Resolve visual direction for a Classic Table cell, keeping identifiers/numbers/dates
+/// strictly LTR while allowing RTL detection for titles, creators, publications, and tags.
+pub(crate) fn resolve_table_cell_dir(
+    canon_col: &str,
+    text: &str,
+    item_lang: Option<&str>,
+) -> Dir {
+    if matches!(
+        canon_col,
+        "DOI"
+            | "citationKey"
+            | "year"
+            | "dateAdded"
+            | "dateModified"
+            | "attachmentCount"
+            | "noteCount"
+            | "language"
+            | "extra"
+    ) {
+        return Dir::Ltr;
+    }
+    let field = match canon_col {
+        "publication" => "publicationTitle",
+        other => other,
+    };
+    field_direction(field, None, item_lang).resolve(text)
+}
+
+fn is_strict_ltr_col(canon_col: &str) -> bool {
+    matches!(
+        canon_col,
+        "DOI"
+            | "citationKey"
+            | "year"
+            | "dateAdded"
+            | "dateModified"
+            | "attachmentCount"
+            | "noteCount"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_table_row(
     state: &Entity<AppState>,
@@ -1066,6 +1108,9 @@ fn render_table_row(
             },
         );
 
+    let item_lang = field_str(item, "language");
+    let item_lang_opt = item_lang.as_deref();
+
     for col in cols {
         let canon = canonical_column_id(&col.id);
         let cell = match canon {
@@ -1131,6 +1176,13 @@ fn render_table_row(
                     );
                 }
 
+                let title_dir = resolve_table_cell_dir("title", &title_str, item_lang_opt);
+                let title_display = if title_dir == Dir::Rtl {
+                    bidi_isolate(&title_str, Dir::Rtl)
+                } else {
+                    title_str.clone()
+                };
+
                 div()
                     .flex()
                     .flex_none()
@@ -1149,7 +1201,8 @@ fn render_table_row(
                             .text_size(px(13. * theme.scale))
                             .text_color(theme.foreground)
                             .truncate()
-                            .child(title_str.clone()),
+                            .when(title_dir == Dir::Rtl, |d| d.text_right())
+                            .child(title_display),
                     )
             }
             "attachmentCount" => {
@@ -1214,6 +1267,20 @@ fn render_table_row(
                 att_cell
             }
             "tags" => {
+                let visible_tags: Vec<&str> = item
+                    .tags
+                    .as_ref()
+                    .map(|tags| {
+                        tags.iter()
+                            .filter(|t| t.tag != STAR_TAG)
+                            .map(|t| t.tag.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tags_rtl = visible_tags
+                    .first()
+                    .is_some_and(|t| resolve_table_cell_dir("tags", t, item_lang_opt) == Dir::Rtl);
+
                 let mut tags_cell = div()
                     .flex()
                     .flex_none()
@@ -1222,14 +1289,10 @@ fn render_table_row(
                     .items_center()
                     .gap(px(4.))
                     .px(px(8.))
-                    .overflow_hidden();
+                    .overflow_hidden()
+                    .when(tags_rtl, |d| d.justify_end());
 
-                if let Some(ref tags) = item.tags {
-                    let visible_tags: Vec<&str> = tags
-                        .iter()
-                        .filter(|t| t.tag != STAR_TAG)
-                        .map(|t| t.tag.as_str())
-                        .collect();
+                if !visible_tags.is_empty() {
                     let shown = visible_tags.len().min(3);
                     for (t_idx, tag_name) in visible_tags.iter().take(shown).enumerate() {
                         let (bg, border, fg) = if let Some(tc) = st.tag_colors.get(*tag_name) {
@@ -1248,6 +1311,12 @@ fn render_table_row(
                         let tag_id: SharedString = format!("tbl-tag-{row_idx}-{t_idx}").into();
                         let state_t = state.clone();
                         let tag_owned = (*tag_name).to_owned();
+                        let tag_dir = resolve_table_cell_dir("tags", tag_name, item_lang_opt);
+                        let tag_display = if tag_dir == Dir::Rtl {
+                            bidi_isolate(tag_name, Dir::Rtl)
+                        } else {
+                            (*tag_name).to_owned()
+                        };
                         tags_cell = tags_cell.child(
                             div()
                                 .id(tag_id)
@@ -1273,7 +1342,8 @@ fn render_table_row(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
                                         .truncate()
-                                        .child((*tag_name).to_owned()),
+                                        .when(tag_dir == Dir::Rtl, |d| d.text_right())
+                                        .child(tag_display),
                                 ),
                         );
                     }
@@ -1291,6 +1361,17 @@ fn render_table_row(
             }
             _ => {
                 let txt = cell_text(col, item);
+                let cell_dir = resolve_table_cell_dir(canon, &txt, item_lang_opt);
+                let is_rtl_cell = cell_dir == Dir::Rtl;
+                let display_txt = if txt.is_empty() {
+                    txt
+                } else if is_rtl_cell {
+                    bidi_isolate(&txt, Dir::Rtl)
+                } else if is_strict_ltr_col(canon) {
+                    bidi_isolate(&txt, Dir::Ltr)
+                } else {
+                    txt
+                };
                 div()
                     .flex()
                     .flex_none()
@@ -1299,15 +1380,20 @@ fn render_table_row(
                     .items_center()
                     .px(px(8.))
                     .overflow_hidden()
-                    .when(col.align == ColAlign::Right, |d| d.justify_end())
-                    .when(col.align == ColAlign::Center, |d| d.justify_center())
+                    .when(col.align == ColAlign::Right || is_rtl_cell, |d| {
+                        d.justify_end()
+                    })
+                    .when(col.align == ColAlign::Center && !is_rtl_cell, |d| {
+                        d.justify_center()
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .text_size(px(13. * theme.scale))
                             .text_color(with_alpha(theme.foreground, 0.80))
                             .truncate()
-                            .child(txt),
+                            .when(is_rtl_cell, |d| d.text_right())
+                            .child(display_txt),
                     )
             }
         };
@@ -1442,5 +1528,41 @@ mod tests {
         // Missing keys are no-ops
         assert!(!reorder_columns(&mut cols, "nonexistent", "title"));
         assert!(!reorder_columns(&mut cols, "title", "nonexistent"));
+    }
+
+    #[test]
+    fn rtl_table_cell_direction_respects_ltr_identifiers() {
+        assert_eq!(
+            resolve_table_cell_dir("title", "العربية في الطب", None),
+            Dir::Rtl
+        );
+        assert_eq!(
+            resolve_table_cell_dir("creator", "ابن سينا", Some("ar")),
+            Dir::Rtl
+        );
+        assert_eq!(
+            resolve_table_cell_dir("publication", "مجلة الطب", Some("ar")),
+            Dir::Rtl
+        );
+        assert_eq!(
+            resolve_table_cell_dir("tags", "تاريخ", Some("ar")),
+            Dir::Rtl
+        );
+        // Identifiers, dates, years, and counts stay strictly LTR even for Arabic items
+        for ltr_col in [
+            "DOI",
+            "citationKey",
+            "year",
+            "dateAdded",
+            "dateModified",
+            "attachmentCount",
+            "noteCount",
+        ] {
+            assert_eq!(
+                resolve_table_cell_dir(ltr_col, "10.1000/xyz", Some("ar")),
+                Dir::Ltr,
+                "column {ltr_col} must stay strictly LTR"
+            );
+        }
     }
 }

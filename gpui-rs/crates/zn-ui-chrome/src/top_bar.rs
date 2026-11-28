@@ -465,7 +465,7 @@ impl TopBarView {
                         MenuAction::OpenSyncStatus,
                     ),
                     menu_action(
-                        "Zotero Account & OAuth…",
+                        "Zotero Account…",
                         Some("key-round"),
                         None,
                         false,
@@ -923,20 +923,18 @@ impl TopBarView {
         } else {
             with_alpha(theme.muted_foreground, 0.45)
         };
-        let service_label: SharedString =
-            match (service_status.connector_running, service_status.mcp_enabled) {
-                (true, true) => format!("MCP · {}", service_status.connector_port).into(),
-                (true, false) => format!(":{}", service_status.connector_port).into(),
-                (false, true) => "MCP".into(),
-                (false, false) => "Local".into(),
-            };
+        let service_label: SharedString = if services_live {
+            "Connected".into()
+        } else {
+            "Offline".into()
+        };
 
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(4.))
-            // Subtle Connector / MCP service status indicator
+            // Subtle local integrations status pill (click opens Integrations settings)
             .child(
                 div()
                     .id("topbar-service-status")

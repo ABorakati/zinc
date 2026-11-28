@@ -118,7 +118,20 @@ impl FontChoice {
             Self::Manrope => "Manrope",
             Self::Plex => "IBM Plex Sans",
             Self::Source => "Source Sans 3",
-            Self::System => "Segoe UI",
+            Self::System => {
+                #[cfg(target_os = "windows")]
+                {
+                    "Segoe UI"
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    ".AppleSystemUIFont"
+                }
+                #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                {
+                    "DejaVu Sans"
+                }
+            }
         }
     }
 }
@@ -576,4 +589,21 @@ pub fn font_weight_medium() -> FontWeight {
 
 pub fn font_weight_semibold() -> FontWeight {
     FontWeight::SEMIBOLD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_font_uses_platform_native_ui_font() {
+        let fam = FontChoice::System.family();
+        assert_ne!(fam, "Inter");
+        #[cfg(target_os = "windows")]
+        assert_eq!(fam, "Segoe UI");
+        #[cfg(target_os = "macos")]
+        assert_eq!(fam, ".AppleSystemUIFont");
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        assert_eq!(fam, "DejaVu Sans");
+    }
 }

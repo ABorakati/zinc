@@ -1,0 +1,190 @@
+<#
+.SYNOPSIS
+    Stage a 100% self-contained, Bun-free and Node-free Zinc GPUI standalone distribution.
+.DESCRIPTION
+    Builds `zinc-gpui.exe` (unless -SkipBuild is passed) and stages the executable plus all
+    runtime vendor assets (Lucide SVGs, Google Fonts TTFs, citeproc_commonjs.js, CSL styles,
+    translators, and icon.ico) into `gpui-rs/dist/zinc/`. Verifies zero Bun/Node artifacts exist.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Release,
+    [switch]$Offline,
+    [switch]$SkipBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$GpuiRsRoot = Split-Path -Parent $ScriptDir
+$RepoRoot = Split-Path -Parent $GpuiRsRoot
+$ManifestPath = Join-Path $GpuiRsRoot "Cargo.toml"
+$TargetDir = Join-Path $GpuiRsRoot "target"
+$ProfileDir = if ($Release) { "release" } else { "debug" }
+$DistRoot = Join-Path $GpuiRsRoot "dist"
+$BundleDir = Join-Path $DistRoot "zinc"
+$VendorDir = Join-Path $BundleDir "vendor"
+
+Write-Host "[bundle-standalone] Profile: $ProfileDir" -ForegroundColor Cyan
+
+# 1. Build zinc-gpui binary
+if (-not $SkipBuild) {
+    $cargoArgs = @(
+        "build",
+        "-p", "zn-gpui-app",
+        "--bin", "zinc-gpui",
+        "--manifest-path", $ManifestPath,
+        "--target-dir", $TargetDir
+    )
+    if ($Release) { $cargoArgs += "--release" }
+    if ($Offline) { $cargoArgs += "--offline" }
+
+    Write-Host "[bundle-standalone] Running: cargo $($cargoArgs -join ' ')"
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+}
+
+$BinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-gpui.exe"
+if (-not (Test-Path -LiteralPath $BinarySrc -PathType Leaf)) {
+    throw "Expected built binary not found at: $BinarySrc"
+}
+
+# 2. Prepare clean bundle directory
+if (Test-Path -LiteralPath $BundleDir) {
+    Remove-Item -LiteralPath $BundleDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
+
+# 3. Copy standalone executable
+Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
+
+# 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
+$IconsDst = Join-Path $VendorDir "icons"
+New-Item -ItemType Directory -Path $IconsDst -Force | Out-Null
+$IconCandidates = @(
+    $env:ZN_ICONS_DIR,
+    (Join-Path $RepoRoot "gpui-ui\node_modules\lucide-static\icons"),
+    (Join-Path $RepoRoot "website\node_modules\lucide-static\icons")
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+
+$IconsSrc = $IconCandidates | Select-Object -First 1
+if (-not $IconsSrc) {
+    throw "Could not find Lucide icons directory (set ZN_ICONS_DIR or install lucide-static in gpui-ui)."
+}
+$IconFiles = @(Get-ChildItem -LiteralPath $IconsSrc -Filter "*.svg" -File)
+foreach ($f in $IconFiles) {
+    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $IconsDst $f.Name) -Force
+}
+Write-Host "[bundle-standalone] Staged $($IconFiles.Count) icons from $IconsSrc"
+
+# 5. Copy the 8 Google Fonts variable TTFs
+$FontsDst = Join-Path $VendorDir "fonts"
+New-Item -ItemType Directory -Path $FontsDst -Force | Out-Null
+$FontsSrcCandidates = @(
+    $env:ZN_FONTS_DIR,
+    (Join-Path $RepoRoot "gpui-ui\assets\fonts")
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+
+$FontsSrc = $FontsSrcCandidates | Select-Object -First 1
+if (-not $FontsSrc) {
+    throw "Could not find bundled fonts directory (set ZN_FONTS_DIR or check gpui-ui/assets/fonts)."
+}
+$RequiredFonts = @(
+    "Inter-Variable.ttf",
+    "SourceSerif4-Variable.ttf",
+    "SourceSerif4-Italic-Variable.ttf",
+    "Manrope-Variable.ttf",
+    "IBMPlexSans-Variable.ttf",
+    "SourceSans3-Variable.ttf",
+    "Literata-Variable.ttf",
+    "Literata-Italic-Variable.ttf"
+)
+$StagedFonts = 0
+foreach ($fontName in $RequiredFonts) {
+    $srcPath = Join-Path $FontsSrc $fontName
+    if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+        throw "Missing required font file: $srcPath"
+    }
+    Copy-Item -LiteralPath $srcPath -Destination (Join-Path $FontsDst $fontName) -Force
+    $StagedFonts++
+}
+Write-Host "[bundle-standalone] Staged $StagedFonts variable TTF fonts from $FontsSrc"
+
+# 6. Copy citeproc_commonjs.js
+$CiteprocCandidates = @(
+    $env:ZN_CITEPROC_JS,
+    (Join-Path $RepoRoot "core\node_modules\citeproc\citeproc_commonjs.js")
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
+
+$CiteprocSrc = $CiteprocCandidates | Select-Object -First 1
+if (-not $CiteprocSrc) {
+    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check core/node_modules/citeproc)."
+}
+Copy-Item -LiteralPath $CiteprocSrc -Destination (Join-Path $VendorDir "citeproc_commonjs.js") -Force
+Write-Host "[bundle-standalone] Staged citeproc_commonjs.js"
+
+# 7. Copy CSL styles (if present)
+$StylesSrc = Join-Path $RepoRoot "data\styles"
+$StagedStyles = 0
+if (Test-Path -LiteralPath $StylesSrc -PathType Container) {
+    $CslFiles = @(Get-ChildItem -LiteralPath $StylesSrc -Filter "*.csl" -File)
+    if ($CslFiles.Count -gt 0) {
+        $StylesDst = Join-Path $VendorDir "styles"
+        New-Item -ItemType Directory -Path $StylesDst -Force | Out-Null
+        foreach ($f in $CslFiles) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $StylesDst $f.Name) -Force
+        }
+        $StagedStyles = $CslFiles.Count
+    }
+}
+Write-Host "[bundle-standalone] Staged $StagedStyles CSL styles"
+
+# 8. Copy Zotero translators (if present)
+$TranslatorsSrc = Join-Path $RepoRoot "core\vendor\zotero\translators"
+$StagedTranslators = 0
+if (Test-Path -LiteralPath $TranslatorsSrc -PathType Container) {
+    $TransFiles = @(Get-ChildItem -LiteralPath $TranslatorsSrc -Filter "*.js" -File)
+    if ($TransFiles.Count -gt 0) {
+        $TranslatorsDst = Join-Path $VendorDir "translators"
+        New-Item -ItemType Directory -Path $TranslatorsDst -Force | Out-Null
+        foreach ($f in $TransFiles) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $TranslatorsDst $f.Name) -Force
+        }
+        $StagedTranslators = $TransFiles.Count
+    }
+}
+Write-Host "[bundle-standalone] Staged $StagedTranslators translators"
+
+# 9. Copy window icon (icon.ico)
+$IconIcoSrc = Join-Path $RepoRoot "gpui-ui\assets\icon.ico"
+if (Test-Path -LiteralPath $IconIcoSrc -PathType Leaf) {
+    Copy-Item -LiteralPath $IconIcoSrc -Destination (Join-Path $VendorDir "icon.ico") -Force
+    Write-Host "[bundle-standalone] Staged vendor/icon.ico"
+} else {
+    Write-Warning "[bundle-standalone] icon.ico not found at $IconIcoSrc"
+}
+
+# 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc
+$ForbiddenNames = @("bun", "bun.exe", "node", "node.exe", "node_modules", "bun.lock", "bun.lockb", "package-lock.json")
+$ForbiddenHits = @(
+    Get-ChildItem -LiteralPath $BundleDir -Recurse -Force |
+    Where-Object { $ForbiddenNames -contains $_.Name.ToLowerInvariant() }
+)
+if ($ForbiddenHits.Count -gt 0) {
+    $paths = ($ForbiddenHits | ForEach-Object { $_.FullName }) -join ", "
+    throw "Audit failed: forbidden Bun/Node artifacts found in bundle: $paths"
+}
+
+# 11. Compute exact bundle size
+$AllFiles = @(Get-ChildItem -LiteralPath $BundleDir -Recurse -File)
+$TotalBytes = ($AllFiles | Measure-Object -Property Length -Sum).Sum
+if ($null -eq $TotalBytes) { $TotalBytes = 0 }
+$TotalMB = [Math]::Round($TotalBytes / 1MB, 2)
+
+Write-Host ""
+Write-Host "[bundle-standalone] SUCCESS: $BundleDir" -ForegroundColor Green
+Write-Host "[bundle-standalone] Files: $($AllFiles.Count) | Total size: $TotalMB MB ($TotalBytes bytes)"
+Write-Host "[bundle-standalone] Verified: ZERO bun, node, or node_modules artifacts in gpui-rs/dist/zinc/"

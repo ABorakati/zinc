@@ -5,6 +5,7 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, StyledText, Window, div, px,
 };
 use zn_ui_state::{AppState, MenuAction};
+use zn_ui_theme::bidi::{auto_bidi, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{ThemeTokens, WhenExt, format_number, icon, mix_hsla, with_alpha};
 
 use crate::ItemsPaneView;
@@ -83,16 +84,20 @@ pub fn render_fulltext_view(
                 })
                 .collect();
 
-            let (plain, mark_ranges) = parse_snippet(&hit.snippet);
-            let query_ranges = find_query_highlight_ranges(&plain, &query);
+            let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
+            let page_hint = extract_page_hint(&raw_plain);
+            let page_idx = extract_page_index(&raw_plain);
+            let (truncated_plain, mark_ranges) =
+                truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 420);
+            let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
             let mut combined_ranges = mark_ranges;
             combined_ranges.extend(query_ranges);
             let merged_ranges = merge_ranges(combined_ranges);
             let match_count = merged_ranges.len();
-            let page_hint = extract_page_hint(&plain);
-            let page_idx = extract_page_index(&plain);
+            let (plain, shifted_ranges, snippet_rtl) =
+                isolate_styled_snippet(truncated_plain, merged_ranges);
 
-            let highlights: Vec<(Range<usize>, HighlightStyle)> = merged_ranges
+            let highlights: Vec<(Range<usize>, HighlightStyle)> = shifted_ranges
                 .into_iter()
                 .map(|r| {
                     (
@@ -124,6 +129,9 @@ pub fn render_fulltext_view(
             let hit_title_pdf = title_str.clone();
             let query_pdf = query.clone();
 
+            let title_rtl = is_rtl(&title_str);
+            let title_display = auto_bidi(&title_str);
+
             // Header row: title + match count pill + Open PDF button
             let mut header_row = div()
                 .flex()
@@ -140,7 +148,8 @@ pub fn render_fulltext_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .truncate()
-                        .child(title_str),
+                        .when(title_rtl, |d| d.text_right())
+                        .child(title_display),
                 );
 
             let mut right_actions = div().flex().flex_none().items_center().gap(px(6.));
@@ -216,11 +225,14 @@ pub fn render_fulltext_view(
                 .mt(px(2.));
 
             if !meta.is_empty() {
+                let meta_rtl = is_rtl(&meta);
+                let meta_display = auto_bidi(&meta);
                 meta_row = meta_row.child(
                     div()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(meta),
+                        .when(meta_rtl, |d| d.text_right())
+                        .child(meta_display),
                 );
             }
 
@@ -322,6 +334,7 @@ pub fn render_fulltext_view(
                         .text_size(px(12.5 * theme.scale))
                         .line_height(px(18.5 * theme.scale))
                         .text_color(theme.foreground)
+                        .when(snippet_rtl, |d| d.text_right())
                         .child(StyledText::new(plain).with_highlights(highlights)),
                 );
 
@@ -428,6 +441,52 @@ fn extract_page_hint(snippet: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Truncate `plain` to at most `max_chars` Unicode scalar values via `safe_truncate_chars`
+/// while preserving and clamping any highlight byte ranges to valid UTF-8 boundaries.
+pub(crate) fn truncate_snippet_preserving_ranges(
+    plain: &str,
+    ranges: Vec<Range<usize>>,
+    max_chars: usize,
+) -> (String, Vec<Range<usize>>) {
+    if plain.chars().count() <= max_chars {
+        return (plain.to_owned(), ranges);
+    }
+    let truncated = safe_truncate_chars(plain, max_chars);
+    let prefix_len = truncated.len().saturating_sub('…'.len_utf8());
+    let preserved = ranges
+        .into_iter()
+        .filter_map(|r| {
+            if r.start < prefix_len {
+                let end = r.end.min(prefix_len);
+                if r.start < end && truncated.is_char_boundary(r.start) && truncated.is_char_boundary(end) {
+                    return Some(r.start..end);
+                }
+            }
+            None
+        })
+        .collect();
+    (truncated, preserved)
+}
+
+/// Apply `auto_bidi` to a snippet and shift byte-offset highlight ranges by the isolate prefix
+/// length when the snippet is RTL so `StyledText::with_highlights` stays UTF-8 safe.
+pub(crate) fn isolate_styled_snippet(
+    plain: String,
+    ranges: Vec<Range<usize>>,
+) -> (String, Vec<Range<usize>>, bool) {
+    if is_rtl(&plain) {
+        let isolated = auto_bidi(&plain);
+        let prefix_bytes = '\u{2067}'.len_utf8();
+        let shifted = ranges
+            .into_iter()
+            .map(|r| (r.start + prefix_bytes)..(r.end + prefix_bytes))
+            .collect();
+        (isolated, shifted, true)
+    } else {
+        (plain, ranges, false)
+    }
 }
 
 /// Merge overlapping or adjacent byte ranges into sorted, disjoint non-empty ranges.
@@ -650,5 +709,17 @@ mod tests {
         assert_eq!(&plain[merged[0].clone()], "Transformer");
         assert_eq!(&plain[merged[1].clone()], "models");
         assert_eq!(extract_page_hint(&plain).as_deref(), Some("p. 4"));
+    }
+
+    #[test]
+    fn rtl_snippet_isolates_and_shifts_highlight_ranges_safely() {
+        let (raw, mark_ranges) = parse_snippet("دراسة عن <mark>الذكاء</mark> الاصطناعي في الطب الحديث");
+        let (trunc, preserved) = truncate_snippet_preserving_ranges(&raw, mark_ranges, 32);
+        assert!(trunc.ends_with('…'));
+        let (isolated, shifted, rtl) = isolate_styled_snippet(trunc, preserved);
+        assert!(rtl);
+        assert!(isolated.starts_with('\u{2067}') && isolated.ends_with('\u{2069}'));
+        assert_eq!(shifted.len(), 1);
+        assert_eq!(&isolated[shifted[0].clone()], "الذكاء");
     }
 }

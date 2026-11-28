@@ -71,6 +71,7 @@ pub struct ZnTextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_x_offset: Pixels,
     is_selecting: bool,
     pub font_size: f32,
     pub transparent_bg: bool,
@@ -91,6 +92,7 @@ impl ZnTextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_x_offset: px(0.),
             is_selecting: false,
             font_size: 13.0,
             transparent_bg: false,
@@ -125,6 +127,15 @@ impl ZnTextInput {
         &self.content
     }
 
+    /// Returns `true` when the current input text has right-to-left base direction.
+    pub fn is_rtl(&self) -> bool {
+        !self.content.is_empty() && crate::bidi::is_rtl(&self.content)
+    }
+
+    fn clamp_char_boundary(&self, offset: usize) -> usize {
+        clamp_str_char_boundary(&self.content, offset)
+    }
+
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let v = value.into();
         if self.content == v {
@@ -151,7 +162,7 @@ impl ZnTextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.content.len());
+        let clamped = self.clamp_char_boundary(offset);
         self.content[..clamped]
             .char_indices()
             .next_back()
@@ -160,7 +171,7 @@ impl ZnTextInput {
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.content.len());
+        let clamped = self.clamp_char_boundary(offset);
         self.content[clamped..]
             .char_indices()
             .nth(1)
@@ -169,14 +180,14 @@ impl ZnTextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = offset.min(self.content.len());
+        let offset = self.clamp_char_boundary(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = offset.min(self.content.len());
+        let offset = self.clamp_char_boundary(offset);
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -237,7 +248,8 @@ impl ZnTextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        let idx = line.closest_index_for_x(position.x - bounds.left() - self.last_x_offset);
+        self.clamp_char_boundary(idx)
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -445,9 +457,13 @@ impl EntityInputHandler for ZnTextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let x0 = last_layout.x_for_index(range.start);
+        let x1 = last_layout.x_for_index(range.end);
+        let left_x = bounds.left() + self.last_x_offset + x0.min(x1);
+        let right_x = bounds.left() + self.last_x_offset + x0.max(x1);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(left_x, bounds.top()),
+            point(right_x, bounds.bottom()),
         ))
     }
 
@@ -459,8 +475,8 @@ impl EntityInputHandler for ZnTextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
-        Some(self.offset_to_utf16(utf8_index))
+        let utf8_index = last_layout.index_for_x(line_point.x - self.last_x_offset)?;
+        Some(self.offset_to_utf16(self.clamp_char_boundary(utf8_index)))
     }
 }
 
@@ -473,6 +489,7 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    x_offset: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -566,9 +583,16 @@ impl Element for TextElement {
         };
 
         let font_size = style.font_size.to_pixels(window.rem_size());
+        let is_rtl = !input.content.is_empty() && crate::bidi::is_rtl(&input.content);
         let line = window
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
+
+        let x_offset = if is_rtl && line.width < bounds.size.width {
+            bounds.size.width - line.width
+        } else {
+            px(0.)
+        };
 
         let cursor_pos = if input.content.is_empty() {
             px(0.)
@@ -581,18 +605,20 @@ impl Element for TextElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top() + px(1.)),
+                        point(bounds.left() + x_offset + cursor_pos, bounds.top() + px(1.)),
                         size(px(1.5), (bounds.bottom() - bounds.top() - px(2.)).max(px(12.))),
                     ),
                     self.caret_color,
                 )),
             )
         } else {
+            let x0 = line.x_for_index(selected_range.start);
+            let x1 = line.x_for_index(selected_range.end);
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(bounds.left() + x_offset + x0.min(x1), bounds.top()),
+                        point(bounds.left() + x_offset + x0.max(x1), bounds.bottom()),
                     ),
                     self.selection_color,
                 )),
@@ -602,6 +628,7 @@ impl Element for TextElement {
 
         PrepaintState {
             line: Some(line),
+            x_offset,
             cursor: cursor_quad,
             selection,
         }
@@ -627,7 +654,13 @@ impl Element for TextElement {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            let x_offset = prepaint.x_offset;
+            let _ = line.paint(
+                point(bounds.origin.x + x_offset, bounds.origin.y),
+                window.line_height(),
+                window,
+                cx,
+            );
             if focus_handle.is_focused(window) {
                 if let Some(cursor) = prepaint.cursor.take() {
                     window.paint_quad(cursor);
@@ -636,6 +669,7 @@ impl Element for TextElement {
             self.input.update(cx, |input, _cx| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
+                input.last_x_offset = x_offset;
             });
         }
     }
@@ -706,5 +740,34 @@ impl Render for ZnTextInput {
             caret_color: theme.primary,
             selection_color: with_alpha(theme.primary, 0.22),
         })
+    }
+}
+
+fn clamp_str_char_boundary(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_char_boundary_handles_rtl_and_multibyte_utf8() {
+        let arabic = "العربية 2026";
+        assert!(crate::bidi::is_rtl(arabic));
+        for i in 0..=arabic.len() + 4 {
+            let clamped = clamp_str_char_boundary(arabic, i);
+            assert!(arabic.is_char_boundary(clamped));
+            assert!(clamped <= arabic.len());
+        }
+
+        let ltr = "Hello world";
+        assert!(!crate::bidi::is_rtl(ltr));
+        assert_eq!(clamp_str_char_boundary(ltr, 5), 5);
+        assert_eq!(clamp_str_char_boundary(ltr, 99), ltr.len());
     }
 }

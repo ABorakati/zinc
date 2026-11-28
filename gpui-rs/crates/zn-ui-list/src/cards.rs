@@ -10,6 +10,7 @@ use zn_ui_state::{
     AppState, CardDensity, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView,
     MenuAction, ToastKind,
 };
+use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction, safe_truncate_chars};
 use zn_ui_theme::{
     ThemeTokens, WhenExt, format_number, icon, item_type_icon, item_type_label, mix_hsla,
     parse_hex_color, with_alpha,
@@ -86,13 +87,18 @@ fn abstract_snippet(item: &ItemSummary) -> Option<String> {
     if collapsed.is_empty() {
         return None;
     }
-    if collapsed.chars().count() > 220 {
-        let mut s: String = collapsed.chars().take(219).collect();
-        s.push('…');
-        Some(s)
-    } else {
-        Some(collapsed)
-    }
+    Some(safe_truncate_chars(&collapsed, 220))
+}
+
+/// Join non-empty trimmed metadata segments with a single clean `" · "` separator
+/// (never double `"· ·"` or trailing `"·"` when a field is empty).
+pub(crate) fn join_meta_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
@@ -655,6 +661,15 @@ fn render_card_row(
         }
     }
 
+    let item_lang = field_str(item, "language");
+    let item_lang_opt = item_lang.as_deref();
+    let title_dir = field_direction("title", None, item_lang_opt).resolve(&title_str);
+    let title_display = if title_dir == Dir::Rtl {
+        bidi_isolate(&title_str, Dir::Rtl)
+    } else {
+        title_str.clone()
+    };
+
     let title_row = div()
         .flex()
         .w_full()
@@ -670,7 +685,8 @@ fn render_card_row(
                 .line_height(px((if compact { 19.5 } else { 21.5 }) * theme.scale))
                 .text_color(theme.foreground)
                 .truncate()
-                .child(title_str.clone()),
+                .when(title_dir == Dir::Rtl, |d| d.text_right())
+                .child(title_display),
         )
         .child(right_btns);
 
@@ -684,14 +700,14 @@ fn render_card_row(
 
     // Metadata line: creators · publication (primary/90) · year · item type · DOI pill · @citekey pill
     let meta_size = px((if compact { 11.8 } else { 12.8 }) * theme.scale);
-    let authors = authors_text(item);
+    let authors = authors_text(item).trim().to_owned();
     let pub_opt = item
         .publication
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let year_opt = item.year.map(|y| y.to_string());
-    let type_lbl = item_type_label(&item.item_type);
+    let type_lbl = item_type_label(&item.item_type).trim();
     let doi_opt = field_str(item, "DOI");
     let citekey_opt = item_citekey(item);
 
@@ -705,6 +721,12 @@ fn render_card_row(
 
     let mut had_prev = false;
     if !authors.is_empty() {
+        let authors_dir = field_direction("creator", None, item_lang_opt).resolve(&authors);
+        let authors_display = if authors_dir == Dir::Rtl {
+            bidi_isolate(&authors, Dir::Rtl)
+        } else {
+            authors
+        };
         meta_row = meta_row.child(
             div()
                 .min_w_0()
@@ -712,7 +734,8 @@ fn render_card_row(
                 .text_size(meta_size)
                 .text_color(theme.muted_foreground)
                 .truncate()
-                .child(authors),
+                .when(authors_dir == Dir::Rtl, |d| d.text_right())
+                .child(authors_display),
         );
         had_prev = true;
     }
@@ -722,12 +745,13 @@ fn render_card_row(
             if had_prev {
                 meta_row = meta_row.child(meta_sep(meta_size, theme));
             }
-            let clipped_pub: String = if pub_title.chars().count() > 36 {
-                let mut s: String = pub_title.chars().take(35).collect();
-                s.push('…');
-                s
+            let clipped_pub = safe_truncate_chars(pub_title, 36);
+            let pub_dir =
+                field_direction("publicationTitle", None, item_lang_opt).resolve(&clipped_pub);
+            let pub_display = if pub_dir == Dir::Rtl {
+                bidi_isolate(&clipped_pub, Dir::Rtl)
             } else {
-                pub_title.to_owned()
+                clipped_pub
             };
             meta_row = meta_row.child(
                 div()
@@ -735,20 +759,15 @@ fn render_card_row(
                     .text_size(meta_size)
                     .text_color(with_alpha(theme.primary, 0.90))
                     .whitespace_nowrap()
-                    .child(clipped_pub),
+                    .when(pub_dir == Dir::Rtl, |d| d.text_right())
+                    .child(pub_display),
             );
             had_prev = true;
         }
     }
 
-    let mut trailing_parts: Vec<String> = Vec::new();
-    if let Some(yr) = year_opt {
-        trailing_parts.push(yr);
-    }
-    if !type_lbl.is_empty() {
-        trailing_parts.push(type_lbl.to_owned());
-    }
-    if !trailing_parts.is_empty() {
+    let trailing_str = join_meta_parts([year_opt.as_deref().unwrap_or(""), type_lbl]);
+    if !trailing_str.is_empty() {
         if had_prev {
             meta_row = meta_row.child(meta_sep(meta_size, theme));
         }
@@ -758,7 +777,7 @@ fn render_card_row(
                 .text_size(meta_size)
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
-                .child(trailing_parts.join(" · ")),
+                .child(bidi_isolate(&trailing_str, Dir::Ltr)),
         );
     }
 
@@ -792,7 +811,7 @@ fn render_card_row(
                                 .text_size(px((if compact { 10.0 } else { 10.6 }) * theme.scale))
                                 .text_color(with_alpha(theme.muted_foreground, 0.92))
                                 .truncate()
-                                .child(format!("doi:{clean_doi}")),
+                                .child(bidi_isolate(&format!("doi:{clean_doi}"), Dir::Ltr)),
                         ),
                 );
             }
@@ -822,7 +841,7 @@ fn render_card_row(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
                             .truncate()
-                            .child(format!("@{ck}")),
+                            .child(bidi_isolate(&format!("@{ck}"), Dir::Ltr)),
                     ),
             );
         }
@@ -833,6 +852,12 @@ fn render_card_row(
     if st.show_card_abstract {
         if let Some(snippet) = abstract_snippet(item) {
             let abs_lh = (if compact { 14.5 } else { 16.5 }) * theme.scale;
+            let abs_dir = field_direction("abstractNote", None, item_lang_opt).resolve(&snippet);
+            let abs_display = if abs_dir == Dir::Rtl {
+                bidi_isolate(&snippet, Dir::Rtl)
+            } else {
+                snippet
+            };
             right_col = right_col.child(
                 div()
                     .mt(px(if compact { 2. } else { 4. }))
@@ -842,7 +867,8 @@ fn render_card_row(
                     .text_size(px((if compact { 11.0 } else { 11.8 }) * theme.scale))
                     .line_height(px(abs_lh))
                     .text_color(with_alpha(theme.muted_foreground, 0.90))
-                    .child(snippet),
+                    .when(abs_dir == Dir::Rtl, |d| d.text_right())
+                    .child(abs_display),
             );
         }
     }
@@ -888,6 +914,12 @@ fn render_card_row(
                 };
                 let state_tag = state.clone();
                 let tag_c = tag_name.clone();
+                let tag_dir = field_direction("tags", None, item_lang_opt).resolve(&tag_name);
+                let tag_display = if tag_dir == Dir::Rtl {
+                    bidi_isolate(&tag_name, Dir::Rtl)
+                } else {
+                    tag_name
+                };
                 let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
                 tags_row = tags_row.child(
                     div()
@@ -913,7 +945,8 @@ fn render_card_row(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(text_c)
                                 .truncate()
-                                .child(tag_name),
+                                .when(tag_dir == Dir::Rtl, |d| d.text_right())
+                                .child(tag_display),
                         ),
                 );
             }
@@ -1668,5 +1701,25 @@ mod tests {
         assert!(matches!(rows[0], CardListRow::Item { item_index: 0, expanded: true }));
         assert!(matches!(rows[1], CardListRow::Child { parent_index: 0, is_last: true, .. }));
         assert!(matches!(rows[2], CardListRow::Item { item_index: 1, expanded: false }));
+    }
+
+    #[test]
+    fn join_meta_parts_omits_empty_and_never_doubles_dots() {
+        assert_eq!(join_meta_parts(["Nature", "2026", "Journal Article"]), "Nature · 2026 · Journal Article");
+        assert_eq!(join_meta_parts(["", "2026", "", "Book", "  "]), "2026 · Book");
+        assert_eq!(join_meta_parts(["", "   "]), "");
+        assert!(!join_meta_parts(["", "2026", ""]).contains("·"));
+    }
+
+    #[test]
+    fn abstract_snippet_truncates_utf8_arabic_cjk_and_emoji_safely() {
+        let mut item = sample_item("U1", "Arabic & CJK", Some(2026), 0, 0);
+        let long_text = "👩‍🔬🧬研究مرحبا ".repeat(40);
+        let mut fields = serde_json::Map::new();
+        fields.insert("abstractNote".into(), serde_json::Value::String(long_text));
+        item.fields = Some(fields);
+        let snippet = abstract_snippet(&item).expect("snippet");
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= 221);
     }
 }

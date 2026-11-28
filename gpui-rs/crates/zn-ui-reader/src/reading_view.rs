@@ -8,6 +8,7 @@ use gpui::{
     ParentElement, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, StyledText, UnderlineStyle, Window, div, img, px, rgb,
 };
+use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
 
 use crate::pdf_engine::{PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord};
@@ -555,7 +556,7 @@ fn is_running_furniture(
         return true;
     }
     // Single-page or cover running banner at the very top margin (e.g., "JOURNAL | DEMO EDITION").
-    if in_top && line.text.len() <= 80 {
+    if in_top && line.text.chars().count() <= 80 {
         let letters: Vec<char> = line.text.chars().filter(|c| c.is_alphabetic()).collect();
         let all_caps = !letters.is_empty() && letters.iter().all(|c| c.is_uppercase());
         let has_banner_sep = line.text.contains('|')
@@ -616,7 +617,8 @@ fn detect_heading_level(
     in_references: bool,
 ) -> Option<u8> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 140 {
+    let char_len = trimmed.chars().count();
+    if trimmed.is_empty() || char_len > 140 {
         return None;
     }
     // Never classify Figure/Table callouts or bracketed/parenthesized citation entries as headings.
@@ -669,12 +671,12 @@ fn detect_heading_level(
         let prefix = trimmed[..trimmed.len() - rest.len()].trim();
         let dots = prefix.trim_end_matches('.').matches('.').count();
         let looks_like_title = !rest.is_empty()
-            && rest.len() <= 96
+            && rest.chars().count() <= 96
             && !rest.ends_with('.')
             && rest
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+                .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit() || is_rtl(rest));
         if looks_like_title {
             Some((dots as u8 + 1).min(3))
         } else {
@@ -697,7 +699,7 @@ fn detect_heading_level(
             2
         });
     }
-    if is_canonical_section && trimmed.len() <= 72 {
+    if is_canonical_section && char_len <= 72 {
         return Some(numbered_depth.unwrap_or(1));
     }
     if let Some(depth) = numbered_depth {
@@ -2083,6 +2085,16 @@ fn build_inline_text_spans(
     }
 }
 
+fn format_bidi_display(text: &str) -> (String, bool) {
+    let rtl = is_rtl(text);
+    let display = if rtl {
+        bidi_isolate(text, Dir::Rtl)
+    } else {
+        text.to_owned()
+    };
+    (display, rtl)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_rich_inline_text(
     element_id: String,
@@ -2098,6 +2110,7 @@ fn render_rich_inline_text(
     appearance: PageAppearance,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
+    let rtl = is_rtl(&text);
     let layout = build_inline_text_spans(
         &text,
         page_index,
@@ -2112,6 +2125,8 @@ fn render_rich_inline_text(
     );
 
     if !layout.click_targets.is_empty() {
+        // Preserve `text` verbatim so InteractiveText clickable byte ranges stay 100% exact;
+        // right-align the container when the paragraph is RTL.
         let styled = if layout.highlights.is_empty() {
             StyledText::new(text)
         } else {
@@ -2121,7 +2136,7 @@ fn render_rich_inline_text(
         let targets: Vec<InlineClickTarget> =
             layout.click_targets.into_iter().map(|(_, t)| t).collect();
         let cb = Rc::clone(dispatch);
-        div().child(
+        div().when(rtl, |d| d.text_right()).child(
             InteractiveText::new(SharedString::from(element_id), styled).on_click(
                 ranges,
                 move |range_idx, window, cx| {
@@ -2146,9 +2161,16 @@ fn render_rich_inline_text(
             ),
         )
     } else if !layout.highlights.is_empty() {
-        div().child(StyledText::new(text).with_highlights(layout.highlights))
+        div()
+            .when(rtl, |d| d.text_right())
+            .child(StyledText::new(text).with_highlights(layout.highlights))
     } else {
-        div().child(text)
+        let display = if rtl {
+            bidi_isolate(&text, Dir::Rtl)
+        } else {
+            text
+        };
+        div().when(rtl, |d| d.text_right()).child(display)
     }
 }
 
@@ -2492,6 +2514,7 @@ pub fn render_reading_view(
     };
 
     // Document title header separated cleanly by a subtle hairline.
+    let (display_title, title_rtl) = format_bidi_display(title);
     article = article.child(
         div()
             .flex()
@@ -2510,12 +2533,14 @@ pub fn render_reading_view(
             )
             .child(
                 div()
+                    .w_full()
+                    .when(title_rtl, |d| d.text_right())
                     .font_family(SharedString::from("Source Serif 4"))
                     .text_size(px((font_size * 1.65).clamp(24.0, 34.0)))
                     .line_height(px(((font_size * 1.65).clamp(24.0, 34.0) * 1.28).round()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink)
-                    .child(title.to_owned()),
+                    .child(display_title),
             ),
     );
 
@@ -2619,6 +2644,7 @@ pub fn render_reading_view(
                             level,
                             text,
                         } => {
+                            let (display_heading, heading_rtl) = format_bidi_display(&text);
                             if is_references_heading(&text) {
                                 references_section_started = true;
                                 article = article.child(
@@ -2631,12 +2657,14 @@ pub fn render_reading_view(
                                         .border_color(rule_color)
                                         .child(
                                             div()
+                                                .w_full()
+                                                .when(heading_rtl, |d| d.text_right())
                                                 .font_family(SharedString::from("Source Serif 4"))
                                                 .text_size(px(font_size + 4.5))
                                                 .line_height(px(((font_size + 4.5) * 1.3).round()))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(ink)
-                                                .child(text),
+                                                .child(display_heading),
                                         ),
                                 );
                             } else {
@@ -2648,13 +2676,15 @@ pub fn render_reading_view(
                                 let h_size = font_size + size_delta;
                                 article = article.child(
                                     div()
+                                        .w_full()
                                         .pt(px(top_pad))
+                                        .when(heading_rtl, |d| d.text_right())
                                         .font_family(SharedString::from("Source Serif 4"))
                                         .text_size(px(h_size))
                                         .line_height(px((h_size * 1.34).round()))
                                         .font_weight(weight)
                                         .text_color(ink)
-                                        .child(text),
+                                        .child(display_heading),
                                 );
                             }
                         }
@@ -2929,22 +2959,30 @@ pub fn render_reading_view(
 
             let mut body = div().flex().flex_1().flex_col().min_w_0().gap(px(4.));
             if let Some(q) = quote {
+                let clipped = safe_truncate_chars(q.trim(), 280);
+                let (display_q, q_rtl) = format_bidi_display(&clipped);
                 body = body.child(
                     div()
+                        .w_full()
+                        .when(q_rtl, |d| d.text_right())
                         .font_family(SharedString::from("Literata"))
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .text_color(ink)
-                        .child(format!("“{q}”")),
+                        .child(format!("“{display_q}”")),
                 );
             }
             if !ann.comment.trim().is_empty() {
+                let clipped = safe_truncate_chars(ann.comment.trim(), 280);
+                let (display_c, c_rtl) = format_bidi_display(&clipped);
                 body = body.child(
                     div()
+                        .w_full()
+                        .when(c_rtl, |d| d.text_right())
                         .text_size(px(12.5))
                         .line_height(px(18.))
                         .text_color(muted_ink)
-                        .child(ann.comment.clone()),
+                        .child(display_c),
                 );
             }
             if !ann.tags.is_empty() {
@@ -3257,13 +3295,16 @@ fn render_inline_table_block(
         );
 
     if let Some(cap) = caption.filter(|c| !c.trim().is_empty()) {
+        let (display_cap, cap_rtl) = format_bidi_display(cap.trim());
         header_meta = header_meta.child(
             div()
+                .w_full()
+                .when(cap_rtl, |d| d.text_right())
                 .font_family(body_font.clone())
                 .text_size(px(caption_size))
                 .line_height(px((caption_size * 1.5).round()))
                 .text_color(muted_ink)
-                .child(cap.trim().to_owned()),
+                .child(display_cap),
         );
     }
     wrap = wrap.child(header_meta);
@@ -3290,15 +3331,17 @@ fn render_inline_table_block(
             .py(px(8.))
             .gap(px(12.));
         for h in headers {
+            let (display_h, h_rtl) = format_bidi_display(h);
             head_row = head_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .when(h_rtl, |d| d.text_right())
                     .text_size(px(cell_size))
                     .line_height(px(cell_lh))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink)
-                    .child(h.clone()),
+                    .child(display_h),
             );
         }
         table = table.child(head_row);
@@ -3318,16 +3361,18 @@ fn render_inline_table_block(
                     d.border_b_1().border_color(with_alpha(rule_color, 0.7))
                 });
             for c_idx in 0..headers.len() {
-                let cell_text = row_cells.get(c_idx).cloned().unwrap_or_default();
+                let cell_text = row_cells.get(c_idx).map(String::as_str).unwrap_or("");
+                let (display_cell, cell_rtl) = format_bidi_display(cell_text);
                 tr = tr.child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .when(cell_rtl, |d| d.text_right())
                         .font_family(body_font.clone())
                         .text_size(px(cell_size))
                         .line_height(px(cell_lh))
                         .text_color(if c_idx == 0 { ink } else { muted_ink })
-                        .child(cell_text),
+                        .child(display_cell),
                 );
             }
             table = table.child(tr);
@@ -3988,5 +4033,114 @@ mod tests {
         ));
         assert!(matches!(items[2], RenderItem::Block(ReflowBlock::FigureCallout { .. })));
         assert!(matches!(items[3], RenderItem::Block(ReflowBlock::Heading { .. })));
+    }
+
+    #[test]
+    fn rtl_arabic_and_hebrew_prose_builds_blocks_and_inline_citations_safely() {
+        let p0 = vec![
+            // Arabic heading (larger height -> level 1)
+            mk_word("مراجعة", 0.60, 0.10, 0.12, 0.026, 0),
+            mk_word("سريرية", 0.74, 0.10, 0.12, 0.026, 0),
+            // Arabic paragraph with inline numeric citations and Figure 1 mention
+            mk_word("تُظهر", 0.12, 0.18, 0.08, 0.015, 1),
+            mk_word("النتائج", 0.21, 0.18, 0.10, 0.015, 1),
+            mk_word("السريرية", 0.32, 0.18, 0.11, 0.015, 1),
+            mk_word("في", 0.44, 0.18, 0.04, 0.015, 1),
+            mk_word("Figure", 0.49, 0.18, 0.08, 0.015, 1),
+            mk_word("1", 0.58, 0.18, 0.02, 0.015, 1),
+            mk_word("تحسناً", 0.61, 0.18, 0.09, 0.015, 1),
+            mk_word("[1, 2].", 0.71, 0.18, 0.08, 0.015, 1),
+            // Hebrew paragraph separated by vertical gap
+            mk_word("המחקר", 0.12, 0.28, 0.10, 0.015, 2),
+            mk_word("הרפואי", 0.23, 0.28, 0.10, 0.015, 2),
+            mk_word("מדגים", 0.34, 0.28, 0.09, 0.015, 2),
+            mk_word("יעילות", 0.44, 0.28, 0.09, 0.015, 2),
+            mk_word("גבוהה", 0.54, 0.28, 0.08, 0.015, 2),
+            mk_word("[3].", 0.63, 0.28, 0.05, 0.015, 2),
+        ];
+
+        let doc = mk_doc(vec![p0]);
+        let blocks = build_structured_blocks(&doc);
+        assert_eq!(blocks.len(), 3, "expected heading + 2 RTL paragraphs, got {blocks:?}");
+
+        match &blocks[0] {
+            ReflowBlock::Heading { text, .. } => {
+                assert!(is_rtl(text), "Arabic heading must be detected as RTL: {text}");
+                let (isolated, rtl) = format_bidi_display(text);
+                assert!(rtl);
+                assert!(isolated.starts_with('\u{2067}') && isolated.ends_with('\u{2069}'));
+            }
+            other => panic!("expected Heading, got {other:?}"),
+        }
+
+        let mut fig_pages = HashMap::new();
+        fig_pages.insert("figure 1".to_owned(), 0);
+
+        for (block_idx, expected_cite) in [(1usize, 1usize), (2usize, 3usize)] {
+            let ReflowBlock::Paragraph {
+                text,
+                inline_citations,
+                ..
+            } = &blocks[block_idx]
+            else {
+                panic!("expected Paragraph at {block_idx}");
+            };
+            assert!(is_rtl(text), "expected RTL prose at block {block_idx}: {text}");
+            assert!(inline_citations.contains(&expected_cite));
+
+            let ann = ReaderAnnotation {
+                id: format!("RTL_ANN_{block_idx}"),
+                annotation_type: "highlight".into(),
+                text: Some(if block_idx == 1 {
+                    "النتائج السريرية".into()
+                } else {
+                    "המחקר הרפואי".into()
+                }),
+                comment: "ملاحظة مهمة 🩺".into(),
+                color: "#ffd400".into(),
+                page_index: 0,
+                rects: Vec::new(),
+                author_name: "Reviewer".into(),
+                tags: Vec::new(),
+                ink_paths: Vec::new(),
+            };
+
+            let search_term = if block_idx == 1 { "السريرية" } else { "יעילות" };
+            let layout = build_inline_text_spans(
+                text,
+                0,
+                search_term,
+                &[ann],
+                &fig_pages,
+                &[],
+                rgb(0x2563EB).into(),
+                rgb(0x0D9488).into(),
+                rgb(0xF59E0B).into(),
+                PageAppearance::Normal,
+            );
+
+            assert!(!layout.click_targets.is_empty());
+            assert!(!layout.highlights.is_empty());
+
+            // Every click target and highlight range must lie on exact UTF-8 char boundaries.
+            for (r, _) in &layout.click_targets {
+                assert!(r.start < r.end && r.end <= text.len());
+                assert!(text.is_char_boundary(r.start));
+                assert!(text.is_char_boundary(r.end));
+                let _ = &text[r.clone()];
+            }
+            let mut prev_end = 0usize;
+            for (r, _) in &layout.highlights {
+                assert!(r.start < r.end && r.start >= prev_end && r.end <= text.len());
+                assert!(text.is_char_boundary(r.start));
+                assert!(text.is_char_boundary(r.end));
+                let _ = &text[r.clone()];
+                prev_end = r.end;
+            }
+
+            // Truncation across multi-byte RTL + emoji must never panic.
+            let truncated = safe_truncate_chars(&format!("{text} 🧬مرحبا"), 10);
+            assert!(truncated.ends_with('…'));
+        }
     }
 }

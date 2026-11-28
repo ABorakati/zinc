@@ -107,7 +107,7 @@ pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
 pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let mut out = vec![
         action_item(
-            "Import file (BibTeX, RIS, Zotero SQLite)…",
+            "Import file (BibTeX, RIS, Zotero, Mendeley)…",
             Some("file-input"),
             None,
             false,

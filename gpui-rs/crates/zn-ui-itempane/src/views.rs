@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use zn_db::db::tags::remove_tags;
 use zn_ui_state::{ActiveDialog, ItemDetail, LibraryView, ToastKind};
+use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
     ButtonVariant, ThemeTokens, button, collection_folder_color, icon, item_type_icon,
     item_type_label, parse_hex_color, with_alpha,
@@ -572,7 +573,7 @@ pub fn render_note_editor_box(
                                     .text_size(px(10. * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("LIVE RICH PREVIEW (ZOTERO v9)"),
+                                    .child("LIVE PREVIEW"),
                             ),
                     )
                     .child(
@@ -597,7 +598,7 @@ pub fn render_note_editor_box(
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "Supports Markdown & Zotero v9 HTML (<u>, <span style=...>, $math$, |tables|, [@cite]) · Enter to save",
+                        "Supports Markdown & rich formatting (underline, colors, math, tables, citations) · Enter to save",
                     ),
             );
         }
@@ -1220,6 +1221,8 @@ pub fn render_multi_select(
                                 .child("SELECTED ITEMS"),
                         )
                         .children(selected_items.into_iter().map(|(k, ty, title)| {
+                            let rtl = is_rtl(&title);
+                            let display_title = auto_bidi(&title);
                             div()
                                 .id(SharedString::from(format!("ip-multi-item-{k}")))
                                 .flex()
@@ -1241,7 +1244,8 @@ pub fn render_multi_select(
                                         .whitespace_nowrap()
                                         .text_size(px(12.5 * theme.scale))
                                         .text_color(theme.foreground)
-                                        .child(title),
+                                        .when(rtl, |d| d.text_right())
+                                        .child(display_title),
                                 )
                         })),
                 ),
@@ -1303,7 +1307,9 @@ pub fn render_note_pane(
                             ),
                     ),
                 )
-                .child(
+                .child({
+                    let title_rtl = is_rtl(&title);
+                    let title_display = auto_bidi(&title);
                     div()
                         .pl(px(6.))
                         .font_family(theme.font_title.clone())
@@ -1311,8 +1317,9 @@ pub fn render_note_pane(
                         .font_weight(FontWeight::SEMIBOLD)
                         .line_height(px(27. * theme.scale))
                         .text_color(theme.foreground)
-                        .child(title),
-                ),
+                        .when(title_rtl, |d| d.text_right())
+                        .child(title_display)
+                }),
         )
         .child(
             div()

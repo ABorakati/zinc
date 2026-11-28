@@ -3,12 +3,12 @@ mod layout_editor;
 mod win_native;
 
 use gpui::{
-    App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
-    prelude::*, px, size,
+    App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions, prelude::*, px, size,
 };
 use zn_ui_state::{AppState, ViewMode};
 use zn_ui_theme::{
-    ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts,
+    ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
     register_hot_reload_handler,
 };
 
@@ -123,6 +123,46 @@ pub(crate) fn sync_native_window_theme(tokens: &zn_ui_theme::ThemeTokens) {
     );
 }
 
+fn resolve_default_db_path_in(
+    explicit: Option<String>,
+    demo: bool,
+    env_db: Option<String>,
+    data_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> Option<String> {
+    if demo {
+        return None;
+    }
+    if let Some(path) = explicit.filter(|p| !p.trim().is_empty()) {
+        return Some(path);
+    }
+    if let Some(path) = env_db.filter(|p| !p.trim().is_empty()) {
+        return Some(path);
+    }
+    for dir in [data_dir, config_dir] {
+        let candidate = dir.join("library.sqlite");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<String> {
+    let env_db = std::env::var("ZN_DB").ok();
+    let data_dir = platform::app_data_dir();
+    let config_dir = platform::app_config_dir();
+    resolve_default_db_path_in(explicit, demo, env_db, &data_dir, &config_dir)
+}
+
+fn build_titlebar_options() -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some("Zinc".into()),
+        appears_transparent: false,
+        traffic_light_position: None,
+    }
+}
+
 fn main() {
     init_logger();
     let launch = parse_args();
@@ -142,19 +182,24 @@ fn main() {
                 KeyBinding::new("cmd-shift-l", ToggleLayoutEdit, None),
                 KeyBinding::new("f1", OpenShortcutHelp, None),
                 KeyBinding::new("ctrl-/", OpenShortcutHelp, None),
+                KeyBinding::new("cmd-/", OpenShortcutHelp, None),
                 KeyBinding::new("ctrl-shift-s", SyncNow, None),
                 KeyBinding::new("cmd-shift-s", SyncNow, None),
                 KeyBinding::new("ctrl-shift-r", OpenSyncStatus, None),
+                KeyBinding::new("cmd-shift-r", OpenSyncStatus, None),
                 KeyBinding::new("ctrl-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("ctrl-alt-r", ToggleItemPane, None),
+                KeyBinding::new("cmd-alt-r", ToggleItemPane, None),
                 KeyBinding::new("alt-m", ToggleMenubar, None),
+                KeyBinding::new("cmd-alt-m", ToggleMenubar, None),
                 KeyBinding::new("escape", DismissOverlay, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
+            let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
             let app_state = cx.new(|_cx| {
-                let mut st = AppState::open(launch.db_path.clone(), launch.demo)
+                let mut st = AppState::open(resolved_db_path.clone(), launch.demo)
                     .expect("failed to initialize Zinc library state");
                 if let Some(m) = launch.mode {
                     st.theme_mode = m;
@@ -234,10 +279,11 @@ fn main() {
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("Zinc".into()),
-                            ..Default::default()
-                        }),
+                        titlebar: Some(build_titlebar_options()),
+                        app_id: Some("org.zinc.app".to_owned()),
+                        window_min_size: Some(size(px(800.0), px(540.0))),
+                        window_decorations: Some(WindowDecorations::Server),
+                        tabbing_identifier: Some("org.zinc.app.main".to_owned()),
                         focus: true,
                         show: true,
                         ..Default::default()
@@ -311,4 +357,90 @@ fn main() {
                 if launch.demo { "demo library" } else { "local library" }
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_default_db_path_prefers_explicit_then_env_then_data_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-main-db-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp.join("data");
+        let config_dir = tmp.join("config");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        // Demo mode always bypasses DB discovery
+        assert_eq!(
+            resolve_default_db_path_in(
+                Some("explicit.sqlite".into()),
+                true,
+                Some("env.sqlite".into()),
+                &data_dir,
+                &config_dir,
+            ),
+            None
+        );
+
+        // Explicit --db wins over env & dirs
+        assert_eq!(
+            resolve_default_db_path_in(
+                Some("explicit.sqlite".into()),
+                false,
+                Some("env.sqlite".into()),
+                &data_dir,
+                &config_dir,
+            ),
+            Some("explicit.sqlite".into())
+        );
+
+        // ZN_DB env var wins when explicit is absent
+        assert_eq!(
+            resolve_default_db_path_in(
+                None,
+                false,
+                Some("env.sqlite".into()),
+                &data_dir,
+                &config_dir,
+            ),
+            Some("env.sqlite".into())
+        );
+
+        // Absent DB files return None (safe fallback)
+        assert_eq!(
+            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
+            None
+        );
+
+        // Config dir DB discovered if data dir DB does not exist
+        let config_db = config_dir.join("library.sqlite");
+        std::fs::write(&config_db, b"").unwrap();
+        assert_eq!(
+            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
+            Some(config_db.to_string_lossy().into_owned())
+        );
+
+        // Data dir DB takes priority over config dir DB
+        let data_db = data_dir.join("library.sqlite");
+        std::fs::write(&data_db, b"").unwrap();
+        assert_eq!(
+            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
+            Some(data_db.to_string_lossy().into_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn titlebar_options_set_cross_platform_defaults() {
+        let tb = build_titlebar_options();
+        assert_eq!(tb.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
+        assert!(!tb.appears_transparent);
+        assert!(tb.traffic_light_position.is_none());
+    }
 }

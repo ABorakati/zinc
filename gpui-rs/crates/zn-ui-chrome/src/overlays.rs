@@ -1,12 +1,14 @@
+use std::path::{Path, PathBuf};
+
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, rgb, rgba,
+    AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, rgb, rgba,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    MenuAction, OpenMenu, PopupMenuItem, SavedSearchCondition, SyncState, ToastKind, ToastMessage,
-    ViewMode, palette_hex,
+    ConflictResolution, MenuAction, OpenMenu, PopupMenuItem, SavedSearchCondition, SyncState,
+    ToastKind, ToastMessage, ViewMode, palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -45,8 +47,8 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
     ("bibtex", "BibTeX"),
     ("ris", "RIS"),
     ("csljson", "CSL-JSON"),
-    ("sqlite", "Zotero SQLite"),
-    ("mendeley", "Mendeley SQLite"),
+    ("sqlite", "Zotero Library"),
+    ("mendeley", "Mendeley Desktop"),
 ];
 
 const ZOTERO_OAUTH_KEY_URL: &str =
@@ -427,6 +429,80 @@ impl OverlayHostView {
         });
     }
 
+    fn browse_import_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select file to import".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        let path_str = path.to_string_lossy().into_owned();
+                        let detected = detect_import_format_from_path(&path, &this.import_format);
+                        this.import_format = detected.to_owned();
+                        let ph = import_placeholder_for_format(detected);
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder(ph, cx);
+                            inp.set_text(path_str, cx);
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn browse_export_path(&mut self, cx: &mut Context<Self>) {
+        let current = self.dialog_input.read(cx).text().trim().to_owned();
+        let initial_dir = default_export_dir(&current);
+        let suggested = export_suggested_filename(&self.export_format);
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(suggested));
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    let path_str = path.to_string_lossy().into_owned();
+                    this.dialog_input.update(cx, |inp, cx| {
+                        inp.set_text(path_str, cx);
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn browse_first_run_library(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select an existing Zinc or Zotero library file".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        let path_str = path.to_string_lossy().into_owned();
+                        let detected = detect_import_format_from_path(&path, "sqlite");
+                        let backend_fmt = match detected {
+                            "sqlite" => "zotero_sqlite",
+                            other => other,
+                        };
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.import_from_path(&path_str, backend_fmt, cx);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn submit_active_dialog(&mut self, cx: &mut Context<Self>) {
         let dialog = self.state.read(cx).open_dialog.clone();
         let text = self.dialog_input.read(cx).text().trim().to_owned();
@@ -473,7 +549,7 @@ impl OverlayHostView {
                         st.toast(
                             "Enter a file path to import",
                             Some(
-                                "Supports BibTeX, RIS, CSL-JSON, Zotero SQLite, and Mendeley SQLite."
+                                "Supports BibTeX, RIS, CSL-JSON, Zotero, and Mendeley Desktop."
                                     .into(),
                             ),
                             ToastKind::Error,
@@ -491,9 +567,9 @@ impl OverlayHostView {
                 if raw_fmt == "mendeley" && !std::path::Path::new(&resolved_path).is_file() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Mendeley SQLite database not found",
+                            "Mendeley Desktop library not found",
                             Some(format!(
-                                "Checked {resolved_path}. Select your <email>@www.mendeley.com.sqlite file."
+                                "Checked {resolved_path}. Select your Mendeley Desktop library file."
                             )),
                             ToastKind::Error,
                             cx,
@@ -746,7 +822,31 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let vp = window.viewport_size();
-        let menu_w = menu.width.max(160.0);
+        let has_lead = menu.items.iter().any(|it| match it {
+            PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
+            _ => false,
+        });
+        let auto_w: f32 = menu
+            .items
+            .iter()
+            .map(|it| match it {
+                PopupMenuItem::Action {
+                    label, shortcut, ..
+                } => {
+                    let lead_w = if has_lead { 24.0 } else { 0.0 };
+                    let label_w = label.chars().count() as f32 * 7.8 * theme.scale;
+                    let sc_w = shortcut.as_ref().map_or(0.0, |s| {
+                        18.0 + s.chars().count() as f32 * 6.8 * theme.scale
+                    });
+                    lead_w + label_w + sc_w + 38.0
+                }
+                PopupMenuItem::Heading(text) => {
+                    text.chars().count() as f32 * 7.2 * theme.scale + 24.0
+                }
+                PopupMenuItem::Separator => 0.0,
+            })
+            .fold(180.0f32, f32::max);
+        let menu_w = menu.width.max(auto_w).clamp(180.0, 380.0);
         let est_h: f32 = 10.0
             + menu
                 .items
@@ -762,11 +862,6 @@ impl OverlayHostView {
         let max_y = (f32::from(vp.height) - est_h.min(480.0) - 8.0).max(8.0);
         let left = f32::from(menu.position.x).clamp(8.0, max_x);
         let top = f32::from(menu.position.y).clamp(8.0, max_y);
-
-        let has_lead = menu.items.iter().any(|it| match it {
-            PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
-            _ => false,
-        });
 
         let mut panel = div()
             .id("overlay-menu-panel")
@@ -784,7 +879,9 @@ impl OverlayHostView {
             .border_color(theme.border)
             .bg(theme.popover)
             .p(px(4.))
-            .shadow(theme.raised_shadow());
+            .shadow(theme.raised_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
         let accent = theme.accent;
         let destructive = theme.destructive;
@@ -851,6 +948,9 @@ impl OverlayHostView {
                         let act = action.clone();
                         let lbl = label.clone();
                         row = row.on_click(cx.listener(move |this, _, _, cx| {
+                            // Never let closing the menu propagate or steal focus back from
+                            // a newly opened dialog input or inline editor.
+                            cx.stop_propagation();
                             this.execute_menu_item(lbl.clone(), act.clone(), cx);
                         }));
                     }
@@ -915,12 +1015,14 @@ impl OverlayHostView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.state.update(cx, |st, cx| st.close_menu(cx));
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.state.update(cx, |st, cx| st.close_menu(cx));
                         }),
                     ),
@@ -1142,6 +1244,7 @@ impl OverlayHostView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.close_dialog(cx);
                         }),
                     ),
@@ -1965,10 +2068,44 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Import References", theme))
             .child(dialog_description(
-                "Import items from BibTeX, RIS, CSL-JSON, Zotero SQLite, or Mendeley Desktop SQLite.",
+                "Import papers from BibTeX, RIS, CSL-JSON, Zotero, or Mendeley Desktop.",
                 theme,
             ))
-            .child(dialog_field_label("Source file path", theme, self.dialog_input.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Source file path"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(self.dialog_input.clone()))
+                            .child(
+                                button(
+                                    "dialog-import-browse",
+                                    "Browse…",
+                                    Some("folder-open"),
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.browse_import_file(cx);
+                                })),
+                            ),
+                    ),
+            )
             .when(is_mendeley, |col| {
                 col.child(
                     div()
@@ -1994,14 +2131,14 @@ impl OverlayHostView {
                                         .text_size(px(11.5 * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.primary_deep)
-                                        .child("Mendeley Desktop SQLite location"),
+                                        .child("Mendeley Desktop library location"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11. * theme.scale))
                                         .font_family(theme.font_mono.clone())
                                         .text_color(theme.secondary_foreground)
-                                        .child(r"%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop\*.sqlite"),
+                                        .child(mendeley_location_hint()),
                                 ),
                         ),
                 )
@@ -2137,7 +2274,41 @@ impl OverlayHostView {
                     )
                     .child(pills),
             )
-            .child(dialog_field_label("Destination path", theme, self.dialog_input.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Destination path"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(self.dialog_input.clone()))
+                            .child(
+                                button(
+                                    "dialog-export-browse",
+                                    "Browse…",
+                                    Some("folder-open"),
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.browse_export_path(cx);
+                                })),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .mt(px(4.))
@@ -3231,6 +3402,7 @@ impl OverlayHostView {
                     ("Ctrl+,", "Open Settings"),
                     ("Ctrl+B", "Toggle left sidebar"),
                     ("Ctrl+I", "Toggle item pane"),
+                    ("F6 / Shift+F6", "Cycle focus across panes"),
                     ("Esc", "Close menus & dialogs"),
                 ],
             ),
@@ -3314,37 +3486,45 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         let rows: Vec<(&'static str, String)> = {
             let st = self.state.read(cx);
+            let sync_summary = match &st.sync_status {
+                SyncState::Idle => "Ready".into(),
+                SyncState::Syncing => "Syncing…".into(),
+                SyncState::Synced(msg) if !msg.trim().is_empty() => msg.clone(),
+                SyncState::Synced(_) => "Up to date".into(),
+                SyncState::Error(_) => "Sync error".into(),
+            };
             vec![
-                ("Database", st.db_path.clone()),
-                ("Mode", if st.is_demo { "Demo (in-memory)".into() } else { "Local SQLite".into() }),
-                ("Items loaded", st.total_items.to_string()),
-                ("Collections", st.collections.len().to_string()),
-                ("Saved searches", st.saved_searches.len().to_string()),
-                ("Tags", st.tags.len().to_string()),
                 (
-                    "Connector / MCP",
-                    if st.service_status.connector_running {
-                        format!("Running on port {}", st.service_status.connector_port)
+                    "Library file",
+                    if st.is_demo {
+                        "Sample library".into()
                     } else {
-                        "Stopped".into()
+                        st.db_path.clone()
                     },
                 ),
                 (
-                    "Citation engine",
-                    format!(
-                        "{} (citeproc ready: {})",
-                        st.cite_engine.label(),
-                        if st.service_status.citeproc_ready { "yes" } else { "no" }
-                    ),
+                    "Library mode",
+                    if st.is_demo {
+                        "Demo library".into()
+                    } else {
+                        "Local library".into()
+                    },
                 ),
+                ("Items", st.total_items.to_string()),
+                ("Collections", st.collections.len().to_string()),
+                ("Saved searches", st.saved_searches.len().to_string()),
+                ("Tags", st.tags.len().to_string()),
+                ("Sync", sync_summary),
                 (
-                    "Plugins",
-                    format!(
-                        "{} installed · {} translators",
-                        st.plugins.plugins.len(),
-                        st.service_status.translator_count
-                    ),
+                    "Integrations",
+                    if st.service_status.connector_running || st.service_status.mcp_enabled {
+                        "Connected".into()
+                    } else {
+                        "Offline".into()
+                    },
                 ),
+                ("Citation formatting", st.cite_engine.label().to_owned()),
+                ("Plugins", format!("{} installed", st.plugins.plugins.len())),
             ]
         };
 
@@ -3400,7 +3580,7 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Diagnostic Report", theme))
             .child(dialog_description(
-                "Runtime configuration and storage summary for troubleshooting.",
+                "Summary of your library and connection status for troubleshooting.",
                 theme,
             ))
             .child(table)
@@ -3525,23 +3705,19 @@ impl OverlayHostView {
         let open_existing_card = card_base(
             "first-run-open-existing",
             "folder-open",
-            "Open Existing Library",
-            "Point Zinc to an existing local Zinc or Zotero SQLite library database.",
-            "Local SQLite",
+            "Open Existing Library…",
+            "Choose an existing Zinc or Zotero library file.",
+            "Existing Library",
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.pending_import_format = Some("sqlite".into());
-            this.state.update(cx, |st, cx| {
-                st.open_dialog = Some(ActiveDialog::ImportFile);
-                cx.notify();
-            });
+            this.browse_first_run_library(cx);
         }));
 
         let import_card = card_base(
             "first-run-import",
             "upload",
             "Import from Zotero / Mendeley",
-            "Bring in papers, folders, tags, and notes from Zotero SQLite, Mendeley Desktop, BibTeX, or RIS.",
+            "Import papers from BibTeX, RIS, CSL-JSON, Zotero, or Mendeley Desktop.",
             "Migration",
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -3658,16 +3834,17 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (sync_state, username, webdav) = {
+        let (sync_state, username, webdav, sync_conflicts) = {
             let st = self.state.read(cx);
             (
                 st.sync_status.clone(),
                 st.service_status.zotero_username.clone(),
                 st.service_status.webdav_url.clone(),
+                st.sync_conflicts.clone(),
             )
         };
 
-        let (state_icon, state_color, badge_bg, badge_label, state_text, has_conflict) =
+        let (state_icon, state_color, badge_bg, badge_label, state_text, error_conflict) =
             match &sync_state {
                 SyncState::Idle => (
                     "cloud",
@@ -3706,6 +3883,14 @@ impl OverlayHostView {
                     err.to_ascii_lowercase().contains("conflict"),
                 ),
             };
+        let conflict_count = if !sync_conflicts.is_empty() {
+            sync_conflicts.len()
+        } else if error_conflict {
+            1
+        } else {
+            0
+        };
+        let has_conflict = conflict_count > 0;
 
         let last_sync_display = self.sync_last_time.clone().unwrap_or_else(|| match &sync_state {
             SyncState::Synced(msg) if !msg.trim().is_empty() => msg.clone(),
@@ -3777,7 +3962,157 @@ impl OverlayHostView {
             );
         }
 
-        let conflict_body = if has_conflict {
+        let conflict_body = if !sync_conflicts.is_empty() {
+            let mut list = div()
+                .id("sync-conflicts-scroll")
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .max_h(px(210.))
+                .overflow_y_scroll();
+
+            for (idx, conflict) in sync_conflicts.iter().enumerate() {
+                let cid_local = conflict.id.clone();
+                let cid_remote = conflict.id.clone();
+                let cid_both = conflict.id.clone();
+                let meta_line = if !conflict.local_modified.is_empty()
+                    || !conflict.remote_modified.is_empty()
+                {
+                    format!(
+                        "Key {} · local {} vs remote {}",
+                        conflict.item_key,
+                        if conflict.local_modified.is_empty() {
+                            "—"
+                        } else {
+                            &conflict.local_modified
+                        },
+                        if conflict.remote_modified.is_empty() {
+                            "—"
+                        } else {
+                            &conflict.remote_modified
+                        }
+                    )
+                } else {
+                    format!("Item key {}", conflict.item_key)
+                };
+
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(with_alpha(theme.destructive, 0.4))
+                        .bg(theme.error)
+                        .p(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(icon("circle-alert", 14., theme.destructive))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.destructive)
+                                        .child(conflict.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_family(theme.font_mono.clone())
+                                .text_color(theme.secondary_foreground)
+                                .child(meta_line),
+                        )
+                        .when(!conflict.diff_summary.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(conflict.diff_summary.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    button(
+                                        ("dialog-sync-resolve-local", idx),
+                                        "Keep Local",
+                                        None,
+                                        ButtonVariant::Outline,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = cid_local.clone();
+                                        this.sync_last_time = Some("Just now".into());
+                                        this.state.update(cx, |st, cx| {
+                                            st.resolve_sync_conflict(
+                                                &id,
+                                                ConflictResolution::KeepLocal,
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        ("dialog-sync-resolve-remote", idx),
+                                        "Keep Remote",
+                                        None,
+                                        ButtonVariant::Outline,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = cid_remote.clone();
+                                        this.sync_last_time = Some("Just now".into());
+                                        this.state.update(cx, |st, cx| {
+                                            st.resolve_sync_conflict(
+                                                &id,
+                                                ConflictResolution::KeepRemote,
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        ("dialog-sync-resolve-both", idx),
+                                        "Keep Both",
+                                        None,
+                                        ButtonVariant::Outline,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = cid_both.clone();
+                                        this.sync_last_time = Some("Just now".into());
+                                        this.state.update(cx, |st, cx| {
+                                            st.resolve_sync_conflict(
+                                                &id,
+                                                ConflictResolution::KeepBoth,
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                                ),
+                        ),
+                );
+            }
+            list.into_any_element()
+        } else if has_conflict {
             div()
                 .flex()
                 .flex_col()
@@ -3808,7 +4143,7 @@ impl OverlayHostView {
                         .gap(px(6.))
                         .child(
                             button(
-                                "dialog-sync-resolve-local",
+                                "dialog-sync-resolve-local-fallback",
                                 "Keep Local",
                                 None,
                                 ButtonVariant::Outline,
@@ -3831,7 +4166,7 @@ impl OverlayHostView {
                         )
                         .child(
                             button(
-                                "dialog-sync-resolve-remote",
+                                "dialog-sync-resolve-remote-fallback",
                                 "Keep Remote",
                                 None,
                                 ButtonVariant::Outline,
@@ -3854,7 +4189,7 @@ impl OverlayHostView {
                         )
                         .child(
                             button(
-                                "dialog-sync-resolve-both",
+                                "dialog-sync-resolve-both-fallback",
                                 "Keep Both",
                                 None,
                                 ButtonVariant::Outline,
@@ -4048,10 +4383,10 @@ impl OverlayHostView {
                                     } else {
                                         theme.muted_foreground
                                     })
-                                    .child(if has_conflict {
-                                        "1 conflict"
+                                    .child(if conflict_count == 1 {
+                                        "1 conflict".to_owned()
                                     } else {
-                                        "0 conflicts"
+                                        format!("{conflict_count} conflicts")
                                     }),
                             ),
                     )
@@ -4461,10 +4796,7 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (plugins, wasmtime_ready) = {
-            let st = self.state.read(cx);
-            (st.plugins.plugins.clone(), st.service_status.wasmtime_ready)
-        };
+        let plugins = self.state.read(cx).plugins.plugins.clone();
 
         let mut list = div()
             .id("plugin-manager-scroll")
@@ -4499,13 +4831,13 @@ impl OverlayHostView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Drop .wasm or AOT .cwasm Zinc plugins into your plugins directory."),
+                            .child("Add plugin files to your plugins folder to extend Zinc."),
                     ),
             );
         } else {
             for (idx, plugin) in plugins.iter().enumerate() {
                 let plugin_id = plugin.id.clone();
-                let mut header_left = div()
+                let header_left = div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -4531,10 +4863,8 @@ impl OverlayHostView {
                             .font_family(theme.font_mono.clone())
                             .text_color(theme.muted_foreground)
                             .child(format!("v{}", plugin.version)),
-                    );
-
-                if plugin.aot_cached {
-                    header_left = header_left.child(
+                    )
+                    .child(
                         div()
                             .rounded_full()
                             .bg(theme.primary_tint)
@@ -4546,9 +4876,8 @@ impl OverlayHostView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child("AOT .cwasm"),
+                            .child("Installed"),
                     );
-                }
 
                 let mut perms = div().flex().flex_wrap().gap(px(4.)).w_full();
                 for perm in &plugin.permissions {
@@ -4627,33 +4956,21 @@ impl OverlayHostView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(dialog_title("Plugins & Extensions", theme))
+                    .child(dialog_title("Plugins", theme))
                     .child(
                         div()
                             .rounded_full()
-                            .bg(if wasmtime_ready {
-                                theme.success
-                            } else {
-                                theme.muted
-                            })
+                            .bg(theme.success)
                             .px(px(8.))
                             .py(px(2.))
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if wasmtime_ready {
-                                theme.success_foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(if wasmtime_ready {
-                                "Wasmtime 50 AOT"
-                            } else {
-                                "WASM Sandbox"
-                            }),
+                            .text_color(theme.success_foreground)
+                            .child("Sandboxed"),
                     ),
             )
             .child(dialog_description(
-                "WebAssembly component plugins run in an isolated capability sandbox.",
+                "Plugins run in an isolated sandbox and only access the permissions listed below.",
                 theme,
             ))
             .child(list)
@@ -4682,7 +4999,14 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let oauth_started = self.zotero_oauth_started;
+        let (oauth_listening, oauth_received) = {
+            let st = self.state.read(cx);
+            (
+                st.oauth_callback_url.is_some(),
+                st.oauth_last_payload.is_some(),
+            )
+        };
+        let oauth_started = self.zotero_oauth_started || oauth_listening || oauth_received;
 
         let oauth_step = |num: &'static str, text: &'static str| {
             div()
@@ -4751,60 +5075,86 @@ impl OverlayHostView {
                                     theme,
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    match open_browser_url(ZOTERO_OAUTH_KEY_URL) {
-                                        Ok(()) => {
-                                            this.zotero_oauth_started = true;
-                                            let fh = this.dialog_input.read(cx).focus_handle(cx);
-                                            window.focus(&fh);
-                                            this.state.update(cx, |st, cx| {
-                                                st.toast(
-                                                    "Opened Zotero authorization in browser",
-                                                    Some(
-                                                        "Approve permissions, copy the key, and paste it below."
-                                                            .into(),
-                                                    ),
-                                                    ToastKind::Info,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                        Err(e) => {
-                                            this.state.update(cx, |st, cx| {
-                                                st.toast(
-                                                    "Could not open system browser",
-                                                    Some(e),
-                                                    ToastKind::Error,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    }
+                                    this.zotero_oauth_started = true;
+                                    let fh = this.dialog_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh);
+                                    this.state.update(cx, |st, cx| {
+                                        st.start_zotero_oauth(cx);
+                                    });
                                     cx.notify();
                                 })),
                             )
-                            .when(oauth_started, |row| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .rounded_full()
-                                        .bg(theme.background)
-                                        .border_1()
-                                        .border_color(theme.primary_line)
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .child(icon("circle-check", 11., theme.primary_deep))
-                                        .child(
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        button(
+                                            "dialog-zotero-key-page-btn",
+                                            "API Keys Page",
+                                            Some("key-round"),
+                                            ButtonVariant::Ghost,
+                                            26.,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            match open_browser_url(ZOTERO_OAUTH_KEY_URL) {
+                                                Ok(()) => {
+                                                    let fh = this.dialog_input.read(cx).focus_handle(cx);
+                                                    window.focus(&fh);
+                                                    this.state.update(cx, |st, cx| {
+                                                        st.toast(
+                                                            "Opened Zotero API key page",
+                                                            Some("Generate a key and paste it below.".into()),
+                                                            ToastKind::Info,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    this.state.update(cx, |st, cx| {
+                                                        st.toast(
+                                                            "Could not open system browser",
+                                                            Some(e),
+                                                            ToastKind::Error,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        })),
+                                    )
+                                    .when(oauth_started, |row| {
+                                        row.child(
                                             div()
-                                                .text_size(px(10.5 * theme.scale))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.primary_deep)
-                                                .child("Browser opened"),
-                                        ),
-                                )
-                            }),
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .rounded_full()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.primary_line)
+                                                .px(px(8.))
+                                                .py(px(2.))
+                                                .child(icon("circle-check", 11., theme.primary_deep))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5 * theme.scale))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.primary_deep)
+                                                        .child(if oauth_received {
+                                                            "Authorized"
+                                                        } else if oauth_listening {
+                                                            "Listening…"
+                                                        } else {
+                                                            "Browser opened"
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -5166,15 +5516,104 @@ fn parse_identifier_seed(raw: &str) -> (&'static str, String) {
     }
 }
 
+fn mendeley_location_hint() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        r"%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop\*.sqlite"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "~/Library/Application Support/Mendeley Desktop/*.sqlite"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "~/.local/share/data/Mendeley Ltd/Mendeley Desktop/*.sqlite"
+    }
+}
+
 fn import_placeholder_for_format(fmt: &str) -> &'static str {
     match fmt {
-        "mendeley" => r"%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop\*.sqlite",
-        "sqlite" => "Path to zotero.sqlite",
+        "mendeley" => mendeley_location_hint(),
+        "sqlite" => "Path to your Zotero library file (zotero.sqlite)",
         "bibtex" => "Path to references.bib",
         "ris" => "Path to references.ris",
         "csljson" => "Path to library.json (CSL-JSON)",
-        _ => "Path to .bib, .ris, .json, zotero.sqlite, or Mendeley .sqlite",
+        _ => "Path to a .bib, .ris, .json, Zotero, or Mendeley Desktop file",
     }
+}
+
+fn detect_import_format_from_path(path: &Path, current_fmt: &str) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "bib" | "bibtex" => "bibtex",
+        "ris" => "ris",
+        "json" | "csljson" => "csljson",
+        "sqlite" | "db" => {
+            if fname.contains("mendeley") || current_fmt == "mendeley" {
+                "mendeley"
+            } else {
+                "sqlite"
+            }
+        }
+        _ => "auto",
+    }
+}
+
+fn export_suggested_filename(fmt: &str) -> &'static str {
+    match fmt {
+        "bibtex" | "betterbibtex" => "library.bib",
+        "ris" => "library.ris",
+        "csljson" => "library.json",
+        "csv" => "library.csv",
+        _ => "library.bib",
+    }
+}
+
+fn default_export_dir(current_text: &str) -> PathBuf {
+    let trimmed = current_text.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() {
+            return p;
+        }
+        if let Some(parent) = p.parent() {
+            if parent.is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            let docs = PathBuf::from(trimmed).join("Documents");
+            if docs.is_dir() {
+                return docs;
+            }
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let docs = PathBuf::from(trimmed).join("Documents");
+            if docs.is_dir() {
+                return docs;
+            }
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn resolve_import_path(raw: &str, format: &str) -> String {
@@ -5187,6 +5626,25 @@ fn resolve_import_path(raw: &str, format: &str) -> String {
     if expanded.contains("%APPDATA%") {
         if let Ok(appdata) = std::env::var("APPDATA") {
             expanded = expanded.replace("%APPDATA%", &appdata);
+        }
+    }
+    if expanded.contains("%USERPROFILE%") {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            expanded = expanded.replace("%USERPROFILE%", &profile);
+        }
+    }
+    if expanded.contains("$HOME") {
+        if let Ok(home) = std::env::var("HOME") {
+            expanded = expanded.replace("$HOME", &home);
+        }
+    }
+    if let Some(rest) = expanded.strip_prefix("~/").or_else(|| expanded.strip_prefix(r"~\")) {
+        let home_opt = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()));
+        if let Some(home) = home_opt {
+            expanded = PathBuf::from(home).join(rest).to_string_lossy().into_owned();
         }
     }
     if format == "mendeley" && (expanded.contains('*') || std::path::Path::new(&expanded).is_dir()) {
@@ -5240,12 +5698,57 @@ fn open_browser_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_import_format_from_path_matches_extensions() {
+        assert_eq!(
+            detect_import_format_from_path(Path::new("refs.bib"), "auto"),
+            "bibtex"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("refs.ris"), "auto"),
+            "ris"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("library.json"), "auto"),
+            "csljson"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("zotero.sqlite"), "auto"),
+            "sqlite"
+        );
+        assert_eq!(
+            detect_import_format_from_path(
+                Path::new("alice@www.mendeley.com.sqlite"),
+                "auto"
+            ),
+            "mendeley"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("backup.sqlite"), "mendeley"),
+            "mendeley"
+        );
+    }
+
+    #[test]
+    fn export_suggested_filename_matches_format() {
+        assert_eq!(export_suggested_filename("bibtex"), "library.bib");
+        assert_eq!(export_suggested_filename("betterbibtex"), "library.bib");
+        assert_eq!(export_suggested_filename("ris"), "library.ris");
+        assert_eq!(export_suggested_filename("csljson"), "library.json");
+        assert_eq!(export_suggested_filename("csv"), "library.csv");
     }
 }

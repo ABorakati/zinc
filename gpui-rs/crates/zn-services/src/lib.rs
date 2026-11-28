@@ -13,6 +13,7 @@ pub mod db_watcher;
 pub mod duplicates_service;
 pub mod fulltext_finder;
 pub mod http_client;
+pub mod integrations;
 pub mod oauth_and_mendeley;
 pub mod sync_service;
 
@@ -45,14 +46,19 @@ pub use fulltext_finder::{
     find_open_access_pdf_with, run_fulltext_batch_with,
 };
 pub use http_client::UreqHttpBackend;
+pub use integrations::{
+    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, IntegrationsStatus, WordIntegrationStatus,
+    handle_integrations_api, integrations_status, integrations_status_for_repo,
+};
 pub use oauth_and_mendeley::{
     MendeleyImportReport, OAuthCallbackHandle, OAuthCallbackPayload, ZoteroOAuthConfig,
     build_zotero_authorize_url, build_zotero_authorize_url_with_config,
     detect_default_mendeley_databases, import_mendeley_sqlite, start_local_oauth_callback_listener,
 };
 pub use sync_service::{
-    ConflictResolution, ImportSummary, SyncConflict, SyncConflictResolutionOutcome, SyncSummary,
-    ZoteroSyncConfig, detect_sync_conflict, import_zotero_sqlite, resolve_conflict,
+    ConflictResolution, FullSyncSummary, ImportSummary, SyncConflict,
+    SyncConflictResolutionOutcome, SyncSummary, ZoteroSyncConfig, detect_sync_conflict,
+    import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
 };
 
@@ -228,6 +234,46 @@ impl ServicesManager {
             guard.retain(|c| c.id != conflict.id);
             guard.push(conflict);
         }
+    }
+
+    /// Runs a full two-way Zotero Cloud + attachment sync cycle against this manager's
+    /// configured library database, pushing any detected conflicts into [`Self::sync_conflicts`].
+    pub fn sync_zotero(&self, cfg: &ZoteroSyncConfig) -> Result<FullSyncSummary> {
+        let db_path = self
+            .db_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(":memory:");
+        self.sync_zotero_at(db_path, cfg)
+    }
+
+    /// Runs a full two-way Zotero Cloud + attachment sync cycle against an explicit `db_path`,
+    /// pushing any detected conflicts into [`Self::sync_conflicts`].
+    pub fn sync_zotero_at(&self, db_path: &str, cfg: &ZoteroSyncConfig) -> Result<FullSyncSummary> {
+        let summary = run_full_zotero_sync(db_path, cfg)?;
+        for conflict in &summary.conflicts {
+            self.push_sync_conflict(conflict.clone());
+        }
+        self.acknowledge_db_self_write();
+        Ok(summary)
+    }
+
+    /// Runs a full two-way Zotero sync cycle against an open [`RusqliteBackend`] with a custom
+    /// [`zn_base::traits::HttpBackend`], pushing any detected conflicts into
+    /// [`Self::sync_conflicts`].
+    pub fn sync_zotero_with_http(
+        &self,
+        db: &RusqliteBackend,
+        db_path: Option<&str>,
+        cfg: &ZoteroSyncConfig,
+        http: &dyn zn_base::traits::HttpBackend,
+    ) -> Result<FullSyncSummary> {
+        let summary = run_full_zotero_sync_with_http(db, db_path, cfg, http)?;
+        for conflict in &summary.conflicts {
+            self.push_sync_conflict(conflict.clone());
+        }
+        self.acknowledge_db_self_write();
+        Ok(summary)
     }
 
     /// Resolves and removes a pending sync conflict by `conflict_id`.
@@ -588,5 +634,168 @@ mod tests {
             Some("https://journal.example.org/articles/sample-2026.pdf")
         );
         assert_eq!(matched.source, "citation_pdf_url");
+    }
+
+    #[test]
+    fn connector_server_integrations_cors_and_cite_endpoints() {
+        let mut mgr = ServicesManager::new();
+        let port = mgr
+            .start_connector(ConnectorServerConfig {
+                port: 0,
+                fallback_ephemeral: true,
+                db_path: None,
+            })
+            .expect("connector server should bind ephemeral port");
+        assert!(port > 0);
+        let base = mgr.connector_base_url().expect("base url");
+
+        // 1. GET /api/integrations -> valid IntegrationsStatus JSON
+        let integ_body = ureq::get(&format!("{base}/api/integrations"))
+            .header("Origin", "https://localhost:44321")
+            .call()
+            .expect("GET /api/integrations")
+            .body_mut()
+            .read_to_string()
+            .expect("integrations body");
+        let integ: IntegrationsStatus =
+            serde_json::from_str(&integ_body).expect("valid IntegrationsStatus JSON");
+        assert!(!integ.chrome.extension_dir.is_empty());
+
+        // 2. OPTIONS /api/cite/format -> CORS preflight headers
+        let preflight = ureq::http::Request::builder()
+            .method("OPTIONS")
+            .uri(format!("{base}/api/cite/format"))
+            .header("Origin", "https://localhost:44321")
+            .header("Access-Control-Request-Method", "POST")
+            .header(
+                "Access-Control-Request-Headers",
+                "Content-Type, X-Zotero-Connector-API-Version",
+            )
+            .header("Access-Control-Request-Private-Network", "true")
+            .body(())
+            .expect("build OPTIONS request");
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let preflight_resp = agent.run(preflight).expect("OPTIONS /api/cite/format");
+        assert_eq!(preflight_resp.status().as_u16(), 204);
+        assert_eq!(
+            preflight_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://localhost:44321")
+        );
+        let allow_methods = preflight_resp
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(allow_methods.contains("GET") && allow_methods.contains("POST") && allow_methods.contains("OPTIONS"));
+        let allow_headers = preflight_resp
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(allow_headers.contains("Content-Type"));
+        assert!(allow_headers.contains("X-Zotero-Connector-API-Version"));
+        assert_eq!(
+            preflight_resp
+                .headers()
+                .get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 3. GET /api/cite/styles -> 35+ CSL styles
+        let styles_resp = ureq::get(&format!("{base}/api/cite/styles"))
+            .header("Origin", "https://localhost:44321")
+            .call()
+            .expect("GET /api/cite/styles");
+        assert_eq!(
+            styles_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://localhost:44321")
+        );
+        let styles_body = styles_resp
+            .into_body()
+            .read_to_string()
+            .expect("styles body");
+        let styles_json: Vec<Value> = serde_json::from_str(&styles_body).expect("styles array");
+        assert!(
+            styles_json.len() >= 35,
+            "expected at least 35 CSL styles, got {}",
+            styles_json.len()
+        );
+        assert!(styles_json.iter().any(|s| s["id"] == "apa"));
+        assert!(styles_json.iter().any(|s| s["id"] == "vancouver"));
+
+        // 4. Save an item, search via /api/cite/search, and format via POST /api/cite/format
+        let save_payload = json!({
+            "items": [{
+                "itemType": "journalArticle",
+                "title": "Enhanced Recovery After Surgery in Liver Transplantation",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Alan", "lastName": "Jones" }
+                ],
+                "publicationTitle": "New England Journal of Medicine",
+                "volume": "382",
+                "issue": "5",
+                "pages": "123-130",
+                "date": "2020-03-15",
+                "DOI": "10.1000/xyz123"
+            }]
+        });
+        let save_body = ureq::post(&format!("{base}/connector/saveItems"))
+            .header("Content-Type", "application/json")
+            .send(save_payload.to_string())
+            .expect("POST /connector/saveItems")
+            .body_mut()
+            .read_to_string()
+            .expect("save body");
+        let save_json: Value = serde_json::from_str(&save_body).expect("save json");
+        let saved_key = save_json["saved"][0].as_str().expect("saved key").to_owned();
+
+        let search_body = ureq::get(&format!("{base}/api/cite/search?q=Liver"))
+            .call()
+            .expect("GET /api/cite/search")
+            .body_mut()
+            .read_to_string()
+            .expect("search body");
+        let search_json: Value = serde_json::from_str(&search_body).expect("search json");
+        assert_eq!(search_json["total"], 1);
+        assert_eq!(search_json["items"][0]["key"], saved_key);
+
+        let format_payload = json!({
+            "itemKeys": [saved_key],
+            "style": "apa",
+            "engine": "citeproc-js",
+            "format": "text"
+        });
+        let format_body = ureq::post(&format!("{base}/api/cite/format"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://localhost:44321")
+            .send(format_payload.to_string())
+            .expect("POST /api/cite/format")
+            .body_mut()
+            .read_to_string()
+            .expect("format body");
+        let format_json: Value = serde_json::from_str(&format_body).expect("format json");
+        let citation = format_json["citation"].as_str().unwrap_or("");
+        let bibliography = format_json["bibliography"].as_str().unwrap_or("");
+        assert!(
+            citation.contains("Smith") && citation.contains("2020"),
+            "unexpected citation: {citation}"
+        );
+        assert!(
+            bibliography.contains("Smith") && bibliography.contains("Liver"),
+            "unexpected bibliography: {bibliography}"
+        );
+
+        mgr.stop_connector();
     }
 }

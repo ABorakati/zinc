@@ -1,9 +1,15 @@
 pub mod assets;
+pub mod bidi;
+pub mod platform;
 pub mod primitives;
 pub mod text_input;
 pub mod tokens;
 
 pub use assets::{ZincAssets, icon, register_bundled_fonts};
+pub use bidi::{
+    BlockAlign, Dir, FieldDir, auto_bidi, base_dir, bidi_isolate, block_align, block_dir,
+    field_direction, is_rtl, is_rtl_language, language_to_iso6391, safe_truncate_chars,
+};
 pub use gpui;
 pub use primitives::{
     ButtonVariant, WhenExt, button, card_surface, count_badge, divider, format_number,

@@ -8,47 +8,117 @@ use gpui::{App, AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
 const FOLDER_PATH: &str = "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z";
 const FOLDER_OPEN_PATH: &str = "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2";
 
-/// Loads Lucide SVGs from `gpui-ui/node_modules/lucide-static/icons` (or adjacent `vendor/icons`)
-/// and synthesizes the Quiet Paper tinted folder icons.
+/// Loads Lucide SVGs from bundled `vendor/icons` directories (via `platform::vendor_search_roots()`)
+/// with workspace dev fallbacks, and synthesizes the Quiet Paper tinted folder icons.
 pub struct ZincAssets {
     icon_dirs: Vec<PathBuf>,
     cache: RwLock<HashMap<String, Vec<u8>>>,
 }
 
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !dirs.iter().any(|existing| existing == &candidate) {
+        dirs.push(candidate);
+    }
+}
+
+fn discover_icon_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("ZN_ICONS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            push_unique_dir(&mut dirs, PathBuf::from(trimmed));
+        }
+    }
+
+    // 1. Standalone / bundled vendor roots first (`ZN_VENDOR_DIR`, `<exe_dir>/vendor`,
+    //    macOS `../Resources/vendor`, Linux `../share/zinc/vendor`, etc.)
+    for root in crate::platform::vendor_search_roots() {
+        push_unique_dir(&mut dirs, root.join("icons"));
+    }
+
+    // Direct exe-adjacent fallback
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            push_unique_dir(&mut dirs, parent.join("icons"));
+        }
+    }
+
+    // 2. Workspace development fallback paths
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        push_unique_dir(
+            &mut dirs,
+            repo_root
+                .join("gpui-ui")
+                .join("node_modules")
+                .join("lucide-static")
+                .join("icons"),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_dir(
+            &mut dirs,
+            cwd.join("gpui-ui")
+                .join("node_modules")
+                .join("lucide-static")
+                .join("icons"),
+        );
+        push_unique_dir(
+            &mut dirs,
+            cwd.join("node_modules").join("lucide-static").join("icons"),
+        );
+    }
+    dirs
+}
+
+fn discover_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("ZN_FONTS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            push_unique_dir(&mut dirs, PathBuf::from(trimmed));
+        }
+    }
+
+    // 1. Standalone / bundled vendor roots first (`ZN_VENDOR_DIR`, `<exe_dir>/vendor`,
+    //    macOS `../Resources/vendor`, Linux `../share/zinc/vendor`, etc.)
+    for root in crate::platform::vendor_search_roots() {
+        push_unique_dir(&mut dirs, root.join("fonts"));
+    }
+
+    // Direct exe-adjacent fallback
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            push_unique_dir(&mut dirs, parent.join("fonts"));
+        }
+    }
+
+    // 2. Workspace development fallback paths
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        push_unique_dir(
+            &mut dirs,
+            repo_root.join("gpui-ui").join("assets").join("fonts"),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_dir(&mut dirs, cwd.join("gpui-ui").join("assets").join("fonts"));
+    }
+    dirs
+}
+
 impl ZincAssets {
     pub fn discover() -> Self {
-        let mut dirs = Vec::new();
-        if let Ok(env_dir) = std::env::var("ZN_ICONS_DIR") {
-            dirs.push(PathBuf::from(env_dir));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                dirs.push(parent.join("vendor").join("icons"));
-                dirs.push(parent.join("icons"));
-            }
-        }
-        // Workspace development fallback paths
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        if let Some(repo_root) = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-        {
-            dirs.push(
-                repo_root
-                    .join("gpui-ui")
-                    .join("node_modules")
-                    .join("lucide-static")
-                    .join("icons"),
-            );
-            dirs.push(repo_root.join("gpui-ui").join("out").join("package-aot").join("zotero-next-gpui").join("vendor").join("icons"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            dirs.push(cwd.join("gpui-ui").join("node_modules").join("lucide-static").join("icons"));
-            dirs.push(cwd.join("node_modules").join("lucide-static").join("icons"));
-        }
         Self {
-            icon_dirs: dirs,
+            icon_dirs: discover_icon_dirs(),
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -125,27 +195,7 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
 
 /// Locate and register Zinc's bundled Google Fonts variable TTFs with GPUI's text system.
 pub fn register_bundled_fonts(cx: &mut App) {
-    let mut dirs = Vec::new();
-    if let Ok(env_dir) = std::env::var("ZN_FONTS_DIR") {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("vendor").join("fonts"));
-            dirs.push(parent.join("fonts"));
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        dirs.push(repo_root.join("gpui-ui").join("assets").join("fonts"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("gpui-ui").join("assets").join("fonts"));
-    }
+    let dirs = discover_font_dirs();
 
     const FONT_FILES: &[&str] = &[
         "Inter-Variable.ttf",
@@ -176,5 +226,54 @@ pub fn register_bundled_fonts(cx: &mut App) {
 
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_discovery_checks_vendor_roots_before_node_modules() {
+        let dirs = discover_icon_dirs();
+        let vendor_idx = dirs
+            .iter()
+            .position(|p| p.ends_with(PathBuf::from("vendor").join("icons")));
+        let node_modules_idx = dirs
+            .iter()
+            .position(|p| p.components().any(|c| c.as_os_str() == "node_modules"));
+
+        assert!(
+            vendor_idx.is_some(),
+            "expected at least one vendor/icons candidate in {dirs:?}"
+        );
+        if let (Some(v), Some(nm)) = (vendor_idx, node_modules_idx) {
+            assert!(
+                v < nm,
+                "vendor/icons (index {v}) must precede node_modules fallback (index {nm})"
+            );
+        }
+    }
+
+    #[test]
+    fn font_discovery_checks_vendor_roots_before_workspace_assets() {
+        let dirs = discover_font_dirs();
+        let vendor_idx = dirs
+            .iter()
+            .position(|p| p.ends_with(PathBuf::from("vendor").join("fonts")));
+        let workspace_assets_idx = dirs
+            .iter()
+            .position(|p| p.ends_with(PathBuf::from("gpui-ui").join("assets").join("fonts")));
+
+        assert!(
+            vendor_idx.is_some(),
+            "expected at least one vendor/fonts candidate in {dirs:?}"
+        );
+        if let (Some(v), Some(ws)) = (vendor_idx, workspace_assets_idx) {
+            assert!(
+                v < ws,
+                "vendor/fonts (index {v}) must precede workspace assets/fonts (index {ws})"
+            );
+        }
     }
 }

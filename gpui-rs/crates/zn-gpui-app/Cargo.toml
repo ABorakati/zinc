@@ -22,4 +22,5 @@ zn-ui-chrome = { path = "../zn-ui-chrome" }
 zn-ui-list = { path = "../zn-ui-list" }
 zn-ui-itempane = { path = "../zn-ui-itempane" }
 zn-ui-reader = { path = "../zn-ui-reader" }
+zn-ui-webview = { path = "../zn-ui-webview" }
 zn-ui-settings = { path = "../zn-ui-settings" }

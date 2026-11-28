@@ -1,0 +1,3504 @@
+//! Native QuickJS-NG Zotero Web Translator runtime (`translator_js`).
+//!
+//! Replaces the Bun `core/src/translate/` worker with an in-process, SSRF-guarded
+//! QuickJS-NG (`rquickjs` 0.9) sandbox featuring:
+//! - Strict SSRF URL & DNS guard (`is_safe_public_url`) ported from `netguard.ts`
+//! - Lightweight HTML/XML DOM + CSS Selector + XPath shim in JS
+//! - Zotero web translator globals (`Zotero.Item`, `Zotero.Utilities` / `ZU`, `attr`, `text`,
+//!   `ZW`, `ZT`, `Zotero.done`, `Zotero.debug`, `Zotero.loadTranslator`, `DOMParser`, etc.)
+//! - Pure-Rust fast `extract_embedded_metadata_fallback` for `citation_*` / `DC.*` / `og:*`
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::translators::extract_leading_json_object;
+
+/// QuickJS-NG heap limit per translator run (64 MiB).
+pub const TRANSLATOR_QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// QuickJS-NG stack limit per translator run (4 MiB).
+pub const TRANSLATOR_QJS_STACK_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum wall-clock execution time for a single translator run.
+const TRANSLATOR_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum HTTP response body size read by the host bridge (4 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTTP redirect hops followed by the host bridge.
+const MAX_HTTP_REDIRECTS: usize = 5;
+/// Maximum number of QuickJS microtask/Promise jobs drained per phase.
+const MAX_PENDING_JOBS: usize = 10_000;
+/// User-Agent sent by the translator HTTP bridge.
+const TRANSLATOR_USER_AGENT: &str = "Mozilla/5.0 (compatible; Zinc/1.0; +https://zotero.org)";
+
+/// Output of executing a Zotero web translator against a page URL + HTML document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsTranslatorResult {
+    pub translator_id: String,
+    pub translator_label: String,
+    pub detected_type: Option<String>,
+    pub items: Vec<Value>,
+    pub logs: Vec<String>,
+}
+
+// ============================================================================
+// SSRF Network Guard (ported from core/src/translate/netguard.ts)
+// ============================================================================
+
+/// Returns `true` if `raw_url` uses `http` or `https` and targets a syntactically
+/// public host (rejecting `localhost`, `*.local`, `*.internal`, loopback, RFC1918
+/// private ranges, link-local, CGNAT, IPv6 ULA, multicast/reserved, and numeric
+/// IP obfuscation tricks).
+pub fn is_safe_public_url(raw_url: &str) -> bool {
+    let Some(parsed) = parse_http_url(raw_url) else {
+        return false;
+    };
+    !is_private_host(&parsed.host)
+}
+
+#[derive(Debug, Clone)]
+struct ParsedHttpUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    origin: String,
+}
+
+fn parse_http_url(raw_url: &str) -> Option<ParsedHttpUrl> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return None,
+    };
+
+    let authority_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+
+    // Strip any userinfo (`user:pass@host`) by taking everything after the last `@`.
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (host_raw, port_str) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let ipv6_inner = &after_open[..close_idx];
+        let tail = &after_open[close_idx + 1..];
+        let port_str = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return None;
+        };
+        (ipv6_inner, port_str)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        // Reject unbracketed IPv6 literals (multiple colons).
+        if h.contains(':') {
+            return None;
+        }
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+
+    let port = match port_str {
+        None | Some("") => default_port,
+        Some(p) => {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = p.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        }
+    };
+
+    let host = normalize_host(host_raw);
+    if host.is_empty() {
+        return None;
+    }
+
+    let origin = if port == default_port {
+        if host.contains(':') {
+            format!("{scheme}://[{host}]")
+        } else {
+            format!("{scheme}://{host}")
+        }
+    } else if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+
+    Some(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        origin,
+    })
+}
+
+fn normalize_host(host: &str) -> String {
+    let trimmed = host.trim().to_ascii_lowercase();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    unbracketed.trim_end_matches('.').to_owned()
+}
+
+fn is_private_name(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
+/// Detects obfuscated numeric IPv4 forms such as `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`, `127.1`.
+fn is_numeric_like(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or("");
+    if last.is_empty() {
+        return true;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x") {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn parse_strict_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        octets[idx] = part.parse::<u8>().ok()?;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    a == 0 // 0.0.0.0/8 ("this network")
+        || a == 10 // 10.0.0.0/8 RFC1918
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local / cloud metadata
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC1918
+        || (a == 192 && b == 168) // 192.168.0.0/16 RFC1918
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || a >= 224 // multicast, reserved, broadcast
+}
+
+/// Extracts an IPv4 address carried inside an IPv6 address:
+/// mapped (`::ffff:a.b.c.d`), compatible (`::a.b.c.d`), SIIT (`::ffff:0:a.b.c.d`),
+/// NAT64 (`64:ff9b::/96`), and 6to4 (`2002::/16`).
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    let zero = |from: usize, to: usize| o[from..to].iter().all(|&x| x == 0);
+    if zero(0, 10) && o[10] == 0xff && o[11] == 0xff {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if zero(0, 12) {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if zero(0, 8) && o[8] == 0xff && o[9] == 0xff && o[10] == 0 && o[11] == 0 {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b && zero(4, 12) {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if o[0] == 0x20 && o[1] == 0x02 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
+}
+
+fn is_private_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if let Some(v4) = embedded_v4(ip) {
+        return is_private_v4(v4);
+    }
+    let o = ip.octets();
+    if (o[0] & 0xfe) == 0xfc {
+        return true; // fc00::/7 ULA
+    }
+    if o[0] == 0xfe && (o[1] & 0x80) != 0 {
+        return true; // fe80::/10 link-local & fec0::/10 site-local
+    }
+    if o[0] == 0xff {
+        return true; // ff00::/8 multicast
+    }
+    if o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b && o[4] == 0 && o[5] == 1 {
+        return true; // 64:ff9b:1::/48 local-use NAT64
+    }
+    if o[0] == 1 && o[1..8].iter().all(|&x| x == 0) {
+        return true; // 100::/64 discard-only
+    }
+    false
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => is_private_v6(v6),
+    }
+}
+
+fn is_private_host(host: &str) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    if host.contains(':') {
+        let stripped = host.split('%').next().unwrap_or(host);
+        return match Ipv6Addr::from_str(stripped) {
+            Ok(v6) => is_private_v6(v6),
+            Err(_) => true, // Fail closed on malformed IPv6 literal
+        };
+    }
+    if is_private_name(host) {
+        return true;
+    }
+    if let Some(v4) = parse_strict_ipv4(host) {
+        return is_private_v4(v4);
+    }
+    if is_numeric_like(host) {
+        return true;
+    }
+    // Reject hostnames with invalid characters (percent-encoding, whitespace, quotes, etc.).
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates URL syntax, private-host rules, and DNS resolution (ensuring every
+/// resolved address is globally routable).
+fn validate_public_url_with_dns(raw_url: &str) -> Result<ParsedHttpUrl> {
+    let parsed = parse_http_url(raw_url)
+        .ok_or_else(|| anyhow!("invalid or disallowed URL scheme/host: {raw_url}"))?;
+    if is_private_host(&parsed.host) {
+        anyhow::bail!("SSRF guard blocked non-public host: {}", parsed.host);
+    }
+
+    // Resolve DNS and verify every returned IP address is public.
+    let lookup_host = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let addrs: Vec<_> = lookup_host
+        .to_socket_addrs()
+        .with_context(|| format!("DNS lookup failed for {}", parsed.host))?
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("DNS lookup returned no addresses for {}", parsed.host);
+    }
+    for sock in addrs {
+        if is_private_ip(sock.ip()) {
+            anyhow::bail!(
+                "SSRF guard blocked {} (resolved to private IP {})",
+                parsed.host,
+                sock.ip()
+            );
+        }
+    }
+    Ok(parsed)
+}
+
+fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_owned());
+    }
+    let parsed = parse_http_url(base_url)?;
+    if loc.starts_with("//") {
+        return Some(format!("{}:{loc}", parsed.scheme));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{}{loc}", parsed.origin));
+    }
+    // Relative path against base directory.
+    let without_query = base_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base_url);
+    if let Some(slash) = without_query.rfind('/') {
+        if slash > parsed.scheme.len() + 2 {
+            return Some(format!("{}/{loc}", &without_query[..slash]));
+        }
+    }
+    Some(format!("{}/{loc}", parsed.origin))
+}
+
+fn host_http_request(
+    method: &str,
+    raw_url: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+    allow_network: bool,
+) -> String {
+    if !allow_network {
+        return json!({
+            "ok": false,
+            "status": 0,
+            "url": raw_url,
+            "error": "network access disabled for this translator run"
+        })
+        .to_string();
+    }
+
+    match perform_guarded_http(method, raw_url, body, content_type) {
+        Ok((status, final_url, text)) => json!({
+            "ok": (200..300).contains(&status),
+            "status": status,
+            "url": final_url,
+            "body": text,
+        })
+        .to_string(),
+        Err(err) => json!({
+            "ok": false,
+            "status": 0,
+            "url": raw_url,
+            "error": err.to_string(),
+        })
+        .to_string(),
+    }
+}
+
+fn perform_guarded_http(
+    initial_method: &str,
+    initial_url: &str,
+    initial_body: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<(u16, String, String)> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .user_agent(TRANSLATOR_USER_AGENT)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+
+    let mut current_url = initial_url.to_owned();
+    let mut method = initial_method.to_ascii_uppercase();
+    let mut body_opt = initial_body.map(str::to_owned);
+
+    for hop in 0..=MAX_HTTP_REDIRECTS {
+        let _validated = validate_public_url_with_dns(&current_url)?;
+
+        let mut response = match method.as_str() {
+            "POST" => {
+                let mut req = agent.post(&current_url);
+                if let Some(ct) = content_type.filter(|s| !s.trim().is_empty()) {
+                    req = req.header("Content-Type", ct);
+                }
+                match body_opt.as_deref() {
+                    Some(b) => req.send(b.as_bytes()),
+                    None => req.send_empty(),
+                }
+            }
+            _ => agent.get(&current_url).call(),
+        }
+        .map_err(|e| anyhow!("HTTP request failed: {e}"))?;
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+            {
+                if hop >= MAX_HTTP_REDIRECTS {
+                    anyhow::bail!("too many HTTP redirects");
+                }
+                let next_url = resolve_redirect_url(&current_url, loc)
+                    .ok_or_else(|| anyhow!("invalid redirect Location: {loc}"))?;
+                if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                    method = "GET".to_owned();
+                    body_opt = None;
+                }
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_HTTP_BODY_BYTES as u64)
+            .read_to_vec()
+            .map_err(|e| anyhow!("failed reading HTTP body: {e}"))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        return Ok((status, current_url, text));
+    }
+
+    anyhow::bail!("too many HTTP redirects")
+}
+
+// ============================================================================
+// QuickJS-NG Web Translator Execution Engine
+// ============================================================================
+
+/// Executes a Zotero web translator JS source in a fresh, memory- and stack-limited
+/// QuickJS-NG context against `(url, html)`.
+///
+/// Automatically strips the leading JSON metadata header block if present, evaluates
+/// `detectWeb(doc, url)` and (when detected) `doWeb(doc, url)`, draining any async
+/// Promises/microtasks, and collects all items completed via `item.complete()`.
+pub fn run_web_translator_source(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    allow_network: bool,
+) -> Result<JsTranslatorResult> {
+    let code_body = strip_translator_header(source);
+
+    let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
+    rt.set_memory_limit(TRANSLATOR_QJS_MEMORY_LIMIT_BYTES);
+    rt.set_max_stack_size(TRANSLATOR_QJS_STACK_LIMIT_BYTES);
+
+    let started = Instant::now();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        started.elapsed() > TRANSLATOR_EXEC_TIMEOUT
+    })));
+
+    let ctx = Context::full(&rt).map_err(|e| anyhow!("QuickJS Context::full failed: {e}"))?;
+
+    // 1. Register host HTTP bridges and install Zotero + DOM sandbox prelude.
+    ctx.with(|ctx| -> Result<()> {
+        let http_get_fn = Function::new(ctx.clone(), move |target_url: String| -> String {
+            host_http_request("GET", &target_url, None, None, allow_network)
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_http_get: {e}"))?;
+
+        let http_post_fn = Function::new(
+            ctx.clone(),
+            move |target_url: String, body: String, content_type: String| -> String {
+                let ct = if content_type.is_empty() {
+                    None
+                } else {
+                    Some(content_type.as_str())
+                };
+                host_http_request("POST", &target_url, Some(&body), ct, allow_network)
+            },
+        )
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_http_post: {e}"))?;
+
+        let globals = ctx.globals();
+        globals
+            .set("__zn_http_get", http_get_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_http_get: {e}"))?;
+        globals
+            .set("__zn_http_post", http_post_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_http_post: {e}"))?;
+
+        let mut opts = EvalOptions::default();
+        opts.global = true;
+        opts.strict = false;
+
+        ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, opts)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
+
+        // Initialize the page document and translator metadata inside JS.
+        let init_fn: Function = globals
+            .get("__znInitSession")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znInitSession: {e}"))?;
+        init_fn
+            .call::<_, ()>((
+                translator_id.to_owned(),
+                translator_label.to_owned(),
+                url.to_owned(),
+                html.to_owned(),
+            ))
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znInitSession failed: {e}"))?;
+
+        // Evaluate the translator's own JS source in the global scope.
+        let mut trans_opts = EvalOptions::default();
+        trans_opts.global = true;
+        trans_opts.strict = false;
+        ctx.eval_with_options::<(), _>(code_body, trans_opts)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("translator '{translator_label}' evaluation failed: {e}"))?;
+
+        Ok(())
+    })?;
+
+    // 2. Run detectWeb(doc, url) and drain pending Promise jobs.
+    ctx.with(|ctx| -> Result<()> {
+        let run_detect: Function = ctx
+            .globals()
+            .get("__znRunDetectWeb")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znRunDetectWeb: {e}"))?;
+        run_detect
+            .call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("detectWeb failed in '{translator_label}': {e}"))?;
+        Ok(())
+    })?;
+    drain_quickjs_jobs(&rt, &ctx)?;
+
+    // 3. If detectWeb returned a truthy item type, run doWeb(doc, url) and drain Promise jobs.
+    let should_run_do_web = ctx.with(|ctx| -> Result<bool> {
+        let has_detect: Function = ctx
+            .globals()
+            .get("__znHasDetectedType")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znHasDetectedType: {e}"))?;
+        has_detect
+            .call::<_, bool>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znHasDetectedType failed: {e}"))
+    })?;
+
+    if should_run_do_web {
+        ctx.with(|ctx| -> Result<()> {
+            let run_do_web: Function = ctx
+                .globals()
+                .get("__znRunDoWeb")
+                .catch(&ctx)
+                .map_err(|e| anyhow!("missing __znRunDoWeb: {e}"))?;
+            run_do_web
+                .call::<_, ()>(())
+                .catch(&ctx)
+                .map_err(|e| anyhow!("doWeb failed in '{translator_label}': {e}"))?;
+            Ok(())
+        })?;
+        drain_quickjs_jobs(&rt, &ctx)?;
+    }
+
+    // 4. Collect final result payload from JS.
+    let payload_json: String = ctx.with(|ctx| -> Result<String> {
+        let finalize: Function = ctx
+            .globals()
+            .get("__znCollectResult")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znCollectResult: {e}"))?;
+        finalize
+            .call::<_, String>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znCollectResult failed: {e}"))
+    })?;
+
+    #[derive(Deserialize)]
+    struct RawJsResult {
+        detected_type: Option<String>,
+        items: Vec<Value>,
+        logs: Vec<String>,
+        error: Option<String>,
+    }
+
+    let raw: RawJsResult = serde_json::from_str(&payload_json)
+        .with_context(|| format!("invalid JSON from __znCollectResult: {payload_json}"))?;
+
+    let mut logs = raw.logs;
+    if let Some(err_msg) = raw.error {
+        if !err_msg.is_empty() {
+            logs.push(format!("translator error: {err_msg}"));
+        }
+    }
+
+    Ok(JsTranslatorResult {
+        translator_id: translator_id.to_owned(),
+        translator_label: translator_label.to_owned(),
+        detected_type: raw.detected_type,
+        items: raw.items,
+        logs,
+    })
+}
+
+fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
+    for _ in 0..MAX_PENDING_JOBS {
+        if !rt.is_job_pending() {
+            break;
+        }
+        match rt.execute_pending_job() {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(_) => {
+                // Record the uncaught async exception into the session log rather than
+                // discarding any items already completed before the rejection.
+                let _ = ctx.with(|ctx| {
+                    let caught = ctx.catch();
+                    let msg = format!("{caught:?}");
+                    if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
+                        let _ = log_fn.call::<_, ()>((msg,));
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strips the leading `{ "translatorID": ... }` JSON metadata block from a Zotero `.js`
+/// translator file so QuickJS can evaluate the remaining JavaScript body cleanly.
+fn strip_translator_header(source: &str) -> &str {
+    let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if let Some(header) = extract_leading_json_object(trimmed) {
+        &trimmed[header.len()..]
+    } else {
+        source
+    }
+}
+
+// ============================================================================
+// Pure-Rust Fast Embedded Metadata Extractor (HighWire / Dublin Core / OG)
+// ============================================================================
+
+/// Fast, zero-JS fallback extractor for HighWire/Google Scholar `citation_*`,
+/// Dublin Core `DC.*`/`dcterms.*`, OpenGraph `og:*`/`article:*`, standard meta tags,
+/// and `<title>`.
+///
+/// Returns `Some(item_json)` whenever a title or scholarly metadata is present, or
+/// `None` if the HTML has no extractable metadata at all.
+pub fn extract_embedded_metadata_fallback(url: &str, html: &str) -> Option<Value> {
+    let metas = extract_meta_tags(html);
+    let page_title = extract_html_title(html);
+    let canonical_url = extract_canonical_link(html);
+
+    if metas.is_empty() && page_title.is_none() {
+        return None;
+    }
+
+    let get_first = |keys: &[&str]| -> Option<String> {
+        for &k in keys {
+            if let Some(vals) = metas.get(k) {
+                if let Some(v) = vals.iter().find(|s| !s.trim().is_empty()) {
+                    return Some(collapse_ws(v));
+                }
+            }
+        }
+        None
+    };
+
+    let get_all = |keys: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        for &k in keys {
+            if let Some(vals) = metas.get(k) {
+                for v in vals {
+                    let cleaned = collapse_ws(v);
+                    if !cleaned.is_empty() {
+                        out.push(cleaned);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // Infer itemType from HighWire / Dublin Core / OpenGraph signals.
+    let mut item_type = "webpage";
+    if get_first(&["citation_journal_title", "prism.publicationname"]).is_some() {
+        item_type = "journalArticle";
+    } else if get_first(&["citation_conference_title", "citation_conference"]).is_some() {
+        item_type = "conferencePaper";
+    } else if get_first(&["citation_book_title", "citation_inbook_title"]).is_some() {
+        item_type = "bookSection";
+    } else if get_first(&["citation_dissertation_institution"]).is_some() {
+        item_type = "thesis";
+    } else if get_first(&["citation_technical_report_institution"]).is_some() {
+        item_type = "report";
+    } else if get_first(&["citation_arxiv_id"]).is_some() {
+        item_type = "preprint";
+    } else if get_first(&["citation_isbn"]).is_some() {
+        item_type = "book";
+    } else if get_first(&["citation_title", "citation_doi"]).is_some() {
+        item_type = "journalArticle";
+    } else if let Some(dc_type) = get_first(&["dc.type", "dcterms.type", "og:type"]) {
+        let lower = dc_type.to_ascii_lowercase();
+        if lower.contains("article") || lower.contains("journal") {
+            item_type = "journalArticle";
+        } else if lower.contains("book") {
+            item_type = "book";
+        } else if lower.contains("preprint") {
+            item_type = "preprint";
+        } else if lower.contains("thesis") || lower.contains("dissertation") {
+            item_type = "thesis";
+        } else if lower.contains("report") {
+            item_type = "report";
+        } else if lower.contains("conference") || lower.contains("proceeding") {
+            item_type = "conferencePaper";
+        }
+    }
+
+    let title = get_first(&[
+        "citation_title",
+        "dc.title",
+        "dcterms.title",
+        "og:title",
+        "twitter:title",
+    ])
+    .or(page_title)?;
+
+    let mut item = Map::new();
+    item.insert("itemType".to_owned(), json!(item_type));
+    item.insert("title".to_owned(), json!(title));
+
+    // Creators (authors + editors).
+    let mut creators = Vec::new();
+    let raw_authors = {
+        let hw = get_all(&["citation_author", "citation_authors"]);
+        if !hw.is_empty() {
+            hw
+        } else {
+            let dc = get_all(&["dc.creator", "dcterms.creator"]);
+            if !dc.is_empty() {
+                dc
+            } else {
+                get_all(&["article:author", "author"])
+            }
+        }
+    };
+    for raw in raw_authors {
+        for part in split_author_list(&raw) {
+            if let Some(c) = parse_creator_rust(&part, "author") {
+                creators.push(c);
+            }
+        }
+    }
+    for raw in get_all(&["citation_editor", "citation_editors"]) {
+        for part in split_author_list(&raw) {
+            if let Some(c) = parse_creator_rust(&part, "editor") {
+                creators.push(c);
+            }
+        }
+    }
+    item.insert("creators".to_owned(), Value::Array(creators));
+
+    // Publication venue fields.
+    if let Some(journal) = get_first(&[
+        "citation_journal_title",
+        "prism.publicationname",
+        "dc.source",
+        "dc.relation.ispartof",
+    ]) {
+        item.insert("publicationTitle".to_owned(), json!(journal));
+    } else if item_type == "webpage" {
+        if let Some(site) = get_first(&["og:site_name"]) {
+            item.insert("websiteTitle".to_owned(), json!(site));
+        }
+    }
+    if let Some(abbrev) = get_first(&["citation_journal_abbrev"]) {
+        item.insert("journalAbbreviation".to_owned(), json!(abbrev));
+    }
+    if let Some(book_title) = get_first(&["citation_book_title", "citation_inbook_title"]) {
+        item.insert("bookTitle".to_owned(), json!(book_title));
+    }
+    if let Some(conf) = get_first(&["citation_conference_title", "citation_conference"]) {
+        item.insert("conferenceName".to_owned(), json!(conf));
+    }
+    if let Some(univ) = get_first(&["citation_dissertation_institution"]) {
+        item.insert("university".to_owned(), json!(univ));
+    }
+    if let Some(inst) = get_first(&["citation_technical_report_institution"]) {
+        item.insert("institution".to_owned(), json!(inst));
+    }
+    if let Some(series) = get_first(&["citation_series_title"]) {
+        item.insert("series".to_owned(), json!(series));
+    }
+    if let Some(publisher) = get_first(&["citation_publisher", "dc.publisher", "dcterms.publisher"])
+    {
+        item.insert("publisher".to_owned(), json!(publisher));
+    }
+
+    // Bibliographic locator fields.
+    if let Some(vol) = get_first(&["citation_volume", "prism.volume"]) {
+        item.insert("volume".to_owned(), json!(vol));
+    }
+    if let Some(issue) = get_first(&["citation_issue", "prism.number"]) {
+        item.insert("issue".to_owned(), json!(issue));
+    }
+    let first_page = get_first(&["citation_firstpage", "prism.startingpage"]);
+    let last_page = get_first(&["citation_lastpage", "prism.endingpage"]);
+    match (first_page, last_page) {
+        (Some(fp), Some(lp)) if !fp.contains('-') => {
+            item.insert("pages".to_owned(), json!(format!("{fp}-{lp}")));
+        }
+        (Some(fp), _) => {
+            item.insert("pages".to_owned(), json!(fp));
+        }
+        (None, Some(lp)) => {
+            item.insert("pages".to_owned(), json!(lp));
+        }
+        (None, None) => {}
+    }
+
+    // Date.
+    if let Some(date) = get_first(&[
+        "citation_publication_date",
+        "citation_date",
+        "citation_cover_date",
+        "citation_online_date",
+        "dc.date",
+        "dcterms.issued",
+        "dc.date.issued",
+        "article:published_time",
+        "prism.publicationdate",
+        "citation_year",
+    ]) {
+        item.insert("date".to_owned(), json!(normalize_date_str(&date)));
+    }
+
+    // Identifiers: DOI, ISSN, ISBN, arXiv, PMID.
+    let mut doi = get_first(&["citation_doi", "prism.doi"]).map(|d| clean_doi_str(&d));
+    let mut isbn = get_first(&["citation_isbn", "prism.isbn"]);
+    let mut issn = {
+        let all_issn = get_all(&["citation_issn", "citation_eissn", "prism.issn", "prism.eissn"]);
+        if all_issn.is_empty() {
+            None
+        } else {
+            Some(all_issn.join(", "))
+        }
+    };
+    for ident in get_all(&["dc.identifier", "dcterms.identifier"]) {
+        let lower = ident.to_ascii_lowercase();
+        if doi.is_none() && (lower.starts_with("doi:") || lower.starts_with("10.") || lower.contains("doi.org/10.")) {
+            doi = Some(clean_doi_str(&ident));
+        } else if isbn.is_none() && lower.starts_with("isbn") {
+            isbn = Some(ident.trim_start_matches(|c: char| !c.is_ascii_digit()).to_owned());
+        } else if issn.is_none() && lower.starts_with("issn") {
+            issn = Some(ident.trim_start_matches(|c: char| !c.is_ascii_digit()).to_owned());
+        }
+    }
+    if let Some(d) = doi.filter(|s| !s.is_empty()) {
+        item.insert("DOI".to_owned(), json!(d));
+    }
+    if let Some(s) = issn.filter(|s| !s.is_empty()) {
+        item.insert("ISSN".to_owned(), json!(s));
+    }
+    if let Some(b) = isbn.filter(|s| !s.is_empty()) {
+        item.insert("ISBN".to_owned(), json!(b));
+    }
+
+    let mut extra_lines = Vec::new();
+    if let Some(arxiv) = get_first(&["citation_arxiv_id"]) {
+        extra_lines.push(format!("arXiv:{arxiv}"));
+    }
+    if let Some(pmid) = get_first(&["citation_pmid"]) {
+        extra_lines.push(format!("PMID: {pmid}"));
+    }
+    if !extra_lines.is_empty() {
+        item.insert("extra".to_owned(), json!(extra_lines.join("\n")));
+    }
+
+    // Abstract, language, rights.
+    if let Some(abs) = get_first(&[
+        "citation_abstract",
+        "dc.description",
+        "dcterms.abstract",
+        "og:description",
+        "description",
+    ]) {
+        item.insert("abstractNote".to_owned(), json!(abs));
+    }
+    if let Some(lang) = get_first(&["citation_language", "dc.language", "dcterms.language"]) {
+        item.insert("language".to_owned(), json!(lang));
+    }
+    if let Some(rights) = get_first(&["dc.rights", "dcterms.rights"]) {
+        item.insert("rights".to_owned(), json!(rights));
+    }
+
+    // URL.
+    let resolved_url = get_first(&[
+        "citation_public_url",
+        "citation_abstract_html_url",
+        "citation_fulltext_html_url",
+        "og:url",
+    ])
+    .or(canonical_url)
+    .or_else(|| {
+        let u = url.trim();
+        if u.is_empty() { None } else { Some(u.to_owned()) }
+    });
+    if let Some(u) = resolved_url {
+        item.insert("url".to_owned(), json!(u));
+    }
+
+    // Tags.
+    let mut tags = Vec::new();
+    let mut seen_tags = std::collections::HashSet::new();
+    for raw_kw in get_all(&["citation_keywords", "dc.subject", "article:tag", "keywords"]) {
+        for part in raw_kw.split([';', ',']) {
+            let t = part.trim();
+            if !t.is_empty() && seen_tags.insert(t.to_ascii_lowercase()) {
+                tags.push(json!({ "tag": t }));
+            }
+        }
+    }
+    item.insert("tags".to_owned(), Value::Array(tags));
+
+    // Attachments (PDF link if advertised).
+    let mut attachments = Vec::new();
+    if let Some(pdf_url) = get_first(&["citation_pdf_url"]) {
+        let abs_pdf = resolve_redirect_url(url, &pdf_url).unwrap_or(pdf_url);
+        attachments.push(json!({
+            "title": "Full Text PDF",
+            "url": abs_pdf,
+            "mimeType": "application/pdf",
+        }));
+    }
+    item.insert("attachments".to_owned(), Value::Array(attachments));
+    item.insert("notes".to_owned(), Value::Array(Vec::new()));
+    item.insert("seeAlso".to_owned(), Value::Array(Vec::new()));
+
+    Some(Value::Object(item))
+}
+
+fn extract_meta_tags(html: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let after_name = start + 5;
+        if after_name >= bytes.len()
+            || !(bytes[after_name].is_ascii_whitespace() || bytes[after_name] == b'/' || bytes[after_name] == b'>')
+        {
+            pos = after_name;
+            continue;
+        }
+        let Some(tag_end_rel) = find_tag_end(&html[after_name..]) else {
+            break;
+        };
+        let attrs_raw = &html[after_name..after_name + tag_end_rel];
+        pos = after_name + tag_end_rel + 1;
+
+        let attrs = parse_html_attributes(attrs_raw);
+        let key = attrs
+            .get("name")
+            .or_else(|| attrs.get("property"))
+            .map(|s| s.trim().to_ascii_lowercase());
+        let val = attrs
+            .get("content")
+            .or_else(|| attrs.get("contents"))
+            .map(|s| decode_html_entities(s));
+
+        if let (Some(k), Some(v)) = (key, val) {
+            if !k.is_empty() && !v.trim().is_empty() {
+                for single_key in k.split_whitespace() {
+                    map.entry(single_key.to_owned()).or_default().push(v.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn extract_canonical_link(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<link") {
+        let start = pos + rel + 5;
+        let Some(end_rel) = find_tag_end(&html[start..]) else {
+            break;
+        };
+        let attrs = parse_html_attributes(&html[start..start + end_rel]);
+        pos = start + end_rel + 1;
+        if attrs
+            .get("rel")
+            .is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("canonical")))
+        {
+            if let Some(href) = attrs.get("href").filter(|s| !s.trim().is_empty()) {
+                return Some(decode_html_entities(href).trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let after_open = html[start_tag..].find('>')? + start_tag + 1;
+    let end_tag = lower[after_open..].find("</title")? + after_open;
+    let decoded = decode_html_entities(&html[after_open..end_tag]);
+    let cleaned = collapse_ws(&decoded);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(idx),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn parse_html_attributes(raw: &str) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = raw[name_start..i].to_ascii_lowercase();
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let slice = &raw[v_start..i];
+                if i < len {
+                    i += 1;
+                }
+                slice.to_owned()
+            } else {
+                let v_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                raw[v_start..i].to_owned()
+            };
+            if !name.is_empty() {
+                attrs.insert(name, val);
+            }
+        } else if !name.is_empty() {
+            attrs.insert(name, String::new());
+        }
+    }
+    attrs
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&n| n > 0 && n <= 12) {
+            let ent = &after[..semi];
+            let decoded_char = if let Some(num) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
+            } else if let Some(num) = ent.strip_prefix('#') {
+                num.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match ent {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "ndash" => Some('\u{2013}'),
+                    "mdash" => Some('\u{2014}'),
+                    "lsquo" => Some('\u{2018}'),
+                    "rsquo" => Some('\u{2019}'),
+                    "ldquo" => Some('\u{201C}'),
+                    "rdquo" => Some('\u{201D}'),
+                    "copy" => Some('\u{00A9}'),
+                    "hellip" => Some('\u{2026}'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_doi_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find("10.") {
+        trimmed[idx..]
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ' '))
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalize_date_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 {
+        let prefix = &trimmed[..10];
+        let b = prefix.as_bytes();
+        if b[0..4].iter().all(u8::is_ascii_digit)
+            && (b[4] == b'-' || b[4] == b'/')
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && (b[7] == b'-' || b[7] == b'/')
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return format!("{}-{}-{}", &prefix[0..4], &prefix[5..7], &prefix[8..10]);
+        }
+    }
+    trimmed.replace('/', "-")
+}
+
+fn split_author_list(raw: &str) -> Vec<String> {
+    if raw.contains(';') {
+        return raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    vec![raw.trim().to_owned()]
+}
+
+fn parse_creator_rust(raw: &str, role: &str) -> Option<Value> {
+    let name = collapse_ws(raw);
+    if name.is_empty() {
+        return None;
+    }
+    if let Some((last, first)) = name.split_once(',') {
+        let last = last.trim();
+        let first = first.trim();
+        if !last.is_empty() {
+            return Some(json!({
+                "creatorType": role,
+                "firstName": first,
+                "lastName": last,
+            }));
+        }
+    }
+    if let Some((first, last)) = name.rsplit_once(' ') {
+        Some(json!({
+            "creatorType": role,
+            "firstName": first.trim(),
+            "lastName": last.trim(),
+        }))
+    } else {
+        Some(json!({
+            "creatorType": role,
+            "lastName": name,
+            "fieldMode": 1,
+        }))
+    }
+}
+
+// ============================================================================
+// QuickJS-NG Zotero Web Translator Sandbox Prelude + HTML/XML DOM + XPath
+// ============================================================================
+
+const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
+(function(global) {
+    "use strict";
+
+    // ---------------- Session State ----------------
+    const __state = {
+        translatorId: "",
+        translatorLabel: "",
+        url: "",
+        html: "",
+        doc: null,
+        detectedType: null,
+        items: [],
+        logs: [],
+        error: null,
+        doneCalled: false,
+    };
+
+    function __log(msg) {
+        if (__state.logs.length < 200) {
+            try {
+                __state.logs.push(typeof msg === "string" ? msg.slice(0, 500) : String(msg).slice(0, 500));
+            } catch (_) {}
+        }
+    }
+
+    global.console = {
+        log: function() { __log(Array.prototype.slice.call(arguments).join(" ")); },
+        info: function() { __log(Array.prototype.slice.call(arguments).join(" ")); },
+        warn: function() { __log(Array.prototype.slice.call(arguments).join(" ")); },
+        error: function() { __log(Array.prototype.slice.call(arguments).join(" ")); },
+        debug: function() { __log(Array.prototype.slice.call(arguments).join(" ")); },
+    };
+
+    global.exports = {};
+
+    // ---------------- Base64 helpers ----------------
+    const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    global.btoa = function(input) {
+        const str = String(input);
+        let output = "";
+        for (let i = 0; i < str.length; i += 3) {
+            const a = str.charCodeAt(i) & 0xff;
+            const b = i + 1 < str.length ? (str.charCodeAt(i + 1) & 0xff) : NaN;
+            const c = i + 2 < str.length ? (str.charCodeAt(i + 2) & 0xff) : NaN;
+            const e1 = a >> 2;
+            const e2 = ((a & 3) << 4) | (isNaN(b) ? 0 : (b >> 4));
+            const e3 = isNaN(b) ? 64 : (((b & 15) << 2) | (isNaN(c) ? 0 : (c >> 6)));
+            const e4 = isNaN(c) ? 64 : (c & 63);
+            output += B64_CHARS.charAt(e1) + B64_CHARS.charAt(e2) + B64_CHARS.charAt(e3) + B64_CHARS.charAt(e4);
+        }
+        return output;
+    };
+    global.atob = function(input) {
+        const str = String(input).replace(/[^A-Za-z0-9+/=]/g, "");
+        let output = "";
+        for (let i = 0; i < str.length; i += 4) {
+            const e1 = B64_CHARS.indexOf(str.charAt(i));
+            const e2 = B64_CHARS.indexOf(str.charAt(i + 1));
+            const e3 = B64_CHARS.indexOf(str.charAt(i + 2));
+            const e4 = B64_CHARS.indexOf(str.charAt(i + 3));
+            const a = (e1 << 2) | (e2 >> 4);
+            const b = ((e2 & 15) << 4) | (e3 >> 2);
+            const c = ((e3 & 3) << 6) | e4;
+            output += String.fromCharCode(a);
+            if (e3 !== 64 && e3 !== -1) output += String.fromCharCode(b);
+            if (e4 !== 64 && e4 !== -1) output += String.fromCharCode(c);
+        }
+        return output;
+    };
+
+    // Immediate timer shims (deterministic in synchronous/microtask execution)
+    let __timerSeq = 1;
+    global.setTimeout = function(fn) {
+        const id = __timerSeq++;
+        if (typeof fn === "function") {
+            const args = Array.prototype.slice.call(arguments, 2);
+            Promise.resolve().then(function() { fn.apply(undefined, args); });
+        }
+        return id;
+    };
+    global.clearTimeout = function() {};
+
+    // ---------------- URL & URLSearchParams ----------------
+    class URLSearchParams {
+        constructor(init) {
+            this._entries = [];
+            if (typeof init === "string") {
+                const s = init.startsWith("?") ? init.slice(1) : init;
+                if (s) {
+                    const parts = s.split("&");
+                    for (let i = 0; i < parts.length; i++) {
+                        if (!parts[i]) continue;
+                        const eq = parts[i].indexOf("=");
+                        const k = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+                        const v = eq >= 0 ? parts[i].slice(eq + 1) : "";
+                        this._entries.push([decodeURIComponent(k.replace(/\+/g, " ")), decodeURIComponent(v.replace(/\+/g, " "))]);
+                    }
+                }
+            } else if (init && typeof init === "object") {
+                if (Array.isArray(init)) {
+                    for (const pair of init) this._entries.push([String(pair[0]), String(pair[1])]);
+                } else if (init._entries) {
+                    for (const pair of init._entries) this._entries.push([pair[0], pair[1]]);
+                } else {
+                    for (const k of Object.keys(init)) this._entries.push([k, String(init[k])]);
+                }
+            }
+        }
+        get(name) {
+            for (const [k, v] of this._entries) if (k === name) return v;
+            return null;
+        }
+        getAll(name) {
+            return this._entries.filter(([k]) => k === name).map(([, v]) => v);
+        }
+        has(name) {
+            return this._entries.some(([k]) => k === name);
+        }
+        set(name, value) {
+            let replaced = false;
+            this._entries = this._entries.filter(([k]) => {
+                if (k !== name) return true;
+                if (!replaced) { replaced = true; return true; }
+                return false;
+            });
+            if (replaced) {
+                for (const e of this._entries) if (e[0] === name) { e[1] = String(value); break; }
+            } else {
+                this._entries.push([String(name), String(value)]);
+            }
+        }
+        append(name, value) { this._entries.push([String(name), String(value)]); }
+        delete(name) { this._entries = this._entries.filter(([k]) => k !== name); }
+        toString() {
+            return this._entries.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+        }
+        [Symbol.iterator]() { return this._entries[Symbol.iterator](); }
+    }
+    global.URLSearchParams = URLSearchParams;
+
+    function parseUrlParts(raw, base) {
+        let s = String(raw || "").trim();
+        if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+            const b = parseUrlParts(base);
+            if (s.startsWith("//")) {
+                s = b.protocol + s;
+            } else if (s.startsWith("/")) {
+                s = b.origin + s;
+            } else if (s.startsWith("?")) {
+                s = b.origin + b.pathname + s;
+            } else if (s.startsWith("#")) {
+                s = b.origin + b.pathname + b.search + s;
+            } else {
+                const dir = b.pathname.replace(/[^/]*$/, "");
+                s = b.origin + (dir.startsWith("/") ? dir : "/" + dir) + s;
+            }
+        }
+        const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(s);
+        if (!m) {
+            return {
+                href: s, protocol: "https:", host: "", hostname: "", port: "",
+                pathname: s.startsWith("/") ? s : "/" + s, search: "", hash: "", origin: ""
+            };
+        }
+        const protocol = m[1].toLowerCase();
+        const auth = m[2] || "";
+        const hostPort = auth.includes("@") ? auth.slice(auth.lastIndexOf("@") + 1) : auth;
+        let hostname = hostPort;
+        let port = "";
+        if (hostPort.startsWith("[")) {
+            const end = hostPort.indexOf("]");
+            if (end > 0) {
+                hostname = hostPort.slice(0, end + 1);
+                if (hostPort[end + 1] === ":") port = hostPort.slice(end + 2);
+            }
+        } else {
+            const colon = hostPort.lastIndexOf(":");
+            if (colon >= 0) {
+                hostname = hostPort.slice(0, colon);
+                port = hostPort.slice(colon + 1);
+            }
+        }
+        const pathname = m[3] || "/";
+        const search = m[4] || "";
+        const hash = m[5] || "";
+        const host = port ? (hostname + ":" + port) : hostname;
+        const origin = protocol + "//" + host;
+        return {
+            href: origin + pathname + search + hash,
+            protocol, host, hostname, port, pathname, search, hash, origin
+        };
+    }
+
+    class URL {
+        constructor(url, base) {
+            const p = parseUrlParts(url, base);
+            Object.assign(this, p);
+            this.searchParams = new URLSearchParams(this.search);
+        }
+        toString() { return this.href; }
+    }
+    global.URL = URL;
+
+    function resolveUrl(href, baseUrl) {
+        if (!href) return "";
+        const h = String(href).trim();
+        if (!h || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(h)) return h;
+        if (!baseUrl) return h;
+        return parseUrlParts(h, baseUrl).href;
+    }
+
+    // ---------------- HTML Entity Decoding ----------------
+    const NAMED_ENTITIES = {
+        amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0",
+        ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019",
+        ldquo: "\u201c", rdquo: "\u201d", copy: "\u00a9", reg: "\u00ae",
+        hellip: "\u2026", bull: "\u2022", middot: "\u00b7", times: "\u00d7",
+        plusmn: "\u00b1", deg: "\u00b0", micro: "\u00b5", para: "\u00b6",
+        sect: "\u00a7", laquo: "\u00ab", raquo: "\u00bb",
+    };
+    function decodeEntities(str) {
+        if (!str || str.indexOf("&") === -1) return String(str || "");
+        return String(str).replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, function(m, ent) {
+            if (ent[0] === "#") {
+                const code = (ent[1] === "x" || ent[1] === "X")
+                    ? parseInt(ent.slice(2), 16)
+                    : parseInt(ent.slice(1), 10);
+                if (!isNaN(code) && code >= 0 && code <= 0x10ffff) {
+                    try { return String.fromCodePoint(code); } catch (_) { return m; }
+                }
+                return m;
+            }
+            const named = NAMED_ENTITIES[ent];
+            return named !== undefined ? named : m;
+        });
+    }
+
+    function escapeHtml(str) {
+        return String(str || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+    }
+
+    // ---------------- Lightweight DOM Implementation ----------------
+    const NodeFilter = {
+        SHOW_ALL: 0xFFFFFFFF,
+        SHOW_ELEMENT: 1,
+        SHOW_TEXT: 4,
+        SHOW_COMMENT: 128,
+        FILTER_ACCEPT: 1,
+        FILTER_REJECT: 2,
+        FILTER_SKIP: 3,
+    };
+    global.NodeFilter = NodeFilter;
+
+    const XPathResult = {
+        ANY_TYPE: 0,
+        NUMBER_TYPE: 1,
+        STRING_TYPE: 2,
+        BOOLEAN_TYPE: 3,
+        UNORDERED_NODE_ITERATOR_TYPE: 4,
+        ORDERED_NODE_ITERATOR_TYPE: 5,
+        UNORDERED_NODE_SNAPSHOT_TYPE: 6,
+        ORDERED_NODE_SNAPSHOT_TYPE: 7,
+        ANY_UNORDERED_NODE_TYPE: 8,
+        FIRST_ORDERED_NODE_TYPE: 9,
+    };
+    global.XPathResult = XPathResult;
+
+    class ClassList {
+        constructor(el) { this._el = el; }
+        _list() {
+            const c = this._el.getAttribute("class") || "";
+            return c.trim() ? c.trim().split(/\s+/) : [];
+        }
+        get length() { return this._list().length; }
+        contains(cls) { return this._list().indexOf(cls) !== -1; }
+        add() {
+            const list = this._list();
+            for (let i = 0; i < arguments.length; i++) {
+                const c = String(arguments[i]);
+                if (c && list.indexOf(c) === -1) list.push(c);
+            }
+            this._el.setAttribute("class", list.join(" "));
+        }
+        remove() {
+            let list = this._list();
+            for (let i = 0; i < arguments.length; i++) {
+                const c = String(arguments[i]);
+                list = list.filter(x => x !== c);
+            }
+            this._el.setAttribute("class", list.join(" "));
+        }
+        toggle(cls) {
+            if (this.contains(cls)) { this.remove(cls); return false; }
+            this.add(cls); return true;
+        }
+        [Symbol.iterator]() { return this._list()[Symbol.iterator](); }
+    }
+
+    class Node {
+        constructor(nodeType, nodeName, ownerDocument) {
+            this.nodeType = nodeType;
+            this.nodeName = nodeName;
+            this.ownerDocument = ownerDocument || null;
+            this.parentNode = null;
+            this.childNodes = [];
+            this._value = null;
+        }
+        get parentElement() {
+            return (this.parentNode && this.parentNode.nodeType === 1) ? this.parentNode : null;
+        }
+        get firstChild() { return this.childNodes.length ? this.childNodes[0] : null; }
+        get lastChild() { return this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null; }
+        get children() { return this.childNodes.filter(n => n.nodeType === 1); }
+        get firstElementChild() {
+            for (let i = 0; i < this.childNodes.length; i++) {
+                if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+            }
+            return null;
+        }
+        get lastElementChild() {
+            for (let i = this.childNodes.length - 1; i >= 0; i--) {
+                if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+            }
+            return null;
+        }
+        get nextSibling() {
+            if (!this.parentNode) return null;
+            const list = this.parentNode.childNodes;
+            const idx = list.indexOf(this);
+            return (idx >= 0 && idx + 1 < list.length) ? list[idx + 1] : null;
+        }
+        get previousSibling() {
+            if (!this.parentNode) return null;
+            const list = this.parentNode.childNodes;
+            const idx = list.indexOf(this);
+            return idx > 0 ? list[idx - 1] : null;
+        }
+        get nextElementSibling() {
+            let n = this.nextSibling;
+            while (n) {
+                if (n.nodeType === 1) return n;
+                n = n.nextSibling;
+            }
+            return null;
+        }
+        get previousElementSibling() {
+            let n = this.previousSibling;
+            while (n) {
+                if (n.nodeType === 1) return n;
+                n = n.previousSibling;
+            }
+            return null;
+        }
+        get nodeValue() { return this._value; }
+        set nodeValue(v) { this._value = v === null || v === undefined ? "" : String(v); }
+        get textContent() {
+            if (this.nodeType === 3 || this.nodeType === 2 || this.nodeType === 8) {
+                return this._value || "";
+            }
+            let out = "";
+            for (let i = 0; i < this.childNodes.length; i++) {
+                const c = this.childNodes[i];
+                if (c.nodeType !== 8) out += c.textContent;
+            }
+            return out;
+        }
+        set textContent(v) {
+            if (this.nodeType === 3 || this.nodeType === 2 || this.nodeType === 8) {
+                this._value = String(v);
+                return;
+            }
+            this.childNodes = [];
+            if (v !== null && v !== undefined && String(v) !== "") {
+                const t = new Node(3, "#text", this.ownerDocument || (this.nodeType === 9 ? this : null));
+                t._value = String(v);
+                t.parentNode = this;
+                this.childNodes.push(t);
+            }
+        }
+        get innerText() {
+            if (this.nodeType === 3 || this.nodeType === 2) return this._value || "";
+            if (this.nodeType === 8) return "";
+            let out = "";
+            for (let i = 0; i < this.childNodes.length; i++) {
+                const c = this.childNodes[i];
+                if (c.nodeType === 1) {
+                    const lt = c.localName;
+                    if (lt === "script" || lt === "style" || lt === "noscript") continue;
+                    out += c.innerText;
+                } else if (c.nodeType === 3) {
+                    out += c._value || "";
+                }
+            }
+            return out;
+        }
+        set innerText(v) { this.textContent = v; }
+        appendChild(child) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            this.childNodes.push(child);
+            return child;
+        }
+        insertBefore(newNode, refNode) {
+            if (!refNode) return this.appendChild(newNode);
+            if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
+            const idx = this.childNodes.indexOf(refNode);
+            if (idx === -1) return this.appendChild(newNode);
+            newNode.parentNode = this;
+            this.childNodes.splice(idx, 0, newNode);
+            return newNode;
+        }
+        removeChild(child) {
+            const idx = this.childNodes.indexOf(child);
+            if (idx >= 0) {
+                this.childNodes.splice(idx, 1);
+                child.parentNode = null;
+            }
+            return child;
+        }
+        remove() {
+            if (this.parentNode) this.parentNode.removeChild(this);
+        }
+        contains(other) {
+            let cur = other;
+            while (cur) {
+                if (cur === this) return true;
+                cur = cur.parentNode;
+            }
+            return false;
+        }
+        cloneNode(deep) {
+            let copy;
+            if (this.nodeType === 1) {
+                copy = new Element(this._rawTag, this.ownerDocument, this._isXml);
+                for (const k of Object.keys(this._attrs)) copy._attrs[k] = this._attrs[k];
+            } else {
+                copy = new Node(this.nodeType, this.nodeName, this.ownerDocument);
+                copy._value = this._value;
+            }
+            if (deep) {
+                for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+            }
+            return copy;
+        }
+    }
+    Node.ELEMENT_NODE = 1;
+    Node.ATTRIBUTE_NODE = 2;
+    Node.TEXT_NODE = 3;
+    Node.COMMENT_NODE = 8;
+    Node.DOCUMENT_NODE = 9;
+    global.Node = Node;
+
+    class AttrNode extends Node {
+        constructor(name, value, ownerElement) {
+            super(2, name, ownerElement ? ownerElement.ownerDocument : null);
+            this.name = name;
+            this._value = String(value);
+            this.ownerElement = ownerElement || null;
+        }
+        get value() { return this._value; }
+        set value(v) { this._value = String(v); }
+    }
+
+    class Element extends Node {
+        constructor(rawTag, ownerDocument, isXml) {
+            const cleanTag = String(rawTag || "div");
+            const colon = cleanTag.indexOf(":");
+            const local = (colon >= 0 ? cleanTag.slice(colon + 1) : cleanTag).toLowerCase();
+            const nodeName = isXml ? cleanTag : cleanTag.toUpperCase();
+            super(1, nodeName, ownerDocument);
+            this._rawTag = cleanTag;
+            this._isXml = !!isXml;
+            this.tagName = nodeName;
+            this.localName = local;
+            this.namespaceURI = isXml ? null : "http://www.w3.org/1999/xhtml";
+            this._attrs = Object.create(null);
+            this._classList = null;
+        }
+        getAttribute(name) {
+            const key = this._isXml ? String(name) : String(name).toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(this._attrs, key)) return this._attrs[key];
+            const lower = String(name).toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(this._attrs, lower)) return this._attrs[lower];
+            return null;
+        }
+        setAttribute(name, val) {
+            const key = this._isXml ? String(name) : String(name).toLowerCase();
+            this._attrs[key] = String(val);
+        }
+        hasAttribute(name) {
+            return this.getAttribute(name) !== null;
+        }
+        removeAttribute(name) {
+            const key = this._isXml ? String(name) : String(name).toLowerCase();
+            delete this._attrs[key];
+        }
+        getAttributeNames() {
+            return Object.keys(this._attrs);
+        }
+        get attributes() {
+            return Object.keys(this._attrs).map(k => ({ name: k, value: this._attrs[k], nodeName: k, nodeValue: this._attrs[k] }));
+        }
+        get id() { return this.getAttribute("id") || ""; }
+        set id(v) { this.setAttribute("id", v); }
+        get className() { return this.getAttribute("class") || ""; }
+        set className(v) { this.setAttribute("class", v); }
+        get classList() {
+            if (!this._classList) this._classList = new ClassList(this);
+            return this._classList;
+        }
+        get href() {
+            const raw = this.getAttribute("href");
+            if (raw === null) return "";
+            const base = this.ownerDocument ? this.ownerDocument.URL : "";
+            return resolveUrl(raw, base);
+        }
+        set href(v) { this.setAttribute("href", v); }
+        get src() {
+            const raw = this.getAttribute("src");
+            if (raw === null) return "";
+            const base = this.ownerDocument ? this.ownerDocument.URL : "";
+            return resolveUrl(raw, base);
+        }
+        get content() { return this.getAttribute("content") || ""; }
+        get contents() { return this.getAttribute("contents") || ""; }
+        get name() { return this.getAttribute("name") || ""; }
+        get value() { return this.getAttribute("value") || ""; }
+        get rel() { return this.getAttribute("rel") || ""; }
+        get lang() { return this.getAttribute("lang") || ""; }
+        get type() { return this.getAttribute("type") || ""; }
+        get title() { return this.getAttribute("title") || ""; }
+        get dataset() {
+            const out = {};
+            for (const k of Object.keys(this._attrs)) {
+                if (k.startsWith("data-")) {
+                    const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                    out[camel] = this._attrs[k];
+                }
+            }
+            return out;
+        }
+        get innerHTML() {
+            let out = "";
+            for (let i = 0; i < this.childNodes.length; i++) {
+                out += serializeNode(this.childNodes[i]);
+            }
+            return out;
+        }
+        set innerHTML(html) {
+            this.childNodes = [];
+            const frag = parseDocument(String(html || ""), "", this._isXml, true);
+            for (const c of frag.childNodes.slice()) this.appendChild(c);
+        }
+        get outerHTML() { return serializeNode(this); }
+        matches(selector) { return matchesSelectorList(this, selector); }
+        closest(selector) {
+            let cur = this;
+            while (cur && cur.nodeType === 1) {
+                if (matchesSelectorList(cur, selector)) return cur;
+                cur = cur.parentNode;
+            }
+            return null;
+        }
+        querySelector(selector) { return querySelectorFirst(this, selector); }
+        querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
+        getElementById(id) { return findById(this, id); }
+        getElementsByTagName(tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByName(name) { return findByAttr(this, "name", name); }
+        getElementsByClassName(cls) { return findByClassName(this, cls); }
+    }
+    global.Element = Element;
+    global.HTMLElement = Element;
+
+    class Document extends Node {
+        constructor(url, isXml) {
+            super(9, "#document", null);
+            this.ownerDocument = this;
+            this._isXml = !!isXml;
+            this.URL = String(url || "");
+            this.documentURI = this.URL;
+            this.location = new URL(this.URL || "https://example.org/");
+            this.documentElement = null;
+            this.head = null;
+            this.body = null;
+        }
+        get title() {
+            const t = this.querySelector("title");
+            return t ? t.textContent.trim() : "";
+        }
+        set title(v) {
+            let t = this.querySelector("title");
+            if (!t && this.head) {
+                t = this.createElement("title");
+                this.head.appendChild(t);
+            }
+            if (t) t.textContent = String(v);
+        }
+        createElement(tag) { return new Element(tag, this, this._isXml); }
+        createTextNode(text) {
+            const n = new Node(3, "#text", this);
+            n._value = String(text);
+            return n;
+        }
+        querySelector(selector) { return querySelectorFirst(this, selector); }
+        querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
+        getElementById(id) { return findById(this, id); }
+        getElementsByTagName(tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByName(name) { return findByAttr(this, "name", name); }
+        getElementsByClassName(cls) { return findByClassName(this, cls); }
+        evaluate(expr, contextNode, nsResolver, type, _result) {
+            return evaluateXPath(this, expr, contextNode || this, nsResolver, type);
+        }
+        createTreeWalker(root, whatToShow) {
+            const show = (whatToShow === undefined || whatToShow === null) ? NodeFilter.SHOW_ALL : whatToShow;
+            const list = [];
+            function walk(node) {
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    const c = node.childNodes[i];
+                    if ((c.nodeType === 1 && (show & 1)) ||
+                        (c.nodeType === 3 && (show & 4)) ||
+                        (c.nodeType === 8 && (show & 128))) {
+                        list.push(c);
+                    }
+                    if (c.childNodes && c.childNodes.length) walk(c);
+                }
+            }
+            if (root) walk(root);
+            let idx = -1;
+            return {
+                root: root,
+                currentNode: root,
+                nextNode: function() {
+                    idx++;
+                    if (idx < list.length) {
+                        this.currentNode = list[idx];
+                        return this.currentNode;
+                    }
+                    return null;
+                }
+            };
+        }
+    }
+    global.Document = Document;
+
+    const VOID_TAGS = new Set([
+        "area","base","br","col","embed","hr","img","input",
+        "link","meta","param","source","track","wbr"
+    ]);
+    const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
+
+    function serializeNode(node) {
+        if (!node) return "";
+        if (node.nodeType === 3) return escapeHtml(node._value || "");
+        if (node.nodeType === 8) return "<!--" + (node._value || "") + "-->";
+        if (node.nodeType === 1) {
+            const tag = node._isXml ? node._rawTag : node.localName;
+            let s = "<" + tag;
+            for (const k of Object.keys(node._attrs)) {
+                s += " " + k + '="' + escapeHtml(node._attrs[k]) + '"';
+            }
+            if (!node._isXml && VOID_TAGS.has(node.localName)) {
+                return s + ">";
+            }
+            s += ">";
+            for (let i = 0; i < node.childNodes.length; i++) {
+                s += serializeNode(node.childNodes[i]);
+            }
+            return s + "</" + tag + ">";
+        }
+        let out = "";
+        for (let i = 0; i < node.childNodes.length; i++) out += serializeNode(node.childNodes[i]);
+        return out;
+    }
+
+    global.XMLSerializer = class XMLSerializer {
+        serializeToString(node) { return serializeNode(node); }
+    };
+
+    // ---------------- Iterative HTML / XML Parser ----------------
+    function parseDocument(input, url, isXml, fragmentOnly) {
+        const doc = new Document(url || "", isXml);
+        const src = String(input || "");
+        const len = src.length;
+        const stack = [doc];
+        let i = 0;
+
+        while (i < len) {
+            const lt = src.indexOf("<", i);
+            if (lt === -1) {
+                const txt = src.slice(i);
+                if (txt) {
+                    const tn = doc.createTextNode(decodeEntities(txt));
+                    stack[stack.length - 1].appendChild(tn);
+                }
+                break;
+            }
+            if (lt > i) {
+                const txt = src.slice(i, lt);
+                const tn = doc.createTextNode(decodeEntities(txt));
+                stack[stack.length - 1].appendChild(tn);
+            }
+            i = lt;
+
+            // Comments: <!-- ... -->
+            if (src.startsWith("<!--", i)) {
+                const end = src.indexOf("-->", i + 4);
+                const close = end === -1 ? len : end + 3;
+                const cn = new Node(8, "#comment", doc);
+                cn._value = src.slice(i + 4, end === -1 ? len : end);
+                stack[stack.length - 1].appendChild(cn);
+                i = close;
+                continue;
+            }
+            // CDATA: <![CDATA[ ... ]]>
+            if (src.startsWith("<![CDATA[", i)) {
+                const end = src.indexOf("]]>", i + 9);
+                const close = end === -1 ? len : end + 3;
+                const tn = doc.createTextNode(src.slice(i + 9, end === -1 ? len : end));
+                stack[stack.length - 1].appendChild(tn);
+                i = close;
+                continue;
+            }
+            // DOCTYPE / XML PI / declarations
+            if (src[i + 1] === "!" || src[i + 1] === "?") {
+                const gt = src.indexOf(">", i + 2);
+                i = gt === -1 ? len : gt + 1;
+                continue;
+            }
+            // Closing tag: </tag>
+            if (src[i + 1] === "/") {
+                const gt = src.indexOf(">", i + 2);
+                const rawClose = src.slice(i + 2, gt === -1 ? len : gt).trim();
+                const closeLower = rawClose.toLowerCase();
+                for (let s = stack.length - 1; s >= 1; s--) {
+                    const el = stack[s];
+                    if (el._rawTag.toLowerCase() === closeLower || el.localName === closeLower) {
+                        stack.length = s;
+                        break;
+                    }
+                }
+                i = gt === -1 ? len : gt + 1;
+                continue;
+            }
+            // Opening tag: <tag ...>
+            let j = i + 1;
+            while (j < len && /[A-Za-z0-9_:\-]/.test(src[j])) j++;
+            if (j === i + 1) {
+                // Lone '<' not starting a tag
+                const tn = doc.createTextNode("<");
+                stack[stack.length - 1].appendChild(tn);
+                i++;
+                continue;
+            }
+            const tagName = src.slice(i + 1, j);
+            const el = new Element(tagName, doc, isXml);
+
+            // Parse attributes up to '>' or '/>'
+            let selfClosing = false;
+            while (j < len) {
+                while (j < len && /\s/.test(src[j])) j++;
+                if (j >= len) break;
+                if (src[j] === ">") { j++; break; }
+                if (src[j] === "/" && src[j + 1] === ">") { selfClosing = true; j += 2; break; }
+                const aStart = j;
+                while (j < len && !/[\s=\/>]/.test(src[j])) j++;
+                const attrName = src.slice(aStart, j);
+                if (!attrName) { j++; continue; }
+                while (j < len && /\s/.test(src[j])) j++;
+                let attrVal = "";
+                if (src[j] === "=") {
+                    j++;
+                    while (j < len && /\s/.test(src[j])) j++;
+                    if (src[j] === '"' || src[j] === "'") {
+                        const q = src[j++];
+                        const vStart = j;
+                        while (j < len && src[j] !== q) j++;
+                        attrVal = decodeEntities(src.slice(vStart, j));
+                        if (j < len) j++;
+                    } else {
+                        const vStart = j;
+                        while (j < len && !/[\s>]/.test(src[j])) j++;
+                        attrVal = decodeEntities(src.slice(vStart, j));
+                    }
+                }
+                el.setAttribute(attrName, attrVal);
+            }
+
+            const lowerTag = el.localName;
+            // Implicitly close <p>, <li>, <dt>, <dd> when sibling opens in HTML mode
+            if (!isXml && stack.length > 1) {
+                const topTag = stack[stack.length - 1].localName;
+                if ((lowerTag === "li" && topTag === "li") ||
+                    ((lowerTag === "dt" || lowerTag === "dd") && (topTag === "dt" || topTag === "dd")) ||
+                    (lowerTag === "p" && topTag === "p")) {
+                    stack.pop();
+                }
+            }
+
+            stack[stack.length - 1].appendChild(el);
+            i = j;
+
+            if (!selfClosing && (isXml || !VOID_TAGS.has(lowerTag))) {
+                if (!isXml && RAW_TEXT_TAGS.has(lowerTag)) {
+                    const closeRe = new RegExp("<\\s*\\/\\s*" + lowerTag + "\\s*>", "i");
+                    const rest = src.slice(i);
+                    const cm = closeRe.exec(rest);
+                    if (cm) {
+                        const rawContent = rest.slice(0, cm.index);
+                        if (rawContent) {
+                            const tn = doc.createTextNode(lowerTag === "title" || lowerTag === "textarea" ? decodeEntities(rawContent) : rawContent);
+                            el.appendChild(tn);
+                        }
+                        i += cm.index + cm[0].length;
+                    } else {
+                        const tn = doc.createTextNode(rest);
+                        el.appendChild(tn);
+                        i = len;
+                    }
+                } else {
+                    stack.push(el);
+                }
+            }
+        }
+
+        if (!fragmentOnly) {
+            if (isXml) {
+                doc.documentElement = doc.firstElementChild;
+            } else {
+                let htmlEl = doc.children.find(c => c.localName === "html");
+                if (!htmlEl) {
+                    htmlEl = doc.createElement("html");
+                    const existing = doc.childNodes.slice();
+                    doc.childNodes = [];
+                    doc.appendChild(htmlEl);
+                    let headEl = null;
+                    let bodyEl = null;
+                    for (const n of existing) {
+                        if (n.nodeType === 1 && n.localName === "head") headEl = n;
+                        else if (n.nodeType === 1 && n.localName === "body") bodyEl = n;
+                    }
+                    if (!headEl) headEl = doc.createElement("head");
+                    if (!bodyEl) bodyEl = doc.createElement("body");
+                    htmlEl.appendChild(headEl);
+                    htmlEl.appendChild(bodyEl);
+                    for (const n of existing) {
+                        if (n === headEl || n === bodyEl) continue;
+                        if (n.nodeType === 1 && (n.localName === "meta" || n.localName === "link" || n.localName === "title" || n.localName === "base")) {
+                            headEl.appendChild(n);
+                        } else {
+                            bodyEl.appendChild(n);
+                        }
+                    }
+                }
+                doc.documentElement = htmlEl;
+                doc.head = htmlEl.children.find(c => c.localName === "head");
+                if (!doc.head) {
+                    doc.head = doc.createElement("head");
+                    htmlEl.insertBefore(doc.head, htmlEl.firstChild);
+                }
+                doc.body = htmlEl.children.find(c => c.localName === "body");
+                if (!doc.body) {
+                    doc.body = doc.createElement("body");
+                    htmlEl.appendChild(doc.body);
+                }
+            }
+        }
+        return doc;
+    }
+
+    global.DOMParser = class DOMParser {
+        parseFromString(str, type) {
+            const isXml = /xml/i.test(String(type || "")) && !/html/i.test(String(type || ""));
+            return parseDocument(str, __state.url, isXml, false);
+        }
+    };
+
+    // ---------------- DOM Traversal Helpers ----------------
+    function walkElements(root, fn) {
+        const stack = [];
+        for (let i = root.childNodes.length - 1; i >= 0; i--) stack.push(root.childNodes[i]);
+        while (stack.length) {
+            const n = stack.pop();
+            if (n.nodeType === 1) {
+                if (fn(n) === false) return;
+                for (let i = n.childNodes.length - 1; i >= 0; i--) stack.push(n.childNodes[i]);
+            }
+        }
+    }
+
+    function findById(root, id) {
+        let found = null;
+        walkElements(root, el => {
+            if (el.getAttribute("id") === id) { found = el; return false; }
+        });
+        return found;
+    }
+
+    function findByTagName(root, tag) {
+        const want = String(tag || "").toLowerCase();
+        const out = [];
+        walkElements(root, el => {
+            if (want === "*" || el.localName === want || el._rawTag.toLowerCase() === want) out.push(el);
+        });
+        return out;
+    }
+
+    function findByAttr(root, attrName, val) {
+        const out = [];
+        walkElements(root, el => {
+            if (el.getAttribute(attrName) === val) out.push(el);
+        });
+        return out;
+    }
+
+    function findByClassName(root, cls) {
+        const wanted = String(cls || "").trim().split(/\s+/).filter(Boolean);
+        if (!wanted.length) return [];
+        const out = [];
+        walkElements(root, el => {
+            for (let i = 0; i < wanted.length; i++) {
+                if (!el.classList.contains(wanted[i])) return;
+            }
+            out.push(el);
+        });
+        return out;
+    }
+
+    // ---------------- CSS Selector Engine ----------------
+    function splitTopLevel(str, sepChar) {
+        const out = [];
+        let cur = "";
+        let depthParen = 0;
+        let depthBrack = 0;
+        let quote = null;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (quote) {
+                cur += ch;
+                if (ch === "\\" && i + 1 < str.length) { cur += str[++i]; continue; }
+                if (ch === quote) quote = null;
+            } else {
+                if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
+                else if (ch === "(") { depthParen++; cur += ch; }
+                else if (ch === ")") { depthParen--; cur += ch; }
+                else if (ch === "[") { depthBrack++; cur += ch; }
+                else if (ch === "]") { depthBrack--; cur += ch; }
+                else if (ch === sepChar && depthParen === 0 && depthBrack === 0) {
+                    if (cur.trim()) out.push(cur.trim());
+                    cur = "";
+                } else {
+                    cur += ch;
+                }
+            }
+        }
+        if (cur.trim()) out.push(cur.trim());
+        return out;
+    }
+
+    function tokenizeComplexSelector(sel) {
+        // Returns array of { compound, combinator } from left to right; last item has combinator = null
+        const tokens = [];
+        let i = 0;
+        const len = sel.length;
+        function skipWs() { while (i < len && /\s/.test(sel[i])) i++; }
+        skipWs();
+        while (i < len) {
+            let compound = "";
+            let depthParen = 0;
+            let depthBrack = 0;
+            let quote = null;
+            while (i < len) {
+                const ch = sel[i];
+                if (quote) {
+                    compound += ch;
+                    if (ch === "\\" && i + 1 < len) { compound += sel[++i]; }
+                    else if (ch === quote) quote = null;
+                    i++;
+                } else {
+                    if (ch === '"' || ch === "'") { quote = ch; compound += ch; i++; }
+                    else if (ch === "(") { depthParen++; compound += ch; i++; }
+                    else if (ch === ")") { depthParen--; compound += ch; i++; }
+                    else if (ch === "[") { depthBrack++; compound += ch; i++; }
+                    else if (ch === "]") { depthBrack--; compound += ch; i++; }
+                    else if (depthParen === 0 && depthBrack === 0 && (/[\s>+~]/.test(ch))) {
+                        break;
+                    } else {
+                        compound += ch;
+                        i++;
+                    }
+                }
+            }
+            let comb = null;
+            let sawWs = false;
+            while (i < len && /\s/.test(sel[i])) { sawWs = true; i++; }
+            if (i < len && (sel[i] === ">" || sel[i] === "+" || sel[i] === "~")) {
+                comb = sel[i++];
+                skipWs();
+            } else if (sawWs && i < len) {
+                comb = " ";
+            }
+            if (compound) tokens.push({ compound: parseCompound(compound), combinator: comb });
+        }
+        return tokens;
+    }
+
+    function parseCompound(raw) {
+        const spec = { tag: null, id: null, classes: [], attrs: [], pseudos: [] };
+        let i = 0;
+        const len = raw.length;
+        if (i < len && !/[#.\[:]/.test(raw[i])) {
+            const start = i;
+            while (i < len && !/[#.\[:]/.test(raw[i])) i++;
+            const t = raw.slice(start, i);
+            if (t && t !== "*") spec.tag = t.toLowerCase();
+        }
+        while (i < len) {
+            const ch = raw[i];
+            if (ch === "#") {
+                i++;
+                const start = i;
+                while (i < len && !/[#.\[:]/.test(raw[i])) i++;
+                spec.id = raw.slice(start, i);
+            } else if (ch === ".") {
+                i++;
+                const start = i;
+                while (i < len && !/[#.\[:]/.test(raw[i])) i++;
+                spec.classes.push(raw.slice(start, i));
+            } else if (ch === "[") {
+                i++;
+                const start = i;
+                let quote = null;
+                while (i < len && (quote || raw[i] !== "]")) {
+                    if (quote) {
+                        if (raw[i] === quote) quote = null;
+                    } else if (raw[i] === '"' || raw[i] === "'") {
+                        quote = raw[i];
+                    }
+                    i++;
+                }
+                const inside = raw.slice(start, i).trim();
+                if (raw[i] === "]") i++;
+                const m = /^([^\s~|^$*=]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))(?:\s+([iIsS]))?)?$/.exec(inside);
+                if (m) {
+                    spec.attrs.push({
+                        name: m[1],
+                        op: m[2] || null,
+                        val: m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : (m[5] !== undefined ? m[5] : null)),
+                        ci: m[6] && m[6].toLowerCase() === "i",
+                    });
+                }
+            } else if (ch === ":") {
+                i++;
+                if (raw[i] === ":") i++; // pseudo-element
+                const start = i;
+                while (i < len && /[A-Za-z0-9_-]/.test(raw[i])) i++;
+                const pname = raw.slice(start, i).toLowerCase();
+                let arg = null;
+                if (raw[i] === "(") {
+                    i++;
+                    const aStart = i;
+                    let depth = 1;
+                    while (i < len && depth > 0) {
+                        if (raw[i] === "(") depth++;
+                        else if (raw[i] === ")") depth--;
+                        if (depth > 0) i++;
+                    }
+                    arg = raw.slice(aStart, i).trim();
+                    if (raw[i] === ")") i++;
+                }
+                spec.pseudos.push({ name: pname, arg });
+            } else {
+                i++;
+            }
+        }
+        return spec;
+    }
+
+    function matchesCompound(el, spec) {
+        if (!el || el.nodeType !== 1) return false;
+        if (spec.tag !== null && el.localName !== spec.tag && el._rawTag.toLowerCase() !== spec.tag) return false;
+        if (spec.id !== null && el.getAttribute("id") !== spec.id) return false;
+        for (let i = 0; i < spec.classes.length; i++) {
+            if (!el.classList.contains(spec.classes[i])) return false;
+        }
+        for (let i = 0; i < spec.attrs.length; i++) {
+            const a = spec.attrs[i];
+            const actual = el.getAttribute(a.name);
+            if (actual === null) return false;
+            if (a.op) {
+                const lhs = a.ci ? actual.toLowerCase() : actual;
+                const rhs = a.ci ? String(a.val).toLowerCase() : String(a.val);
+                if (a.op === "=" && lhs !== rhs) return false;
+                if (a.op === "^=" && (!rhs || !lhs.startsWith(rhs))) return false;
+                if (a.op === "$=" && (!rhs || !lhs.endsWith(rhs))) return false;
+                if (a.op === "*=" && (!rhs || lhs.indexOf(rhs) === -1)) return false;
+                if (a.op === "~=" && lhs.split(/\s+/).indexOf(rhs) === -1) return false;
+                if (a.op === "|=" && lhs !== rhs && !lhs.startsWith(rhs + "-")) return false;
+            }
+        }
+        for (let i = 0; i < spec.pseudos.length; i++) {
+            const p = spec.pseudos[i];
+            if (p.name === "not" && p.arg) {
+                if (matchesSelectorList(el, p.arg)) return false;
+            } else if (p.name === "first-child") {
+                if (!el.parentElement || el.parentElement.firstElementChild !== el) return false;
+            } else if (p.name === "last-child") {
+                if (!el.parentElement || el.parentElement.lastElementChild !== el) return false;
+            } else if (p.name === "only-child") {
+                if (!el.parentElement || el.parentElement.children.length !== 1) return false;
+            } else if (p.name === "empty") {
+                if (el.childNodes.length > 0) return false;
+            } else if (p.name === "root") {
+                if (!el.ownerDocument || el.ownerDocument.documentElement !== el) return false;
+            } else if (p.name === "first-of-type") {
+                if (!el.parentElement) return false;
+                const same = el.parentElement.children.filter(c => c.localName === el.localName);
+                if (same[0] !== el) return false;
+            } else if (p.name === "last-of-type") {
+                if (!el.parentElement) return false;
+                const same = el.parentElement.children.filter(c => c.localName === el.localName);
+                if (same[same.length - 1] !== el) return false;
+            } else if (p.name === "nth-child" && p.arg) {
+                if (!el.parentElement) return false;
+                const idx = el.parentElement.children.indexOf(el) + 1;
+                if (!matchesNth(idx, p.arg)) return false;
+            } else if (p.name === "contains" && p.arg) {
+                const needle = p.arg.replace(/^["']|["']$/g, "");
+                if (el.textContent.indexOf(needle) === -1) return false;
+            }
+        }
+        return true;
+    }
+
+    function matchesNth(index, expr) {
+        const e = expr.trim().toLowerCase();
+        if (e === "odd") return index % 2 === 1;
+        if (e === "even") return index % 2 === 0;
+        const num = parseInt(e, 10);
+        if (!isNaN(num) && String(num) === e) return index === num;
+        const m = /^([+-]?\d*)n(?:\s*([+-]\s*\d+))?$/.exec(e);
+        if (!m) return false;
+        const a = m[1] === "" || m[1] === "+" ? 1 : (m[1] === "-" ? -1 : parseInt(m[1], 10));
+        const b = m[2] ? parseInt(m[2].replace(/\s+/g, ""), 10) : 0;
+        if (a === 0) return index === b;
+        return (index - b) % a === 0 && (index - b) / a >= 0;
+    }
+
+    function matchesTokens(el, tokens, idx) {
+        if (!matchesCompound(el, tokens[idx].compound)) return false;
+        if (idx === 0) return true;
+        const comb = tokens[idx - 1].combinator;
+        if (comb === ">") {
+            return el.parentElement ? matchesTokens(el.parentElement, tokens, idx - 1) : false;
+        }
+        if (comb === " ") {
+            let cur = el.parentElement;
+            while (cur) {
+                if (matchesTokens(cur, tokens, idx - 1)) return true;
+                cur = cur.parentElement;
+            }
+            return false;
+        }
+        if (comb === "+") {
+            return el.previousElementSibling ? matchesTokens(el.previousElementSibling, tokens, idx - 1) : false;
+        }
+        if (comb === "~") {
+            let cur = el.previousElementSibling;
+            while (cur) {
+                if (matchesTokens(cur, tokens, idx - 1)) return true;
+                cur = cur.previousElementSibling;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    function matchesSelectorList(el, selector) {
+        const parts = splitTopLevel(String(selector || ""), ",");
+        for (let i = 0; i < parts.length; i++) {
+            const tokens = tokenizeComplexSelector(parts[i]);
+            if (tokens.length && matchesTokens(el, tokens, tokens.length - 1)) return true;
+        }
+        return false;
+    }
+
+    function querySelectorFirst(root, selector) {
+        const list = splitTopLevel(String(selector || ""), ",").map(tokenizeComplexSelector).filter(t => t.length);
+        if (!list.length) return null;
+        let found = null;
+        walkElements(root, el => {
+            for (let i = 0; i < list.length; i++) {
+                if (matchesTokens(el, list[i], list[i].length - 1)) {
+                    found = el;
+                    return false;
+                }
+            }
+        });
+        return found;
+    }
+
+    function querySelectorAllNodes(root, selector) {
+        const list = splitTopLevel(String(selector || ""), ",").map(tokenizeComplexSelector).filter(t => t.length);
+        const out = [];
+        if (!list.length) return out;
+        walkElements(root, el => {
+            for (let i = 0; i < list.length; i++) {
+                if (matchesTokens(el, list[i], list[i].length - 1)) {
+                    out.push(el);
+                    return;
+                }
+            }
+        });
+        return out;
+    }
+
+    // ---------------- XPath Evaluator ----------------
+    function splitXPathUnion(expr) {
+        return splitTopLevel(expr, "|");
+    }
+
+    function parseXPathSteps(branch) {
+        const steps = [];
+        let i = 0;
+        const len = branch.length;
+        function skipWs() { while (i < len && /\s/.test(branch[i])) i++; }
+        skipWs();
+        let fromRoot = false;
+        if (branch.startsWith("//", i)) {
+            fromRoot = true;
+        } else if (branch[i] === "/") {
+            fromRoot = true;
+        }
+        while (i < len) {
+            let axis = "child";
+            if (branch.startsWith("//", i)) {
+                axis = "descendant";
+                i += 2;
+            } else if (branch[i] === "/") {
+                axis = "child";
+                i += 1;
+            } else if (steps.length === 0) {
+                if (branch.startsWith(".//", i)) {
+                    axis = "descendant";
+                    i += 3;
+                } else if (branch.startsWith("./", i)) {
+                    axis = "child";
+                    i += 2;
+                }
+            }
+            if (i >= len) break;
+            if (branch.startsWith("..", i) && (i + 2 === len || branch[i + 2] === "/")) {
+                steps.push({ axis: "parent", test: "..", predicates: [] });
+                i += 2;
+                continue;
+            }
+            if (branch[i] === "." && (i + 1 === len || branch[i + 1] === "/")) {
+                steps.push({ axis: "self", test: ".", predicates: [] });
+                i += 1;
+                continue;
+            }
+            // Read node test (up to '/' or '[')
+            const tStart = i;
+            let depthParen = 0;
+            while (i < len) {
+                const ch = branch[i];
+                if (ch === "(") depthParen++;
+                else if (ch === ")") depthParen--;
+                else if (depthParen === 0 && (ch === "/" || ch === "[")) break;
+                i++;
+            }
+            let test = branch.slice(tStart, i).trim();
+            if (test.includes("::")) {
+                const parts = test.split("::");
+                axis = parts[0].trim();
+                test = parts[1].trim();
+            }
+            const predicates = [];
+            while (i < len && branch[i] === "[") {
+                i++;
+                const pStart = i;
+                let depth = 1;
+                let quote = null;
+                while (i < len && depth > 0) {
+                    const ch = branch[i];
+                    if (quote) {
+                        if (ch === quote) quote = null;
+                    } else {
+                        if (ch === '"' || ch === "'") quote = ch;
+                        else if (ch === "[") depth++;
+                        else if (ch === "]") depth--;
+                    }
+                    if (depth > 0) i++;
+                }
+                predicates.push(branch.slice(pStart, i).trim());
+                if (branch[i] === "]") i++;
+            }
+            if (test) steps.push({ axis, test, predicates });
+        }
+        return { fromRoot, steps };
+    }
+
+    function splitLogical(expr, op) {
+        const re = new RegExp("\\s+" + op + "\\s+", "i");
+        const parts = [];
+        let depthParen = 0, depthBrack = 0, quote = null, last = 0;
+        for (let i = 0; i < expr.length; i++) {
+            const ch = expr[i];
+            if (quote) { if (ch === quote) quote = null; continue; }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (ch === "(") depthParen++;
+            else if (ch === ")") depthParen--;
+            else if (ch === "[") depthBrack++;
+            else if (ch === "]") depthBrack--;
+            else if (depthParen === 0 && depthBrack === 0 && /\s/.test(ch)) {
+                const sub = expr.slice(i);
+                const m = re.exec(sub);
+                if (m && m.index === 0) {
+                    parts.push(expr.slice(last, i).trim());
+                    i += m[0].length - 1;
+                    last = i + 1;
+                }
+            }
+        }
+        parts.push(expr.slice(last).trim());
+        return parts;
+    }
+
+    function evalXPathScalar(expr, node) {
+        const e = expr.trim();
+        if ((e.startsWith('"') && e.endsWith('"')) || (e.startsWith("'") && e.endsWith("'"))) {
+            return e.slice(1, -1);
+        }
+        if (/^-?\d+(?:\.\d+)?$/.test(e)) return Number(e);
+        if (e === "." || e === "text()") return node.textContent || "";
+        if (e === "local-name()") return node.localName || "";
+        if (e === "name()") return node.nodeName || "";
+        if (e.startsWith("@")) {
+            if (node.nodeType !== 1) return "";
+            const v = node.getAttribute(e.slice(1));
+            return v === null ? "" : v;
+        }
+        const fnMatch = /^([a-zA-Z_-]+)\(([\s\S]*)\)$/.exec(e);
+        if (fnMatch) {
+            const fn = fnMatch[1];
+            const args = splitTopLevel(fnMatch[2], ",");
+            if (fn === "normalize-space") {
+                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
+                return s.trim().replace(/\s+/g, " ");
+            }
+            if (fn === "string-length") {
+                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
+                return s.length;
+            }
+            if (fn === "substring") {
+                const s = String(evalXPathScalar(args[0] || "''", node));
+                const start = Math.round(evalXPathMath(args[1] || "1", node)) - 1;
+                if (args.length >= 3) {
+                    const count = Math.round(evalXPathMath(args[2], node));
+                    return s.substr(Math.max(0, start), Math.max(0, count));
+                }
+                return s.slice(Math.max(0, start));
+            }
+            if (fn === "translate") {
+                const s = String(evalXPathScalar(args[0] || "''", node));
+                const from = String(evalXPathScalar(args[1] || "''", node));
+                const to = String(evalXPathScalar(args[2] || "''", node));
+                let out = "";
+                for (let k = 0; k < s.length; k++) {
+                    const idx = from.indexOf(s[k]);
+                    if (idx === -1) out += s[k];
+                    else if (idx < to.length) out += to[idx];
+                }
+                return out;
+            }
+            if (fn === "concat") {
+                return args.map(a => String(evalXPathScalar(a, node))).join("");
+            }
+            if (fn === "string") {
+                return args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
+            }
+        }
+        // Fallback: evaluate relative XPath against node
+        const sub = evalXPathBranch(node.ownerDocument || node, node, e);
+        return sub.length ? (sub[0].textContent || "") : "";
+    }
+
+    function evalXPathMath(expr, node) {
+        const e = expr.trim();
+        // Handle simple `a - b` or `a + b` outside parens
+        let depth = 0, quote = null;
+        for (let i = e.length - 1; i >= 1; i--) {
+            const ch = e[i];
+            if (quote) { if (ch === quote) quote = null; continue; }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (ch === ")") depth++;
+            else if (ch === "(") depth--;
+            else if (depth === 0 && (ch === "+" || ch === "-")) {
+                const lhs = evalXPathMath(e.slice(0, i), node);
+                const rhs = evalXPathMath(e.slice(i + 1), node);
+                return ch === "+" ? (lhs + rhs) : (lhs - rhs);
+            }
+        }
+        return Number(evalXPathScalar(e, node));
+    }
+
+    function evalXPathPredicate(pred, node, index1, total) {
+        const p = pred.trim();
+        if (!p) return true;
+        if (/^\d+$/.test(p)) return index1 === parseInt(p, 10);
+        if (p === "last()") return index1 === total;
+
+        const orParts = splitLogical(p, "or");
+        if (orParts.length > 1) return orParts.some(part => evalXPathPredicate(part, node, index1, total));
+        const andParts = splitLogical(p, "and");
+        if (andParts.length > 1) return andParts.every(part => evalXPathPredicate(part, node, index1, total));
+
+        if (p.startsWith("(") && p.endsWith(")")) {
+            return evalXPathPredicate(p.slice(1, -1), node, index1, total);
+        }
+        if (/^not\(([\s\S]*)\)$/.test(p)) {
+            return !evalXPathPredicate(p.slice(4, -1), node, index1, total);
+        }
+
+        // Comparison operators (=, !=) outside quotes/parens/brackets
+        let depthParen = 0, depthBrack = 0, quote = null;
+        for (let i = 0; i < p.length; i++) {
+            const ch = p[i];
+            if (quote) { if (ch === quote) quote = null; continue; }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (ch === "(") depthParen++;
+            else if (ch === ")") depthParen--;
+            else if (ch === "[") depthBrack++;
+            else if (ch === "]") depthBrack--;
+            else if (depthParen === 0 && depthBrack === 0) {
+                if (ch === "!" && p[i + 1] === "=") {
+                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
+                    const rhs = String(evalXPathScalar(p.slice(i + 2), node));
+                    return lhs !== rhs;
+                }
+                if (ch === "=") {
+                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
+                    const rhs = String(evalXPathScalar(p.slice(i + 1), node));
+                    return lhs === rhs;
+                }
+            }
+        }
+
+        const fnMatch = /^([a-zA-Z_-]+)\(([\s\S]*)\)$/.exec(p);
+        if (fnMatch) {
+            const fn = fnMatch[1];
+            const args = splitTopLevel(fnMatch[2], ",");
+            if (fn === "contains" && args.length >= 2) {
+                const hay = String(evalXPathScalar(args[0], node));
+                const needle = String(evalXPathScalar(args[1], node));
+                return hay.indexOf(needle) !== -1;
+            }
+            if (fn === "starts-with" && args.length >= 2) {
+                const hay = String(evalXPathScalar(args[0], node));
+                const needle = String(evalXPathScalar(args[1], node));
+                return hay.startsWith(needle);
+            }
+            if (fn === "ends-with" && args.length >= 2) {
+                const hay = String(evalXPathScalar(args[0], node));
+                const needle = String(evalXPathScalar(args[1], node));
+                return hay.endsWith(needle);
+            }
+        }
+
+        if (p.startsWith("@")) {
+            return node.nodeType === 1 && node.hasAttribute(p.slice(1));
+        }
+
+        // Nested sub-path existence test (e.g. `a[contains(@id, "Abstract")]`)
+        const matches = evalXPathBranch(node.ownerDocument || node, node, p);
+        return matches.length > 0;
+    }
+
+    function matchesNodeTest(node, test) {
+        if (test === "node()") return true;
+        if (test === "text()") return node.nodeType === 3;
+        if (node.nodeType !== 1) return false;
+        if (test === "*") return true;
+        const colon = test.indexOf(":");
+        const local = (colon >= 0 ? test.slice(colon + 1) : test).toLowerCase();
+        return node.localName === local || node._rawTag.toLowerCase() === test.toLowerCase();
+    }
+
+    function evalXPathBranch(doc, contextNode, branch) {
+        let expr = String(branch || "").trim();
+        let outerIdx = null;
+        const grouped = /^\(([\s\S]+)\)\[(\d+)\]$/.exec(expr);
+        if (grouped) {
+            expr = grouped[1].trim();
+            outerIdx = parseInt(grouped[2], 10);
+        }
+        const parsed = parseXPathSteps(expr);
+        let current = [parsed.fromRoot ? doc : contextNode];
+
+        for (let s = 0; s < parsed.steps.length; s++) {
+            const step = parsed.steps[s];
+            const next = [];
+            const seen = new Set();
+
+            function addUnique(n) {
+                if (!seen.has(n)) { seen.add(n); next.push(n); }
+            }
+
+            for (let c = 0; c < current.length; c++) {
+                const node = current[c];
+                let candidates = [];
+
+                if (step.axis === "parent" || step.test === "..") {
+                    if (node.parentNode) candidates.push(node.parentNode);
+                } else if (step.axis === "self" || step.test === ".") {
+                    candidates.push(node);
+                } else if (step.test.startsWith("@")) {
+                    const attrName = step.test.slice(1);
+                    if (node.nodeType === 1) {
+                        if (attrName === "*") {
+                            for (const k of Object.keys(node._attrs)) {
+                                candidates.push(new AttrNode(k, node._attrs[k], node));
+                            }
+                        } else {
+                            const val = node.getAttribute(attrName);
+                            if (val !== null) candidates.push(new AttrNode(attrName, val, node));
+                        }
+                    }
+                } else if (step.axis === "descendant" || step.axis === "descendant-or-self") {
+                    const stack = [];
+                    if (step.axis === "descendant-or-self" && matchesNodeTest(node, step.test)) {
+                        candidates.push(node);
+                    }
+                    for (let k = node.childNodes.length - 1; k >= 0; k--) stack.push(node.childNodes[k]);
+                    while (stack.length) {
+                        const cur = stack.pop();
+                        if (matchesNodeTest(cur, step.test)) candidates.push(cur);
+                        if (cur.childNodes && cur.childNodes.length) {
+                            for (let k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);
+                        }
+                    }
+                } else if (step.axis === "following-sibling") {
+                    let sib = node.nextSibling;
+                    while (sib) {
+                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        sib = sib.nextSibling;
+                    }
+                } else if (step.axis === "preceding-sibling") {
+                    let sib = node.previousSibling;
+                    while (sib) {
+                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        sib = sib.previousSibling;
+                    }
+                } else if (step.axis === "ancestor" || step.axis === "ancestor-or-self") {
+                    let anc = step.axis === "ancestor-or-self" ? node : node.parentNode;
+                    while (anc) {
+                        if (matchesNodeTest(anc, step.test)) candidates.push(anc);
+                        anc = anc.parentNode;
+                    }
+                } else {
+                    // child axis
+                    for (let k = 0; k < node.childNodes.length; k++) {
+                        const child = node.childNodes[k];
+                        if (matchesNodeTest(child, step.test)) candidates.push(child);
+                    }
+                }
+
+                // Filter candidates through predicates in sequence
+                for (let p = 0; p < step.predicates.length; p++) {
+                    const pred = step.predicates[p];
+                    const total = candidates.length;
+                    const filtered = [];
+                    for (let ci = 0; ci < total; ci++) {
+                        if (evalXPathPredicate(pred, candidates[ci], ci + 1, total)) {
+                            filtered.push(candidates[ci]);
+                        }
+                    }
+                    candidates = filtered;
+                }
+
+                for (let ci = 0; ci < candidates.length; ci++) addUnique(candidates[ci]);
+            }
+            current = next;
+        }
+        if (outerIdx !== null) {
+            return outerIdx >= 1 && outerIdx <= current.length ? [current[outerIdx - 1]] : [];
+        }
+        return current;
+    }
+
+    function evaluateXPath(doc, expr, contextNode, _nsResolver, resultType) {
+        const branches = splitXPathUnion(String(expr || ""));
+        const nodes = [];
+        const seen = new Set();
+        for (let i = 0; i < branches.length; i++) {
+            const matched = evalXPathBranch(doc, contextNode || doc, branches[i]);
+            for (let j = 0; j < matched.length; j++) {
+                if (!seen.has(matched[j])) {
+                    seen.add(matched[j]);
+                    nodes.push(matched[j]);
+                }
+            }
+        }
+        let iterIdx = 0;
+        const firstText = nodes.length ? (nodes[0].textContent || "") : "";
+        return {
+            resultType: resultType || XPathResult.ANY_TYPE,
+            snapshotLength: nodes.length,
+            snapshotItem: function(i) { return nodes[i] || null; },
+            iterateNext: function() { return iterIdx < nodes.length ? nodes[iterIdx++] : null; },
+            singleNodeValue: nodes.length ? nodes[0] : null,
+            stringValue: firstText,
+            numberValue: Number(firstText),
+            booleanValue: nodes.length > 0,
+        };
+    }
+
+    // ---------------- Zotero Utilities & Sandbox Globals ----------------
+    const MINOR_WORDS = new Set([
+        "a","an","and","as","at","but","by","en","for","if","in","nor","of","on","or","per","the","to","v","vs","via"
+    ]);
+    const MONTHS = {
+        jan: "01", january: "01", feb: "02", february: "02", mar: "03", march: "03",
+        apr: "04", april: "04", may: "05", jun: "06", june: "06",
+        jul: "07", july: "07", aug: "08", august: "08", sep: "09", sept: "09", september: "09",
+        oct: "10", october: "10", nov: "11", november: "11", dec: "12", december: "12",
+    };
+
+    function pad2(n) {
+        const s = String(n);
+        return s.length < 2 ? "0" + s : s;
+    }
+
+    function serializeCompletedItem(item) {
+        const out = {};
+        for (const k of Object.keys(item)) {
+            if (k.startsWith("_")) continue;
+            const v = item[k];
+            if (typeof v === "function" || v === undefined) continue;
+            if (k === "attachments" && Array.isArray(v)) {
+                out.attachments = v.map(att => {
+                    if (!att || typeof att !== "object") return att;
+                    const clean = {};
+                    for (const ak of Object.keys(att)) {
+                        if (ak === "document") {
+                            clean.url = clean.url || (att.document && att.document.URL) || __state.url;
+                            clean.mimeType = clean.mimeType || "text/html";
+                            continue;
+                        }
+                        if (typeof att[ak] !== "function" && att[ak] !== undefined) clean[ak] = att[ak];
+                    }
+                    return clean;
+                });
+            } else if (k === "tags" && Array.isArray(v)) {
+                out.tags = v.filter(Boolean).map(t => typeof t === "string" ? { tag: t } : t);
+            } else {
+                out[k] = v;
+            }
+        }
+        if (!out.libraryCatalog && __state.translatorLabel) {
+            out.libraryCatalog = __state.translatorLabel;
+        }
+        return out;
+    }
+
+    function ZoteroItem(itemType) {
+        this.itemType = itemType || "webpage";
+        this.creators = [];
+        this.tags = [];
+        this.notes = [];
+        this.attachments = [];
+        this.seeAlso = [];
+    }
+    ZoteroItem.prototype.complete = function() {
+        __state.items.push(serializeCompletedItem(this));
+    };
+
+    const ZU = {
+        trim: function(s) { return s == null ? "" : String(s).trim(); },
+        trimInternal: function(s) { return s == null ? "" : String(s).trim().replace(/\s+/g, " "); },
+        superCleanString: function(s) {
+            if (s == null) return "";
+            return String(s).replace(/^[\s.,;:/\-()[\]{}'"]+/, "").replace(/[\s.,;:/\-()[\]{}'"]+$/, "").replace(/\s+/g, " ");
+        },
+        cleanString: function(s) { return ZU.trimInternal(s); },
+        unescapeHTML: function(str, stripTags) {
+            if (str == null) return "";
+            let out = decodeEntities(String(str));
+            if (stripTags) out = out.replace(/<[^>]+>/g, "");
+            return out;
+        },
+        capitalizeTitle: function(str) {
+            if (!str) return "";
+            const words = String(str).split(/(\s+)/);
+            let wordIdx = 0;
+            const nonSpaceCount = words.filter(w => w.trim()).length;
+            let afterColon = false;
+            return words.map(token => {
+                if (!token.trim()) return token;
+                wordIdx++;
+                const lower = token.toLowerCase();
+                let res;
+                if (wordIdx === 1 || wordIdx === nonSpaceCount || afterColon || !MINOR_WORDS.has(lower)) {
+                    res = lower.charAt(0).toUpperCase() + lower.slice(1);
+                } else {
+                    res = lower;
+                }
+                afterColon = /[:?!.]$/.test(token);
+                return res;
+            }).join("");
+        },
+        cleanAuthor: function(author, type, useComma) {
+            const role = type || "author";
+            if (!author) return { lastName: "", creatorType: role };
+            let name = ZU.trimInternal(String(author)).replace(/^by\s+/i, "");
+            name = name.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+            if (!name) return { lastName: "", creatorType: role };
+
+            let firstName = "";
+            let lastName = "";
+            if (useComma || name.includes(",")) {
+                const parts = name.split(",");
+                lastName = ZU.trimInternal(parts[0]);
+                firstName = ZU.trimInternal(parts.slice(1).join(" "));
+            } else {
+                const parts = name.split(/\s+/);
+                if (parts.length === 1) {
+                    return { lastName: parts[0], creatorType: role, fieldMode: 1 };
+                }
+                // Check common surname particles like "van", "von", "de", "del", "la"
+                let splitIdx = parts.length - 1;
+                const particles = new Set(["van", "von", "de", "del", "della", "der", "di", "la", "le", "du", "st", "st."]);
+                while (splitIdx > 1 && particles.has(parts[splitIdx - 1].toLowerCase())) {
+                    splitIdx--;
+                }
+                firstName = parts.slice(0, splitIdx).join(" ");
+                lastName = parts.slice(splitIdx).join(" ");
+            }
+            if (!firstName) {
+                return { lastName: lastName, creatorType: role, fieldMode: 1 };
+            }
+            return { firstName: firstName, lastName: lastName, creatorType: role };
+        },
+        strToISO: function(str) {
+            if (!str) return "";
+            const s = ZU.trimInternal(String(str));
+            // ISO YYYY-MM-DD or YYYY/MM/DD (optionally with T...)
+            let m = /\b(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})\b/.exec(s);
+            if (m) return m[1] + "-" + pad2(m[2]) + "-" + pad2(m[3]);
+            // Month DD, YYYY
+            m = /\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/.exec(s);
+            if (m && MONTHS[m[1].toLowerCase()]) return m[3] + "-" + MONTHS[m[1].toLowerCase()] + "-" + pad2(m[2]);
+            // DD Month YYYY
+            m = /\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b/.exec(s);
+            if (m && MONTHS[m[2].toLowerCase()]) return m[3] + "-" + MONTHS[m[2].toLowerCase()] + "-" + pad2(m[1]);
+            // Month YYYY
+            m = /\b([A-Za-z]{3,9})\.?,?\s+(\d{4})\b/.exec(s);
+            if (m && MONTHS[m[1].toLowerCase()]) return m[2] + "-" + MONTHS[m[1].toLowerCase()];
+            // YYYY-MM
+            m = /\b(\d{4})[-\/](\d{1,2})\b/.exec(s);
+            if (m) return m[1] + "-" + pad2(m[2]);
+            // YYYY
+            m = /\b(1\d{3}|20\d{2})\b/.exec(s);
+            if (m) return m[1];
+            return s;
+        },
+        cleanTags: function(tags) {
+            if (!tags) return [];
+            const arr = Array.isArray(tags) ? tags : String(tags).split(/[;,]/);
+            const seen = new Set();
+            const out = [];
+            for (const t of arr) {
+                const raw = typeof t === "string" ? t : (t && t.tag ? t.tag : "");
+                const c = ZU.trimInternal(raw);
+                if (c && !seen.has(c.toLowerCase())) {
+                    seen.add(c.toLowerCase());
+                    out.push(c);
+                }
+            }
+            return out;
+        },
+        cleanDOI: function(doi) {
+            if (!doi) return null;
+            const m = /\b(10\.\d{4,9}\/[^\s&"'<>]+[^\s&"'<>.,;)])/.exec(String(doi));
+            return m ? m[1] : null;
+        },
+        cleanISBN: function(isbn) {
+            if (!isbn) return null;
+            const digits = String(isbn).replace(/[^0-9Xx]/g, "");
+            return (digits.length === 10 || digits.length === 13) ? digits : null;
+        },
+        cleanISSN: function(issn) {
+            if (!issn) return null;
+            const m = /\b(\d{4}-\d{3}[\dXx])\b/.exec(String(issn));
+            return m ? m[1].toUpperCase() : null;
+        },
+        extractIdentifiers: function(str) {
+            const text = String(str || "");
+            const ids = [];
+            const doiRe = /\b(10\.\d{4,9}\/[^\s&"'<>]+[^\s&"'<>.,;)])/g;
+            let m;
+            while ((m = doiRe.exec(text))) ids.push({ DOI: m[1] });
+            const arxivRe = /\barXiv:(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+\/\d{7}(?:v\d+)?)\b/gi;
+            while ((m = arxivRe.exec(text))) ids.push({ arXiv: m[1] });
+            const isbnRe = /\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b/g;
+            while ((m = isbnRe.exec(text))) {
+                const c = ZU.cleanISBN(m[0]);
+                if (c) ids.push({ ISBN: c });
+            }
+            return ids;
+        },
+        xpath: function(doc, xpath, ns) {
+            const owner = doc && doc.nodeType === 9 ? doc : (doc && doc.ownerDocument ? doc.ownerDocument : __state.doc);
+            if (!owner) return [];
+            const res = owner.evaluate(xpath, doc || owner, ns || null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+            const out = [];
+            for (let i = 0; i < res.snapshotLength; i++) out.push(res.snapshotItem(i));
+            return out;
+        },
+        xpathText: function(doc, xpath, ns, delimiter) {
+            const nodes = ZU.xpath(doc, xpath, ns);
+            if (!nodes.length) return null;
+            const sep = delimiter === undefined ? ", " : delimiter;
+            return nodes.map(n => n.textContent || "").join(sep);
+        },
+        getItemArray: function(doc, elem, urlRe, silentRe) {
+            const root = elem || doc;
+            const links = root.getElementsByTagName ? root.getElementsByTagName("a") : [];
+            const items = {};
+            for (let i = 0; i < links.length; i++) {
+                const href = links[i].href;
+                if (!href) continue;
+                if (urlRe && !urlRe.test(href)) continue;
+                if (silentRe && silentRe.test(href)) continue;
+                const title = ZU.trimInternal(links[i].textContent);
+                if (title) items[href] = title;
+            }
+            return items;
+        },
+        doGet: function(urls, done, onDone) {
+            const list = Array.isArray(urls) ? urls : [urls];
+            for (let i = 0; i < list.length; i++) {
+                const target = resolveUrl(list[i], __state.url);
+                const raw = JSON.parse(global.__zn_http_get(target));
+                if (!raw.ok) {
+                    __log("ZU.doGet blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
+                    continue;
+                }
+                if (typeof done === "function") {
+                    done(raw.body || "", { status: raw.status, responseText: raw.body || "", responseURL: raw.url || target }, raw.url || target);
+                }
+            }
+            if (typeof onDone === "function") onDone();
+        },
+        doPost: function(url, body, done, headers) {
+            const target = resolveUrl(url, __state.url);
+            let ct = "application/x-www-form-urlencoded";
+            if (headers && typeof headers === "object") {
+                for (const k of Object.keys(headers)) {
+                    if (k.toLowerCase() === "content-type") ct = headers[k];
+                }
+            }
+            const raw = JSON.parse(global.__zn_http_post(target, String(body || ""), ct));
+            if (!raw.ok) {
+                __log("ZU.doPost blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
+                return;
+            }
+            if (typeof done === "function") {
+                done(raw.body || "", { status: raw.status, responseText: raw.body || "", responseURL: raw.url || target }, raw.url || target);
+            }
+        },
+        processDocuments: function(urls, processor, onDone, onError) {
+            const list = Array.isArray(urls) ? urls : [urls];
+            for (let i = 0; i < list.length; i++) {
+                const target = resolveUrl(list[i], __state.url);
+                const raw = JSON.parse(global.__zn_http_get(target));
+                if (!raw.ok) {
+                    __log("ZU.processDocuments blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
+                    if (typeof onError === "function") onError(new Error(raw.error || "HTTP error"));
+                    continue;
+                }
+                const doc = parseDocument(raw.body || "", raw.url || target, false, false);
+                if (typeof processor === "function") processor(doc, raw.url || target);
+            }
+            if (typeof onDone === "function") onDone();
+        },
+        XRegExp: function(pattern, flags) {
+            return new RegExp(pattern, flags || "");
+        },
+        parseContextObject: function() {},
+        resolveURL: function(url, base) {
+            return resolveUrl(url, base || __state.url);
+        },
+        formatDate: function(dateObj, iso) {
+            if (!dateObj || typeof dateObj !== "object") return "";
+            const y = dateObj.year !== undefined ? String(dateObj.year) : "";
+            const m = dateObj.month !== undefined ? pad2(Number(dateObj.month) + 1) : "";
+            const d = dateObj.day !== undefined ? pad2(dateObj.day) : "";
+            if (iso || true) {
+                if (y && m && d) return y + "-" + m + "-" + d;
+                if (y && m) return y + "-" + m;
+                return y;
+            }
+            return y;
+        },
+        strToDate: function(str) {
+            const iso = ZU.strToISO(str);
+            const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(iso);
+            if (!m) return {};
+            const out = { year: parseInt(m[1], 10) };
+            if (m[2]) out.month = parseInt(m[2], 10) - 1;
+            if (m[3]) out.day = parseInt(m[3], 10);
+            return out;
+        },
+        fieldIsValidForType: function(field, itemType) {
+            if (field === "DOI") {
+                return ["journalArticle", "conferencePaper", "preprint", "dataset", "book", "bookSection", "report"].indexOf(itemType) !== -1;
+            }
+            return true;
+        },
+    };
+    ZU.httpGet = ZU.doGet;
+    ZU.httpPost = ZU.doPost;
+
+    // Built-in lightweight Embedded Metadata extractor (for sub-translator delegation)
+    function extractEmbeddedItemJs(doc, url) {
+        const metas = doc.querySelectorAll("meta");
+        const map = Object.create(null);
+        for (const m of metas) {
+            const key = (m.getAttribute("name") || m.getAttribute("property") || "").trim().toLowerCase();
+            const val = m.getAttribute("content") || m.getAttribute("contents") || "";
+            if (!key || !val.trim()) continue;
+            for (const part of key.split(/\s+/)) {
+                if (!map[part]) map[part] = [];
+                map[part].push(val.trim());
+            }
+        }
+        const first = (keys) => {
+            for (const k of keys) if (map[k] && map[k].length) return ZU.trimInternal(map[k][0]);
+            return "";
+        };
+        let itemType = "webpage";
+        if (first(["citation_journal_title"])) itemType = "journalArticle";
+        else if (first(["citation_conference_title", "citation_conference"])) itemType = "conferencePaper";
+        else if (first(["citation_book_title", "citation_inbook_title"])) itemType = "bookSection";
+        else if (first(["citation_dissertation_institution"])) itemType = "thesis";
+        else if (first(["citation_technical_report_institution"])) itemType = "report";
+        else if (first(["citation_title", "citation_doi"])) itemType = "journalArticle";
+        else if (first(["og:type"]).toLowerCase().includes("article")) itemType = "newspaperArticle";
+
+        const item = new ZoteroItem(itemType);
+        item.title = first(["citation_title", "dc.title", "dcterms.title", "og:title"]) || doc.title || "";
+        const authors = map["citation_author"] || map["dc.creator"] || map["article:author"] || [];
+        for (const a of authors) item.creators.push(ZU.cleanAuthor(a, "author"));
+        const pub = first(["citation_journal_title", "dc.source", "og:site_name"]);
+        if (pub) item.publicationTitle = pub;
+        const date = first(["citation_publication_date", "citation_date", "dc.date", "article:published_time", "citation_year"]);
+        if (date) item.date = ZU.strToISO(date);
+        const doi = first(["citation_doi"]);
+        if (doi) item.DOI = doi;
+        const vol = first(["citation_volume"]);
+        if (vol) item.volume = vol;
+        const issue = first(["citation_issue"]);
+        if (issue) item.issue = issue;
+        const fp = first(["citation_firstpage"]);
+        const lp = first(["citation_lastpage"]);
+        if (fp) item.pages = lp ? (fp + "-" + lp) : fp;
+        const issn = (map["citation_issn"] || []).join(", ");
+        if (issn) item.ISSN = issn;
+        const abs = first(["citation_abstract", "dc.description", "og:description", "description"]);
+        if (abs) item.abstractNote = abs;
+        item.url = first(["citation_public_url", "og:url"]) || url || doc.URL;
+        const pdf = first(["citation_pdf_url"]);
+        if (pdf) item.attachments.push({ title: "Full Text PDF", url: resolveUrl(pdf, item.url), mimeType: "application/pdf" });
+        return item;
+    }
+
+    // Minimal RDF sub-translator stub (so real Embedded Metadata.js works cleanly!)
+    function makeRdfSubTranslator(handlers) {
+        const statements = [];
+        return {
+            itemType: null,
+            defaultUnknownType: "webpage",
+            Zotero: {
+                RDF: {
+                    addStatement: function(subj, pred, obj) {
+                        statements.push([subj, pred, obj]);
+                    }
+                }
+            },
+            getNodes: function() {
+                return statements.length ? [statements[0][0]] : [];
+            },
+            detectType: function() {
+                for (const [, pred, val] of statements) {
+                    const p = String(pred).toLowerCase();
+                    const v = String(val).toLowerCase();
+                    if (p.endsWith("type") && v.includes("article")) return "journalArticle";
+                    if (p.endsWith("type") && v.includes("book")) return "book";
+                }
+                return this.defaultUnknownType || "webpage";
+            },
+            doImport: function() {
+                const item = new ZoteroItem(this.itemType || this.defaultUnknownType || "webpage");
+                for (const [, pred, val] of statements) {
+                    const p = String(pred).toLowerCase();
+                    if (p.endsWith("/title") || p.endsWith("#title")) { if (!item.title) item.title = ZU.trimInternal(val); }
+                    else if (p.endsWith("/creator") || p.endsWith("#creator")) item.creators.push(ZU.cleanAuthor(val, "author"));
+                    else if (p.endsWith("/description") || p.endsWith("#description")) { if (!item.abstractNote) item.abstractNote = ZU.trimInternal(val); }
+                    else if (p.endsWith("/date") || p.endsWith("#issued") || p.endsWith("/published_time")) { if (!item.date) item.date = ZU.strToISO(val); }
+                    else if (p.endsWith("/publisher")) { if (!item.publisher) item.publisher = ZU.trimInternal(val); }
+                    else if (p.endsWith("/language")) { if (!item.language) item.language = ZU.trimInternal(val); }
+                    else if (p.endsWith("/url")) { if (!item.url) item.url = ZU.trimInternal(val); }
+                    else if (p.endsWith("/site_name")) { if (!item.websiteTitle) item.websiteTitle = ZU.trimInternal(val); }
+                }
+                if (handlers.itemDone) handlers.itemDone(null, item);
+                if (handlers.done) handlers.done(null, true);
+            }
+        };
+    }
+
+    const Zotero = {
+        Item: ZoteroItem,
+        Utilities: ZU,
+        debug: function(msg) { __log(msg); },
+        done: function(val) {
+            __state.doneCalled = true;
+            if (val !== undefined && val !== null && val !== false && __state.detectedType === null) {
+                __state.detectedType = String(val);
+            }
+        },
+        monitorDOMChanges: function() {},
+        selectItems: function(items, callback) {
+            const chosen = items || {};
+            if (typeof callback === "function") {
+                callback(chosen);
+                return;
+            }
+            return Promise.resolve(chosen);
+        },
+        loadTranslator: function(type) {
+            let targetId = "";
+            let docRef = __state.doc;
+            const handlers = {};
+            const loader = {
+                type: type,
+                setTranslator: function(id) { targetId = String(id || ""); },
+                setDocument: function(d) { docRef = d; },
+                setString: function() {},
+                setSearch: function() {},
+                setHandler: function(ev, fn) { handlers[ev] = fn; },
+                getTranslatorObject: function(cb) {
+                    if (targetId === "5e3ad958-ac79-463d-812b-a86a9235c28f") {
+                        const rdf = makeRdfSubTranslator(handlers);
+                        if (typeof cb === "function") cb(rdf);
+                        return Promise.resolve(rdf);
+                    }
+                    const dummy = { doImport: function() {}, getNodes: function() { return []; } };
+                    if (typeof cb === "function") cb(dummy);
+                    return Promise.resolve(dummy);
+                },
+                translate: function() {
+                    if (targetId === "951c027d-74ac-47d4-a107-9c3069ab7b48") {
+                        const item = extractEmbeddedItemJs(docRef || __state.doc, __state.url);
+                        if (handlers.itemDone) handlers.itemDone(loader, item);
+                        else item.complete();
+                        if (handlers.done) handlers.done(loader, true);
+                        return Promise.resolve([item]);
+                    }
+                    if (handlers.done) handlers.done(loader, false);
+                    return Promise.resolve([]);
+                }
+            };
+            return loader;
+        },
+        getHiddenBrowser: function() { return null; },
+    };
+
+    function attr(doc, selector, attrName, index) {
+        if (!doc || !selector) return "";
+        const nodes = doc.querySelectorAll ? doc.querySelectorAll(selector) : [];
+        const el = nodes[index || 0];
+        if (!el) return "";
+        if (attrName === "href") return el.href || "";
+        if (attrName === "src") return el.src || "";
+        const v = el.getAttribute ? el.getAttribute(attrName) : null;
+        return v === null || v === undefined ? "" : v;
+    }
+
+    function text(doc, selector, index) {
+        if (!doc || !selector) return "";
+        const nodes = doc.querySelectorAll ? doc.querySelectorAll(selector) : [];
+        const el = nodes[index || 0];
+        if (!el) return "";
+        return ZU.trimInternal(el.textContent || "");
+    }
+
+    function requestText(url) {
+        const target = resolveUrl(url, __state.url);
+        const raw = JSON.parse(global.__zn_http_get(target));
+        if (!raw.ok) {
+            return Promise.reject(new Error(raw.error || ("HTTP " + raw.status)));
+        }
+        return Promise.resolve(raw.body || "");
+    }
+
+    function requestJSON(url) {
+        return requestText(url).then(t => JSON.parse(t));
+    }
+
+    function requestDocument(url) {
+        const target = resolveUrl(url, __state.url);
+        return requestText(target).then(html => parseDocument(html, target, false, false));
+    }
+
+    const ZT = {
+        attr: attr,
+        text: text,
+        getDocument: requestDocument,
+        requestText: requestText,
+        requestJSON: requestJSON,
+        requestDocument: requestDocument,
+    };
+    const ZW = {
+        attr: attr,
+        text: text,
+        cleanAuthor: ZU.cleanAuthor,
+        strToISO: ZU.strToISO,
+        trimInternal: ZU.trimInternal,
+    };
+    ZU.Translate = ZT;
+    ZU.Web = ZW;
+
+    global.Zotero = Zotero;
+    global.Z = Zotero;
+    global.ZU = ZU;
+    global.ZT = ZT;
+    global.ZW = ZW;
+    global.attr = attr;
+    global.text = text;
+    global.requestText = requestText;
+    global.requestJSON = requestJSON;
+    global.requestDocument = requestDocument;
+
+    // ---------------- Host Entrypoints ----------------
+    global.__znInitSession = function(id, label, url, html) {
+        __state.translatorId = id;
+        __state.translatorLabel = label;
+        __state.url = url;
+        __state.html = html;
+        __state.doc = parseDocument(html, url, false, false);
+        __state.detectedType = null;
+        __state.items = [];
+        __state.logs = [];
+        __state.error = null;
+        __state.doneCalled = false;
+        global.document = __state.doc;
+    };
+
+    global.__znRunDetectWeb = function() {
+        if (typeof global.detectWeb !== "function") {
+            return;
+        }
+        try {
+            const ret = global.detectWeb(__state.doc, __state.url);
+            if (ret && typeof ret.then === "function") {
+                ret.then(
+                    function(v) {
+                        if (v !== undefined && v !== null && v !== false) {
+                            __state.detectedType = String(v);
+                        }
+                    },
+                    function(err) {
+                        __state.error = (err && err.message) ? err.message : String(err);
+                    }
+                );
+            } else if (ret !== undefined && ret !== null && ret !== false) {
+                __state.detectedType = String(ret);
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znHasDetectedType = function() {
+        return typeof __state.detectedType === "string" && __state.detectedType.length > 0;
+    };
+
+    global.__znRunDoWeb = function() {
+        if (typeof global.doWeb !== "function") {
+            return;
+        }
+        try {
+            const ret = global.doWeb(__state.doc, __state.url);
+            if (ret && typeof ret.then === "function") {
+                ret.catch(function(err) {
+                    __state.error = (err && err.message) ? err.message : String(err);
+                });
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znRecordAsyncError = function(msg) {
+        __log("async error: " + msg);
+    };
+
+    global.__znCollectResult = function() {
+        return JSON.stringify({
+            detected_type: __state.detectedType,
+            items: __state.items,
+            logs: __state.logs,
+            error: __state.error,
+        });
+    };
+})(globalThis);
+"####;

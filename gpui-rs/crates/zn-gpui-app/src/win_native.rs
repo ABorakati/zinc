@@ -7,10 +7,12 @@
 //!   so users can drag Quick Copy citations directly into Word, Google Docs, or any editor.
 //! - `build_cf_html`: Byte-exact Microsoft `CF_HTML` 0.9 envelope builder.
 //! - `force_show_and_lift`: Lifts the Zinc HWND above console launchers on startup.
-#![allow(unsafe_op_in_unsafe_fn, non_snake_case, dead_code, clippy::missing_safety_doc)]
+//!
+//! On macOS and Linux, all platform hooks compile to warning-free no-op stubs.
 
 /// Convert `0xRRGGBB` into Win32 `COLORREF` (`0x00BBGGRR`).
 #[inline]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     let r = (rgb >> 16) & 0xFF;
     let g = (rgb >> 8) & 0xFF;
@@ -22,6 +24,7 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
 ///
 /// Offsets in the ASCII header are byte offsets into the resulting UTF-8 payload,
 /// matching `gpui-ui/src/features/cfhtml.ts` and Microsoft's HTML Clipboard Format spec.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn build_cf_html(fragment: &str) -> Vec<u8> {
     const PRE: &str = "<html><body><!--StartFragment-->";
     const POST: &str = "<!--EndFragment--></body></html>";
@@ -49,6 +52,12 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    non_snake_case,
+    dead_code,
+    clippy::missing_safety_doc
+)]
 mod imp {
     use std::ffi::c_void;
     use std::path::PathBuf;
@@ -285,6 +294,9 @@ mod imp {
 
     fn find_icon_path() -> Option<PathBuf> {
         let mut candidates = Vec::new();
+        for root in zn_ui_theme::platform::vendor_search_roots() {
+            candidates.push(root.join("icon.ico"));
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("icon.ico"));

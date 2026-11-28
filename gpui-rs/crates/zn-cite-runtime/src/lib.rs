@@ -23,8 +23,11 @@ use serde_json::Value;
 pub use csl_convert::zotero_item_to_csl_json;
 pub use quickjs_worker::compile_bytecode_cache;
 pub use styles::{
-    StyleCatalogEntry, StyleInfo, install_csl_from_file, install_csl_from_file_to_dir,
-    search_styles, user_styles_dir,
+    RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
+    ZOTERO_STYLES_INDEX_URL, download_and_install_repo_style, fetch_or_load_repo_index,
+    install_csl_from_file, install_csl_from_file_to_dir, install_csl_xml_to_dir,
+    parse_zotero_styles_index, search_repo_styles, search_styles, styles_index_cache_path,
+    user_styles_dir,
 };
 
 use csl_convert::normalize_item_for_bbt;
@@ -990,6 +993,124 @@ mod tests {
         let missing_err = install_csl_from_file_to_dir(&src_dir.join("missing.csl"), &dest_dir)
             .expect_err("missing csl should fail");
         assert!(missing_err.contains("not found"), "unexpected error: {missing_err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zotero_repo_index_parsing_search_filtering_and_xml_validation_work_offline() {
+        let sample_json = r#"[
+            {
+                "name": "the-lancet",
+                "title": "The Lancet",
+                "categories": { "format": "numeric", "fields": ["medicine"] },
+                "updated": "2024-09-01T12:00:00Z",
+                "dependent": 0
+            },
+            {
+                "name": "the-lancet-oncology",
+                "title": "The Lancet Oncology",
+                "categories": { "format": "numeric", "fields": ["medicine", "oncology"] },
+                "updated": "2024-09-02T12:00:00Z",
+                "dependent": 1
+            },
+            {
+                "name": "oxford-art-journal",
+                "title": "Oxford Art Journal",
+                "categories": { "format": "note", "fields": ["humanities"] },
+                "updated": "2024-05-10T00:00:00Z",
+                "dependent": 0
+            },
+            {
+                "name": "bmj",
+                "title": "BMJ",
+                "categories": { "format": "numeric", "fields": ["medicine"] },
+                "updated": "2024-06-15T00:00:00Z",
+                "dependent": 0
+            },
+            {
+                "name": "apa",
+                "title": "American Psychological Association 7th edition",
+                "categories": { "format": "author-date", "fields": ["psychology", "generic-base"] },
+                "updated": "2024-11-01T00:00:00Z",
+                "dependent": 0
+            },
+            {
+                "name": "../bad-traversal",
+                "title": "Malicious entry should be ignored"
+            }
+        ]"#;
+
+        let mut installed = std::collections::HashSet::new();
+        installed.insert("apa".to_owned());
+        installed.insert("bmj".to_owned());
+
+        let entries = parse_zotero_styles_index(sample_json, &installed)
+            .expect("valid Zotero styles.json should parse");
+        assert_eq!(entries.len(), 5, "invalid path-traversal entry must be skipped");
+
+        // Independent styles come before dependent styles, then A-Z
+        assert_eq!(entries[0].id, "apa");
+        assert!(entries[0].installed);
+        assert_eq!(entries[1].id, "bmj");
+        assert!(entries[1].installed);
+        assert_eq!(entries[4].id, "the-lancet-oncology");
+        assert!(!entries[4].installed);
+
+        // Search query ranking and limit
+        let lancet = search_repo_styles(&entries, "lancet", None, 10);
+        assert_eq!(lancet.len(), 2);
+        assert_eq!(lancet[0].id, "the-lancet");
+        assert_eq!(lancet[1].id, "the-lancet-oncology");
+
+        let lancet_limited = search_repo_styles(&entries, "lancet", None, 1);
+        assert_eq!(lancet_limited.len(), 1);
+        assert_eq!(lancet_limited[0].id, "the-lancet");
+
+        // Format filter
+        let notes = search_repo_styles(&entries, "", Some("note"), 10);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "oxford-art-journal");
+
+        // Field search + format filter
+        let med_numeric = search_repo_styles(&entries, "medicine", Some("numeric"), 10);
+        assert_eq!(med_numeric.len(), 3);
+        assert!(med_numeric.iter().all(|e| e.format == "numeric"));
+
+        // XML validation & install_csl_xml_to_dir
+        let base = std::env::temp_dir().join(format!(
+            "zn_cite_repo_install_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let dependent_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" default-locale="en-GB">
+  <info>
+    <title>The Lancet Oncology</title>
+    <id>http://www.zotero.org/styles/the-lancet-oncology</id>
+    <link href="http://www.zotero.org/styles/the-lancet" rel="independent-parent"/>
+    <category citation-format="numeric"/>
+  </info>
+</style>"#;
+
+        assert_eq!(
+            styles::extract_independent_parent(dependent_xml).as_deref(),
+            Some("the-lancet")
+        );
+
+        let installed_entry = install_csl_xml_to_dir("the-lancet-oncology", dependent_xml, &base)
+            .expect("valid dependent CSL XML should install");
+        assert_eq!(installed_entry.id, "the-lancet-oncology");
+        assert_eq!(installed_entry.title, "The Lancet Oncology");
+        assert_eq!(installed_entry.category, "numeric");
+        assert!(base.join("the-lancet-oncology.csl").is_file());
+
+        // Invalid XML rejected
+        assert!(install_csl_xml_to_dir("broken", "<!DOCTYPE html><html>404</html>", &base).is_err());
+
+        // Invalid ID rejected before any network call
+        assert!(download_and_install_repo_style("../evil").is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

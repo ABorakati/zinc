@@ -145,6 +145,15 @@ impl ItemsPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // If the mouse button was released outside the window, finalize and clear any active resize drag.
+        if self.resizing_col.is_some() && ev.pressed_button.is_none() {
+            self.resizing_col = None;
+            self.state.update(cx, |st, cx| {
+                st.save_prefs_now();
+                cx.notify();
+            });
+            return;
+        }
         let Some((col_key, start_x, start_w)) = self.resizing_col.clone() else {
             return;
         };

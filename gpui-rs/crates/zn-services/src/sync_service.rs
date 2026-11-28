@@ -13,11 +13,15 @@ use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{FilesConfig, NativeFs, now_iso_utc, own_storage_dir};
 use zn_sync::import::zotero::{import_zotero_with_fs, rebuild_search_index};
+use zn_sync::websync::client::is_precondition_failed;
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
-use zn_sync::websync::library::user_ref;
+use zn_sync::websync::library::{user_ref, web_versions};
 use zn_sync::websync::pull::{PullContext, pull_once};
 use zn_sync::websync::push::{PushContext, pending_count, push_once};
-use zn_sync::websync::service::{WebSyncOptions, WebSyncService};
+use zn_sync::websync::service::{
+    FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
+    reconcile_files, upload_missing,
+};
 
 use crate::http_client::{UreqHttpBackend, encode_base64};
 
@@ -43,6 +47,21 @@ pub struct SyncSummary {
     pub pulled: usize,
     pub pushed: usize,
     pub version: i64,
+    pub message: String,
+}
+
+/// Detailed summary returned by [`run_full_zotero_sync`], covering metadata pull/push,
+/// attachment file reconciliation (download/upload), detected sync conflicts, and library version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullSyncSummary {
+    pub pulled_items: usize,
+    pub pushed_items: usize,
+    pub files_downloaded: usize,
+    pub files_uploaded: usize,
+    pub conflicts: Vec<SyncConflict>,
+    pub library_version: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
 
@@ -316,9 +335,10 @@ pub fn resolve_conflict(
     }
 }
 
-/// Perform one Zotero Web API v3 sync cycle (validate key, pull remote updates, push pending local
-/// changes if writable, and optionally probe WebDAV storage when configured).
-pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSummary> {
+/// Perform one full two-way Zotero Web API v3 + attachment file sync cycle (validate key,
+/// pull remote changes, push local changes with 412 conflict retry, upload/reconcile/download
+/// attachments, optionally probe WebDAV, and return newly recorded conflicts).
+pub fn run_full_zotero_sync(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<FullSyncSummary> {
     let api_key = cfg.api_key.trim();
     if api_key.is_empty() {
         bail!("Zotero API key is required for sync");
@@ -327,9 +347,28 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
     let db = RusqliteBackend::open_library(db_path)
         .map_err(|e| anyhow::anyhow!("failed to open Zinc library at {db_path}: {e}"))?;
     let http = UreqHttpBackend::zotero_api();
+    run_full_zotero_sync_with_http(&db, Some(db_path), cfg, &http)
+}
+
+/// Core implementation of [`run_full_zotero_sync`] parameterized over an open [`RusqliteBackend`]
+/// and [`HttpBackend`] so both production (`UreqHttpBackend`) and offline tests use the exact same
+/// `zn-sync` two-way sync pipeline.
+pub fn run_full_zotero_sync_with_http(
+    db: &RusqliteBackend,
+    db_path: Option<&str>,
+    cfg: &ZoteroSyncConfig,
+    http: &dyn HttpBackend,
+) -> Result<FullSyncSummary> {
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() {
+        bail!("Zotero API key is required for sync");
+    }
+
+    let before_conflict_id = max_conflict_id(db);
+
     let ks: Arc<dyn KeyStore> = Arc::new(MemoryKeyStore::new(Some(api_key.to_owned())));
     let svc = WebSyncService::new(
-        &db,
+        db,
         WebSyncOptions {
             key_store: Some(ks),
             ..Default::default()
@@ -337,7 +376,7 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
     );
 
     let status = svc
-        .set_key(&db, &http, api_key)
+        .set_key(db, http, api_key)
         .map_err(|e| anyhow::anyhow!("Zotero API key verification failed: {e}"))?;
 
     let uid = status
@@ -347,10 +386,12 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
         .context("unable to determine Zotero userID from API key or config")?;
 
     let files_cfg = FilesConfig::default();
+
+    // 1. Pull remote metadata updates.
     let pull_res = pull_once(&PullContext {
-        db: &db,
+        db,
         fs: &NativeFs,
-        http: &http,
+        http,
         client: &svc.client,
         user_id: uid,
         ref_lib: Some(user_ref(uid)),
@@ -361,15 +402,19 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
     })
     .map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
 
-    let mut pushed = 0usize;
+    let mut pulled_items = pull_res.applied;
+    let mut library_version = pull_res.library_version;
+
+    // 2. Push pending local outbox mutations when the API key allows writing.
+    let mut pushed_items = 0usize;
     let can_write = status.account.can_write.unwrap_or(false);
-    let pending = pending_count(&db, USER_LIBRARY).unwrap_or(0);
+    let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
     if can_write && pending > 0 {
-        let own_storage = own_storage_dir(Some(db_path));
-        let push_res = push_once(&PushContext {
-            db: &db,
+        let own_storage = own_storage_dir(db_path);
+        let push_ctx = PushContext {
+            db,
             fs: &NativeFs,
-            http: &http,
+            http,
             client: &svc.client,
             user_id: uid,
             ref_lib: Some(user_ref(uid)),
@@ -378,18 +423,106 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
             files_config: Some(&files_cfg),
             zotero_base: None,
             now_iso: None,
-        })
-        .map_err(|e| anyhow::anyhow!("Zotero Web API push failed: {e}"))?;
-        pushed = push_res.pushed;
+        };
+        let push_res = match push_once(&push_ctx) {
+            Ok(res) => res,
+            Err(e) if is_precondition_failed(&e) => {
+                // Server advanced concurrently: pull latest then retry push once.
+                let retry_pull = pull_once(&PullContext {
+                    db,
+                    fs: &NativeFs,
+                    http,
+                    client: &svc.client,
+                    user_id: uid,
+                    ref_lib: Some(user_ref(uid)),
+                    data_dir: svc.data_dir(),
+                    files_config: Some(&files_cfg),
+                    zotero_base: None,
+                    now_iso: None,
+                })
+                .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
+                pulled_items += retry_pull.applied;
+                library_version = library_version.max(retry_pull.library_version);
+                push_once(&push_ctx)
+                    .map_err(|pe| anyhow::anyhow!("Zotero Web API push retry failed: {pe}"))?
+            }
+            Err(e) => return Err(anyhow::anyhow!("Zotero Web API push failed: {e}")),
+        };
+        pushed_items = push_res.pushed;
+        if push_res.conflicted {
+            if let Ok(post_pull) = pull_once(&PullContext {
+                db,
+                fs: &NativeFs,
+                http,
+                client: &svc.client,
+                user_id: uid,
+                ref_lib: Some(user_ref(uid)),
+                data_dir: svc.data_dir(),
+                files_config: Some(&files_cfg),
+                zotero_base: None,
+                now_iso: None,
+            }) {
+                pulled_items += post_pull.applied;
+                library_version = library_version.max(post_pull.library_version);
+            }
+        }
+        if let Ok(vers) = web_versions(db, USER_LIBRARY) {
+            library_version = library_version.max(vers.pull).max(vers.write);
+        }
     }
 
-    let webdav_note = match cfg.webdav_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => match verify_webdav_endpoint(&http, url, cfg.webdav_user.as_deref(), cfg.webdav_pass.as_deref()) {
+    // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing).
+    let mut files_downloaded = 0usize;
+    let mut files_uploaded = 0usize;
+    let files_access = status.account.files_access.unwrap_or(false);
+    if files_access {
+        let files_ctx = FilesContext {
+            db,
+            fs: &NativeFs,
+            http,
+            client: &svc.client,
+            user_id: uid,
+            ref_lib: Some(user_ref(uid)),
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+        };
+        if can_write {
+            if let Ok((uploaded, _failed)) = upload_missing(&files_ctx) {
+                files_uploaded += uploaded;
+            }
+        }
+        if let Ok(rec) = reconcile_files(&files_ctx, can_write) {
+            files_downloaded += rec.downloaded;
+            files_uploaded += rec.uploaded;
+        }
+        let mut dl_job = FileJob::default();
+        if download_missing(&files_ctx, &mut dl_job).is_ok() {
+            files_downloaded += dl_job.done;
+        }
+    }
+
+    // 4. Optional WebDAV reachability probe when configured.
+    let webdav_note = match cfg
+        .webdav_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => match verify_webdav_endpoint(
+            http,
+            url,
+            cfg.webdav_user.as_deref(),
+            cfg.webdav_pass.as_deref(),
+        ) {
             Ok(code) => format!("; WebDAV reachable (HTTP {code})"),
             Err(e) => format!("; WebDAV check warning: {e}"),
         },
         None => String::new(),
     };
+
+    // 5. Collect any conflicts recorded into `sync_conflicts` during this cycle.
+    let conflicts = load_sync_conflicts_since(db, before_conflict_id);
 
     let who = status
         .account
@@ -402,16 +535,116 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
         })
         .unwrap_or("zotero");
 
+    let file_note = if files_downloaded > 0 || files_uploaded > 0 {
+        format!(", files ↓{files_downloaded}/↑{files_uploaded}")
+    } else {
+        String::new()
+    };
+    let conflict_note = if conflicts.is_empty() {
+        String::new()
+    } else {
+        format!(", {} conflict(s)", conflicts.len())
+    };
     let message = format!(
-        "Synced @{who} (v{}): pulled {} item(s), pushed {} item(s){webdav_note}",
-        pull_res.library_version, pull_res.applied, pushed
+        "Synced @{who} (v{library_version}): pulled {pulled_items} item(s), pushed {pushed_items} item(s){file_note}{conflict_note}{webdav_note}"
     );
 
-    Ok(SyncSummary {
-        pulled: pull_res.applied,
-        pushed,
-        version: pull_res.library_version,
+    Ok(FullSyncSummary {
+        pulled_items,
+        pushed_items,
+        files_downloaded,
+        files_uploaded,
+        conflicts,
+        library_version,
         message,
+    })
+}
+
+fn max_conflict_id(db: &dyn SqlBackend) -> i64 {
+    db.query_rows("SELECT COALESCE(MAX(id), 0) AS max_id FROM sync_conflicts", &[])
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.get_i64("max_id")))
+        .unwrap_or(0)
+}
+
+fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64) -> Vec<SyncConflict> {
+    let Ok(rows) = db.query_rows(
+        "SELECT id, type, key, local, remote, resolved, at FROM sync_conflicts WHERE id > ? ORDER BY id ASC",
+        &[SqlValue::Integer(after_id)],
+    ) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(key) = r.get_str("key").map(str::to_owned) else {
+            continue;
+        };
+        let local_val: Option<Value> = r
+            .get_str("local")
+            .and_then(|s| serde_json::from_str(s).ok());
+        let remote_val: Option<Value> = r
+            .get_str("remote")
+            .and_then(|s| serde_json::from_str(s).ok());
+
+        if let (Some(Value::Object(lmap)), Some(Value::Object(rmap))) = (&local_val, &remote_val) {
+            if let Some(conflict) = detect_sync_conflict(&key, lmap, rmap) {
+                out.push(conflict);
+                continue;
+            }
+        }
+
+        let title = local_val
+            .as_ref()
+            .and_then(|v| v.get("title").and_then(Value::as_str))
+            .or_else(|| {
+                remote_val
+                    .as_ref()
+                    .and_then(|v| v.get("title").and_then(Value::as_str))
+            })
+            .unwrap_or(&key)
+            .to_owned();
+        let local_modified = local_val
+            .as_ref()
+            .and_then(|v| v.get("dateModified").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        let remote_modified = remote_val
+            .as_ref()
+            .and_then(|v| v.get("dateModified").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        let note = remote_val
+            .as_ref()
+            .and_then(|v| v.get("note").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let resolved = r.get_str("resolved").unwrap_or("remote");
+                format!("Sync conflict on {key} (auto-resolved to {resolved})")
+            });
+
+        out.push(SyncConflict {
+            id: format!("conflict:{key}"),
+            item_key: key,
+            title,
+            local_modified,
+            remote_modified,
+            diff_summary: note,
+        });
+    }
+    out
+}
+
+/// Perform one Zotero Web API v3 sync cycle (validate key, pull remote updates, push pending local
+/// changes if writable, reconcile attachment files, and optionally probe WebDAV storage when
+/// configured).
+pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSummary> {
+    let full = run_full_zotero_sync(db_path, cfg)?;
+    Ok(SyncSummary {
+        pulled: full.pulled_items,
+        pushed: full.pushed_items,
+        version: full.library_version,
+        message: full.message,
     })
 }
 
@@ -778,5 +1011,202 @@ mod tests {
         let det_after = get_item_detail(&db, "CONF0001").unwrap().unwrap();
         assert_eq!(det_after.data["title"], "Remote Revised Title");
         assert_eq!(det_after.data["date"], "2026");
+    }
+
+    #[test]
+    fn full_zotero_sync_pulls_pushes_and_surfaces_conflicts() {
+        use std::sync::Mutex;
+        use zn_base::error::CoreResult;
+        use zn_base::traits::HttpResponse;
+
+        struct MockZoteroHttp {
+            pushed_payloads: Mutex<Vec<String>>,
+        }
+
+        impl HttpBackend for MockZoteroHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.ends_with("/keys/current") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "userID": 42,
+                            "username": "ada",
+                            "access": {
+                                "user": { "library": true, "write": true, "files": false },
+                                "groups": {}
+                            }
+                        }))
+                        .unwrap(),
+                    });
+                }
+
+                let mut ver_headers = BTreeMap::new();
+                ver_headers.insert("Last-Modified-Version".to_owned(), "10".to_owned());
+
+                if req.method == "GET" && req.url.contains("/collections") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: ver_headers,
+                        body: b"{}".to_vec(),
+                    });
+                }
+
+                if req.method == "GET" && req.url.contains("/items") && req.url.contains("format=versions") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: ver_headers,
+                        body: br#"{"REM00001":10,"CON00001":10}"#.to_vec(),
+                    });
+                }
+
+                if req.method == "GET" && req.url.contains("itemKey=") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: ver_headers,
+                        body: serde_json::to_vec(&json!([
+                            {
+                                "key": "REM00001",
+                                "version": 10,
+                                "data": {
+                                    "key": "REM00001",
+                                    "version": 10,
+                                    "itemType": "journalArticle",
+                                    "title": "Pulled From Zotero Cloud",
+                                    "date": "2026",
+                                    "dateModified": "2026-05-01T10:00:00Z"
+                                }
+                            },
+                            {
+                                "key": "CON00001",
+                                "version": 10,
+                                "data": {
+                                    "key": "CON00001",
+                                    "version": 10,
+                                    "itemType": "book",
+                                    "title": "Remote Conflicting Title",
+                                    "date": "2026",
+                                    "dateModified": "2026-05-01T12:00:00Z"
+                                }
+                            }
+                        ]))
+                        .unwrap(),
+                    });
+                }
+
+                if req.method == "POST" && req.url.contains("/items") {
+                    let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[])).into_owned();
+                    self.pushed_payloads.lock().unwrap().push(body_str.clone());
+                    let arr: Vec<Value> = serde_json::from_str(&body_str).unwrap_or_default();
+                    let mut successful = Map::new();
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(k) = item.get("key").and_then(Value::as_str) {
+                            successful.insert(
+                                idx.to_string(),
+                                json!({ "key": k, "version": 11, "data": item }),
+                            );
+                        }
+                    }
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".to_owned(), "11".to_owned());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: serde_json::to_vec(&json!({
+                            "successful": successful,
+                            "unchanged": {},
+                            "failed": {}
+                        }))
+                        .unwrap(),
+                    });
+                }
+
+                Ok(HttpResponse {
+                    status: 404,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").expect("open memory DB");
+
+        // Seed a local item that will conflict with remote CON00001 (local edit in outbox + sync_base).
+        let conflict_local = json!({
+            "itemType": "book",
+            "title": "Local Conflicting Title",
+            "date": "2025",
+            "dateModified": "2026-05-01T11:00:00Z"
+        });
+        create_item(
+            &db,
+            conflict_local.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions {
+                key: Some("CON00001".to_owned()),
+                now_iso: Some("2026-05-01T11:00:00Z".to_owned()),
+            },
+        )
+        .expect("create local conflicting item");
+        db.execute(
+            "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES('item', 'CON00001', '2026-04-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+
+        // Seed a brand-new local item that should be pushed to Zotero Cloud.
+        let local_new = json!({
+            "itemType": "journalArticle",
+            "title": "Locally Authored Paper",
+            "date": "2026"
+        });
+        create_item(
+            &db,
+            local_new.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions {
+                key: Some("LOC00001".to_owned()),
+                now_iso: Some("2026-05-01T09:00:00Z".to_owned()),
+            },
+        )
+        .expect("create local new item");
+
+        let http = MockZoteroHttp {
+            pushed_payloads: Mutex::new(Vec::new()),
+        };
+        let cfg = ZoteroSyncConfig {
+            api_key: "test-api-key".to_owned(),
+            user_id: "42".to_owned(),
+            username: "ada".to_owned(),
+            ..Default::default()
+        };
+
+        let mgr = crate::ServicesManager::new();
+        let summary = mgr
+            .sync_zotero_with_http(&db, None, &cfg, &http)
+            .expect("full zotero sync should succeed");
+
+        assert!(summary.pulled_items >= 1, "expected pulled items: {summary:?}");
+        assert_eq!(summary.pushed_items, 1, "expected 1 pushed item: {summary:?}");
+        assert!(summary.library_version >= 11, "expected version >= 11: {summary:?}");
+        assert_eq!(summary.conflicts.len(), 1, "expected 1 conflict: {summary:?}");
+        assert_eq!(summary.conflicts[0].item_key, "CON00001");
+        assert!(summary.conflicts[0].diff_summary.contains("title"));
+
+        // Verify ServicesManager recorded the conflict in its interactive conflict queue.
+        let queued = mgr.sync_conflicts();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].item_key, "CON00001");
+
+        // Verify pulled remote item exists locally.
+        let pulled = get_item_detail(&db, "REM00001").unwrap().expect("REM00001 pulled");
+        assert_eq!(pulled.data["title"], "Pulled From Zotero Cloud");
+
+        // Verify local item payload was pushed.
+        let pushed = http.pushed_payloads.lock().unwrap();
+        assert!(
+            pushed.iter().any(|p| p.contains("LOC00001")),
+            "expected LOC00001 in pushed payloads: {pushed:?}"
+        );
     }
 }

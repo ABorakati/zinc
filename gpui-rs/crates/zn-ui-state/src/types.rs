@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
+pub use zn_services::{ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict};
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode};
 
 use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
@@ -240,8 +241,8 @@ pub enum CiteEngine {
 impl CiteEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Citeproc => "citeproc-js (QuickJS-NG)",
-            Self::Hayagriva => "Hayagriva (Rust)",
+            Self::Citeproc => "Standard",
+            Self::Hayagriva => "Fast",
         }
     }
 }

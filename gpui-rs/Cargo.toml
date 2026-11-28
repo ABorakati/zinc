@@ -10,6 +10,7 @@ members = [
     "crates/zn-ui-list",
     "crates/zn-ui-itempane",
     "crates/zn-ui-reader",
+    "crates/zn-ui-webview",
     "crates/zn-ui-settings",
     "crates/zn-gpui-app",
 ]
@@ -33,6 +34,8 @@ rquickjs = { version = "0.9", features = ["array-buffer"] }
 wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"
+wry = "0.53"
+raw-window-handle = "0.6"
 
 # Shared Zinc core crates (zero-copy direct in-process Rust calls)
 zn-base = { path = "../core/native/crates/zn-base" }

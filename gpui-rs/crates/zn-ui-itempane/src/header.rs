@@ -3,6 +3,7 @@ use gpui::{
     div, point, prelude::*, px,
 };
 use zn_ui_state::{ItemDetail, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{ThemeTokens, icon, item_type_icon, item_type_label, with_alpha};
 
 use crate::ItemPaneView;
@@ -40,11 +41,19 @@ pub fn render_header(
 
     let title = data_str(detail, "title").to_owned();
     let doi = data_str(detail, "DOI").trim().to_owned();
+    let item_lang = {
+        let l = data_str(detail, "language").trim();
+        (!l.is_empty()).then_some(l)
+    };
     let is_starred = detail.tags.iter().any(|t| t.tag == "Starred");
 
     let authors = header_authors(detail);
     let venue = container_venue(detail).to_owned();
-    let venue_rest = venue_rest_parts(detail);
+    let mut venue_rest = venue_rest_parts(detail);
+    let raw_date = data_str(detail, "date").trim();
+    if !raw_date.is_empty() && crate::util::parse_date(raw_date).is_none() {
+        venue_rest.push(raw_date.to_owned());
+    }
 
     let reader_att = primary_attachment(&detail.children).cloned();
     let has_pdf = has_pdf_attachment(&detail.children);
@@ -156,8 +165,12 @@ pub fn render_header(
             .into_any_element()
     } else {
         let current_title = title.clone();
+        let title_dir = field_direction("title", None, item_lang).resolve(&title);
+        let title_is_rtl = !title.is_empty() && title_dir == Dir::Rtl;
         let display_title = if title.is_empty() {
             "Untitled".to_owned()
+        } else if title_is_rtl {
+            bidi_isolate(&title, Dir::Rtl)
         } else {
             title.clone()
         };
@@ -187,6 +200,7 @@ pub fn render_header(
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(27. * theme.scale))
                     .text_color(title_color)
+                    .when(title_is_rtl, |d| d.text_right())
                     .child(display_title),
             )
             .into_any_element()
@@ -202,6 +216,14 @@ pub fn render_header(
         let extra = authors.len().saturating_sub(MAX_HEADER_AUTHORS);
         let primary_color = theme.primary;
         let primary_deep = theme.primary_deep;
+        let authors_joined = shown.join(", ");
+        let authors_dir = field_direction("creator", None, item_lang).resolve(&authors_joined);
+        let authors_rtl = authors_dir == Dir::Rtl;
+        let authors_display = if authors_rtl {
+            bidi_isolate(&authors_joined, Dir::Rtl)
+        } else {
+            authors_joined
+        };
 
         Some(
             div()
@@ -217,7 +239,8 @@ pub fn render_header(
                         .text_size(px(13. * theme.scale))
                         .line_height(px(19. * theme.scale))
                         .text_color(theme.secondary_foreground)
-                        .child(shown.join(", ")),
+                        .when(authors_rtl, |d| d.text_right())
+                        .child(authors_display),
                 )
                 .when(extra > 0, |row| {
                     row.child(
@@ -245,6 +268,13 @@ pub fn render_header(
     // Publication / venue line
     let venue_block = if !venue.is_empty() || !venue_rest.is_empty() {
         let has_venue = !venue.is_empty();
+        let venue_dir = field_direction("publicationTitle", None, item_lang).resolve(&venue);
+        let venue_rtl = has_venue && venue_dir == Dir::Rtl;
+        let venue_display = if venue_rtl {
+            bidi_isolate(&venue, Dir::Rtl)
+        } else {
+            venue.clone()
+        };
         Some(
             div()
                 .mt(px(10.))
@@ -253,6 +283,7 @@ pub fn render_header(
                 .flex_wrap()
                 .items_baseline()
                 .w_full()
+                .when(venue_rtl, |row| row.justify_end())
                 .when(has_venue, |row| {
                     row.child(
                         div()
@@ -260,17 +291,23 @@ pub fn render_header(
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(px(19. * theme.scale))
                             .text_color(theme.journal)
-                            .child(venue.clone()),
+                            .when(venue_rtl, |d| d.text_right())
+                            .child(venue_display),
                     )
                 })
                 .children(venue_rest.iter().enumerate().map(|(i, part)| {
                     let prefix = if i > 0 || has_venue { " · " } else { "" };
+                    let part_display = if venue_rtl {
+                        format!("{prefix}{}", bidi_isolate(part, Dir::Ltr))
+                    } else {
+                        format!("{prefix}{part}")
+                    };
                     div()
                         .text_size(px(13. * theme.scale))
                         .line_height(px(19. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child(format!("{prefix}{part}"))
+                        .child(part_display)
                 })),
         )
     } else {
@@ -746,7 +783,7 @@ pub fn render_section_tabs(
     detail: &ItemDetail,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
-) -> Div {
+) -> impl IntoElement {
     let active_section = view.state.read(cx).active_itempane_section.clone();
     let notes_count = detail
         .children
@@ -774,14 +811,16 @@ pub fn render_section_tabs(
     };
 
     div()
+        .id("ip-section-tabs")
         .flex()
         .flex_none()
         .w_full()
         .h(px(38.))
-        .px(px(20.))
-        .gap(px(14.))
+        .px(px(12.))
+        .gap(px(8.))
         .items_center()
-        .overflow_hidden()
+        .justify_between()
+        .overflow_x_scroll()
         .border_b_1()
         .border_color(theme.border_soft)
         .children(SECTIONS.iter().map(|&(id, label, icon_name)| {
@@ -803,6 +842,7 @@ pub fn render_section_tabs(
                 .flex()
                 .flex_none()
                 .h(px(38.))
+                .px(px(2.))
                 .items_center()
                 .cursor_pointer()
                 .border_b_2()
@@ -814,8 +854,8 @@ pub fn render_section_tabs(
                 .when(active, |tab| {
                     tab.child(
                         div()
-                            .ml(px(6.))
-                            .text_size(px(12.5 * theme.scale))
+                            .ml(px(5.))
+                            .text_size(px(12. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .whitespace_nowrap()
@@ -825,8 +865,8 @@ pub fn render_section_tabs(
                 .when(cnt > 0, |tab| {
                     tab.child(
                         div()
-                            .ml(px(4.))
-                            .text_size(px(12.5 * theme.scale))
+                            .ml(px(3.))
+                            .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
                             .child(cnt.to_string()),
