@@ -130,11 +130,12 @@ foreach ($crate in $coreWasmCrates) {
 }
 Invoke-WasmCheck -Label "core/native (17 crates)" -ManifestPath $coreManifest -TargetDir $coreTargetDir -PackageArgs $pkgFlags
 
-# 3. Check full pure-Rust PDF rasterizer (`hayro` + `vello_cpu`) from gpui-rs
+# 3. Check full pure-Rust PDF rasterizer (`hayro` + `vello_cpu`) and pure-Rust GPUI web app (`zn-gpui-web`)
 if (-not $SkipHayro) {
     Write-Host ""
-    Write-Host "Checking gpui-rs pure-Rust PDF rasterizer (hayro 0.8 + vello_cpu)..." -ForegroundColor Yellow
+    Write-Host "Checking gpui-rs pure-Rust PDF rasterizer (hayro 0.8 + vello_cpu) & GPUI WASM UI (zn-gpui-web)..." -ForegroundColor Yellow
     Invoke-WasmCheck -Label "hayro (gpui-rs)" -ManifestPath $gpuiManifest -TargetDir $gpuiTargetDir -PackageArgs @("-p", "hayro")
+    Invoke-WasmCheck -Label "zn-gpui-web (gpui_web)" -ManifestPath $gpuiManifest -TargetDir $gpuiTargetDir -PackageArgs @("-p", "zn-gpui-web")
 }
 
 # 4. Run host unit tests for zn-core-wasm
@@ -203,7 +204,7 @@ Write-Host ""
 Write-Host "=== Summary ===" -ForegroundColor Cyan
 Write-Host ("Verified core/native crates : {0} / 20 ({1})" -f $coreWasmCrates.Count, ($coreWasmCrates -join ", "))
 Write-Host "Excluded native-only crates : zn-onnx, zn-core-napi, zn-connector-host"
-Write-Host "gpui-rs UI workspace status : blocked on gpui 0.2.2 desktop-only crate (see gpui-rs/docs/WASM_EDITION.md)"
+Write-Host "gpui-rs UI workspace status : zn-gpui-web compiles cleanly to wasm32-unknown-unknown via gpui_web + gpui_wgpu"
 $results | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($failures -gt 0) {

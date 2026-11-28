@@ -1,0 +1,30 @@
+[package]
+name = "zn-gpui-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Zinc GPUI browser/WASM entry point compiled directly via gpui_web + gpui_wgpu"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+smallvec.workspace = true
+hayro.workspace = true
+zn-cite.workspace = true
+zn-notes.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gpui_platform.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gpui_web.workspace = true
+wasm-bindgen.workspace = true
+console_error_panic_hook.workspace = true
+web-sys.workspace = true
+js-sys.workspace = true

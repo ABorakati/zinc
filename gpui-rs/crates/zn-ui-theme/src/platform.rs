@@ -5,6 +5,7 @@
 //! workspace has no platform-specific ad-hoc shell calls or Bun/Node assumptions.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 /// Application folder name used under OS config and data directories.

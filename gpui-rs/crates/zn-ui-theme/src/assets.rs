@@ -75,6 +75,7 @@ fn discover_icon_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn discover_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(env_dir) = std::env::var("ZN_FONTS_DIR") {
@@ -120,6 +121,14 @@ impl ZincAssets {
         Self {
             icon_dirs: discover_icon_dirs(),
             cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Create an asset source pre-populated with embedded SVG icons (ideal for `wasm32` builds).
+    pub fn from_embedded(icons: HashMap<String, Vec<u8>>) -> Self {
+        Self {
+            icon_dirs: Vec::new(),
+            cache: RwLock::new(icons),
         }
     }
 
@@ -195,6 +204,20 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
 
 /// Locate and register Zinc's bundled Google Fonts variable TTFs with GPUI's text system.
 pub fn register_bundled_fonts(cx: &mut App) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        static INTER_TTF: &[u8] = include_bytes!("../../../../gpui-ui/assets/fonts/Inter-Variable.ttf");
+        static SERIF_TTF: &[u8] =
+            include_bytes!("../../../../gpui-ui/assets/fonts/SourceSerif4-Variable.ttf");
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(INTER_TTF),
+            Cow::Borrowed(SERIF_TTF),
+        ]);
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let dirs = discover_font_dirs();
 
     const FONT_FILES: &[&str] = &[
@@ -226,6 +249,7 @@ pub fn register_bundled_fonts(cx: &mut App) {
 
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
+    }
     }
 }
 
