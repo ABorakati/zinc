@@ -674,6 +674,7 @@ struct LoadedPluginRecord {
 /// memory-light when no WASM plugin binaries are active.
 pub struct PluginHostRuntime {
     sandbox: OnceLock<Result<WasmSandboxEngine, String>>,
+    plugins_dir: Option<PathBuf>,
     cache_dir: PathBuf,
     state_file: Option<PathBuf>,
     grants_file: Option<PathBuf>,
@@ -702,6 +703,7 @@ impl PluginHostRuntime {
         let user_dir = user_plugins_dir();
         Self {
             sandbox: OnceLock::new(),
+            plugins_dir: user_dir.clone(),
             cache_dir: default_cwasm_cache_dir().join("plugins"),
             state_file: user_dir.as_ref().map(|d| d.join("state.json")),
             grants_file: user_dir.as_ref().map(|d| d.join("grants.json")),
@@ -846,8 +848,19 @@ impl PluginHostRuntime {
                 .insert(id.clone(), rec.static_mcp_tools.clone());
         }
 
+        let plugins_dir = base_dir
+            .clone()
+            .or_else(|| {
+                roots
+                    .iter()
+                    .find(|(_, is_sample)| !*is_sample)
+                    .map(|(p, _)| p.clone())
+            })
+            .or_else(user_plugins_dir);
+
         Ok(Self {
             sandbox: OnceLock::new(),
+            plugins_dir,
             cache_dir,
             state_file,
             grants_file,
@@ -976,6 +989,328 @@ impl PluginHostRuntime {
         rec.summary.enabled = enabled;
         self.persist_enabled_state();
         Ok(enabled)
+    }
+
+    /// Installs (or upgrades) a Zinc plugin from:
+    /// - a plugin directory containing `manifest.json` and its entry `.wasm` file,
+    /// - a `manifest.json` file inside a plugin directory, or
+    /// - a `.znplugin`, `.zplugin`, or `.zip` archive containing `manifest.json`.
+    ///
+    /// Validates the manifest and entry binary strictly (preventing path traversal),
+    /// copies the package into `plugins_dir/<safe_id>`, registers it in runtime state,
+    /// persists `state.json` and `grants.json`, starts it if enabled, and returns its summary.
+    pub fn install_plugin_from_path(&mut self, source: &Path) -> Result<PluginSummary> {
+        if !source.exists() {
+            bail!("plugin source does not exist: {}", source.display());
+        }
+
+        let plugins_dir = self
+            .plugins_dir
+            .clone()
+            .or_else(user_plugins_dir)
+            .ok_or_else(|| anyhow::anyhow!("plugin install directory is not configured"))?;
+        fs::create_dir_all(&plugins_dir).with_context(|| {
+            format!(
+                "failed to create plugins directory {}",
+                plugins_dir.display()
+            )
+        })?;
+        self.plugins_dir = Some(plugins_dir.clone());
+        if self.state_file.is_none() {
+            self.state_file = Some(plugins_dir.join("state.json"));
+        }
+        if self.grants_file.is_none() {
+            self.grants_file = Some(plugins_dir.join("grants.json"));
+        }
+        if self.prefs_dir.is_none() {
+            self.prefs_dir = Some(plugins_dir.join("prefs"));
+        }
+        if self.mcp_exposure_file.is_none() {
+            self.mcp_exposure_file = Some(plugins_dir.join("mcp-exposure.json"));
+        }
+        if let Ok(mut st) = self.shared_imports.lock() {
+            if st.data_root.is_none() {
+                st.data_root = Some(plugins_dir.join("data"));
+            }
+            if st.temp_root.is_none() {
+                st.temp_root = Some(plugins_dir.join("temp"));
+            }
+            if st.prefs_dir.is_none() {
+                st.prefs_dir = self.prefs_dir.clone();
+            }
+            if st.secrets_dir.is_none() {
+                st.secrets_dir = Some(plugins_dir.join("secrets"));
+            }
+        }
+
+        // Resolve source to a validated package root directory (extracting ZIP archives to a temp staging dir).
+        let mut temp_staging: Option<PathBuf> = None;
+        let source_root: PathBuf = if source.is_dir() {
+            source.to_path_buf()
+        } else if source.is_file() {
+            let file_name = source
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if file_name.eq_ignore_ascii_case("manifest.json") {
+                source
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| anyhow::anyhow!("manifest.json has no parent directory"))?
+            } else {
+                let ext = source
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let bytes = fs::read(source)
+                    .with_context(|| format!("failed to read {}", source.display()))?;
+                let looks_zip = matches!(ext.as_str(), "zip" | "znplugin" | "zplugin")
+                    || is_zip_archive(&bytes);
+                if !looks_zip {
+                    bail!(
+                        "unsupported plugin file '{}': expected a plugin folder, manifest.json, or .znplugin / .zip package",
+                        source.display()
+                    );
+                }
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let staging = std::env::temp_dir().join(format!(
+                    "zinc-plugin-install-{}-{nanos}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&staging).with_context(|| {
+                    format!("failed to create staging directory {}", staging.display())
+                })?;
+                temp_staging = Some(staging.clone());
+                if let Err(err) = extract_plugin_zip(&bytes, &staging) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(err);
+                }
+                staging
+            }
+        } else {
+            bail!(
+                "plugin source must be a directory, manifest.json, or .znplugin/.zip archive: {}",
+                source.display()
+            );
+        };
+
+        let result = (|| -> Result<PluginSummary> {
+            let manifest_path = source_root.join("manifest.json");
+            if !manifest_path.is_file() {
+                bail!("manifest.json not found in plugin package");
+            }
+            let raw_manifest = fs::read_to_string(&manifest_path)
+                .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+            let (manifest, _full_json, _wasm_rel) =
+                validate_plugin_manifest_json(&raw_manifest, &source_root)?;
+            let id = manifest.id.clone();
+
+            let dest_dir = plugins_dir.join(safe_plugin_filename(&id));
+            let same_dir = fs::canonicalize(&source_root)
+                .ok()
+                .zip(fs::canonicalize(&dest_dir).ok())
+                .is_some_and(|(a, b)| a == b);
+
+            let prev_grants = self.plugins.get(&id).map(|r| r.grants.clone());
+            let prev_mcp_exposed = self.plugins.get(&id).is_some_and(|r| r.mcp_exposed);
+
+            if self.plugins.contains_key(&id) {
+                let _ = self.stop_plugin(&id);
+            }
+
+            // Clear stale AOT cache on install/upgrade so new .wasm binaries recompile cleanly.
+            let stale_cwasm = cwasm_path_for(&self.cache_dir, &id);
+            if stale_cwasm.is_file() {
+                let _ = fs::remove_file(&stale_cwasm);
+            }
+
+            if !same_dir {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let copy_staging = plugins_dir.join(format!(
+                    ".install-{}-{nanos}",
+                    safe_plugin_filename(&id)
+                ));
+                if let Err(err) = copy_plugin_dir_safe(&source_root, &copy_staging) {
+                    let _ = fs::remove_dir_all(&copy_staging);
+                    return Err(err);
+                }
+                if dest_dir.exists() {
+                    fs::remove_dir_all(&dest_dir).with_context(|| {
+                        format!(
+                            "failed to replace existing plugin directory {}",
+                            dest_dir.display()
+                        )
+                    })?;
+                }
+                if let Err(rename_err) = fs::rename(&copy_staging, &dest_dir) {
+                    let _ = fs::remove_dir_all(&copy_staging);
+                    return Err(rename_err).with_context(|| {
+                        format!(
+                            "failed to finalize plugin install at {}",
+                            dest_dir.display()
+                        )
+                    });
+                }
+            }
+
+            let mut saved_enabled = HashMap::new();
+            saved_enabled.insert(id.clone(), true);
+
+            let mut saved_grants = HashMap::new();
+            let declared = declared_permissions(&manifest);
+            let merged_grants = if let Some(mut existing) = prev_grants {
+                for cap in &declared.capabilities {
+                    if !existing.capabilities.iter().any(|c| c == cap) {
+                        existing.capabilities.push(cap.clone());
+                    }
+                }
+                for host in &declared.net_hosts {
+                    if !existing.net_hosts.iter().any(|h| h == host) {
+                        existing.net_hosts.push(host.clone());
+                    }
+                }
+                existing
+            } else {
+                Grants {
+                    capabilities: declared.capabilities.clone(),
+                    net_hosts: declared.net_hosts.clone(),
+                }
+            };
+            saved_grants.insert(id.clone(), merged_grants);
+
+            let mut saved_mcp_exposure = HashMap::new();
+            saved_mcp_exposure.insert(id.clone(), prev_mcp_exposed);
+
+            let installed_manifest = dest_dir.join("manifest.json");
+            let record = load_plugin_record(
+                &dest_dir,
+                &installed_manifest,
+                &self.cache_dir,
+                self.prefs_dir.as_deref(),
+                false,
+                &saved_enabled,
+                &saved_grants,
+                &saved_mcp_exposure,
+            )?;
+
+            if let Ok(mut st) = self.shared_imports.lock() {
+                st.grants.insert(id.clone(), record.grants.clone());
+                st.manifests.insert(id.clone(), record.manifest.clone());
+                st.default_prefs
+                    .insert(id.clone(), record.default_prefs.clone());
+                st.user_prefs.insert(id.clone(), record.user_prefs.clone());
+                st.plugin_dirs
+                    .insert(id.clone(), record.summary.plugin_dir.clone());
+                st.static_mcp_tools
+                    .insert(id.clone(), record.static_mcp_tools.clone());
+            }
+
+            let should_start = record.summary.enabled
+                && record
+                    .summary
+                    .wasm_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_file());
+            self.plugins.insert(id.clone(), record);
+
+            self.persist_enabled_state();
+            self.persist_grants();
+            self.persist_mcp_exposure();
+
+            if should_start {
+                if let Err(err) = self.start_plugin(&id) {
+                    log::warn!("installed plugin '{id}' could not start immediately: {err:#}");
+                }
+            }
+
+            Ok(self
+                .plugins
+                .get(&id)
+                .expect("just-inserted plugin record")
+                .summary
+                .clone())
+        })();
+
+        if let Some(staging) = temp_staging {
+            let _ = fs::remove_dir_all(&staging);
+        }
+
+        result
+    }
+
+    /// Uninstalls a plugin by ID, returning its display name.
+    ///
+    /// Stops any live instance, removes it from runtime state, grants, enabled state,
+    /// deletes its `prefs/<id>.json` and `.cwasm` cache file, and removes its package
+    /// directory on disk ONLY when strictly inside `self.plugins_dir`.
+    pub fn uninstall_plugin(&mut self, id: &str) -> Result<String> {
+        let (plugin_name, plugin_dir) = {
+            let rec = self
+                .plugins
+                .get(id)
+                .with_context(|| format!("unknown plugin id: {id}"))?;
+            (rec.summary.name.clone(), rec.summary.plugin_dir.clone())
+        };
+
+        let _ = self.stop_plugin(id);
+        self.plugins.remove(id);
+        self.runtime_contributions.retain(|c| c.plugin_id != id);
+
+        if let Ok(mut st) = self.shared_imports.lock() {
+            st.grants.remove(id);
+            st.manifests.remove(id);
+            st.default_prefs.remove(id);
+            st.user_prefs.remove(id);
+            st.plugin_dirs.remove(id);
+            st.static_mcp_tools.remove(id);
+            st.runtime_mcp_tools.remove(id);
+            st.removed_static_mcp_tools.remove(id);
+            st.reader_subscriptions.remove(id);
+            st.runtime_contributions.retain(|c| c.plugin_id != id);
+        }
+
+        // Delete package files ONLY if the plugin directory lives strictly inside `self.plugins_dir`.
+        if let Some(ref root_dir) = self.plugins_dir {
+            if root_dir.exists() && plugin_dir.exists() {
+                if let (Ok(canon_root), Ok(canon_plugin)) =
+                    (fs::canonicalize(root_dir), fs::canonicalize(&plugin_dir))
+                {
+                    if canon_plugin.starts_with(&canon_root) && canon_plugin != canon_root {
+                        fs::remove_dir_all(&canon_plugin).with_context(|| {
+                            format!(
+                                "failed to delete installed plugin directory {}",
+                                canon_plugin.display()
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref prefs_dir) = self.prefs_dir {
+            let prefs_file = prefs_file_for(prefs_dir, id);
+            if prefs_file.is_file() {
+                let _ = fs::remove_file(&prefs_file);
+            }
+        }
+
+        let cwasm_file = cwasm_path_for(&self.cache_dir, id);
+        if cwasm_file.is_file() {
+            let _ = fs::remove_file(&cwasm_file);
+        }
+
+        self.persist_enabled_state();
+        self.persist_grants();
+        self.persist_mcp_exposure();
+
+        Ok(plugin_name)
     }
 
     // =========================================================================
@@ -3050,6 +3385,762 @@ fn find_samples_plugins_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+// ============================================================================
+// Plugin Package Validation, Safe Copy, and Pure-Rust ZIP + RFC 1951 Deflate
+// ============================================================================
+
+const MAX_ZIP_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_EXTRACTED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4_096;
+
+fn is_valid_plugin_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.contains("..") {
+        return false;
+    }
+    if let Some((local, domain)) = id.split_once('@') {
+        return !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    }
+    // GUID in braces: `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
+    if let Some(inner) = id.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let parts: Vec<&str> = inner.split('-').collect();
+        if parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 4
+            && parts[2].len() == 4
+            && parts[3].len() == 4
+            && parts[4].len() == 12
+        {
+            return parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+    false
+}
+
+fn is_valid_semver_basic(version: &str) -> bool {
+    let core = version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default();
+    let mut parts = core.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => {
+            !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Validates and normalizes a relative path inside a plugin package or ZIP archive.
+/// Rejects absolute paths, drive letters, NUL bytes, backslashes, and `..` traversal.
+fn sanitize_relative_package_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains(':') {
+        bail!("invalid package path '{raw}'");
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        bail!("absolute package path is not allowed: '{raw}'");
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            bail!("path traversal '..' is not allowed in plugin package: '{raw}'");
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        bail!("empty package path '{raw}'");
+    }
+    Ok(out)
+}
+
+fn validate_plugin_manifest_json(
+    raw: &str,
+    plugin_root: &Path,
+) -> Result<(PluginManifest, Value, PathBuf)> {
+    let full_json: Value =
+        serde_json::from_str(raw).context("manifest.json is not valid JSON")?;
+    if !full_json.is_object() {
+        bail!("manifest.json must be a JSON object");
+    }
+    let manifest_version = full_json
+        .get("manifest_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("manifest.json missing integer manifest_version"))?;
+    if manifest_version != 1 {
+        bail!("unsupported manifest_version {manifest_version} (expected 1)");
+    }
+
+    let manifest: PluginManifest =
+        serde_json::from_value(full_json.clone()).context("invalid plugin manifest structure")?;
+
+    if !is_valid_plugin_id(manifest.id.trim()) {
+        bail!(
+            "invalid plugin id '{}': expected an email-style id (e.g. name@example.org) or {{GUID}}",
+            manifest.id
+        );
+    }
+    let trimmed_name = manifest.name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > 80 {
+        bail!("manifest.json must specify a non-empty name (1..=80 characters)");
+    }
+    if !is_valid_semver_basic(manifest.version.trim()) {
+        bail!(
+            "invalid plugin version '{}': expected semantic version (e.g. 1.0.0)",
+            manifest.version
+        );
+    }
+
+    let wasm_rel_str = full_json
+        .pointer("/main/wasm")
+        .and_then(Value::as_str)
+        .or_else(|| full_json.get("entry").and_then(Value::as_str))
+        .ok_or_else(|| anyhow::anyhow!("manifest.json missing main.wasm entry"))?;
+    let wasm_rel = sanitize_relative_package_path(wasm_rel_str)
+        .with_context(|| format!("invalid main.wasm path '{wasm_rel_str}'"))?;
+    if wasm_rel.extension().and_then(|e| e.to_str()) != Some("wasm") {
+        bail!("plugin entry '{}' must be a .wasm file", wasm_rel.display());
+    }
+
+    let full_wasm = plugin_root.join(&wasm_rel);
+    if !full_wasm.is_file() {
+        bail!(
+            "plugin entry '{}' not found in package",
+            wasm_rel.display()
+        );
+    }
+    let canon_root = fs::canonicalize(plugin_root).with_context(|| {
+        format!(
+            "failed to resolve plugin package root {}",
+            plugin_root.display()
+        )
+    })?;
+    let canon_wasm = fs::canonicalize(&full_wasm).with_context(|| {
+        format!(
+            "failed to resolve plugin entry {}",
+            full_wasm.display()
+        )
+    })?;
+    if !canon_wasm.starts_with(&canon_root) {
+        bail!(
+            "plugin entry '{}' escapes the plugin package directory",
+            wasm_rel.display()
+        );
+    }
+
+    // Validate all declared & optional permissions through `zn-plugin-sup`.
+    let declared = declared_permissions(&manifest);
+    for cap in declared
+        .capabilities
+        .iter()
+        .chain(declared.optional_capabilities.iter())
+    {
+        if !is_known_capability(cap) && !is_supported_host_capability(cap) {
+            bail!("manifest declares unknown permission capability '{cap}'");
+        }
+    }
+    for host in declared
+        .net_hosts
+        .iter()
+        .chain(declared.optional_net_hosts.iter())
+    {
+        zn_plugin_sup::parse_host_entry(host)
+            .map_err(|e| anyhow::anyhow!("manifest declares invalid net host '{host}': {e}"))?;
+    }
+
+    Ok((manifest, full_json, wasm_rel))
+}
+
+fn copy_plugin_dir_safe(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory {}", dst.display()))?;
+    for entry in fs::read_dir(src)
+        .with_context(|| format!("failed to read directory {}", src.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str == "." || name_str == ".." {
+            continue;
+        }
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "symbolic links are not allowed in plugin packages: {}",
+                src_path.display()
+            );
+        }
+        let dst_path = dst.join(&file_name);
+        if meta.is_dir() {
+            copy_plugin_dir_safe(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn is_zip_archive(bytes: &[u8]) -> bool {
+    bytes.len() >= 22
+        && (bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"))
+}
+
+struct ExtractedZipEntry {
+    rel_path: String,
+    data: Vec<u8>,
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| anyhow::anyhow!("truncated zip archive"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| anyhow::anyhow!("truncated zip archive"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn parse_zip_entries(bytes: &[u8]) -> Result<Vec<ExtractedZipEntry>> {
+    if bytes.len() > MAX_ZIP_ARCHIVE_BYTES {
+        bail!("plugin archive exceeds maximum allowed size");
+    }
+    if bytes.len() < 22 {
+        bail!("file is not a valid ZIP archive");
+    }
+
+    // Locate End of Central Directory (EOCD) signature `0x06054b50`.
+    let min_eocd = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if read_u32_le(bytes, pos)? == 0x0605_4b50 {
+            let comment_len = read_u16_le(bytes, pos + 20)? as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == min_eocd {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos.ok_or_else(|| anyhow::anyhow!("invalid ZIP archive: missing EOCD"))?;
+
+    let entry_count = read_u16_le(bytes, eocd + 10)? as usize;
+    let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16)? as usize;
+    if entry_count == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff {
+        bail!("ZIP64 plugin archives are not supported");
+    }
+    if entry_count > MAX_ZIP_ENTRIES {
+        bail!("plugin archive contains too many entries ({entry_count})");
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| anyhow::anyhow!("corrupt ZIP central directory"))?;
+    if cd_end > eocd {
+        bail!("corrupt ZIP central directory bounds");
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut total_uncompressed: usize = 0;
+    let mut cursor = cd_offset;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end || read_u32_le(bytes, cursor)? != 0x0201_4b50 {
+            bail!("corrupt ZIP central directory header");
+        }
+        let flags = read_u16_le(bytes, cursor + 8)?;
+        if (flags & 0x0001) != 0 {
+            bail!("encrypted ZIP plugin archives are not supported");
+        }
+        let method = read_u16_le(bytes, cursor + 10)?;
+        let expected_crc = read_u32_le(bytes, cursor + 16)?;
+        let comp_size = read_u32_le(bytes, cursor + 20)? as usize;
+        let uncomp_size = read_u32_le(bytes, cursor + 24)? as usize;
+        let name_len = read_u16_le(bytes, cursor + 28)? as usize;
+        let extra_len = read_u16_le(bytes, cursor + 30)? as usize;
+        let comment_len = read_u16_le(bytes, cursor + 32)? as usize;
+        let local_offset = read_u32_le(bytes, cursor + 42)? as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        let next_cursor = name_end + extra_len + comment_len;
+        if next_cursor > cd_end {
+            bail!("truncated ZIP central directory entry");
+        }
+        let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| anyhow::anyhow!("plugin archive entry name is not valid UTF-8"))?;
+        cursor = next_cursor;
+
+        // Skip directory entries (still validate against path traversal first!).
+        if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            let trimmed = raw_name.trim_end_matches(['/', '\\']);
+            if !trimmed.is_empty() {
+                let _ = sanitize_relative_package_path(trimmed)?;
+            }
+            continue;
+        }
+        let _ = sanitize_relative_package_path(raw_name)?;
+
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            bail!("plugin archive entry '{raw_name}' exceeds size limit");
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(uncomp_size)
+            .ok_or_else(|| anyhow::anyhow!("plugin archive exceeds unpacked size limit"))?;
+        if total_uncompressed > MAX_ZIP_EXTRACTED_BYTES {
+            bail!("plugin archive exceeds maximum unpacked size limit");
+        }
+
+        if local_offset + 30 > cd_offset || read_u32_le(bytes, local_offset)? != 0x0403_4b50 {
+            bail!("corrupt ZIP local file header for '{raw_name}'");
+        }
+        let local_name_len = read_u16_le(bytes, local_offset + 26)? as usize;
+        let local_extra_len = read_u16_le(bytes, local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| anyhow::anyhow!("truncated ZIP entry data for '{raw_name}'"))?;
+        if data_end > cd_offset {
+            bail!("ZIP entry data overlaps central directory for '{raw_name}'");
+        }
+        let comp_slice = &bytes[data_start..data_end];
+
+        let data = match method {
+            0 => {
+                if comp_size != uncomp_size {
+                    bail!("corrupt stored ZIP entry '{raw_name}'");
+                }
+                comp_slice.to_vec()
+            }
+            8 => inflate_raw_deflate(comp_slice, uncomp_size)?,
+            other => bail!("unsupported ZIP compression method {other} for '{raw_name}'"),
+        };
+        if data.len() != uncomp_size {
+            bail!(
+                "ZIP entry '{raw_name}' unpacked size mismatch (expected {uncomp_size}, got {})",
+                data.len()
+            );
+        }
+        if crc32_ieee(&data) != expected_crc {
+            bail!("ZIP entry '{raw_name}' failed CRC-32 check");
+        }
+
+        entries.push(ExtractedZipEntry {
+            rel_path: raw_name.replace('\\', "/"),
+            data,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn extract_plugin_zip(bytes: &[u8], dest_dir: &Path) -> Result<()> {
+    let entries = parse_zip_entries(bytes)?;
+    if entries.is_empty() {
+        bail!("plugin archive is empty");
+    }
+
+    // Support both root-level `manifest.json` and single top-level wrapper folder `<dir>/manifest.json`.
+    let has_root_manifest = entries.iter().any(|e| {
+        sanitize_relative_package_path(&e.rel_path)
+            .ok()
+            .is_some_and(|p| p == Path::new("manifest.json"))
+    });
+    let strip_prefix: Option<String> = if has_root_manifest {
+        None
+    } else {
+        let mut common_top: Option<String> = None;
+        let mut all_share_top = true;
+        for e in &entries {
+            let clean = sanitize_relative_package_path(&e.rel_path)?;
+            let mut comps = clean.components();
+            let first = comps.next().and_then(|c| c.as_os_str().to_str());
+            let has_second = comps.next().is_some();
+            if let (Some(top), true) = (first, has_second) {
+                match &common_top {
+                    None => common_top = Some(top.to_owned()),
+                    Some(prev) if prev == top => {}
+                    Some(_) => {
+                        all_share_top = false;
+                        break;
+                    }
+                }
+            } else {
+                all_share_top = false;
+                break;
+            }
+        }
+        if all_share_top {
+            common_top.filter(|top| {
+                let expected = PathBuf::from(top).join("manifest.json");
+                entries.iter().any(|e| {
+                    sanitize_relative_package_path(&e.rel_path)
+                        .ok()
+                        .is_some_and(|p| p == expected)
+                })
+            })
+        } else {
+            None
+        }
+    };
+
+    for entry in entries {
+        let clean = sanitize_relative_package_path(&entry.rel_path)?;
+        let rel = if let Some(ref top) = strip_prefix {
+            clean
+                .strip_prefix(top)
+                .map(Path::to_path_buf)
+                .unwrap_or(clean)
+        } else {
+            clean
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest_dir.join(&rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, &entry.data)
+            .with_context(|| format!("failed to extract {}", rel.display()))?;
+    }
+    Ok(())
+}
+
+// ---- Pure-Rust RFC 1951 raw DEFLATE decoder (BTYPE 0, 1, 2) ----
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn ensure_bits(&mut self, n: u8) -> Result<()> {
+        while self.bit_count < n {
+            let Some(&b) = self.data.get(self.byte_pos) else {
+                bail!("unexpected end of compressed deflate stream");
+            };
+            self.byte_pos += 1;
+            self.bit_buf |= (b as u32) << self.bit_count;
+            self.bit_count += 8;
+        }
+        Ok(())
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ensure_bits(n)?;
+        let val = self.bit_buf & ((1u32 << n) - 1);
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+        Ok(val)
+    }
+
+    fn read_bit(&mut self) -> Result<u32> {
+        self.read_bits(1)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bit_count % 8;
+        self.bit_buf >>= drop;
+        self.bit_count -= drop;
+    }
+
+    fn read_aligned_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        self.align_byte();
+        let mut out = Vec::with_capacity(len);
+        while self.bit_count >= 8 && out.len() < len {
+            out.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+        let rem = len - out.len();
+        if rem > 0 {
+            let end = self
+                .byte_pos
+                .checked_add(rem)
+                .ok_or_else(|| anyhow::anyhow!("deflate stored block length overflow"))?;
+            let slice = self
+                .data
+                .get(self.byte_pos..end)
+                .ok_or_else(|| anyhow::anyhow!("truncated deflate stored block"))?;
+            out.extend_from_slice(slice);
+            self.byte_pos = end;
+        }
+        Ok(out)
+    }
+}
+
+struct CanonicalHuffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl CanonicalHuffman {
+    fn from_lengths(lengths: &[u8]) -> Result<Self> {
+        let mut counts = [0u16; 16];
+        let mut max_len = 0usize;
+        for &len in lengths {
+            if len > 15 {
+                bail!("invalid Huffman code length {len}");
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+                max_len = max_len.max(len as usize);
+            }
+        }
+        if max_len == 0 {
+            return Ok(Self {
+                counts,
+                symbols: Vec::new(),
+            });
+        }
+        let mut left: i32 = 1;
+        for &c in &counts[1..=15] {
+            left = (left << 1) - (c as i32);
+            if left < 0 {
+                bail!("oversubscribed Huffman table");
+            }
+        }
+        let mut offsets = [0usize; 16];
+        let mut total = 0usize;
+        for bits in 1..=15 {
+            offsets[bits] = total;
+            total += counts[bits] as usize;
+        }
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = offsets[len as usize];
+                symbols[idx] = sym as u16;
+                offsets[len as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16> {
+        let mut code: u32 = 0;
+        let mut first: u32 = 0;
+        let mut index: usize = 0;
+        for len in 1..=15 {
+            code |= reader.read_bit()?;
+            let count = self.counts[len] as u32;
+            if code < first + count {
+                return Ok(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        bail!("invalid Huffman symbol in deflate stream")
+    }
+}
+
+fn inflate_raw_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    const LENGTH_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut reader = BitReader::new(input);
+    let mut out = Vec::with_capacity(max_output.min(64 * 1024));
+
+    loop {
+        let bfinal = reader.read_bit()?;
+        let btype = reader.read_bits(2)?;
+        match btype {
+            0 => {
+                let hdr = reader.read_aligned_bytes(4)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                if (len as u16) != !nlen {
+                    bail!("corrupt stored deflate block (LEN/NLEN mismatch)");
+                }
+                if out.len() + len > max_output {
+                    bail!("deflate output exceeds declared size limit");
+                }
+                let raw = reader.read_aligned_bytes(len)?;
+                out.extend_from_slice(&raw);
+            }
+            1 | 2 => {
+                let (litlen_table, dist_table) = if btype == 1 {
+                    let mut litlen = [0u8; 288];
+                    litlen[0..=143].fill(8);
+                    litlen[144..=255].fill(9);
+                    litlen[256..=279].fill(7);
+                    litlen[280..=287].fill(8);
+                    let dist = [5u8; 32];
+                    (
+                        CanonicalHuffman::from_lengths(&litlen)?,
+                        CanonicalHuffman::from_lengths(&dist)?,
+                    )
+                } else {
+                    let hlit = reader.read_bits(5)? as usize + 257;
+                    let hdist = reader.read_bits(5)? as usize + 1;
+                    let hclen = reader.read_bits(4)? as usize + 4;
+                    if hlit > 286 || hdist > 30 {
+                        bail!("invalid dynamic Huffman header counts");
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for i in 0..hclen {
+                        cl_lens[CL_ORDER[i]] = reader.read_bits(3)? as u8;
+                    }
+                    let cl_table = CanonicalHuffman::from_lengths(&cl_lens)?;
+                    let total_codes = hlit + hdist;
+                    let mut all_lens = Vec::with_capacity(total_codes);
+                    while all_lens.len() < total_codes {
+                        let sym = cl_table.decode(&mut reader)?;
+                        match sym {
+                            0..=15 => all_lens.push(sym as u8),
+                            16 => {
+                                let prev = *all_lens
+                                    .last()
+                                    .ok_or_else(|| anyhow::anyhow!("invalid RLE code 16"))?;
+                                let repeat = reader.read_bits(2)? as usize + 3;
+                                if all_lens.len() + repeat > total_codes {
+                                    bail!("dynamic Huffman code lengths overflow");
+                                }
+                                all_lens.resize(all_lens.len() + repeat, prev);
+                            }
+                            17 => {
+                                let repeat = reader.read_bits(3)? as usize + 3;
+                                if all_lens.len() + repeat > total_codes {
+                                    bail!("dynamic Huffman code lengths overflow");
+                                }
+                                all_lens.resize(all_lens.len() + repeat, 0);
+                            }
+                            18 => {
+                                let repeat = reader.read_bits(7)? as usize + 11;
+                                if all_lens.len() + repeat > total_codes {
+                                    bail!("dynamic Huffman code lengths overflow");
+                                }
+                                all_lens.resize(all_lens.len() + repeat, 0);
+                            }
+                            _ => bail!("invalid code-length symbol {sym}"),
+                        }
+                    }
+                    (
+                        CanonicalHuffman::from_lengths(&all_lens[..hlit])?,
+                        CanonicalHuffman::from_lengths(&all_lens[hlit..])?,
+                    )
+                };
+
+                loop {
+                    let sym = litlen_table.decode(&mut reader)?;
+                    match sym {
+                        0..=255 => {
+                            if out.len() >= max_output {
+                                bail!("deflate output exceeds declared size limit");
+                            }
+                            out.push(sym as u8);
+                        }
+                        256 => break,
+                        257..=285 => {
+                            let idx = (sym - 257) as usize;
+                            let length = LENGTH_BASE[idx] as usize
+                                + reader.read_bits(LENGTH_EXTRA[idx])? as usize;
+                            let dist_sym = dist_table.decode(&mut reader)? as usize;
+                            if dist_sym >= DIST_BASE.len() {
+                                bail!("invalid deflate distance symbol {dist_sym}");
+                            }
+                            let distance = DIST_BASE[dist_sym] as usize
+                                + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                            if distance == 0 || distance > out.len() {
+                                bail!("invalid deflate backreference distance {distance}");
+                            }
+                            if out.len() + length > max_output {
+                                bail!("deflate output exceeds declared size limit");
+                            }
+                            for _ in 0..length {
+                                let b = out[out.len() - distance];
+                                out.push(b);
+                            }
+                        }
+                        _ => bail!("invalid deflate literal/length symbol {sym}"),
+                    }
+                }
+            }
+            _ => bail!("invalid deflate block type {btype}"),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3954,6 +5045,352 @@ mod tests {
                 other => panic!("expected WIT permission-denied for {iface}.{func}, got {other:?}"),
             }
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], u16, &[u8])]) -> Vec<u8> {
+        // Each tuple: (name, raw_data, method, payload_bytes)
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, raw, method, payload) in entries {
+            let local_offset = out.len() as u32;
+            let crc = crc32_ieee(raw);
+            let name_bytes = name.as_bytes();
+            let comp_len = payload.len() as u32;
+            let uncomp_len = raw.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&uncomp_len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(payload);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&comp_len.to_le_bytes());
+            central.extend_from_slice(&uncomp_len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn deflate_stored_block(raw: &[u8]) -> Vec<u8> {
+        // RFC 1951 BFINAL=1, BTYPE=00 (stored block inside a valid deflate stream)
+        assert!(raw.len() <= u16::MAX as usize);
+        let len = raw.len() as u16;
+        let nlen = !len;
+        let mut out = Vec::with_capacity(5 + raw.len());
+        out.push(0x01); // BFINAL=1, BTYPE=00
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    #[test]
+    fn install_and_uninstall_plugin_from_folder_and_manifest_file() {
+        let tmp = temp_test_dir("install-folder");
+        let plugins_root = tmp.join("plugins");
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&plugins_root).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let src_dir = tmp.join("source-plugin");
+        fs::create_dir_all(src_dir.join("locales")).unwrap();
+        let manifest_v1 = json!({
+            "manifest_version": 1,
+            "id": "folder-demo@zinc.test",
+            "name": "Folder Demo",
+            "version": "1.0.0",
+            "description": "Demo plugin installed from folder",
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin", "language": "rust" },
+            "permissions": { "capabilities": ["library.read"] },
+            "default_prefs": { "enabledFeature": true }
+        });
+        fs::write(
+            src_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest_v1).unwrap(),
+        )
+        .unwrap();
+        fs::write(src_dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(src_dir.join("locales").join("en-US.ftl"), "title = Folder Demo\n").unwrap();
+
+        let state_file = plugins_root.join("state.json");
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false)],
+            cache_dir.clone(),
+            Some(state_file.clone()),
+        )
+        .expect("discover empty");
+        assert!(host.list_plugins().is_empty());
+
+        // Install from folder
+        let summary = host
+            .install_plugin_from_path(&src_dir)
+            .expect("install from folder");
+        assert_eq!(summary.id, "folder-demo@zinc.test");
+        assert_eq!(summary.name, "Folder Demo");
+        assert_eq!(summary.version, "1.0.0");
+        assert!(summary.enabled);
+        assert!(summary.plugin_dir.starts_with(&plugins_root));
+        assert!(summary.plugin_dir.join("manifest.json").is_file());
+        assert!(summary.plugin_dir.join("plugin.wasm").is_file());
+        assert!(summary.plugin_dir.join("locales").join("en-US.ftl").is_file());
+        assert_eq!(host.list_plugins().len(), 1);
+        assert_eq!(
+            host.check_permission("folder-demo@zinc.test", "library.read"),
+            PermissionState::Granted
+        );
+
+        // Set a user pref and place a synthetic .cwasm file to verify uninstall cleans both
+        host.set_pref("folder-demo@zinc.test", "enabledFeature", json!(false))
+            .expect("set pref");
+        let prefs_file = plugins_root
+            .join("prefs")
+            .join("folder-demo@zinc.test.json");
+        assert!(prefs_file.is_file());
+        let cwasm_file = cwasm_path_for(&cache_dir, "folder-demo@zinc.test");
+        fs::write(&cwasm_file, b"fake-cwasm").unwrap();
+        assert!(cwasm_file.is_file());
+
+        // Upgrade by installing via manifest.json file directly
+        let mut manifest_v2 = manifest_v1.clone();
+        manifest_v2["version"] = json!("1.1.0");
+        fs::write(
+            src_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest_v2).unwrap(),
+        )
+        .unwrap();
+        let upgraded = host
+            .install_plugin_from_path(&src_dir.join("manifest.json"))
+            .expect("upgrade via manifest.json");
+        assert_eq!(upgraded.version, "1.1.0");
+        assert!(!cwasm_file.exists(), "upgrade must clear stale .cwasm cache");
+        fs::write(&cwasm_file, b"fake-cwasm-v2").unwrap();
+
+        // Uninstall and verify everything is cleanly removed
+        let installed_dir = upgraded.plugin_dir.clone();
+        let uninstalled_name = host
+            .uninstall_plugin("folder-demo@zinc.test")
+            .expect("uninstall");
+        assert_eq!(uninstalled_name, "Folder Demo");
+        assert!(host.list_plugins().is_empty());
+        assert!(host.get_plugin("folder-demo@zinc.test").is_none());
+        assert!(host.grants("folder-demo@zinc.test").is_none());
+        assert!(!installed_dir.exists(), "installed plugin dir must be deleted");
+        assert!(!prefs_file.exists(), "plugin prefs file must be deleted");
+        assert!(!cwasm_file.exists(), "plugin .cwasm cache must be deleted");
+        assert!(src_dir.is_dir(), "original source directory must remain untouched");
+
+        // Persisted state.json & grants.json no longer mention the uninstalled plugin
+        let saved_state = fs::read_to_string(&state_file).unwrap();
+        assert!(!saved_state.contains("folder-demo@zinc.test"));
+        let saved_grants = fs::read_to_string(plugins_root.join("grants.json")).unwrap();
+        assert!(!saved_grants.contains("folder-demo@zinc.test"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_and_uninstall_plugin_from_znplugin_zip_archive() {
+        let tmp = temp_test_dir("install-zip");
+        let plugins_root = tmp.join("plugins");
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&plugins_root).unwrap();
+
+        let manifest_bytes = serde_json::to_vec_pretty(&json!({
+            "manifest_version": 1,
+            "id": "zip-demo@zinc.test",
+            "name": "Zip Demo",
+            "version": "2.0.0",
+            "description": "Packaged in a .znplugin archive",
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "dist/plugin.wasm", "world": "plugin-core", "language": "js" },
+            "permissions": { "capabilities": ["library.read"] }
+        }))
+        .unwrap();
+        let wasm_bytes = b"\0asm\x01\0\0\0";
+        // Include a real fixed-Huffman deflated payload for "hello hello hello!" (RFC 1951 BTYPE=1)
+        let deflated_manifest = deflate_stored_block(&manifest_bytes);
+        // Also test fixed-Huffman deflate with backreferences via `inflate_raw_deflate`
+        let fixed_huffman_abc = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]; // "hello" in RFC 1951 fixed Huffman
+        assert_eq!(
+            inflate_raw_deflate(&fixed_huffman_abc, 64).unwrap(),
+            b"hello"
+        );
+
+        let zip_bytes = build_test_zip(&[
+            ("zip-demo/manifest.json", &manifest_bytes, 8, &deflated_manifest),
+            ("zip-demo/dist/plugin.wasm", wasm_bytes, 0, wasm_bytes),
+            ("zip-demo/assets/hello.txt", b"hello", 8, &fixed_huffman_abc),
+        ]);
+        let archive_path = tmp.join("zip-demo.znplugin");
+        fs::write(&archive_path, &zip_bytes).unwrap();
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false)],
+            cache_dir,
+            Some(plugins_root.join("state.json")),
+        )
+        .expect("discover");
+
+        let summary = host
+            .install_plugin_from_path(&archive_path)
+            .expect("install .znplugin");
+        assert_eq!(summary.id, "zip-demo@zinc.test");
+        assert_eq!(summary.name, "Zip Demo");
+        assert!(summary.enabled);
+        assert_eq!(
+            fs::read_to_string(summary.plugin_dir.join("assets").join("hello.txt")).unwrap(),
+            "hello"
+        );
+        assert!(summary.plugin_dir.join("dist").join("plugin.wasm").is_file());
+
+        let name = host.uninstall_plugin("zip-demo@zinc.test").expect("uninstall");
+        assert_eq!(name, "Zip Demo");
+        assert!(!summary.plugin_dir.exists());
+        assert!(host.list_plugins().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_rejects_invalid_manifest_missing_wasm_and_path_traversal() {
+        let tmp = temp_test_dir("install-reject");
+        let plugins_root = tmp.join("plugins");
+        fs::create_dir_all(&plugins_root).unwrap();
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false)],
+            tmp.join("cache"),
+            Some(plugins_root.join("state.json")),
+        )
+        .expect("discover");
+
+        // 1. Missing .wasm entry
+        let no_wasm = tmp.join("missing-wasm");
+        fs::create_dir_all(&no_wasm).unwrap();
+        fs::write(
+            no_wasm.join("manifest.json"),
+            serde_json::to_string(&json!({
+                "manifest_version": 1,
+                "id": "no-wasm@zinc.test",
+                "name": "No Wasm",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(host.install_plugin_from_path(&no_wasm).is_err());
+
+        // 2. Path traversal in main.wasm
+        let bad_entry = tmp.join("bad-entry");
+        fs::create_dir_all(&bad_entry).unwrap();
+        fs::write(tmp.join("outside.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            bad_entry.join("manifest.json"),
+            serde_json::to_string(&json!({
+                "manifest_version": 1,
+                "id": "bad-entry@zinc.test",
+                "name": "Bad Entry",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "../outside.wasm" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(host.install_plugin_from_path(&bad_entry).is_err());
+
+        // 3. Zip-slip traversal inside .zip
+        let evil_zip = build_test_zip(&[("../escape.txt", b"boom", 0, b"boom")]);
+        let evil_path = tmp.join("evil.zip");
+        fs::write(&evil_path, &evil_zip).unwrap();
+        assert!(host.install_plugin_from_path(&evil_path).is_err());
+
+        assert!(host.list_plugins().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn uninstall_external_dev_plugin_preserves_external_directory() {
+        let tmp = temp_test_dir("uninstall-ext");
+        let plugins_root = tmp.join("user-plugins");
+        let external_root = tmp.join("dev-plugins");
+        let ext_plugin = external_root.join("dev-sample");
+        fs::create_dir_all(&plugins_root).unwrap();
+        fs::create_dir_all(&ext_plugin).unwrap();
+        fs::write(
+            ext_plugin.join("manifest.json"),
+            serde_json::to_string(&json!({
+                "manifest_version": 1,
+                "id": "dev-sample@zinc.test",
+                "name": "Dev Sample",
+                "version": "0.1.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false), (external_root.clone(), true)],
+            tmp.join("cache"),
+            Some(plugins_root.join("state.json")),
+        )
+        .expect("discover");
+        assert!(host.get_plugin("dev-sample@zinc.test").is_some());
+
+        let name = host
+            .uninstall_plugin("dev-sample@zinc.test")
+            .expect("uninstall external plugin");
+        assert_eq!(name, "Dev Sample");
+        assert!(host.get_plugin("dev-sample@zinc.test").is_none());
+        assert!(
+            ext_plugin.join("manifest.json").is_file(),
+            "external dev plugin directory must NOT be deleted on uninstall"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

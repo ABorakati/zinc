@@ -1,23 +1,29 @@
 //! Cross-platform embedded native webview tab for HTML snapshots, EPUBs, and institutional
 //! library sign-in.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{InteractiveElement, canvas};
 use gpui::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, px,
+    Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_ui_state::AppState;
 use zn_ui_theme::bidi::{auto_bidi, safe_truncate_chars};
 use zn_ui_theme::platform::open_external_url;
-use zn_ui_theme::{
-    ButtonVariant, ThemeTokens, button, card_surface, icon, icon_button, v_divider, with_alpha,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_theme::{icon_button, v_divider, with_alpha};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, card_surface, icon};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::host::NativeWebViewHost;
 
 /// Returns `true` if an attachment should open in an embedded web tab (HTML snapshot or EPUB)
@@ -178,7 +184,9 @@ pub struct WebTabView {
     kind: WebTabKind,
     target_url: Option<String>,
     state: Entity<AppState>,
+    #[cfg(not(target_arch = "wasm32"))]
     host: Rc<RefCell<NativeWebViewHost>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     active: bool,
     overlay_open: bool,
     _state_subscription: Subscription,
@@ -197,6 +205,7 @@ impl WebTabView {
             let st = state.read(cx);
             st.open_dialog.is_some() || st.open_menu.is_some()
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let host = Rc::new(RefCell::new(NativeWebViewHost::new(
             tab_id.clone(),
             target_url.clone(),
@@ -217,6 +226,7 @@ impl WebTabView {
             kind,
             target_url,
             state,
+            #[cfg(not(target_arch = "wasm32"))]
             host,
             active: true,
             overlay_open,
@@ -230,20 +240,27 @@ impl WebTabView {
         self.apply_visibility();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn desired_visible(&self) -> bool {
         self.active && !self.overlay_open
     }
 
     fn apply_visibility(&self) {
-        let visible = self.desired_visible();
-        self.host.borrow_mut().set_visible(visible);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let visible = self.desired_visible();
+            self.host.borrow_mut().set_visible(visible);
+        }
     }
 
     fn title_and_subtitle(&self) -> (String, String, &'static str) {
-        let host_ref = self.host.borrow();
-        let live_title = host_ref.document_title();
-        let live_url = host_ref.current_url();
-        drop(host_ref);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (live_title, live_url) = {
+            let host_ref = self.host.borrow();
+            (host_ref.document_title(), host_ref.current_url())
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (live_title, live_url): (Option<String>, Option<String>) = (None, None);
 
         match &self.kind {
             WebTabKind::Snapshot { title, url, .. } => {
@@ -293,7 +310,11 @@ impl WebTabView {
     }
 
     fn open_in_browser(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
         let current = self.host.borrow().current_url();
+        #[cfg(target_arch = "wasm32")]
+        let current: Option<String> = None;
+
         if let Some(url) =
             external_browser_url(&self.kind, current.as_deref(), self.target_url.as_deref())
         {
@@ -304,6 +325,7 @@ impl WebTabView {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Render for WebTabView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx
@@ -623,6 +645,176 @@ impl Render for WebTabView {
                     .size_full(),
                 )
         };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.canvas)
+            .font_family(theme.font_sans.clone())
+            .child(toolbar)
+            .child(content_area)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Render for WebTabView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx
+            .try_global::<ThemeTokens>()
+            .cloned()
+            .unwrap_or_default();
+
+        let overlay_open = {
+            let st = self.state.read(cx);
+            st.open_dialog.is_some() || st.open_menu.is_some()
+        };
+        if self.overlay_open != overlay_open {
+            self.overlay_open = overlay_open;
+            self.apply_visibility();
+        }
+
+        let (title, subtitle, kind_icon) = self.title_and_subtitle();
+        let tab_id = self.tab_id.clone();
+        let display_title = auto_bidi(&safe_truncate_chars(&title, 72));
+        let display_subtitle = safe_truncate_chars(&subtitle, 42);
+        let browser_url = external_browser_url(&self.kind, None, self.target_url.as_deref());
+        let display_url = browser_url
+            .as_deref()
+            .map(|u| safe_truncate_chars(u, 96));
+
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .h(px(38.))
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(10.))
+            .bg(theme.topbar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .max_w(px(560.))
+                            .h(px(26.))
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(7.))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .px(px(10.))
+                            .child(icon(kind_icon, 13., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(display_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child(format!("· {display_subtitle}")),
+                            ),
+                    ),
+            )
+            .children(browser_url.as_ref().map(|_| {
+                button(
+                    SharedString::from(format!("web-open-browser-{tab_id}")),
+                    "Open in Browser",
+                    Some("external-link"),
+                    ButtonVariant::Outline,
+                    26.,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.open_in_browser();
+                }))
+            }));
+
+        let content_area = div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(theme.canvas)
+            .p(px(24.))
+            .child(
+                card_surface(&theme)
+                    .flex()
+                    .flex_col()
+                    .max_w(px(460.))
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(24.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .child(icon(kind_icon, 28., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(15. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(display_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Embedded web views are available in the Zinc desktop app. You can open this page directly in a browser tab instead.",
+                            ),
+                    )
+                    .children(display_url.map(|u| {
+                        div()
+                            .w_full()
+                            .rounded(px(6.))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .px(px(10.))
+                            .py(px(6.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.secondary_foreground)
+                            .child(u)
+                    }))
+                    .children(browser_url.as_ref().map(|_| {
+                        div().pt(px(4.)).child(
+                            button(
+                                SharedString::from(format!("web-fallback-open-{tab_id}")),
+                                "Open in Browser",
+                                Some("external-link"),
+                                ButtonVariant::Primary,
+                                32.,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.open_in_browser();
+                            })),
+                        )
+                    })),
+            );
 
         div()
             .flex()

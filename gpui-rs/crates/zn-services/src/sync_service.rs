@@ -1,28 +1,45 @@
 //! Zotero Web API v3 sync, optional WebDAV check, and direct Zotero `zotero.sqlite` importer.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::traits::HttpRequest;
+use zn_base::traits::{HttpBackend, SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
-use zn_db::files::storage::{FilesConfig, NativeFs, now_iso_utc, own_storage_dir};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::files::storage::{FilesConfig, NativeFs, own_storage_dir};
+use zn_db::files::storage::now_iso_utc;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::zotero::{import_zotero_with_fs, rebuild_search_index};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::client::is_precondition_failed;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::library::{user_ref, web_versions};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::pull::{PullContext, pull_once};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::push::{PushContext, pending_count, push_once};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::service::{
     FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
     reconcile_files, upload_missing,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::{UreqHttpBackend, encode_base64};
 
 /// Credentials and optional WebDAV endpoint for Zotero Cloud / WebDAV sync.
@@ -203,7 +220,7 @@ fn summarize_field_value(v: Option<&Value>) -> String {
 /// - `KeepBoth`: keeps the local item intact and creates a second item in `db` holding the remote
 ///   revision (or a conflict copy of the local item if `remote_data` was omitted).
 pub fn resolve_conflict(
-    db: &RusqliteBackend,
+    db: &dyn SqlBackend,
     conflict: &SyncConflict,
     resolution: ConflictResolution,
     remote_data: Option<&Map<String, Value>>,
@@ -335,6 +352,10 @@ pub fn resolve_conflict(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_impl {
+    use super::*;
+
 /// Perform one full two-way Zotero Web API v3 + attachment file sync cycle (validate key,
 /// pull remote changes, push local changes with 412 conflict retry, upload/reconcile/download
 /// attachments, optionally probe WebDAV, and return newly recorded conflicts).
@@ -350,11 +371,11 @@ pub fn run_full_zotero_sync(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<Ful
     run_full_zotero_sync_with_http(&db, Some(db_path), cfg, &http)
 }
 
-/// Core implementation of [`run_full_zotero_sync`] parameterized over an open [`RusqliteBackend`]
+/// Core implementation of [`run_full_zotero_sync`] parameterized over an open [`SqlBackend`]
 /// and [`HttpBackend`] so both production (`UreqHttpBackend`) and offline tests use the exact same
 /// `zn-sync` two-way sync pipeline.
 pub fn run_full_zotero_sync_with_http(
-    db: &RusqliteBackend,
+    db: &dyn SqlBackend,
     db_path: Option<&str>,
     cfg: &ZoteroSyncConfig,
     http: &dyn HttpBackend,
@@ -686,7 +707,7 @@ fn verify_webdav_endpoint(
 /// database and merged non-destructively into `dst_db` without altering `dst_db`'s schema version.
 pub fn import_zotero_sqlite(
     src_sqlite: &Path,
-    dst_db: &RusqliteBackend,
+    dst_db: &dyn SqlBackend,
 ) -> Result<ImportSummary> {
     if !src_sqlite.exists() {
         bail!("Zotero SQLite file not found: {}", src_sqlite.display());
@@ -936,8 +957,39 @@ fn merge_staged_into_target(staging: &dyn SqlBackend, dst: &dyn SqlBackend) -> R
         }
     }
 }
+} // mod native_impl
 
-#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_impl::{
+    import_zotero_sqlite, run_full_zotero_sync, run_full_zotero_sync_with_http, sync_library_once,
+};
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_full_zotero_sync(_db_path: &str, _cfg: &ZoteroSyncConfig) -> Result<FullSyncSummary> {
+    bail!("Zotero cloud sync from a file path is not available in browser WASM builds")
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_full_zotero_sync_with_http(
+    _db: &dyn SqlBackend,
+    _db_path: Option<&str>,
+    _cfg: &ZoteroSyncConfig,
+    _http: &dyn HttpBackend,
+) -> Result<FullSyncSummary> {
+    bail!("Full Zotero attachment sync is not available in browser WASM builds")
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn sync_library_once(_db_path: &str, _cfg: &ZoteroSyncConfig) -> Result<SyncSummary> {
+    bail!("Zotero cloud sync is not available in browser WASM builds")
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn import_zotero_sqlite(_src_sqlite: &Path, _dst_db: &dyn SqlBackend) -> Result<ImportSummary> {
+    bail!("Importing a local zotero.sqlite file is not available in browser WASM builds")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use serde_json::json;

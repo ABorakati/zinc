@@ -136,9 +136,12 @@ impl ZincApp {
             this.sync_reader_views(&state, cx);
             crate::sync_native_window_theme(cx.global::<ThemeTokens>());
             let drag = state.update(cx, |st, _| st.pending_drag_out.take());
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some((plain, html)) = drag {
                 let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = drag;
             cx.notify();
         })
         .detach();
@@ -1636,7 +1639,7 @@ impl ZincApp {
             )
     }
 
-    fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if !cx.has_active_drag() && self.dragging_pane.is_some() {
             self.dragging_pane = None;
         }
@@ -1671,6 +1674,15 @@ impl ZincApp {
                 st.sync_status.clone(),
             )
         };
+
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let responsive =
+            compute_responsive_library_panes(viewport_w, left_open, right_open, sidebar_w, itempane_w);
+        let eff_left_open = responsive.left_open;
+        let eff_right_open = responsive.right_open;
+        let eff_sidebar_w = responsive.sidebar_w;
+        let eff_itempane_w = responsive.inspector_w;
+        let center_min_w = responsive.center_min_w;
 
         let is_library = active_tab == ActiveTab::Library;
         let is_settings = active_tab == ActiveTab::Settings;
@@ -1709,8 +1721,8 @@ impl ZincApp {
             let mut has_inspector = false;
             let mut has_sidebar = false;
             for (stack_idx, st) in col.iter().enumerate() {
-                let vis = st.visible_panes(left_open, right_open);
-                if let Some(active_slot) = st.active_visible(left_open, right_open) {
+                let vis = st.visible_panes(eff_left_open, eff_right_open);
+                if let Some(active_slot) = st.active_visible(eff_left_open, eff_right_open) {
                     for &s in &vis {
                         match s {
                             PaneSlot::ItemList => has_item_list = true,
@@ -1805,7 +1817,7 @@ impl ZincApp {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(320.))
+                    .min_w(px(center_min_w))
                     .min_h_0()
                     .h_full(),
                 ColumnWidthKind::Sidebar => div()
@@ -1814,16 +1826,16 @@ impl ZincApp {
                     .flex_none()
                     .h_full()
                     .min_h_0()
-                    .w(px(sidebar_w))
-                    .min_w(px(170.)),
+                    .w(px(eff_sidebar_w))
+                    .min_w(px(eff_sidebar_w.min(170.))),
                 ColumnWidthKind::Inspector => div()
                     .flex()
                     .flex_col()
                     .flex_none()
                     .h_full()
                     .min_h_0()
-                    .w(px(itempane_w))
-                    .min_w(px(260.)),
+                    .w(px(eff_itempane_w))
+                    .min_w(px(eff_itempane_w.min(260.))),
             };
 
             for (vs_idx, vstack) in vcol.stacks.iter().enumerate() {
@@ -1968,6 +1980,93 @@ impl Render for ZincApp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResponsiveLibraryPanes {
+    left_open: bool,
+    right_open: bool,
+    sidebar_w: f32,
+    inspector_w: f32,
+    center_min_w: f32,
+}
+
+/// Clamp effective sidebar/inspector visibility and widths at narrow viewport widths (`< 1050px`)
+/// so the center item list always retains at least ~300px of readable width, while leaving full
+/// desktop layouts (`>= 1050px`) completely untouched.
+fn compute_responsive_library_panes(
+    viewport_w: f32,
+    left_open: bool,
+    right_open: bool,
+    sidebar_w: f32,
+    inspector_w: f32,
+) -> ResponsiveLibraryPanes {
+    const DESKTOP_FULL_W: f32 = 1050.0;
+    const MIN_CENTER_W: f32 = 300.0;
+    const MIN_SIDEBAR_W: f32 = 170.0;
+    const MIN_INSPECTOR_W: f32 = 240.0;
+    const CHROME_OVERHEAD_3COL: f32 = 36.0;
+    const CHROME_OVERHEAD_2COL: f32 = 24.0;
+
+    if !viewport_w.is_finite() || viewport_w <= 0.0 || viewport_w >= DESKTOP_FULL_W {
+        return ResponsiveLibraryPanes {
+            left_open,
+            right_open,
+            sidebar_w,
+            inspector_w,
+            center_min_w: 320.0,
+        };
+    }
+
+    let mut eff_left = left_open;
+    let mut eff_right = right_open;
+    let mut eff_sw = sidebar_w;
+    let mut eff_iw = inspector_w;
+
+    if eff_left && eff_right {
+        let avail_for_sides = (viewport_w - CHROME_OVERHEAD_3COL - MIN_CENTER_W).max(0.0);
+        if eff_sw + eff_iw > avail_for_sides {
+            if avail_for_sides >= MIN_SIDEBAR_W + MIN_INSPECTOR_W {
+                let total = (eff_sw + eff_iw).max(1.0);
+                let ratio = avail_for_sides / total;
+                eff_sw = (eff_sw * ratio).max(MIN_SIDEBAR_W);
+                eff_iw = (avail_for_sides - eff_sw).max(MIN_INSPECTOR_W);
+                eff_sw = (avail_for_sides - eff_iw).max(MIN_SIDEBAR_W);
+            } else {
+                eff_right = false;
+            }
+        }
+    }
+
+    if eff_left && !eff_right {
+        let avail_for_left = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+        if avail_for_left < MIN_SIDEBAR_W {
+            eff_left = false;
+        } else if eff_sw > avail_for_left {
+            eff_sw = avail_for_left.max(MIN_SIDEBAR_W);
+        }
+    } else if !eff_left && eff_right {
+        let avail_for_right = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+        if avail_for_right < MIN_INSPECTOR_W {
+            eff_right = false;
+        } else if eff_iw > avail_for_right {
+            eff_iw = avail_for_right.max(MIN_INSPECTOR_W);
+        }
+    }
+
+    let center_min_w = if eff_left || eff_right {
+        280.0_f32.min((viewport_w - 24.0).max(180.0))
+    } else {
+        (viewport_w - 24.0).clamp(180.0, 280.0)
+    };
+
+    ResponsiveLibraryPanes {
+        left_open: eff_left,
+        right_open: eff_right,
+        sidebar_w: eff_sw,
+        inspector_w: eff_iw,
+        center_min_w,
+    }
+}
+
 fn next_pane_slot(
     visible: &[PaneSlot],
     current: Option<PaneSlot>,
@@ -1989,6 +2088,31 @@ fn next_pane_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responsive_library_panes_preserves_desktop_and_protects_narrow_center_list() {
+        // Desktop >= 1050px: untouched
+        let desktop = compute_responsive_library_panes(1320.0, true, true, 240.0, 360.0);
+        assert!(desktop.left_open && desktop.right_open);
+        assert_eq!(desktop.sidebar_w, 240.0);
+        assert_eq!(desktop.inspector_w, 360.0);
+        assert_eq!(desktop.center_min_w, 320.0);
+
+        // Medium-narrow (840px): shrinks both panes proportionally while keeping >= 300px center list
+        let med = compute_responsive_library_panes(840.0, true, true, 240.0, 360.0);
+        assert!(med.left_open && med.right_open);
+        assert!(840.0 - 36.0 - med.sidebar_w - med.inspector_w >= 299.5);
+        assert!(med.sidebar_w >= 170.0 && med.inspector_w >= 240.0);
+
+        // Narrow browser pane (680px): hides secondary inspector so sidebar + center list stay readable
+        let narrow = compute_responsive_library_panes(680.0, true, true, 240.0, 360.0);
+        assert!(narrow.left_open && !narrow.right_open);
+        assert!(680.0 - 24.0 - narrow.sidebar_w >= 300.0);
+
+        // Very narrow viewport (440px): hides both secondary panes so center list gets full width
+        let tiny = compute_responsive_library_panes(440.0, true, true, 240.0, 360.0);
+        assert!(!tiny.left_open && !tiny.right_open);
+    }
 
     #[test]
     fn f6_pane_cycling_moves_forward_and_backward() {

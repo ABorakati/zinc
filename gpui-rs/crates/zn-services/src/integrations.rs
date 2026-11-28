@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ const CHROME_HOST_KEY: &str =
 const EDGE_HOST_KEY: &str =
     r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host";
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 const UNSUPPORTED_WORD_MSG: &str =
     "unsupported_word: The native Word COM add-in is only available on Windows; use the cross-platform Office.js add-in via /api/cite/*.";
 
@@ -67,6 +68,10 @@ pub struct IntegrationsStatus {
     pub word: WordIntegrationStatus,
     pub chrome: ChromeIntegrationStatus,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_impl {
+    use super::*;
 
 #[derive(Debug, Clone)]
 struct IntegrationPaths {
@@ -591,6 +596,64 @@ fn handle_chrome_open(req: &ApiRequest, p: &IntegrationPaths) -> Option<ApiRespo
             "opened": opened,
             "chromeOpened": opened,
             "extensionDir": p.extension_dir.to_string_lossy(),
+        }),
+    ))
+}
+} // mod native_impl
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_impl::{
+    default_integrations_repo, handle_integrations_api, integrations_status,
+    integrations_status_for_repo,
+};
+
+#[cfg(target_arch = "wasm32")]
+pub fn default_integrations_repo() -> PathBuf {
+    PathBuf::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn integrations_status() -> IntegrationsStatus {
+    IntegrationsStatus {
+        unsupported: Some(true),
+        word: WordIntegrationStatus {
+            installed: false,
+            available: false,
+            word_running: false,
+            problem: Some("Desktop integrations are not available in browser WASM builds.".to_owned()),
+        },
+        chrome: ChromeIntegrationStatus {
+            host_installed: false,
+            available: false,
+            extension_dir: String::new(),
+            problem: Some("Desktop integrations are not available in browser WASM builds.".to_owned()),
+            chrome_found: false,
+            edge_found: false,
+            chrome_host: false,
+            edge_host: false,
+        },
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn integrations_status_for_repo(_repo: &Path) -> IntegrationsStatus {
+    integrations_status()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn handle_integrations_api(req: &ApiRequest) -> Option<ApiResponse> {
+    let path = req.path.as_str();
+    if path != "/api/integrations" && !path.starts_with("/api/integrations/") {
+        return None;
+    }
+    if path == "/api/integrations" && req.method.eq_ignore_ascii_case("GET") {
+        return Some(json_resp(200, &integrations_status()));
+    }
+    Some(json_resp(
+        501,
+        &json!({
+            "error": "Desktop integrations are not available in browser WASM builds.",
+            "unsupported": true
         }),
     ))
 }

@@ -10,7 +10,9 @@ use zn_base::traits::{HttpBackend, HttpRequest};
 use zn_connector::fulltext::scrape::{SniffKind, extract_pdf_candidates, sniff_pdf_or_html};
 use zn_connector::references::ids::normalize_doi;
 
-use crate::http_client::{UreqHttpBackend, percent_encode};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http_client::UreqHttpBackend;
+use crate::http_client::percent_encode;
 
 /// Default email sent to Unpaywall / OpenAlex polite pools when none is customized.
 const POLITE_EMAIL: &str = "zinc@zotero-next.local";
@@ -152,6 +154,7 @@ pub fn extract_pdf_from_html(html: &str, base_url: &str) -> FullTextMatch {
 /// 1. Unpaywall API (when a valid DOI is provided)
 /// 2. OpenAlex Works API (by DOI, or by title search fallback)
 /// 3. Direct landing page fetch + `zn-connector::fulltext::scrape` (`citation_pdf_url` & link scoring)
+#[cfg(not(target_arch = "wasm32"))]
 pub fn find_open_access_pdf(
     doi: Option<&str>,
     title: &str,
@@ -159,6 +162,16 @@ pub fn find_open_access_pdf(
 ) -> Result<FullTextMatch> {
     let http = UreqHttpBackend::web();
     find_open_access_pdf_with(&http, doi, title, url)
+}
+
+/// Resolve an open-access PDF URL for an item (unavailable on `wasm32` without a native HTTP client).
+#[cfg(target_arch = "wasm32")]
+pub fn find_open_access_pdf(
+    _doi: Option<&str>,
+    _title: &str,
+    _url: Option<&str>,
+) -> Result<FullTextMatch> {
+    anyhow::bail!("Open-access PDF lookup is not available in browser WASM builds")
 }
 
 /// Testable variant accepting any [`HttpBackend`].

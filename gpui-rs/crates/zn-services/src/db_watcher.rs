@@ -1,17 +1,25 @@
 //! Lightweight background file watcher detecting external writes to Zinc's `library.sqlite`
 //! (and its `-wal` journal) while ignoring Zinc's own acknowledged writes.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
 
 /// Default polling interval for external SQLite database modifications.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct FileStamp {
     exists: bool,
@@ -19,12 +27,14 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct DbStamp {
     main: FileStamp,
     wal: FileStamp,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_file_stamp(path: &Path) -> FileStamp {
     match fs::metadata(path) {
         Ok(meta) => FileStamp {
@@ -40,12 +50,14 @@ fn read_file_stamp(path: &Path) -> FileStamp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut os = OsString::from(db_path.as_os_str());
     os.push("-wal");
     PathBuf::from(os)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn snapshot_db(db_path: &Path, wal_path: &Path) -> DbStamp {
     DbStamp {
         main: read_file_stamp(db_path),
@@ -58,6 +70,7 @@ fn snapshot_db(db_path: &Path, wal_path: &Path) -> DbStamp {
 /// Call [`Self::acknowledge_self_write`] immediately after Zinc performs its own write so that
 /// self-modifications are ignored, and poll [`Self::take_changed`] from the UI loop to reload
 /// when another process modifies the database.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DbChangeWatcher {
     db_path: PathBuf,
     wal_path: PathBuf,
@@ -67,6 +80,7 @@ pub struct DbChangeWatcher {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DbChangeWatcher {
     /// Starts watching `db_path` (and `<db_path>-wal`) every 2 seconds.
     pub fn start(db_path: PathBuf) -> Self {
@@ -162,13 +176,56 @@ impl DbChangeWatcher {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DbChangeWatcher {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-#[cfg(test)]
+/// No-op database file watcher on `wasm32` where host filesystem polling threads are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub struct DbChangeWatcher {
+    db_path: PathBuf,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DbChangeWatcher {
+    /// Starts watching `db_path` (no-op on `wasm32`).
+    pub fn start(db_path: PathBuf) -> Self {
+        Self::start_with_interval(db_path, DEFAULT_POLL_INTERVAL)
+    }
+
+    /// Starts watching `db_path` with an explicit polling interval (no-op on `wasm32`).
+    pub fn start_with_interval(db_path: PathBuf, _interval: Duration) -> Self {
+        Self { db_path }
+    }
+
+    /// Path to the watched SQLite database file.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Always returns `false` on `wasm32`.
+    pub fn take_changed(&self) -> bool {
+        false
+    }
+
+    /// No-op on `wasm32`.
+    pub fn acknowledge_self_write(&self) {}
+
+    /// No-op on `wasm32`.
+    pub fn stop(&mut self) {}
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for DbChangeWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

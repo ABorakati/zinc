@@ -1,7 +1,11 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::env;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 use gpui::{
@@ -72,6 +76,7 @@ enum SyncConflictPolicy {
 }
 
 impl SyncConflictPolicy {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -81,6 +86,7 @@ impl SyncConflictPolicy {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Self::Local,
@@ -114,6 +120,7 @@ impl UpdateChannel {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "beta" => Self::Beta,
@@ -197,6 +204,7 @@ impl Default for ExtraSettings {
 }
 
 impl ExtraSettings {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn serialize(&self) -> String {
         format!(
             "sync_conflict_policy={}\nupdate_channel={}\nauto_update_check={}\n",
@@ -206,6 +214,7 @@ impl ExtraSettings {
         )
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn parse(raw: &str) -> Self {
         let mut cfg = Self::default();
         for line in raw.lines() {
@@ -228,18 +237,28 @@ impl ExtraSettings {
     }
 
     fn load() -> Self {
-        let path = extra_settings_path();
-        fs::read_to_string(path)
-            .map(|s| Self::parse(&s))
-            .unwrap_or_default()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = extra_settings_path();
+            fs::read_to_string(path)
+                .map(|s| Self::parse(&s))
+                .unwrap_or_default()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::default()
+        }
     }
 
     fn save(&self) {
-        let path = extra_settings_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = extra_settings_path();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, self.serialize());
         }
-        let _ = fs::write(path, self.serialize());
     }
 }
 
@@ -462,6 +481,7 @@ pub struct SettingsView {
     update_state: UpdateUiState,
     db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
+    confirm_uninstall_plugin: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -628,6 +648,7 @@ impl SettingsView {
             update_state: UpdateUiState::Idle,
             db_verify_status: None,
             open_dropdown: None,
+            confirm_uninstall_plugin: None,
             _subscriptions: vec![
                 state_obs,
                 search_sub,
@@ -651,6 +672,7 @@ impl SettingsView {
 
     fn select_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
         self.open_dropdown = None;
+        self.confirm_uninstall_plugin = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.state.update(cx, |s, cx| {
             s.settings_query.clear();
@@ -658,6 +680,31 @@ impl SettingsView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                "Select a Zinc plugin package (.znplugin, .zip) or plugin folder".into(),
+            ),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.confirm_uninstall_plugin = None;
+                        view.state.update(cx, |s, cx| {
+                            let _ = s.install_plugin_from_path(&path, cx);
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_dropdown(&mut self, id: &'static str, cx: &mut Context<Self>) {
@@ -1087,6 +1134,7 @@ impl SettingsView {
 
     fn open_data_directory(&mut self, snap: &SettingsSnapshot, cx: &mut Context<Self>) {
         let dir = resolve_data_directory(snap);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = fs::create_dir_all(&dir);
         let spawn_res = open_directory_in_file_manager(&dir);
 
@@ -1175,18 +1223,25 @@ impl SettingsView {
         let header_check: Result<Option<u64>, String> = if is_demo || db_path == ":memory:" {
             Ok(None)
         } else {
-            let path = Path::new(&db_path);
-            match fs::File::open(path) {
-                Ok(mut f) => {
-                    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    let mut magic = [0u8; 16];
-                    match f.read_exact(&mut magic) {
-                        Ok(()) if &magic == b"SQLite format 3\0" => Ok(Some(size)),
-                        Ok(()) => Err("Library file format could not be verified".to_owned()),
-                        Err(e) => Err(format!("Could not read library file: {e}")),
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let path = Path::new(&db_path);
+                match fs::File::open(path) {
+                    Ok(mut f) => {
+                        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        let mut magic = [0u8; 16];
+                        match f.read_exact(&mut magic) {
+                            Ok(()) if &magic == b"SQLite format 3\0" => Ok(Some(size)),
+                            Ok(()) => Err("Library file format could not be verified".to_owned()),
+                            Err(e) => Err(format!("Could not read library file: {e}")),
+                        }
                     }
+                    Err(e) => Err(format!("Could not open library file: {e}")),
                 }
-                Err(e) => Err(format!("Could not open library file: {e}")),
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Ok(None)
             }
         };
 
@@ -2535,6 +2590,19 @@ impl SettingsView {
                     })
                     .child(
                         button(
+                            "settings-install-plugin",
+                            "Install Plugin…",
+                            Some("plus"),
+                            ButtonVariant::Primary,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.browse_install_plugin(cx);
+                        })),
+                    )
+                    .child(
+                        button(
                             "settings-open-plugin-mgr",
                             "Manage Plugins…",
                             Some("puzzle"),
@@ -2552,7 +2620,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "plugins.installed" => {
-                let ctrl = self.render_plugins_list(snap, theme).into_any_element();
+                let ctrl = self.render_plugins_list(snap, theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
 
@@ -4496,7 +4564,12 @@ impl SettingsView {
         container
     }
 
-    fn render_plugins_list(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+    fn render_plugins_list(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut list = div().flex().flex_col().gap(px(8.)).w_full();
         if snap.plugins.is_empty() {
             return list.child(
@@ -4504,19 +4577,44 @@ impl SettingsView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.))
+                    .justify_between()
+                    .gap(px(12.))
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.muted)
                     .px(px(12.))
                     .py(px(10.))
-                    .child(icon("puzzle", 14., theme.muted_foreground))
                     .child(
                         div()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("No plugins installed yet."),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon("puzzle", 14., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "No plugins installed yet. Install a plugin package or folder to extend Zinc.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "settings-empty-install-plugin",
+                            "Install Plugin…",
+                            Some("plus"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.browse_install_plugin(cx);
+                        })),
                     ),
             );
         }
@@ -4524,6 +4622,9 @@ impl SettingsView {
         for (idx, plugin) in snap.plugins.iter().enumerate() {
             let state = self.state.clone();
             let pid = plugin.id.clone();
+            let pid_for_confirm = plugin.id.clone();
+            let pid_for_uninstall = plugin.id.clone();
+            let confirming = self.confirm_uninstall_plugin.as_deref() == Some(plugin.id.as_str());
 
             let mut title_row = div()
                 .flex()
@@ -4550,6 +4651,67 @@ impl SettingsView {
                     title_row.child(status_badge("Verified", BadgeTone::Primary, theme));
             }
 
+            let mut actions_row = div().flex().flex_row().items_center().gap(px(6.));
+            if confirming {
+                actions_row = actions_row
+                    .child(
+                        button(
+                            ("settings-plugin-confirm-uninstall", idx),
+                            "Confirm Uninstall",
+                            None,
+                            ButtonVariant::Danger,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            let target_id = pid_for_uninstall.clone();
+                            this.confirm_uninstall_plugin = None;
+                            this.state.update(cx, |s, cx| {
+                                let _ = s.uninstall_plugin(&target_id, cx);
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            ("settings-plugin-cancel-uninstall", idx),
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.confirm_uninstall_plugin = None;
+                            cx.notify();
+                        })),
+                    );
+            } else {
+                actions_row = actions_row
+                    .child(
+                        button(
+                            ("settings-plugin-uninstall", idx),
+                            "Uninstall",
+                            None,
+                            ButtonVariant::Ghost,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.confirm_uninstall_plugin = Some(pid_for_confirm.clone());
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toggle_switch(("settings-plugin-toggle", idx), plugin.enabled, theme)
+                            .on_click(move |_ev, _window, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.toggle_plugin_enabled(&pid, cx);
+                                });
+                            }),
+                    );
+            }
+
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -4568,14 +4730,7 @@ impl SettingsView {
                         .justify_between()
                         .gap(px(12.))
                         .child(title_row)
-                        .child(
-                            toggle_switch(("settings-plugin-toggle", idx), plugin.enabled, theme)
-                                .on_click(move |_ev, _window, cx| {
-                                    state.update(cx, |s, cx| {
-                                        s.toggle_plugin_enabled(&pid, cx);
-                                    });
-                                }),
-                        ),
+                        .child(actions_row),
                 );
 
             if !plugin.description.is_empty() {
@@ -5016,66 +5171,113 @@ fn normalize_style_id(raw: &str) -> String {
     }
 }
 
-fn open_directory_in_file_manager(dir: &Path) -> std::io::Result<std::process::Child> {
-    #[cfg(target_os = "windows")]
+fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
     {
-        Command::new("explorer").arg(dir).spawn()
+        zn_ui_theme::platform::reveal_in_file_manager(dir)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
-        Command::new("open").arg(dir).spawn()
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
-        Command::new("xdg-open").arg(dir).spawn()
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
-fn open_external_url(url: &str) -> std::io::Result<std::process::Child> {
-    #[cfg(target_os = "windows")]
+fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
     {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn()
+        zn_ui_theme::platform::open_external_url(url)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
-        Command::new("open").arg(url).spawn()
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
-        Command::new("xdg-open").arg(url).spawn()
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
 fn discover_extensions_dir() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in [
-                "../Resources/extensions",
-                "../share/zinc/extensions",
-                "extensions",
-            ] {
-                let cand = exe_dir.join(rel);
-                if cand.is_dir() {
-                    return Some(cand);
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(exe) = env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for rel in [
+                    "../Resources/extensions",
+                    "../share/zinc/extensions",
+                    "extensions",
+                ] {
+                    let cand = exe_dir.join(rel);
+                    if cand.is_dir() {
+                        return Some(cand);
+                    }
                 }
             }
         }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors().take(6) {
-            for rel in ["browser-extension", "connector", "extensions"] {
-                let cand = ancestor.join(rel);
-                if cand.is_dir() {
-                    return Some(cand);
+        if let Ok(cwd) = env::current_dir() {
+            for ancestor in cwd.ancestors().take(6) {
+                for rel in ["browser-extension", "connector", "extensions"] {
+                    let cand = ancestor.join(rel);
+                    if cand.is_dir() {
+                        return Some(cand);
+                    }
                 }
             }
         }
+        None
     }
-    None
 }
 
 fn user_data_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         if let Ok(appdata) = env::var("APPDATA") {
             let trimmed = appdata.trim();
@@ -5093,7 +5295,7 @@ fn user_data_dir() -> PathBuf {
             }
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         if let Ok(home) = env::var("HOME") {
             let trimmed = home.trim();
@@ -5105,7 +5307,11 @@ fn user_data_dir() -> PathBuf {
             }
         }
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
     {
         if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();
@@ -5126,6 +5332,7 @@ fn user_data_dir() -> PathBuf {
 }
 
 fn user_csl_styles_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(custom) = env::var("ZN_STYLES_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -5135,6 +5342,7 @@ fn user_csl_styles_dir() -> PathBuf {
     user_data_dir().join("styles")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extra_settings_path() -> PathBuf {
     user_data_dir().join("settings-extra.ini")
 }
@@ -5151,91 +5359,109 @@ fn resolve_data_directory(snap: &SettingsSnapshot) -> PathBuf {
 }
 
 fn scan_user_csl_styles(dir: &Path) -> Vec<CslStyleItem> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-
-    let mut styles = Vec::new();
-    for path in paths {
-        if !path.is_file() {
-            continue;
-        }
-        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(stem) = file_name.strip_suffix(".csl") else {
-            continue;
-        };
-        let Ok(xml) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if !xml.contains("<style") {
-            continue;
-        }
-        let id = stem.to_ascii_lowercase();
-        let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| stem.to_owned());
-        let category = extract_csl_category(&xml);
-        styles.push(CslStyleItem {
-            keywords: format!("{} custom user", id.replace('-', " ")),
-            id,
-            title,
-            category,
-            is_custom: true,
-        });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        Vec::new()
     }
-    styles
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        let mut styles = Vec::new();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".csl") else {
+                continue;
+            };
+            let Ok(xml) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if !xml.contains("<style") {
+                continue;
+            }
+            let id = stem.to_ascii_lowercase();
+            let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| stem.to_owned());
+            let category = extract_csl_category(&xml);
+            styles.push(CslStyleItem {
+                keywords: format!("{} custom user", id.replace('-', " ")),
+                id,
+                title,
+                category,
+                is_custom: true,
+            });
+        }
+        styles
+    }
 }
 
 fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleItem, String> {
-    if !path.exists() {
-        return Err(format!("CSL file not found: {}", path.display()));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, target_dir);
+        Err("Installing local .csl files is not available in the browser build.".to_owned())
     }
-    if !path.is_file() {
-        return Err(format!("Path is not a file: {}", path.display()));
-    }
-    let xml = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-    let trimmed = xml.trim();
-    if !trimmed.contains("<style") || !trimmed.contains("</style>") {
-        return Err("This file does not appear to be a valid .csl citation style.".to_owned());
-    }
-    if !trimmed.contains("<info") && !trimmed.contains("<citation") {
-        return Err("This .csl file is missing required style metadata.".to_owned());
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !path.exists() {
+            return Err(format!("CSL file not found: {}", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("Path is not a file: {}", path.display()));
+        }
+        let xml = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        let trimmed = xml.trim();
+        if !trimmed.contains("<style") || !trimmed.contains("</style>") {
+            return Err("This file does not appear to be a valid .csl citation style.".to_owned());
+        }
+        if !trimmed.contains("<info") && !trimmed.contains("<citation") {
+            return Err("This .csl file is missing required style metadata.".to_owned());
+        }
 
-    let fallback_stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("custom-style");
-    let extracted_id = extract_xml_tag_in_info(&xml, "id");
-    let raw_id = extracted_id
-        .as_deref()
-        .and_then(|uri| uri.rsplit('/').find(|seg| !seg.trim().is_empty()))
-        .unwrap_or(fallback_stem);
-    let slug = sanitize_csl_slug(raw_id);
-    if slug.is_empty() {
-        return Err("Could not derive a valid style ID from the .csl file".to_owned());
+        let fallback_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-style");
+        let extracted_id = extract_xml_tag_in_info(&xml, "id");
+        let raw_id = extracted_id
+            .as_deref()
+            .and_then(|uri| uri.rsplit('/').find(|seg| !seg.trim().is_empty()))
+            .unwrap_or(fallback_stem);
+        let slug = sanitize_csl_slug(raw_id);
+        if slug.is_empty() {
+            return Err("Could not derive a valid style ID from the .csl file".to_owned());
+        }
+        let title =
+            extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| fallback_stem.to_owned());
+        let category = extract_csl_category(&xml);
+
+        fs::create_dir_all(target_dir)
+            .map_err(|e| format!("Failed to create '{}': {e}", target_dir.display()))?;
+        let dest = target_dir.join(format!("{slug}.csl"));
+        fs::write(&dest, &xml)
+            .map_err(|e| format!("Failed to write '{}': {e}", dest.display()))?;
+
+        Ok(CslStyleItem {
+            keywords: format!("{} custom user", slug.replace('-', " ")),
+            id: slug,
+            title,
+            category,
+            is_custom: true,
+        })
     }
-    let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| fallback_stem.to_owned());
-    let category = extract_csl_category(&xml);
-
-    fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed to create '{}': {e}", target_dir.display()))?;
-    let dest = target_dir.join(format!("{slug}.csl"));
-    fs::write(&dest, &xml)
-        .map_err(|e| format!("Failed to write '{}': {e}", dest.display()))?;
-
-    Ok(CslStyleItem {
-        keywords: format!("{} custom user", slug.replace('-', " ")),
-        id: slug,
-        title,
-        category,
-        is_custom: true,
-    })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sanitize_csl_slug(raw: &str) -> String {
     let stripped = raw.trim().strip_suffix(".csl").unwrap_or(raw.trim());
     let mut out = String::with_capacity(stripped.len());
@@ -5256,6 +5482,7 @@ fn sanitize_csl_slug(raw: &str) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_xml_tag_in_info(xml: &str, tag: &str) -> Option<String> {
     let info_start = xml.find("<info")?;
     let info_slice = &xml[info_start..];
@@ -5289,6 +5516,7 @@ fn extract_xml_tag_in_info(xml: &str, tag: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_csl_category(xml: &str) -> String {
     if let Some(info_start) = xml.find("<info") {
         let info_slice = &xml[info_start..];

@@ -2180,7 +2180,11 @@ pub fn render_rich_note_blocks(
                 } else {
                     "Embedded image".to_owned()
                 };
-                if !src.is_empty() && local_path.is_file() {
+                #[cfg(not(target_arch = "wasm32"))]
+                let has_local_file = !src.is_empty() && local_path.is_file();
+                #[cfg(target_arch = "wasm32")]
+                let has_local_file = false;
+                if has_local_file {
                     root = root.child(
                         div()
                             .flex()

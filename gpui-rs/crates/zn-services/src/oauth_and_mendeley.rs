@@ -1,23 +1,39 @@
 //! Zotero OAuth 1.0a browser callback listener and Mendeley Desktop SQLite importer.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use tiny_http::{Header, ListenAddr, Response, Server, StatusCode};
-use zn_base::traits::{SqlBackend, SqlValue};
+use zn_base::traits::SqlBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::traits::SqlValue;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::collections::{
     CreateCollectionOptions, add_items_to_collection, create_collection,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::items::{CreateItemOptions, create_item};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::libraries::USER_LIBRARY;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::tags::add_tags;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::zotero::rebuild_search_index;
 
 use crate::http_client::percent_encode;
@@ -96,6 +112,7 @@ pub fn build_zotero_authorize_url_with_config(
 }
 
 /// Running loopback HTTP listener capturing Zotero's OAuth 1.0a callback on `127.0.0.1:<port>/callback`.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OAuthCallbackHandle {
     port: u16,
     callback_url: String,
@@ -105,6 +122,7 @@ pub struct OAuthCallbackHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OAuthCallbackHandle {
     /// Ephemeral loopback port bound by the callback listener.
     pub fn port(&self) -> u16 {
@@ -145,12 +163,14 @@ impl OAuthCallbackHandle {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for OAuthCallbackHandle {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const QUIET_PAPER_CALLBACK_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -202,6 +222,7 @@ const QUIET_PAPER_CALLBACK_HTML: &str = r#"<!doctype html>
 
 /// Starts a lightweight `tiny_http` listener on `127.0.0.1:0` waiting for
 /// `GET /callback?oauth_token=...&oauth_verifier=...` and responding with a Quiet Paper HTML page.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn start_local_oauth_callback_listener() -> Result<OAuthCallbackHandle, String> {
     let server = Server::http("127.0.0.1:0")
         .map_err(|e| format!("failed to bind local OAuth callback listener: {e}"))?;
@@ -275,6 +296,7 @@ pub fn start_local_oauth_callback_listener() -> Result<OAuthCallbackHandle, Stri
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_query_params(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in query.split('&') {
@@ -287,6 +309,7 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -315,6 +338,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -322,6 +346,50 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Stub OAuth loopback callback handle on `wasm32` targets where loopback HTTP listeners are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub struct OAuthCallbackHandle {
+    port: u16,
+    callback_url: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl OAuthCallbackHandle {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn callback_url(&self) -> &str {
+        &self.callback_url
+    }
+
+    pub fn poll_result(&self) -> Option<OAuthCallbackPayload> {
+        None
+    }
+
+    pub fn wait_timeout(&self, _timeout: Duration) -> Option<OAuthCallbackPayload> {
+        None
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OAuthCallbackHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts a local OAuth callback listener (unavailable on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub fn start_local_oauth_callback_listener() -> Result<OAuthCallbackHandle, String> {
+    Err(
+        "Local OAuth loopback listener is not available in browser WASM builds; paste a Zotero API key directly."
+            .to_owned(),
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -346,6 +414,7 @@ pub struct MendeleyImportReport {
 /// - Windows: `%LOCALAPPDATA%/Mendeley Ltd/Mendeley Desktop`
 /// - macOS: `~/Library/Application Support/Mendeley Desktop`
 /// - Linux: `~/.local/share/data/Mendeley Ltd./Mendeley Desktop`
+#[cfg(not(target_arch = "wasm32"))]
 pub fn detect_default_mendeley_databases() -> Vec<PathBuf> {
     let local_app_data = std::env::var("LOCALAPPDATA").ok();
     let user_profile = std::env::var("USERPROFILE").ok();
@@ -358,6 +427,11 @@ pub fn detect_default_mendeley_databases() -> Vec<PathBuf> {
         xdg_data_home.as_deref(),
     );
     detect_mendeley_databases_in_roots(&roots)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn detect_default_mendeley_databases() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// Computes the candidate Mendeley Desktop database directories for Windows, macOS, and Linux.
@@ -412,6 +486,7 @@ pub fn default_mendeley_roots(
 }
 
 /// Scans an explicit list of candidate directories for Mendeley `.sqlite` library databases.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn detect_mendeley_databases_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -448,11 +523,17 @@ pub fn detect_mendeley_databases_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn detect_mendeley_databases_in_roots(_roots: &[PathBuf]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// Imports documents, authors, tags, and folder hierarchies from a Mendeley Desktop SQLite database
 /// (`Documents`, `DocumentContributors`, `DocumentTags`, `Folders`, `DocumentFolders`) into `target_db`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn import_mendeley_sqlite(
     mendeley_db_path: &Path,
-    target_db: &RusqliteBackend,
+    target_db: &dyn SqlBackend,
 ) -> Result<MendeleyImportReport, String> {
     if !mendeley_db_path.exists() {
         return Err(format!(
@@ -488,12 +569,32 @@ pub fn import_mendeley_sqlite(
         }
     };
 
-    let res = run_mendeley_import(&src_db, target_db, mendeley_db_path);
+    let res = mendeley_native::run_mendeley_import(&src_db, target_db, mendeley_db_path);
     drop(src_db);
     if let Some(tmp) = temp_copy {
         let _ = std::fs::remove_file(tmp);
     }
     res
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn import_mendeley_sqlite(
+    _mendeley_db_path: &Path,
+    _target_db: &dyn SqlBackend,
+) -> Result<MendeleyImportReport, String> {
+    Err("Importing a local Mendeley SQLite database is not available in browser WASM builds.".to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod mendeley_native {
+    use super::*;
+
+pub(super) fn run_mendeley_import(
+    src_db: &dyn SqlBackend,
+    target_db: &dyn SqlBackend,
+    src_path: &Path,
+) -> Result<MendeleyImportReport, String> {
+    run_mendeley_import_inner(src_db, target_db, src_path)
 }
 
 fn table_exists(db: &dyn SqlBackend, table: &str) -> bool {
@@ -534,9 +635,9 @@ fn sql_val_to_string(v: Option<&SqlValue>) -> Option<String> {
     }
 }
 
-fn run_mendeley_import(
+fn run_mendeley_import_inner(
     src_db: &dyn SqlBackend,
-    target_db: &RusqliteBackend,
+    target_db: &dyn SqlBackend,
     src_path: &Path,
 ) -> Result<MendeleyImportReport, String> {
     if !table_exists(src_db, "Documents") {
@@ -941,8 +1042,9 @@ fn map_mendeley_contributor_type(raw: Option<&str>) -> &'static str {
         _ => "author",
     }
 }
+} // mod mendeley_native
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use zn_db::db::collections::list_collections;

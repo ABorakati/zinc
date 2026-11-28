@@ -21,7 +21,8 @@ pub use ink_and_area::{
 };
 pub use pdf_engine::{
     NativePdfLink, NormalizedRect, OutlineEntry, PageAppearance, PageSection, PdfDocumentData,
-    PdfLinkTarget, ReaderAnnotation, SearchMatch, TextWord,
+    PdfLinkTarget, ReaderAnnotation, SearchMatch, TextWord, lookup_memory_pdf, register_memory_pdf,
+    unregister_memory_pdf,
 };
 pub use reader_view::ReaderView;
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};

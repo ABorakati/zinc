@@ -9,8 +9,6 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tiny_http.workspace = true
-ureq.workspace = true
 zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
@@ -23,3 +21,7 @@ zn-connector.workspace = true
 zn-mcp.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tiny_http.workspace = true
+ureq.workspace = true

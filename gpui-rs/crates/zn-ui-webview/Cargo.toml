@@ -8,7 +8,9 @@ license.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
 log.workspace = true
-raw-window-handle.workspace = true
-wry.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+raw-window-handle.workspace = true
+wry.workspace = true

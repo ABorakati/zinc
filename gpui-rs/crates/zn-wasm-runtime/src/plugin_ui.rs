@@ -1294,6 +1294,7 @@ fn tone_hex_color(tone: &str) -> &'static str {
 /// Builds a structured fallback [`PluginUiTree`] from a plugin's manifest metadata,
 /// preferences, capabilities, and last status message.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn build_manifest_fallback_tree(
     plugin_id: &str,
     plugin_name: &str,
@@ -1451,6 +1452,7 @@ pub(crate) fn build_manifest_fallback_tree(
 }
 
 /// Default JSON schema for an MCP tool whose manifest omitted `input_schema`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn default_mcp_input_schema() -> Value {
     json!({
         "type": "object",
@@ -1461,8 +1463,18 @@ pub(crate) fn default_mcp_input_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::plugins::PluginHostRuntime;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::fs;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_unique_nonce() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    }
 
     #[test]
     fn wit_ui_tree_covers_all_40_node_kinds_and_patch_sets() {
@@ -1646,12 +1658,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn plugin_host_ui_action_dispatch_mcp_tools_and_reader_events() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nanos = test_unique_nonce();
         let tmp_root = std::env::temp_dir().join(format!("zn-plugin-ui-test-{nanos}"));
         let plugin_dir = tmp_root.join("demo-plugin");
         fs::create_dir_all(&plugin_dir).expect("create plugin dir");

@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
-    Build the pure-Rust Zinc GPUI WebAssembly app (`zn-gpui-web`) using `gpui_web` + `gpui_wgpu`.
+    Build the pure-Rust Zinc GPUI WebAssembly app (`zn-gpui-web`) using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`.
 .DESCRIPTION
-    Compiles `gpui-rs/crates/zn-gpui-web` to `wasm32-unknown-unknown` and generates ES module
-    bindings via `wasm-bindgen --target web` into `gpui-rs/dist/web/`.
+    Compiles `gpui-rs/crates/zn-gpui-web` to `wasm32-unknown-unknown`, generates ES module bindings via
+    `wasm-bindgen --target web`, copies `@sqlite.org/sqlite-wasm` assets and MV3-clean bootstrap scripts,
+    and optionally packages a drop-in Chrome/Edge Connector extension `library/` bundle (`-Target extension`).
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("web", "extension")]
+    [string]$Target = "web",
+    [string]$OutDir = "",
     [switch]$Release,
     [switch]$Offline
 )
@@ -16,8 +20,14 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $GpuiRsRoot = Split-Path -Parent $ScriptDir
-$OutDir = Join-Path $GpuiRsRoot "dist\web"
+$RepoRoot = Split-Path -Parent $GpuiRsRoot
+$WebCrateDir = Join-Path $GpuiRsRoot "crates\zn-gpui-web"
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $GpuiRsRoot "dist\$Target"
+}
 $PkgDir = Join-Path $OutDir "pkg"
+$SqliteOutDir = Join-Path $OutDir "sqlite"
 
 $cargoArgs = @(
     "build",
@@ -42,14 +52,46 @@ if (-not (Test-Path -LiteralPath $wasmPath -PathType Leaf)) {
 }
 
 New-Item -ItemType Directory -Path $PkgDir -Force | Out-Null
+New-Item -ItemType Directory -Path $SqliteOutDir -Force | Out-Null
+
 Write-Host "[build-wasm-app] Running wasm-bindgen -> $PkgDir" -ForegroundColor Cyan
 & wasm-bindgen --target web --no-typescript --out-dir $PkgDir $wasmPath
 if ($LASTEXITCODE -ne 0) {
     throw "wasm-bindgen failed with exit code $LASTEXITCODE"
 }
 
-Copy-Item -LiteralPath (Join-Path $GpuiRsRoot "crates\zn-gpui-web\index.html") -Destination (Join-Path $OutDir "index.html") -Force
+$sqliteSrcDir = Join-Path $RepoRoot "gpui-ui\node_modules\@sqlite.org\sqlite-wasm\dist"
+foreach ($file in @("index.mjs", "sqlite3.wasm", "sqlite3-opfs-async-proxy.js")) {
+    $srcFile = Join-Path $sqliteSrcDir $file
+    if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
+        throw "Expected @sqlite.org/sqlite-wasm asset not found at: $srcFile"
+    }
+    Copy-Item -LiteralPath $srcFile -Destination (Join-Path $SqliteOutDir $file) -Force
+}
+
+foreach ($asset in @("index.html", "bootstrap.js", "extension-bridge.js")) {
+    $srcAsset = Join-Path $WebCrateDir $asset
+    Copy-Item -LiteralPath $srcAsset -Destination (Join-Path $OutDir $asset) -Force
+}
+
+if ($Target -eq "extension") {
+    Copy-Item -LiteralPath (Join-Path $WebCrateDir "index.html") -Destination (Join-Path $OutDir "library.html") -Force
+
+    $extDistSrc = Join-Path $RepoRoot "gpui-ui\dist-extension"
+    if (Test-Path -LiteralPath $extDistSrc -PathType Container) {
+        foreach ($extFile in @("offscreen.html", "offscreen.js", "db-worker.js", "sqlite3.wasm")) {
+            $candidate = Join-Path $extDistSrc $extFile
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                Copy-Item -LiteralPath $candidate -Destination (Join-Path $OutDir $extFile) -Force
+            }
+        }
+        $readerSrc = Join-Path $extDistSrc "reader"
+        if (Test-Path -LiteralPath $readerSrc -PathType Container) {
+            Copy-Item -LiteralPath $readerSrc -Destination (Join-Path $OutDir "reader") -Recurse -Force
+        }
+    }
+}
 
 $outWasm = Join-Path $PkgDir "zn_gpui_web_bg.wasm"
 $rawMb = [math]::Round((Get-Item -LiteralPath $outWasm).Length / 1MB, 2)
-Write-Host "[build-wasm-app] Built pure-Rust GPUI WebAssembly bundle in $OutDir ($rawMb MB raw)" -ForegroundColor Green
+Write-Host "[build-wasm-app] Built pure-Rust GPUI WebAssembly bundle ($Target) in $OutDir ($rawMb MB raw)" -ForegroundColor Green

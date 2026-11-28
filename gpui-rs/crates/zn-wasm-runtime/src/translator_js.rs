@@ -9,15 +9,22 @@
 //! - Pure-Rust fast `extract_embedded_metadata_fallback` for `citation_*` / `DC.*` / `og:*`
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context as _;
+use anyhow::{Result, anyhow};
+#[cfg(not(target_arch = "wasm32"))]
 use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::translators::extract_leading_json_object;
 
 /// QuickJS-NG heap limit per translator run (64 MiB).
@@ -25,14 +32,19 @@ pub const TRANSLATOR_QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// QuickJS-NG stack limit per translator run (4 MiB).
 pub const TRANSLATOR_QJS_STACK_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum wall-clock execution time for a single translator run.
+#[cfg(not(target_arch = "wasm32"))]
 const TRANSLATOR_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum HTTP response body size read by the host bridge (4 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed by the host bridge.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_REDIRECTS: usize = 5;
 /// Maximum number of QuickJS microtask/Promise jobs drained per phase.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_JOBS: usize = 10_000;
 /// User-Agent sent by the translator HTTP bridge.
+#[cfg(not(target_arch = "wasm32"))]
 const TRANSLATOR_USER_AGENT: &str = "Mozilla/5.0 (compatible; Zinc/1.0; +https://zotero.org)";
 
 /// Output of executing a Zotero web translator against a page URL + HTML document.
@@ -64,6 +76,7 @@ pub fn is_safe_public_url(raw_url: &str) -> bool {
 struct ParsedHttpUrl {
     scheme: String,
     host: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     port: u16,
     origin: String,
 }
@@ -277,6 +290,7 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
     false
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
@@ -316,6 +330,7 @@ fn is_private_host(host: &str) -> bool {
 
 /// Validates URL syntax, private-host rules, and DNS resolution (ensuring every
 /// resolved address is globally routable).
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_public_url_with_dns(raw_url: &str) -> Result<ParsedHttpUrl> {
     let parsed = parse_http_url(raw_url)
         .ok_or_else(|| anyhow!("invalid or disallowed URL scheme/host: {raw_url}"))?;
@@ -373,6 +388,7 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
     Some(format!("{}/{loc}", parsed.origin))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn host_http_request(
     method: &str,
     raw_url: &str,
@@ -408,6 +424,7 @@ fn host_http_request(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn perform_guarded_http(
     initial_method: &str,
     initial_url: &str,
@@ -488,6 +505,7 @@ fn perform_guarded_http(
 /// Automatically strips the leading JSON metadata header block if present, evaluates
 /// `detectWeb(doc, url)` and (when detected) `doWeb(doc, url)`, draining any async
 /// Promises/microtasks, and collects all items completed via `item.complete()`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_web_translator_source(
     source: &str,
     translator_id: &str,
@@ -659,6 +677,23 @@ pub fn run_web_translator_source(
     })
 }
 
+/// WebAssembly counterpart for [`run_web_translator_source`].
+/// QuickJS-NG execution is unavailable on `wasm32-unknown-unknown`.
+#[cfg(target_arch = "wasm32")]
+pub fn run_web_translator_source(
+    _source: &str,
+    _translator_id: &str,
+    translator_label: &str,
+    _url: &str,
+    _html: &str,
+    _allow_network: bool,
+) -> Result<JsTranslatorResult> {
+    Err(anyhow!(
+        "QuickJS web translator execution is unavailable on wasm32 ('{translator_label}')"
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
     for _ in 0..MAX_PENDING_JOBS {
         if !rt.is_job_pending() {
@@ -685,6 +720,7 @@ fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
 
 /// Strips the leading `{ "translatorID": ... }` JSON metadata block from a Zotero `.js`
 /// translator file so QuickJS can evaluate the remaining JavaScript body cleanly.
+#[cfg(not(target_arch = "wasm32"))]
 fn strip_translator_header(source: &str) -> &str {
     let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if let Some(header) = extract_leading_json_object(trimmed) {
@@ -1278,6 +1314,7 @@ fn parse_creator_rust(raw: &str, role: &str) -> Option<Value> {
 // QuickJS-NG Zotero Web Translator Sandbox Prelude + HTML/XML DOM + XPath
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 (function(global) {
     "use strict";

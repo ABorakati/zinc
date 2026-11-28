@@ -1,6 +1,7 @@
 //! Pure-Rust fast-path bibliographic import/export (`zn-io`) and online identifier
 //! resolution (`zn-connector::additems` + Crossref / arXiv / PubMed / OpenLibrary / OpenAlex via `ureq`).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -8,9 +9,13 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::additems::identifiers::{IdKind, parse_identifiers};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::additems::sources::fetch_by_identifier;
-use zn_connector::references::sources::{NetOptions, USER_AGENT, encode_uri_component};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_connector::references::sources::{NetOptions, encode_uri_component};
+use zn_connector::references::sources::USER_AGENT;
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 
@@ -18,7 +23,9 @@ const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 /// and status-code pass-through matching `zn_base::traits::HttpBackend`.
 #[derive(Debug, Clone)]
 pub struct UreqHttpBackend {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     default_timeout: Duration,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     user_agent: String,
 }
 
@@ -39,6 +46,7 @@ impl UreqHttpBackend {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn build_agent(&self, timeout_ms: Option<u64>) -> ureq::Agent {
         let timeout = timeout_ms
             .map(Duration::from_millis)
@@ -52,6 +60,7 @@ impl UreqHttpBackend {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpBackend for UreqHttpBackend {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let agent = self.build_agent(req.timeout_ms);
@@ -131,6 +140,16 @@ impl HttpBackend for UreqHttpBackend {
             headers,
             body,
         })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl HttpBackend for UreqHttpBackend {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        Err(CoreError::Io(format!(
+            "blocking HTTP transport (ureq) is unavailable on wasm32 for {} {}",
+            req.method, req.url
+        )))
     }
 }
 
@@ -216,6 +235,7 @@ pub fn export_items(items: &[Value], format: &str) -> Result<String> {
 
 /// Resolves a DOI, arXiv ID, PMID, PMCID, or ISBN online via Crossref, arXiv, PubMed,
 /// Europe PMC, Open Library / Google Books, and OpenAlex (fallback), returning Zotero item JSON.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_identifier_online(identifier: &str) -> Result<Value> {
     let parsed = parse_identifiers(identifier);
     let first = parsed.ids.first().with_context(|| {
@@ -243,6 +263,14 @@ pub fn resolve_identifier_online(identifier: &str) -> Result<Value> {
     bail!("no metadata found online for {} ({})", format!("{:?}", first.kind).to_ascii_lowercase(), first.id)
 }
 
+/// WebAssembly counterpart for [`resolve_identifier_online`].
+/// Blocking outbound HTTP requests via `ureq` are unavailable in browser WebAssembly.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_identifier_online(identifier: &str) -> Result<Value> {
+    bail!("online identifier resolution is unavailable in browser WebAssembly ('{identifier}')")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_openalex_doi(
     http: &dyn HttpBackend,
     doi: &str,
@@ -274,6 +302,7 @@ fn fetch_openalex_doi(
     Ok(Some(openalex_work_to_zotero_item(&work, doi)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn openalex_work_to_zotero_item(work: &Value, doi: &str) -> Map<String, Value> {
     let mut item = Map::new();
     let item_type = match work.get("type").and_then(Value::as_str).unwrap_or("") {

@@ -1,10 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicI64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
 use serde_json::{Map, Value, json};
+#[cfg(target_arch = "wasm32")]
+use zn_base::traits::Clock;
+use zn_base::traits::SqlBackend;
 use zn_cite_runtime::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
@@ -15,6 +24,8 @@ use zn_wasm_runtime::{
     ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiAction, PluginUiTree,
     TranslatorCatalog,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::{
     attachments::get_attachment_with_base,
     collections::{
@@ -26,22 +37,24 @@ use zn_db::db::{
         create_item, get_item_detail, list_item_groups, list_items, patch_item,
     },
     libraries::{Library, USER_LIBRARY, list_libraries},
-    rusqlite_backend::RusqliteBackend,
     tags::{
         TagColor, TagCount, add_tags, get_tag_colors, list_tags, remove_tags, set_tag_colors,
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_ops::maintenance::{erase_items, trashed_keys};
+#[cfg(target_arch = "wasm32")]
+use zn_ops::maintenance::{erase_items_with_fs, trashed_keys};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_search::searches::store::SystemClock;
 use zn_search::{
     search::fts::{SearchHit, SearchOpts, search_items},
     searches::{
-        store::{
-            SystemClock, create_saved_search, delete_saved_search, list_saved_searches,
-            update_saved_search,
-        },
+        store::{create_saved_search, delete_saved_search, list_saved_searches, update_saved_search},
         types::MatchMode,
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode, ThemeTokens};
 
@@ -52,8 +65,39 @@ use crate::collection_style::{
 use crate::demo::seed_demo_library;
 use crate::types::*;
 
+#[cfg(target_arch = "wasm32")]
+static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemClock;
+
+#[cfg(target_arch = "wasm32")]
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        WASM_CLOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn now_iso(&self) -> String {
+        zn_ops::maintenance::format_iso_utc(self.now_ms())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct TraceSpan;
+
+#[cfg(target_arch = "wasm32")]
+impl TraceSpan {
+    fn start(_phase: &'static str, _detail: impl Into<String>) -> Self {
+        Self
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn trace_mark(_phase: &'static str, _detail: &str) {}
+
 pub struct AppState {
-    db: RusqliteBackend,
+    db: Box<dyn SqlBackend>,
     pub db_path: String,
     pub attachments_base_dir: Option<String>,
     pub is_demo: bool,
@@ -90,6 +134,7 @@ pub struct AppState {
     pub tags_loaded: bool,
     pub tags_loading: bool,
     tags_library_id: Option<i64>,
+    #[cfg(not(target_arch = "wasm32"))]
     bg_tags_rx: Option<mpsc::Receiver<(i64, Vec<TagCount>)>>,
     pub tag_colors: HashMap<String, TagColor>,
     pub tag_filter: Vec<String>,
@@ -168,7 +213,9 @@ pub struct AppState {
     duplicates_loaded: bool,
     duplicates_library_id: Option<i64>,
     boot_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
+    #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     pub cite_preview_text: String,
     pub pending_drag_out: Option<(String, String)>,
@@ -181,6 +228,7 @@ pub struct AppState {
     export_collection_key: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum BgHydrateMsg {
     ItemsAndGroups {
         library_id: i64,
@@ -191,6 +239,7 @@ enum BgHydrateMsg {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     services: ServicesManager,
@@ -256,7 +305,17 @@ fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn Plugin
 impl AppState {
     /// Opens library state synchronously (used by tests and callers needing full immediate hydration).
     pub fn open(db_path_opt: Option<String>, demo: bool) -> anyhow::Result<Self> {
-        Self::open_internal(db_path_opt, demo, false)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::open_internal(db_path_opt, demo, false)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (db_path_opt, demo);
+            Err(anyhow::anyhow!(
+                "AppState::open requires a native SQLite backend; on wasm32 call AppState::open_with_backend instead"
+            ))
+        }
     }
 
     /// Fast first-paint startup for the desktop UI:
@@ -264,9 +323,49 @@ impl AppState {
     /// (~15–25 ms), then hydrates the full 500-item page, group buckets, all tags, plugins,
     /// background services, and duplicate count off the GUI thread.
     pub fn open_fast(db_path_opt: Option<String>, demo: bool) -> anyhow::Result<Self> {
-        Self::open_internal(db_path_opt, demo, !demo)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::open_internal(db_path_opt, demo, !demo)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (db_path_opt, demo);
+            Err(anyhow::anyhow!(
+                "AppState::open_fast requires a native SQLite backend; on wasm32 call AppState::open_with_backend instead"
+            ))
+        }
     }
 
+    /// Universal constructor accepting any [`SqlBackend`] implementation (e.g. `RusqliteBackend`
+    /// on desktop or `JsSqlBackend` backed by `@sqlite.org/sqlite-wasm` on `wasm32-unknown-unknown`).
+    pub fn open_with_backend(
+        db: Box<dyn SqlBackend>,
+        db_path: String,
+        is_demo: bool,
+        seed_demo: bool,
+    ) -> anyhow::Result<Self> {
+        if seed_demo {
+            let sample_pdf = find_sample_pdf();
+            seed_demo_library(&*db, sample_pdf.as_deref());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let attachments_base_dir = if !is_demo
+            && !db_path.trim().is_empty()
+            && db_path != ":memory:"
+        {
+            PathBuf::from(&db_path)
+                .parent()
+                .map(|p| p.join("attachments").to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let attachments_base_dir: Option<String> = None;
+
+        Self::build_from_backend(db, db_path, attachments_base_dir, is_demo, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_internal(
         db_path_opt: Option<String>,
         demo: bool,
@@ -274,17 +373,22 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let _open_span = TraceSpan::start("state_open", if fast_boot { "fast" } else { "sync" })
             .with_slow_warn(Duration::from_millis(250));
-        let (db, db_path, attachments_base_dir, is_demo) = if demo {
+        let (db, db_path, attachments_base_dir, is_demo): (
+            Box<dyn SqlBackend>,
+            String,
+            Option<String>,
+            bool,
+        ) = if demo {
             let db = RusqliteBackend::open_library(":memory:")?;
             let sample_pdf = find_sample_pdf();
             seed_demo_library(&db, sample_pdf.as_deref());
-            (db, ":memory:".to_owned(), None, true)
+            (Box::new(db), ":memory:".to_owned(), None, true)
         } else if let Some(path) = db_path_opt {
             let base = PathBuf::from(&path)
                 .parent()
                 .map(|p| p.join("attachments").to_string_lossy().into_owned());
             let db = RusqliteBackend::open_library(&path)?;
-            (db, path, base, false)
+            (Box::new(db), path, base, false)
         } else {
             // Safe default: check user config dir DB, else fall back to in-memory demo so we never touch repo `data/library.sqlite`.
             let user_db = default_user_db_path();
@@ -292,14 +396,24 @@ impl AppState {
                 let path = p.to_string_lossy().into_owned();
                 let base = p.parent().map(|d| d.join("attachments").to_string_lossy().into_owned());
                 let db = RusqliteBackend::open_library(&path)?;
-                (db, path, base, false)
+                (Box::new(db), path, base, false)
             } else {
                 let db = RusqliteBackend::open_library(":memory:")?;
                 let sample_pdf = find_sample_pdf();
                 seed_demo_library(&db, sample_pdf.as_deref());
-                (db, ":memory:".to_owned(), None, true)
+                (Box::new(db), ":memory:".to_owned(), None, true)
             }
         };
+        Self::build_from_backend(db, db_path, attachments_base_dir, is_demo, fast_boot)
+    }
+
+    fn build_from_backend(
+        db: Box<dyn SqlBackend>,
+        db_path: String,
+        attachments_base_dir: Option<String>,
+        is_demo: bool,
+        fast_boot: bool,
+    ) -> anyhow::Result<Self> {
         trace_mark("db_open", if is_demo { "demo" } else { "local" });
 
         let prefs = load_prefs();
@@ -407,6 +521,7 @@ impl AppState {
             tags_loaded: false,
             tags_loading: false,
             tags_library_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
             bg_tags_rx: None,
             tag_colors: HashMap::new(),
             tag_filter: Vec::new(),
@@ -478,7 +593,7 @@ impl AppState {
                 mcp_enabled: svc_st.running,
                 translator_count,
                 citeproc_ready,
-                wasmtime_ready: true,
+                wasmtime_ready: cfg!(not(target_arch = "wasm32")),
                 zotero_username: None,
                 webdav_url: None,
             },
@@ -486,7 +601,9 @@ impl AppState {
             duplicates_loaded: false,
             duplicates_library_id: None,
             boot_generation: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             bg_hydrate_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             cite_preview_text: String::new(),
             pending_drag_out: None,
@@ -497,6 +614,7 @@ impl AppState {
             export_collection_key: None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         if fast_boot && !is_demo {
             state.reload_fast_first_paint_sync();
             if let Some(first) = state.items.first().map(|i| i.key.clone()) {
@@ -517,6 +635,17 @@ impl AppState {
             }
             state.sync_services_selection();
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            state.sync_plugins_ui();
+            state.reload_all_sync();
+            if let Some(first) = state.items.first().map(|i| i.key.clone()) {
+                state.selected_keys = vec![first.clone()];
+                state.primary_selected = Some(first.clone());
+                state.load_selected_detail_sync();
+            }
+            state.sync_services_selection();
+        }
         trace_mark(
             "state_ready",
             &format!("items={} loaded={} fast={}", state.total_items, state.items.len(), fast_boot),
@@ -525,8 +654,8 @@ impl AppState {
         Ok(state)
     }
 
-    pub fn db(&self) -> &RusqliteBackend {
-        &self.db
+    pub fn db(&self) -> &dyn SqlBackend {
+        &*self.db
     }
 
     pub fn build_theme_tokens(&self) -> ThemeTokens {
@@ -547,44 +676,47 @@ impl AppState {
     }
 
     pub fn save_prefs_now(&self) {
-        if self.is_demo {
-            return;
-        }
-        let prefs = PersistedPrefs {
-            theme_mode: self.theme_mode,
-            color_scheme: self.color_scheme,
-            custom_accent: self.custom_accent.clone(),
-            font_choice: self.font_choice,
-            base_font_size: self.base_font_size,
-            view_mode: self.view_mode,
-            group_by: self.group_by,
-            sort_levels: self.sort_levels.clone(),
-            qmode: self.qmode,
-            left_open: self.left_open,
-            right_open: self.right_open,
-            sidebar_width: self.sidebar_width,
-            itempane_width: self.itempane_width,
-            cite_engine: self.cite_engine,
-            cite_style: self.cite_style.clone(),
-            card_density: self.card_density,
-            show_unread_dots: self.show_unread_dots,
-            show_card_tags: self.show_card_tags,
-            show_card_star: self.show_card_star,
-            show_card_icons: self.show_card_icons,
-            show_card_abstract: self.show_card_abstract,
-            show_card_venue: self.show_card_venue,
-            show_card_doi: self.show_card_doi,
-            show_card_citekey: self.show_card_citekey,
-            show_card_actions: self.show_card_actions,
-            visible_columns: self.visible_columns.clone(),
-            column_widths: self.column_widths.clone(),
-        };
-        if let Some(path) = prefs_file_path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_demo {
+                return;
             }
-            if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                let _ = std::fs::write(path, json);
+            let prefs = PersistedPrefs {
+                theme_mode: self.theme_mode,
+                color_scheme: self.color_scheme,
+                custom_accent: self.custom_accent.clone(),
+                font_choice: self.font_choice,
+                base_font_size: self.base_font_size,
+                view_mode: self.view_mode,
+                group_by: self.group_by,
+                sort_levels: self.sort_levels.clone(),
+                qmode: self.qmode,
+                left_open: self.left_open,
+                right_open: self.right_open,
+                sidebar_width: self.sidebar_width,
+                itempane_width: self.itempane_width,
+                cite_engine: self.cite_engine,
+                cite_style: self.cite_style.clone(),
+                card_density: self.card_density,
+                show_unread_dots: self.show_unread_dots,
+                show_card_tags: self.show_card_tags,
+                show_card_star: self.show_card_star,
+                show_card_icons: self.show_card_icons,
+                show_card_abstract: self.show_card_abstract,
+                show_card_venue: self.show_card_venue,
+                show_card_doi: self.show_card_doi,
+                show_card_citekey: self.show_card_citekey,
+                show_card_actions: self.show_card_actions,
+                visible_columns: self.visible_columns.clone(),
+                column_widths: self.column_widths.clone(),
+            };
+            if let Some(path) = prefs_file_path() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+                    let _ = std::fs::write(path, json);
+                }
             }
         }
     }
@@ -612,17 +744,18 @@ impl AppState {
     /// Minimal first-paint load: fetches libraries, collections, saved searches, tag colors,
     /// and the first 60 visible items without blocking on full tag enumeration (36k+ tags)
     /// or group-bucket aggregation.
+    #[cfg(not(target_arch = "wasm32"))]
     fn reload_fast_first_paint_sync(&mut self) {
         let _span = TraceSpan::start("first_paint_query", "");
-        self.libraries = list_libraries(&self.db, false).unwrap_or_default();
-        self.collections = list_collections(&self.db, self.library_id).unwrap_or_default();
+        self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
+        self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
         if self
             .collection_styles
             .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
         {
             let _ = self.collection_styles.save_atomic();
         }
-        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&self.db)
+        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
             .unwrap_or_default()
             .into_iter()
             .map(saved_search_from_db)
@@ -636,14 +769,14 @@ impl AppState {
                 name: s.name.clone(),
             })
             .collect();
-        self.tag_colors = get_tag_colors(&self.db)
+        self.tag_colors = get_tag_colors(&*self.db)
             .unwrap_or_default()
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect();
 
         let opts = self.build_list_options(60, 0);
-        if let Ok(list) = list_items(&self.db, &opts) {
+        if let Ok(list) = list_items(&*self.db, &opts) {
             self.total_items = list.total;
             self.items = list.items;
             self.groups = compute_groups_from_items(&self.items, self.group_by);
@@ -652,15 +785,15 @@ impl AppState {
     }
 
     pub fn reload_all_sync(&mut self) {
-        self.libraries = list_libraries(&self.db, false).unwrap_or_default();
-        self.collections = list_collections(&self.db, self.library_id).unwrap_or_default();
+        self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
+        self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
         if self
             .collection_styles
             .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
         {
             let _ = self.collection_styles.save_atomic();
         }
-        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&self.db)
+        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
             .unwrap_or_default()
             .into_iter()
             .map(saved_search_from_db)
@@ -683,7 +816,7 @@ impl AppState {
             })
             .collect();
         if self.tags_section_open || self.tags_loaded {
-            self.tags = list_tags(&self.db, self.library_id).unwrap_or_default();
+            self.tags = list_tags(&*self.db, self.library_id).unwrap_or_default();
             self.tags_loaded = true;
             self.tags_loading = false;
             self.tags_library_id = Some(self.library_id);
@@ -693,7 +826,7 @@ impl AppState {
             self.tags_loading = false;
             self.tags_library_id = None;
         }
-        self.tag_colors = get_tag_colors(&self.db)
+        self.tag_colors = get_tag_colors(&*self.db)
             .unwrap_or_default()
             .into_iter()
             .map(|c| (c.name.clone(), c))
@@ -725,36 +858,47 @@ impl AppState {
         if self.tags_loaded && self.tags_library_id == Some(self.library_id) {
             return;
         }
-        if self.tags_loading && self.bg_tags_rx.is_some() {
-            return;
-        }
-        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
-            self.tags = list_tags(&self.db, self.library_id).unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tags = list_tags(&*self.db, self.library_id).unwrap_or_default();
             self.tags_loaded = true;
             self.tags_loading = false;
             self.tags_library_id = Some(self.library_id);
-            return;
         }
-        let db_path = self.db_path.clone();
-        let lib_id = self.library_id;
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("zn-bg-tags".into())
-            .spawn(move || {
-                let _span = TraceSpan::start("on_demand_tags", "");
-                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
-                    return;
-                };
-                if let Ok(tags) = list_tags(&ro_db, lib_id) {
-                    let _ = tx.send((lib_id, tags));
-                }
-            });
-        if spawned.is_ok() {
-            self.tags_loading = true;
-            self.bg_tags_rx = Some(rx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.tags_loading && self.bg_tags_rx.is_some() {
+                return;
+            }
+            if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+                self.tags = list_tags(&*self.db, self.library_id).unwrap_or_default();
+                self.tags_loaded = true;
+                self.tags_loading = false;
+                self.tags_library_id = Some(self.library_id);
+                return;
+            }
+            let db_path = self.db_path.clone();
+            let lib_id = self.library_id;
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("zn-bg-tags".into())
+                .spawn(move || {
+                    let _span = TraceSpan::start("on_demand_tags", "");
+                    let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                        return;
+                    };
+                    if let Ok(tags) = list_tags(&ro_db, lib_id) {
+                        let _ = tx.send((lib_id, tags));
+                    }
+                });
+            if spawned.is_ok() {
+                self.tags_loading = true;
+                self.bg_tags_rx = Some(rx);
+            }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn drain_bg_tags(&mut self) -> bool {
         let Some(rx) = self.bg_tags_rx.as_ref() else {
             return false;
@@ -786,7 +930,7 @@ impl AppState {
     pub fn refresh_duplicates(&mut self) {
         let _span = TraceSpan::start("on_demand_duplicates", "");
         let dup_sets =
-            zn_services::detect_duplicate_sets(&self.db, Some(self.library_id)).unwrap_or_default();
+            zn_services::detect_duplicate_sets(&*self.db, Some(self.library_id)).unwrap_or_default();
         self.duplicate_count = dup_sets.len() as i64;
         self.duplicate_groups = dup_sets
             .into_iter()
@@ -812,12 +956,20 @@ impl AppState {
 
     /// Returns true while any one-shot startup or on-demand background task is still running.
     pub fn has_pending_startup_work(&self) -> bool {
-        self.bg_hydrate_rx.is_some()
-            || self.bg_services_rx.is_some()
-            || self.bg_tags_rx.is_some()
-            || !self.translators.is_ready()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bg_hydrate_rx.is_some()
+                || self.bg_services_rx.is_some()
+                || self.bg_tags_rx.is_some()
+                || !self.translators.is_ready()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            !self.translators.is_ready()
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_services(&mut self) {
         let db_path = self.db_path.clone();
         let is_demo = self.is_demo;
@@ -856,6 +1008,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_hydration(&mut self) {
         if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
             return;
@@ -897,6 +1050,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn drain_bg_services(&mut self) -> bool {
         let Some(rx) = self.bg_services_rx.as_ref() else {
             return false;
@@ -954,6 +1108,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn drain_bg_hydration(&mut self) -> bool {
         let mut changed = false;
         let mut disconnected = false;
@@ -1001,7 +1156,7 @@ impl AppState {
         self.boot_generation = self.boot_generation.wrapping_add(1);
         if self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty() {
             let res = search_items(
-                &self.db,
+                &*self.db,
                 self.filter_query.trim(),
                 SearchOpts {
                     limit: Some(200),
@@ -1032,7 +1187,7 @@ impl AppState {
         let fetch_limit = if needs_client_filter { 2000 } else { 500 };
 
         let opts = self.build_list_options(fetch_limit, 0);
-        if let Ok(list) = list_items(&self.db, &opts) {
+        if let Ok(list) = list_items(&*self.db, &opts) {
             let mut items = list.items;
             if let Some(ref def) = active_saved_search {
                 items = evaluate_saved_search(def, &items);
@@ -1057,7 +1212,7 @@ impl AppState {
             self.items = items;
         }
         if let Some(by) = self.group_by.api_key() {
-            if let Ok(g) = list_item_groups(&self.db, by, opts.dir.as_deref(), &opts) {
+            if let Ok(g) = list_item_groups(&*self.db, by, opts.dir.as_deref(), &opts) {
                 self.groups = g.groups;
             } else {
                 self.groups.clear();
@@ -1123,7 +1278,7 @@ impl AppState {
 
     pub fn load_selected_detail_sync(&mut self) {
         if let Some(ref key) = self.primary_selected {
-            self.selected_detail = get_item_detail(&self.db, key).ok().flatten();
+            self.selected_detail = get_item_detail(&*self.db, key).ok().flatten();
         } else {
             self.selected_detail = None;
         }
@@ -1277,7 +1432,7 @@ impl AppState {
             pos = self.items.iter().position(|i| i.key == key);
         }
         if pos.is_none() {
-            if let Ok(Some(det)) = get_item_detail(&self.db, key) {
+            if let Ok(Some(det)) = get_item_detail(&*self.db, key) {
                 if det.data.get("deleted").and_then(Value::as_bool) == Some(true)
                     && self.view != LibraryView::Trash
                 {
@@ -1328,7 +1483,7 @@ impl AppState {
         } else {
             self.expanded_items.insert(key.to_owned());
             if !self.item_children.contains_key(key) {
-                if let Ok(Some(det)) = get_item_detail(&self.db, key) {
+                if let Ok(Some(det)) = get_item_detail(&*self.db, key) {
                     self.item_children.insert(key.to_owned(), det.children);
                 }
             }
@@ -1394,8 +1549,8 @@ impl AppState {
         }
         let keys = self.item_keys_with_tag(old);
         for k in &keys {
-            let _ = add_tags(&self.db, k, &[clean.to_owned()]);
-            let _ = remove_tags(&self.db, k, &[old.to_owned()]);
+            let _ = add_tags(&*self.db, k, &[clean.to_owned()]);
+            let _ = remove_tags(&*self.db, k, &[old.to_owned()]);
         }
         if let Some(old_color) = self.tag_colors.get(old).cloned() {
             let mut list: Vec<TagColor> = self.tag_colors.values().cloned().collect();
@@ -1412,7 +1567,7 @@ impl AppState {
                 );
             }
             if let Ok(val) = serde_json::to_value(&list) {
-                let _ = set_tag_colors(&self.db, &val);
+                let _ = set_tag_colors(&*self.db, &val);
             }
         }
         let mut updated_filter = Vec::with_capacity(self.tag_filter.len());
@@ -1441,14 +1596,14 @@ impl AppState {
         }
         let keys = self.item_keys_with_tag(source);
         for k in &keys {
-            let _ = add_tags(&self.db, k, &[clean.to_owned()]);
-            let _ = remove_tags(&self.db, k, &[source.to_owned()]);
+            let _ = add_tags(&*self.db, k, &[clean.to_owned()]);
+            let _ = remove_tags(&*self.db, k, &[source.to_owned()]);
         }
         if self.tag_colors.contains_key(source) {
             let mut list: Vec<TagColor> = self.tag_colors.values().cloned().collect();
             list.retain(|c| c.name != source);
             if let Ok(val) = serde_json::to_value(&list) {
-                let _ = set_tag_colors(&self.db, &val);
+                let _ = set_tag_colors(&*self.db, &val);
             }
         }
         let had_source = self.tag_filter.iter().any(|t| t == source);
@@ -1470,14 +1625,14 @@ impl AppState {
     pub fn delete_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
         let keys = self.item_keys_with_tag(tag);
         for k in &keys {
-            let _ = remove_tags(&self.db, k, &[tag.to_owned()]);
+            let _ = remove_tags(&*self.db, k, &[tag.to_owned()]);
         }
         self.tag_filter.retain(|t| t != tag);
         if self.tag_colors.contains_key(tag) {
             let mut list: Vec<TagColor> = self.tag_colors.values().cloned().collect();
             list.retain(|c| c.name != tag);
             if let Ok(val) = serde_json::to_value(&list) {
-                let _ = set_tag_colors(&self.db, &val);
+                let _ = set_tag_colors(&*self.db, &val);
             }
         }
         self.services.acknowledge_db_self_write();
@@ -1516,16 +1671,16 @@ impl AppState {
             return;
         };
         let all_have = item_keys.iter().all(|k| {
-            get_item_detail(&self.db, k)
+            get_item_detail(&*self.db, k)
                 .ok()
                 .flatten()
                 .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag_name))
         });
         for k in item_keys {
             if all_have {
-                let _ = remove_tags(&self.db, k, &[tag_name.clone()]);
+                let _ = remove_tags(&*self.db, k, &[tag_name.clone()]);
             } else {
-                let _ = add_tags(&self.db, k, &[tag_name.clone()]);
+                let _ = add_tags(&*self.db, k, &[tag_name.clone()]);
             }
         }
         self.services.acknowledge_db_self_write();
@@ -1551,7 +1706,7 @@ impl AppState {
             offset: Some(0),
             ..Default::default()
         };
-        list_items(&self.db, &opts)
+        list_items(&*self.db, &opts)
             .map(|l| l.items.into_iter().map(|i| i.key).collect())
             .unwrap_or_default()
     }
@@ -1568,9 +1723,9 @@ impl AppState {
             .map(|ts| ts.iter().any(|t| t.tag == "Starred"))
             .unwrap_or(false);
         let res = if is_starred {
-            remove_tags(&self.db, key, &["Starred".into()])
+            remove_tags(&*self.db, key, &["Starred".into()])
         } else {
-            add_tags(&self.db, key, &["Starred".into()])
+            add_tags(&*self.db, key, &["Starred".into()])
         };
         if res.is_ok() {
             self.services.acknowledge_db_self_write();
@@ -1586,7 +1741,7 @@ impl AppState {
         }
         let mut patch = Map::new();
         patch.insert(field.to_owned(), value);
-        match patch_item(&self.db, key, &patch) {
+        match patch_item(&*self.db, key, &patch) {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
                 self.reload_items_sync();
@@ -1607,7 +1762,7 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
-        if add_tags(&self.db, key, &[clean.to_owned()]).is_ok() {
+        if add_tags(&*self.db, key, &[clean.to_owned()]).is_ok() {
             self.services.acknowledge_db_self_write();
             self.reload_all_sync();
             self.load_selected_detail_sync();
@@ -1619,7 +1774,7 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        if remove_tags(&self.db, key, &[tag.to_owned()]).is_ok() {
+        if remove_tags(&*self.db, key, &[tag.to_owned()]).is_ok() {
             self.services.acknowledge_db_self_write();
             self.reload_all_sync();
             self.load_selected_detail_sync();
@@ -1631,7 +1786,7 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        match create_collection(&self.db, name, parent_key, Some(self.library_id), CreateCollectionOptions::default()) {
+        match create_collection(&*self.db, name, parent_key, Some(self.library_id), CreateCollectionOptions::default()) {
             Ok(col) => {
                 self.services.acknowledge_db_self_write();
                 if let Some(pk) = parent_key {
@@ -1654,7 +1809,7 @@ impl AppState {
             name: Some(name.to_owned()),
             parent_key: None,
         };
-        if update_collection(&self.db, key, patch).is_ok() {
+        if update_collection(&*self.db, key, patch).is_ok() {
             self.services.acknowledge_db_self_write();
             self.reload_all_sync();
             cx.notify();
@@ -1665,7 +1820,7 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        if delete_collection(&self.db, key).is_ok() {
+        if delete_collection(&*self.db, key).is_ok() {
             self.services.acknowledge_db_self_write();
             self.collection_styles.forget(key);
             let _ = self.collection_styles.save_atomic();
@@ -1706,7 +1861,7 @@ impl AppState {
                 offset: Some(0),
                 ..Default::default()
             };
-            if let Ok(list) = list_items(&self.db, &opts) {
+            if let Ok(list) = list_items(&*self.db, &opts) {
                 for it in list.items {
                     item_keys.insert(it.key);
                 }
@@ -1717,12 +1872,12 @@ impl AppState {
         patch.insert("deleted".into(), json!(true));
         let mut trashed = 0usize;
         for ik in &item_keys {
-            if patch_item(&self.db, ik, &patch).is_ok() {
+            if patch_item(&*self.db, ik, &patch).is_ok() {
                 trashed += 1;
             }
         }
 
-        if delete_collection(&self.db, key).is_ok() {
+        if delete_collection(&*self.db, key).is_ok() {
             self.services.acknowledge_db_self_write();
             for ck in &target_cols {
                 self.collection_styles.forget(ck);
@@ -1773,7 +1928,7 @@ impl AppState {
             name: None,
             parent_key: Some(new_parent_key.map(str::to_owned)),
         };
-        match update_collection(&self.db, key, patch) {
+        match update_collection(&*self.db, key, patch) {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
                 if let Some(pk) = new_parent_key {
@@ -1990,7 +2145,7 @@ impl AppState {
             include: vec!["creators".into(), "tags".into()],
             ..Default::default()
         };
-        let Ok(list) = list_items(&self.db, &opts) else {
+        let Ok(list) = list_items(&*self.db, &opts) else {
             return 0;
         };
         let def = SavedSearchDef {
@@ -2053,7 +2208,7 @@ impl AppState {
         let saved_key = if let Some(ek) = edit_key {
             if !ek.starts_with("MEM") {
                 match update_saved_search(
-                    &self.db,
+                    &*self.db,
                     ek,
                     &json!({
                         "name": final_name,
@@ -2082,7 +2237,7 @@ impl AppState {
             }
         } else {
             match create_saved_search(
-                &self.db,
+                &*self.db,
                 &json!({
                     "name": final_name,
                     "conditions": db_conds,
@@ -2171,7 +2326,7 @@ impl AppState {
         }
         if !key.starts_with("MEM") {
             let _ = update_saved_search(
-                &self.db,
+                &*self.db,
                 key,
                 &json!({ "name": clean }),
                 &SystemClock,
@@ -2192,7 +2347,7 @@ impl AppState {
 
     pub fn delete_saved_search(&mut self, key: &str, cx: &mut Context<Self>) {
         if !key.starts_with("MEM") {
-            let _ = delete_saved_search(&self.db, key);
+            let _ = delete_saved_search(&*self.db, key);
             self.services.acknowledge_db_self_write();
         }
         self.saved_search_defs.retain(|s| s.key != key);
@@ -2229,11 +2384,11 @@ impl AppState {
         let mut map = Map::new();
         map.insert("itemType".into(), json!(item_type));
         map.insert("title".into(), json!(if title.trim().is_empty() { "Untitled" } else { title.trim() }));
-        match create_item(&self.db, &map, Some(self.library_id), CreateItemOptions::default()) {
+        match create_item(&*self.db, &map, Some(self.library_id), CreateItemOptions::default()) {
             Ok(det) => {
                 let key = det.data.get("key").and_then(Value::as_str).unwrap_or("").to_owned();
                 if let LibraryView::Collection(ref col_key) = self.view {
-                    let _ = zn_db::db::collections::add_items_to_collection(&self.db, col_key, &[key.clone()]);
+                    let _ = zn_db::db::collections::add_items_to_collection(&*self.db, col_key, &[key.clone()]);
                 }
                 self.services.acknowledge_db_self_write();
                 self.reload_all_sync();
@@ -2258,7 +2413,7 @@ impl AppState {
         map.insert("itemType".into(), json!("note"));
         map.insert("parentItem".into(), json!(parent_key));
         map.insert("note".into(), json!("<div data-schema-version=\"9\"><p></p></div>"));
-        if let Ok(det) = create_item(&self.db, &map, Some(self.library_id), CreateItemOptions::default()) {
+        if let Ok(det) = create_item(&*self.db, &map, Some(self.library_id), CreateItemOptions::default()) {
             self.services.acknowledge_db_self_write();
             if let Some(nk) = det.data.get("key").and_then(Value::as_str) {
                 self.editing_note_key = Some(nk.to_owned());
@@ -2285,7 +2440,7 @@ impl AppState {
         let mut patch = Map::new();
         patch.insert("deleted".into(), json!(deleted));
         for k in keys {
-            let _ = patch_item(&self.db, k, &patch);
+            let _ = patch_item(&*self.db, k, &patch);
         }
         self.services.acknowledge_db_self_write();
         self.reload_all_sync();
@@ -2302,9 +2457,13 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        match trashed_keys(&self.db, None, self.library_id, zn_ops::maintenance::now_ms())
-            .and_then(|keys| erase_items(&self.db, &keys, None))
-        {
+        #[cfg(not(target_arch = "wasm32"))]
+        let erase_res = trashed_keys(&*self.db, None, self.library_id, zn_ops::maintenance::now_ms())
+            .and_then(|keys| erase_items(&*self.db, &keys, None));
+        #[cfg(target_arch = "wasm32")]
+        let erase_res = trashed_keys(&*self.db, None, self.library_id, zn_ops::maintenance::now_ms())
+            .and_then(|keys| erase_items_with_fs(&*self.db, None, &keys, None, None));
+        match erase_res {
             Ok(res) => {
                 self.services.acknowledge_db_self_write();
                 self.reload_all_sync();
@@ -2354,7 +2513,7 @@ impl AppState {
             }
         }
         if let Ok(val) = serde_json::to_value(&list) {
-            if set_tag_colors(&self.db, &val).is_ok() {
+            if set_tag_colors(&*self.db, &val).is_ok() {
                 self.services.acknowledge_db_self_write();
                 self.reload_all_sync();
                 cx.notify();
@@ -2368,7 +2527,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        let att = get_attachment_with_base(&self.db, att_key, self.attachments_base_dir.as_deref())
+        let att = get_attachment_with_base(&*self.db, att_key, self.attachments_base_dir.as_deref())
             .ok()
             .flatten();
         let file_path = att.as_ref().and_then(|a| a.path.clone()).or_else(find_sample_pdf);
@@ -2680,7 +2839,7 @@ impl AppState {
                                 map.entry("itemType".to_owned())
                                     .or_insert_with(|| Value::String("webpage".into()));
                                 let _ = create_item(
-                                    &self.db,
+                                    &*self.db,
                                     &map,
                                     Some(self.library_id),
                                     CreateItemOptions::default(),
@@ -2775,19 +2934,22 @@ impl AppState {
             should_notify = true;
         }
 
-        // 7. Pick up deferred background services & plugins (fast first-paint boot).
-        if self.drain_bg_services() {
-            should_notify = true;
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // 7. Pick up deferred background services & plugins (fast first-paint boot).
+            if self.drain_bg_services() {
+                should_notify = true;
+            }
 
-        // 8. Pick up deferred background hydration (full 500-item page & group buckets).
-        if self.drain_bg_hydration() {
-            should_notify = true;
-        }
+            // 8. Pick up deferred background hydration (full 500-item page & group buckets).
+            if self.drain_bg_hydration() {
+                should_notify = true;
+            }
 
-        // 9. Pick up on-demand tags load (triggered only when the user opens Tags).
-        if self.drain_bg_tags() {
-            should_notify = true;
+            // 9. Pick up on-demand tags load (triggered only when the user opens Tags).
+            if self.drain_bg_tags() {
+                should_notify = true;
+            }
         }
 
         if should_notify {
@@ -2904,7 +3066,7 @@ impl AppState {
     ) {
         match self
             .services
-            .resolve_sync_conflict(conflict_id, resolution, Some(&self.db), None)
+            .resolve_sync_conflict(conflict_id, resolution, Some(&*self.db), None)
         {
             Ok(outcome) => {
                 self.services.acknowledge_db_self_write();
@@ -2937,7 +3099,7 @@ impl AppState {
         let mut entries: Vec<(String, String, Option<String>, Option<String>)> =
             Vec::with_capacity(keys.len());
         for key in keys {
-            if let Ok(Some(det)) = get_item_detail(&self.db, &key) {
+            if let Ok(Some(det)) = get_item_detail(&*self.db, &key) {
                 let title = det
                     .data
                     .get("title")
@@ -2970,7 +3132,7 @@ impl AppState {
     }
 
     pub fn copy_citation(&mut self, key: &str, bibliography: bool, cx: &mut Context<Self>) {
-        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+        let Ok(Some(det)) = get_item_detail(&*self.db, key) else {
             return;
         };
         let item_val = Value::Object(det.data.clone());
@@ -3098,7 +3260,7 @@ impl AppState {
                     limit: Some(1),
                     ..Default::default()
                 };
-                let count = list_items(&self.db, &trash_opts).map(|l| l.total).unwrap_or(0);
+                let count = list_items(&*self.db, &trash_opts).map(|l| l.total).unwrap_or(0);
                 if count == 0 {
                     self.toast("The Trash is empty", None, ToastKind::Info, cx);
                 } else {
@@ -3301,7 +3463,7 @@ impl AppState {
         }
         let mut added = 0usize;
         for k in keys {
-            if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+            if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
                 let mut cols: Vec<String> = det
                     .data
                     .get("collections")
@@ -3312,7 +3474,7 @@ impl AppState {
                     cols.push(col_key.to_owned());
                     let mut patch = Map::new();
                     patch.insert("collections".into(), json!(cols));
-                    if patch_item(&self.db, k, &patch).is_ok() {
+                    if patch_item(&*self.db, k, &patch).is_ok() {
                         added += 1;
                     }
                 }
@@ -3335,7 +3497,7 @@ impl AppState {
         }
         let mut count = 0usize;
         for k in keys {
-            if add_tags(&self.db, k, &[tag.to_owned()]).is_ok() {
+            if add_tags(&*self.db, k, &[tag.to_owned()]).is_ok() {
                 count += 1;
             }
         }
@@ -3355,7 +3517,7 @@ impl AppState {
     }
 
     pub fn pin_citekey(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+        let Ok(Some(det)) = get_item_detail(&*self.db, key) else {
             return;
         };
         let citekey = self.compute_citekey(&det);
@@ -3375,7 +3537,7 @@ impl AppState {
         let mut items_data: Vec<Value> = Vec::new();
         let mut details = Vec::new();
         for k in keys {
-            if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+            if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
                 items_data.push(Value::Object(det.data.clone()));
                 details.push(det);
             }
@@ -3431,7 +3593,7 @@ impl AppState {
                     .unwrap_or(&trimmed)
                     .to_owned();
                 let _ = create_item(
-                    &self.db,
+                    &*self.db,
                     &map,
                     Some(self.library_id),
                     CreateItemOptions::default(),
@@ -3454,134 +3616,147 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let p = PathBuf::from(path_str.trim());
-        if !p.exists() {
-            self.toast("File not found", Some(path_str.to_owned()), ToastKind::Error, cx);
-            return;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = format_hint;
+            self.toast(
+                "File path import is not available in browser mode",
+                Some(path_str.to_owned()),
+                ToastKind::Info,
+                cx,
+            );
         }
-        let fmt_low = format_hint.trim().to_ascii_lowercase();
-        let is_sqlite_ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"));
-        let looks_mendeley = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("mendeley"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = PathBuf::from(path_str.trim());
+            if !p.exists() {
+                self.toast("File not found", Some(path_str.to_owned()), ToastKind::Error, cx);
+                return;
+            }
+            let fmt_low = format_hint.trim().to_ascii_lowercase();
+            let is_sqlite_ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"));
+            let looks_mendeley = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("mendeley"));
 
-        if fmt_low == "mendeley" || (fmt_low == "auto" && is_sqlite_ext && looks_mendeley) {
-            match zn_services::import_mendeley_sqlite(Path::new(&p), &self.db) {
-                Ok(report) => {
+            if fmt_low == "mendeley" || (fmt_low == "auto" && is_sqlite_ext && looks_mendeley) {
+                match zn_services::import_mendeley_sqlite(Path::new(&p), &*self.db) {
+                    Ok(report) => {
+                        self.services.acknowledge_db_self_write();
+                        self.reload_all_sync();
+                        self.load_selected_detail_sync();
+                        let detail = if report.authors_imported > 0 || report.tags_imported > 0 {
+                            Some(format!(
+                                "{} authors · {} tags imported",
+                                report.authors_imported, report.tags_imported
+                            ))
+                        } else if !report.message.is_empty() {
+                            Some(report.message)
+                        } else {
+                            None
+                        };
+                        self.toast(
+                            format!(
+                                "Imported {} items and {} folders from Mendeley",
+                                report.items_imported, report.folders_imported
+                            ),
+                            detail,
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        self.toast("Mendeley Desktop import failed", Some(e), ToastKind::Error, cx);
+                    }
+                }
+                return;
+            }
+
+            let is_zotero_sqlite = fmt_low == "zotero_sqlite"
+                || fmt_low == "sqlite"
+                || (fmt_low == "auto" && is_sqlite_ext);
+            if is_zotero_sqlite {
+                match zn_services::import_zotero_sqlite(&p, &*self.db) {
+                    Ok(summary) => {
+                        self.services.acknowledge_db_self_write();
+                        self.reload_all_sync();
+                        self.load_selected_detail_sync();
+                        self.toast(
+                            format!("Imported {} Zotero item(s)", summary.items),
+                            Some(format!("{} collections", summary.collections)),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(zot_err) => {
+                        // In auto mode, gracefully fall back to Mendeley SQLite if the DB has a Documents table.
+                        if fmt_low == "auto" {
+                            if let Ok(report) = zn_services::import_mendeley_sqlite(&p, &*self.db) {
+                                self.services.acknowledge_db_self_write();
+                                self.reload_all_sync();
+                                self.load_selected_detail_sync();
+                                self.toast(
+                                    format!(
+                                        "Imported {} items and {} folders from Mendeley",
+                                        report.items_imported, report.folders_imported
+                                    ),
+                                    None,
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                        self.toast("Zotero library import failed", Some(zot_err.to_string()), ToastKind::Error, cx);
+                    }
+                }
+                return;
+            }
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                self.toast("Could not read file", Some(path_str.to_owned()), ToastKind::Error, cx);
+                return;
+            };
+            match zn_wasm_runtime::import_text_auto(&raw) {
+                Ok(items) => {
+                    let mut count = 0usize;
+                    for item in items {
+                        if let Value::Object(mut map) = item {
+                            if !map.contains_key("itemType") {
+                                if let Some(Value::Object(inner)) = map.get("data").cloned() {
+                                    map = inner;
+                                }
+                            }
+                            map.entry("itemType".to_owned())
+                                .or_insert_with(|| Value::String("journalArticle".into()));
+                            if create_item(
+                                &*self.db,
+                                &map,
+                                Some(self.library_id),
+                                CreateItemOptions::default(),
+                            )
+                            .is_ok()
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
                     self.services.acknowledge_db_self_write();
                     self.reload_all_sync();
                     self.load_selected_detail_sync();
-                    let detail = if report.authors_imported > 0 || report.tags_imported > 0 {
-                        Some(format!(
-                            "{} authors · {} tags imported",
-                            report.authors_imported, report.tags_imported
-                        ))
-                    } else if !report.message.is_empty() {
-                        Some(report.message)
-                    } else {
-                        None
-                    };
                     self.toast(
-                        format!(
-                            "Imported {} items and {} folders from Mendeley",
-                            report.items_imported, report.folders_imported
-                        ),
-                        detail,
+                        format!("Imported {count} item(s)"),
+                        Some(path_str.to_owned()),
                         ToastKind::Success,
                         cx,
                     );
                 }
                 Err(e) => {
-                    self.toast("Mendeley Desktop import failed", Some(e), ToastKind::Error, cx);
+                    self.toast("Import failed", Some(e.to_string()), ToastKind::Error, cx);
                 }
-            }
-            return;
-        }
-
-        let is_zotero_sqlite = fmt_low == "zotero_sqlite"
-            || fmt_low == "sqlite"
-            || (fmt_low == "auto" && is_sqlite_ext);
-        if is_zotero_sqlite {
-            match zn_services::import_zotero_sqlite(&p, &self.db) {
-                Ok(summary) => {
-                    self.services.acknowledge_db_self_write();
-                    self.reload_all_sync();
-                    self.load_selected_detail_sync();
-                    self.toast(
-                        format!("Imported {} Zotero item(s)", summary.items),
-                        Some(format!("{} collections", summary.collections)),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-                Err(zot_err) => {
-                    // In auto mode, gracefully fall back to Mendeley SQLite if the DB has a Documents table.
-                    if fmt_low == "auto" {
-                        if let Ok(report) = zn_services::import_mendeley_sqlite(&p, &self.db) {
-                            self.services.acknowledge_db_self_write();
-                            self.reload_all_sync();
-                            self.load_selected_detail_sync();
-                            self.toast(
-                                format!(
-                                    "Imported {} items and {} folders from Mendeley",
-                                    report.items_imported, report.folders_imported
-                                ),
-                                None,
-                                ToastKind::Success,
-                                cx,
-                            );
-                            return;
-                        }
-                    }
-                    self.toast("Zotero library import failed", Some(zot_err.to_string()), ToastKind::Error, cx);
-                }
-            }
-            return;
-        }
-        let Ok(raw) = std::fs::read_to_string(&p) else {
-            self.toast("Could not read file", Some(path_str.to_owned()), ToastKind::Error, cx);
-            return;
-        };
-        match zn_wasm_runtime::import_text_auto(&raw) {
-            Ok(items) => {
-                let mut count = 0usize;
-                for item in items {
-                    if let Value::Object(mut map) = item {
-                        if !map.contains_key("itemType") {
-                            if let Some(Value::Object(inner)) = map.get("data").cloned() {
-                                map = inner;
-                            }
-                        }
-                        map.entry("itemType".to_owned())
-                            .or_insert_with(|| Value::String("journalArticle".into()));
-                        if create_item(
-                            &self.db,
-                            &map,
-                            Some(self.library_id),
-                            CreateItemOptions::default(),
-                        )
-                        .is_ok()
-                        {
-                            count += 1;
-                        }
-                    }
-                }
-                self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
-                self.toast(
-                    format!("Imported {count} item(s)"),
-                    Some(path_str.to_owned()),
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.toast("Import failed", Some(e.to_string()), ToastKind::Error, cx);
             }
         }
     }
@@ -3595,7 +3770,7 @@ impl AppState {
                 offset: Some(0),
                 ..Default::default()
             };
-            list_items(&self.db, &opts)
+            list_items(&*self.db, &opts)
                 .map(|l| l.items.into_iter().map(|i| i.key).collect())
                 .unwrap_or_default()
         } else if self.selected_keys.len() > 1 {
@@ -3609,11 +3784,11 @@ impl AppState {
             } else {
                 zn_bbt::types::BbtExportFormat::BetterBibtex
             };
-            zn_services::export_bibtex_bbt(&self.db, Some(&keys), bbt_fmt)
+            zn_services::export_bibtex_bbt(&*self.db, Some(&keys), bbt_fmt)
         } else {
             let mut items: Vec<Value> = Vec::new();
             for k in &keys {
-                if let Ok(Some(det)) = get_item_detail(&self.db, k) {
+                if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
                     items.push(Value::Object(det.data));
                 }
             }
@@ -3621,12 +3796,26 @@ impl AppState {
         };
         match exported {
             Ok(content) => {
-                if let Err(e) = std::fs::write(dest_path, &content) {
-                    self.toast("Could not write export file", Some(e.to_string()), ToastKind::Error, cx);
-                } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Err(e) = std::fs::write(dest_path, &content) {
+                        self.toast("Could not write export file", Some(e.to_string()), ToastKind::Error, cx);
+                    } else {
+                        self.toast(
+                            format!("Exported {} item(s)", keys.len()),
+                            Some(dest_path.to_owned()),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = dest_path;
+                    cx.write_to_clipboard(ClipboardItem::new_string(content));
                     self.toast(
-                        format!("Exported {} item(s)", keys.len()),
-                        Some(dest_path.to_owned()),
+                        format!("Copied {} exported item(s) to clipboard", keys.len()),
+                        None,
                         ToastKind::Success,
                         cx,
                     );
@@ -3639,7 +3828,7 @@ impl AppState {
     }
 
     pub fn find_full_text_for_item(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Ok(Some(det)) = get_item_detail(&self.db, key) else {
+        let Ok(Some(det)) = get_item_detail(&*self.db, key) else {
             return;
         };
         let doi = det.data.get("DOI").and_then(Value::as_str);
@@ -3686,6 +3875,71 @@ impl AppState {
             self.sync_plugins_ui();
             let state_label = if enabled { "enabled" } else { "disabled" };
             self.toast(format!("Plugin {state_label}"), Some(name), ToastKind::Info, cx);
+        }
+    }
+
+    pub fn install_plugin_from_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let install_res = self
+            .plugin_host
+            .lock()
+            .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())
+            .and_then(|mut ph| {
+                ph.install_plugin_from_path(path)
+                    .map_err(|err| format!("{err:#}"))
+            });
+
+        match install_res {
+            Ok(summary) => {
+                let name = summary.name.clone();
+                let desc = if summary.version.is_empty() {
+                    None
+                } else {
+                    Some(format!("Version {}", summary.version))
+                };
+                self.sync_plugins_ui();
+                self.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                Ok(name)
+            }
+            Err(err) => {
+                self.toast("Could not install plugin", Some(err.clone()), ToastKind::Error, cx);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn uninstall_plugin(
+        &mut self,
+        plugin_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let uninstall_res = self
+            .plugin_host
+            .lock()
+            .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())
+            .and_then(|mut ph| {
+                ph.uninstall_plugin(plugin_id)
+                    .map_err(|err| format!("{err:#}"))
+            });
+
+        match uninstall_res {
+            Ok(name) => {
+                self.sync_plugins_ui();
+                self.toast(format!("Uninstalled {name}"), None, ToastKind::Success, cx);
+                Ok(())
+            }
+            Err(err) => {
+                self.toast(
+                    "Could not uninstall plugin",
+                    Some(err.clone()),
+                    ToastKind::Error,
+                    cx,
+                );
+                Err(err)
+            }
         }
     }
 
@@ -3737,7 +3991,7 @@ impl AppState {
         );
         data.insert("note".into(), json!(note_html));
         let _ = create_item(
-            &self.db,
+            &*self.db,
             &data,
             Some(self.library_id),
             CreateItemOptions::default(),
@@ -3796,7 +4050,11 @@ pub fn open_browser_url(url: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Empty URL".into());
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err("Opening external URLs via shell is unavailable on wasm32".into())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
@@ -3804,7 +4062,7 @@ pub fn open_browser_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         std::process::Command::new("open")
             .arg(trimmed)
@@ -3812,7 +4070,7 @@ pub fn open_browser_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)
@@ -3883,6 +4141,16 @@ fn format_quick_citation(det: &ItemDetail, bibliography: bool) -> String {
 /// - Windows: `%APPDATA%\<app_dir>` (fallback `%USERPROFILE%\AppData\Roaming\<app_dir>`)
 /// - macOS: `$HOME/Library/Application Support/<app_dir>`
 /// - Linux / Unix: `$XDG_CONFIG_HOME/<app_dir>` (fallback `$HOME/.config/<app_dir>`)
+#[cfg(target_arch = "wasm32")]
+pub fn platform_config_dir(_app_dir: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Resolves a cross-platform application config directory:
+/// - Windows: `%APPDATA%\<app_dir>` (fallback `%USERPROFILE%\AppData\Roaming\<app_dir>`)
+/// - macOS: `$HOME/Library/Application Support/<app_dir>`
+/// - Linux / Unix: `$XDG_CONFIG_HOME/<app_dir>` (fallback `$HOME/.config/<app_dir>`)
+#[cfg(not(target_arch = "wasm32"))]
 pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -3936,6 +4204,7 @@ pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_user_db_path() -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_DB") {
         let trimmed = env.trim();
@@ -3954,12 +4223,21 @@ pub fn prefs_path() -> Option<PathBuf> {
     platform_config_dir("zotero-next-gpui").map(|dir| dir.join("prefs.json"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prefs_file_path() -> Option<PathBuf> {
     prefs_path()
 }
 
 /// Resolves the cross-platform read-state JSON path (`<config_dir>/read-state.json`).
+/// Returns `None` in demo mode, on `wasm32`, or when `ZN_READ_STATE=off`.
+#[cfg(target_arch = "wasm32")]
+pub fn read_state_path(_is_demo: bool) -> Option<PathBuf> {
+    None
+}
+
+/// Resolves the cross-platform read-state JSON path (`<config_dir>/read-state.json`).
 /// Returns `None` in demo mode or when `ZN_READ_STATE=off`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_state_path(is_demo: bool) -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_READ_STATE") {
         let trimmed = env.trim();
@@ -3977,6 +4255,13 @@ pub fn read_state_path(is_demo: bool) -> Option<PathBuf> {
 }
 
 /// Loads persisted read item keys from `path`, gracefully handling missing or malformed files.
+#[cfg(target_arch = "wasm32")]
+pub fn load_read_keys_from(_path: &Path) -> HashSet<String> {
+    HashSet::new()
+}
+
+/// Loads persisted read item keys from `path`, gracefully handling missing or malformed files.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_read_keys_from(path: &Path) -> HashSet<String> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashSet::new();
@@ -4000,7 +4285,15 @@ pub fn load_read_keys_from(path: &Path) -> HashSet<String> {
 }
 
 /// Atomically persists `keys` to `path` via a sibling temp file + rename so read marks
+/// made just before exit are never lost or half-written (no-op on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub fn save_read_keys_atomic(_path: &Path, _keys: &HashSet<String>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Atomically persists `keys` to `path` via a sibling temp file + rename so read marks
 /// made just before exit are never lost or half-written.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -4029,6 +4322,12 @@ pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Re
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load_prefs() -> PersistedPrefs {
+    PersistedPrefs::default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_prefs() -> PersistedPrefs {
     if let Some(path) = prefs_file_path() {
         if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -4049,6 +4348,12 @@ fn load_prefs() -> PersistedPrefs {
     PersistedPrefs::default()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn find_sample_pdf() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn find_sample_pdf() -> Option<String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent()?.parent()?.parent()?;
@@ -4812,5 +5117,20 @@ mod tests {
 
         drop(st);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_with_backend_seeds_and_exposes_trait_object_db() {
+        let backend: Box<dyn SqlBackend> =
+            Box::new(RusqliteBackend::open_library(":memory:").expect("memory sqlite"));
+        let st = AppState::open_with_backend(backend, ":memory:".into(), true, true)
+            .expect("open_with_backend succeeds");
+        assert!(st.is_demo);
+        assert!(!st.items.is_empty(), "seeded demo items loaded");
+        assert!(!st.collections.is_empty(), "seeded demo collections loaded");
+        let db_ref: &dyn SqlBackend = st.db();
+        let detail = get_item_detail(db_ref, &st.items[0].key).expect("query via &dyn SqlBackend");
+        assert!(detail.is_some());
     }
 }

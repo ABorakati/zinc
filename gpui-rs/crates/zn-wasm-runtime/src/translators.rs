@@ -5,9 +5,12 @@
 //! URL lookup and import/export discovery.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -15,9 +18,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::translator_js::{
-    JsTranslatorResult, extract_embedded_metadata_fallback, run_web_translator_source,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::translator_js::run_web_translator_source;
+use crate::translator_js::{JsTranslatorResult, extract_embedded_metadata_fallback};
 
 /// Zotero translatorType bitmask: Import translator.
 pub const TRANSLATOR_IMPORT: u32 = 1;
@@ -87,6 +90,7 @@ impl TranslatorMeta {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum CompiledTarget {
     Regex(Regex),
     /// Fallback for JS-only regex features (e.g. lookaheads or backreferences):
@@ -95,6 +99,7 @@ enum CompiledTarget {
 }
 
 impl CompiledTarget {
+    #[cfg(not(target_arch = "wasm32"))]
     fn compile(pattern: &str) -> Option<Self> {
         let trimmed = pattern.trim();
         if trimmed.is_empty() {
@@ -131,6 +136,7 @@ impl CompiledTarget {
 
 /// Extract meaningful literal domain/path substrings from a JS regex that Rust's
 /// linear-time `regex` crate declined (for example, negative lookahead `(?!...)`).
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_literal_tokens(pattern: &str) -> Vec<String> {
     let cleaned = pattern
         .replace("\\.", ".")
@@ -174,6 +180,7 @@ impl CatalogData {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn discover_sync() -> Self {
         for candidate in candidate_translator_dirs() {
             if candidate.is_dir() {
@@ -186,6 +193,7 @@ impl CatalogData {
         Self::empty()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn from_dir(dir: &Path) -> Self {
         let Ok(entries) = fs::read_dir(dir) else {
             return Self::empty();
@@ -242,11 +250,13 @@ impl CatalogData {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct LazyCatalogState {
     data: OnceLock<CatalogData>,
     done: (Mutex<bool>, Condvar),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LazyCatalogState {
     fn ready(data: CatalogData) -> Arc<Self> {
         let cell = OnceLock::new();
@@ -265,8 +275,10 @@ impl LazyCatalogState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct NotifyDone<'a>(&'a (Mutex<bool>, Condvar));
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for NotifyDone<'_> {
     fn drop(&mut self) {
         let (lock, cvar) = self.0;
@@ -281,7 +293,10 @@ impl Drop for NotifyDone<'_> {
 /// Supports both synchronous discovery ([`TranslatorCatalog::discover`]) and instant
 /// background discovery ([`TranslatorCatalog::discover_background`] / [`TranslatorCatalog::lazy`]).
 pub struct TranslatorCatalog {
+    #[cfg(not(target_arch = "wasm32"))]
     inner: Arc<LazyCatalogState>,
+    #[cfg(target_arch = "wasm32")]
+    data: CatalogData,
 }
 
 impl Default for TranslatorCatalog {
@@ -292,17 +307,29 @@ impl Default for TranslatorCatalog {
 
 impl std::fmt::Debug for TranslatorCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(data) = self.inner.data.get() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(data) = self.inner.data.get() {
+                f.debug_struct("TranslatorCatalog")
+                    .field("ready", &true)
+                    .field("source_dir", &data.source_dir)
+                    .field("count", &data.translators.len())
+                    .field("web_matchers", &data.web_matchers.len())
+                    .finish()
+            } else {
+                f.debug_struct("TranslatorCatalog")
+                    .field("ready", &false)
+                    .field("count", &0usize)
+                    .finish()
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
             f.debug_struct("TranslatorCatalog")
                 .field("ready", &true)
-                .field("source_dir", &data.source_dir)
-                .field("count", &data.translators.len())
-                .field("web_matchers", &data.web_matchers.len())
-                .finish()
-        } else {
-            f.debug_struct("TranslatorCatalog")
-                .field("ready", &false)
-                .field("count", &0usize)
+                .field("source_dir", &self.data.source_dir)
+                .field("count", &self.data.translators.len())
+                .field("web_matchers", &self.data.web_matchers.len())
                 .finish()
         }
     }
@@ -311,8 +338,17 @@ impl std::fmt::Debug for TranslatorCatalog {
 impl TranslatorCatalog {
     /// Creates an empty catalog.
     pub fn empty() -> Self {
-        Self {
-            inner: LazyCatalogState::ready(CatalogData::empty()),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                inner: LazyCatalogState::ready(CatalogData::empty()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                data: CatalogData::empty(),
+            }
         }
     }
 
@@ -321,8 +357,15 @@ impl TranslatorCatalog {
     /// 2. Executable-adjacent `vendor/translators`
     /// 3. Repository paths (`core/vendor/zotero/translators`, parent/manifest-relative fallbacks)
     pub fn discover() -> Self {
-        Self {
-            inner: LazyCatalogState::ready(CatalogData::discover_sync()),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                inner: LazyCatalogState::ready(CatalogData::discover_sync()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::empty()
         }
     }
 
@@ -334,20 +377,27 @@ impl TranslatorCatalog {
     ///   [`Self::run_web_translator`], [`Self::detect_and_translate_page`], etc.) wait for the
     ///   background scan only if called before it completes.
     pub fn discover_background() -> Self {
-        let state = LazyCatalogState::pending();
-        let bg = Arc::clone(&state);
-        let spawn_res = std::thread::Builder::new()
-            .name("zn-translators-discover".into())
-            .spawn(move || {
-                let _notify = NotifyDone(&bg.done);
-                let discovered = CatalogData::discover_sync();
-                let _ = bg.data.set(discovered);
-            });
-        if spawn_res.is_err() {
-            let _notify = NotifyDone(&state.done);
-            let _ = state.data.set(CatalogData::discover_sync());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let state = LazyCatalogState::pending();
+            let bg = Arc::clone(&state);
+            let spawn_res = std::thread::Builder::new()
+                .name("zn-translators-discover".into())
+                .spawn(move || {
+                    let _notify = NotifyDone(&bg.done);
+                    let discovered = CatalogData::discover_sync();
+                    let _ = bg.data.set(discovered);
+                });
+            if spawn_res.is_err() {
+                let _notify = NotifyDone(&state.done);
+                let _ = state.data.set(CatalogData::discover_sync());
+            }
+            Self { inner: state }
         }
-        Self { inner: state }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::empty()
+        }
     }
 
     /// Alias for [`Self::discover_background`]: returns immediately and indexes translators off-thread.
@@ -362,26 +412,48 @@ impl TranslatorCatalog {
 
     /// Indexes all `*.js` translator files in `dir` by parsing their leading JSON headers.
     pub fn from_dir(dir: impl AsRef<Path>) -> Self {
-        Self {
-            inner: LazyCatalogState::ready(CatalogData::from_dir(dir.as_ref())),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                inner: LazyCatalogState::ready(CatalogData::from_dir(dir.as_ref())),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = dir.as_ref();
+            Self::empty()
         }
     }
 
     fn wait_ready(&self) -> &CatalogData {
-        if let Some(data) = self.inner.data.get() {
-            return data;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(data) = self.inner.data.get() {
+                return data;
+            }
+            let (lock, cvar) = &self.inner.done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+            self.inner.data.get_or_init(CatalogData::empty)
         }
-        let (lock, cvar) = &self.inner.done;
-        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !*finished {
-            finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_arch = "wasm32")]
+        {
+            &self.data
         }
-        self.inner.data.get_or_init(CatalogData::empty)
     }
 
     /// Returns `true` if indexing has completed (always `true` for synchronous constructors).
     pub fn is_ready(&self) -> bool {
-        self.inner.data.get().is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.data.get().is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
     }
 
     /// Directory from which translators were loaded, if any.
@@ -391,10 +463,17 @@ impl TranslatorCatalog {
 
     /// Number of indexed translators (non-blocking: returns `0` until background discovery finishes).
     pub fn count(&self) -> usize {
-        self.inner
-            .data
-            .get()
-            .map_or(0, |d| d.translators.len())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .data
+                .get()
+                .map_or(0, |d| d.translators.len())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.data.translators.len()
+        }
     }
 
     /// Returns `true` if no translators are indexed yet (non-blocking).
@@ -463,11 +542,18 @@ impl TranslatorCatalog {
 
     /// Reads the full JavaScript source of a translator by ID.
     pub fn read_source(&self, id: &str) -> Result<String> {
-        let meta = self
-            .find_by_id(id)
-            .with_context(|| format!("translator not found: {id}"))?;
-        fs::read_to_string(&meta.path)
-            .with_context(|| format!("failed to read translator {}", meta.path.display()))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let meta = self
+                .find_by_id(id)
+                .with_context(|| format!("translator not found: {id}"))?;
+            fs::read_to_string(&meta.path)
+                .with_context(|| format!("failed to read translator {}", meta.path.display()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            anyhow::bail!("filesystem translator reading is unavailable on wasm32: {id}")
+        }
     }
 
     /// Executes a specific Zotero web translator (by UUID) in QuickJS-NG against `(url, html)`.
@@ -478,19 +564,27 @@ impl TranslatorCatalog {
         html: &str,
         allow_network: bool,
     ) -> Result<JsTranslatorResult> {
-        let meta = self
-            .find_by_id(translator_id)
-            .with_context(|| format!("translator not found: {translator_id}"))?;
-        let source = fs::read_to_string(&meta.path)
-            .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
-        run_web_translator_source(
-            &source,
-            &meta.translator_id,
-            &meta.label,
-            url,
-            html,
-            allow_network,
-        )
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let meta = self
+                .find_by_id(translator_id)
+                .with_context(|| format!("translator not found: {translator_id}"))?;
+            let source = fs::read_to_string(&meta.path)
+                .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
+            run_web_translator_source(
+                &source,
+                &meta.translator_id,
+                &meta.label,
+                url,
+                html,
+                allow_network,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (url, html, allow_network);
+            anyhow::bail!("QuickJS web translator execution is unavailable on wasm32: {translator_id}")
+        }
     }
 
     /// Matches candidate web translators by `target` regex in priority order, runs `detectWeb` +
@@ -502,39 +596,52 @@ impl TranslatorCatalog {
         html: &str,
         allow_network: bool,
     ) -> Result<JsTranslatorResult> {
-        let candidates = self.match_url(url);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut combined_logs = Vec::new();
+        #[cfg(target_arch = "wasm32")]
+        let combined_logs = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut last_detected_type: Option<String> = None;
+        #[cfg(target_arch = "wasm32")]
+        let last_detected_type: Option<String> = None;
 
-        for meta in candidates {
-            let source = match fs::read_to_string(&meta.path) {
-                Ok(s) => s,
-                Err(err) => {
-                    combined_logs.push(format!("failed reading {}: {err}", meta.label));
-                    continue;
-                }
-            };
-            match run_web_translator_source(
-                &source,
-                &meta.translator_id,
-                &meta.label,
-                url,
-                html,
-                allow_network,
-            ) {
-                Ok(mut res) => {
-                    if !res.items.is_empty() {
-                        return Ok(res);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let candidates = self.match_url(url);
+            for meta in candidates {
+                let source = match fs::read_to_string(&meta.path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        combined_logs.push(format!("failed reading {}: {err}", meta.label));
+                        continue;
                     }
-                    if res.detected_type.is_some() && last_detected_type.is_none() {
-                        last_detected_type = res.detected_type.take();
+                };
+                match run_web_translator_source(
+                    &source,
+                    &meta.translator_id,
+                    &meta.label,
+                    url,
+                    html,
+                    allow_network,
+                ) {
+                    Ok(mut res) => {
+                        if !res.items.is_empty() {
+                            return Ok(res);
+                        }
+                        if res.detected_type.is_some() && last_detected_type.is_none() {
+                            last_detected_type = res.detected_type.take();
+                        }
+                        combined_logs.extend(res.logs);
                     }
-                    combined_logs.extend(res.logs);
-                }
-                Err(err) => {
-                    combined_logs.push(format!("{} failed: {err}", meta.label));
+                    Err(err) => {
+                        combined_logs.push(format!("{} failed: {err}", meta.label));
+                    }
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = allow_network;
         }
 
         if let Some(item) = extract_embedded_metadata_fallback(url, html) {
@@ -563,6 +670,7 @@ impl TranslatorCatalog {
 }
 
 /// Parses the leading JSON metadata block of a Zotero translator `.js` file without executing JS.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_translator_file(path: &Path) -> Result<TranslatorMeta> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("failed to read translator {}", path.display()))?;
@@ -596,6 +704,15 @@ pub fn parse_translator_file(path: &Path) -> Result<TranslatorMeta> {
         .with_context(|| format!("failed to parse metadata block in {}", path.display()))?;
     meta.path = path.to_path_buf();
     Ok(meta)
+}
+
+/// WebAssembly counterpart for [`parse_translator_file`].
+#[cfg(target_arch = "wasm32")]
+pub fn parse_translator_file(path: &Path) -> Result<TranslatorMeta> {
+    anyhow::bail!(
+        "filesystem translator parsing is unavailable on wasm32: {}",
+        path.display()
+    )
 }
 
 /// Extracts and deserializes the leading JSON object `{ ... }` from translator JS source text.
@@ -649,6 +766,7 @@ pub fn extract_leading_json_object(source: &str) -> Option<&str> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn candidate_translator_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(env_dir) = std::env::var("ZN_TRANSLATORS_DIR") {
@@ -709,7 +827,7 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::time::Instant;

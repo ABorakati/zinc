@@ -1,14 +1,20 @@
 //! Pure-Rust References, Cited-By, and Figures/Tables extraction & library-matching engine.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::Agent;
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::http::{Method, Request as HttpCrateRequest};
 use zn_connector::references::ids::{item_doi, normalize_doi, normalize_title, word_overlap};
 use zn_connector::references::parse::{parse_entry, split_entries};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::references::sources::{
     RefCore, USER_AGENT, crossref_ref_to_core, oa_work_to_ref, short_oa_id,
 };
@@ -17,11 +23,16 @@ use zn_ui_theme::bidi::safe_truncate_chars;
 
 use crate::pdf_engine::{NormalizedRect, PdfDocumentData, TextWord};
 
+#[cfg(not(target_arch = "wasm32"))]
 const OPENALEX_API: &str = "https://api.openalex.org";
+#[cfg(not(target_arch = "wasm32"))]
 const CROSSREF_API: &str = "https://api.crossref.org";
+#[cfg(not(target_arch = "wasm32"))]
 const OA_SELECT: &str =
     "id,doi,title,authorships,publication_year,primary_location,open_access,cited_by_count";
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_BODY_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTED_REFS: usize = 200;
 
@@ -1193,10 +1204,12 @@ pub fn percent_encode_doi(doi: &str) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn crossref_work_url(doi: &str) -> String {
     format!("{CROSSREF_API}/works/{}", percent_encode_doi(doi))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn openalex_work_url(doi: &str, select: &str) -> String {
     format!(
         "{OPENALEX_API}/works/doi:{}?select={select}",
@@ -1204,6 +1217,7 @@ fn openalex_work_url(doi: &str, select: &str) -> String {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_http_agent() -> Agent {
     let config = Agent::config_builder()
         .http_status_as_error(false)
@@ -1214,6 +1228,7 @@ fn build_http_agent() -> Agent {
     Agent::new_with_config(config)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn http_get_json(agent: &Agent, url: &str) -> Result<Value> {
     let req = HttpCrateRequest::builder()
         .method(Method::GET)
@@ -1239,6 +1254,7 @@ fn http_get_json(agent: &Agent, url: &str) -> Result<Value> {
 }
 
 /// Fetch works citing `doi` from OpenAlex (`ureq` with a 5-second timeout).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_openalex_cited_by(doi: &str) -> Result<Vec<CitedByEntry>> {
     let Some(clean_doi) = normalize_doi(doi) else {
         bail!("invalid DOI: {doi}");
@@ -1282,6 +1298,13 @@ pub fn fetch_openalex_cited_by(doi: &str) -> Result<Vec<CitedByEntry>> {
     Ok(entries)
 }
 
+/// Browser/WASM stub: synchronous `ureq` OpenAlex lookup is disabled on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_openalex_cited_by(_doi: &str) -> Result<Vec<CitedByEntry>> {
+    bail!("Online OpenAlex lookup is unavailable in the browser build")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn ref_core_to_extracted(index: usize, core: RefCore, source: &str) -> ExtractedReference {
     let raw = core.raw.clone().unwrap_or_else(|| {
         let mut parts = Vec::new();
@@ -1331,6 +1354,7 @@ fn ref_core_to_extracted(index: usize, core: RefCore, source: &str) -> Extracted
 }
 
 /// Fetch bibliographic references for `doi` from Crossref, falling back to OpenAlex.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_online_references(doi: &str) -> Result<Vec<ExtractedReference>> {
     let Some(clean_doi) = normalize_doi(doi) else {
         bail!("invalid DOI: {doi}");
@@ -1409,6 +1433,12 @@ pub fn fetch_online_references(doi: &str) -> Result<Vec<ExtractedReference>> {
         })
         .collect();
     Ok(out)
+}
+
+/// Browser/WASM stub: synchronous `ureq` Crossref/OpenAlex lookup is disabled on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_online_references(_doi: &str) -> Result<Vec<ExtractedReference>> {
+    bail!("Online Crossref/OpenAlex lookup is unavailable in the browser build")
 }
 
 // ------------------------------------------------------------------------------------------------

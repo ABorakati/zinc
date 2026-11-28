@@ -130,8 +130,8 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Plugins,
         label: "Plugins",
         icon: "puzzle",
-        description: "Manage installed plugins and their permissions.",
-        keywords: &["plugins", "extensions", "sandbox", "security", "permissions"],
+        description: "Install, manage, and remove plugins and their permissions.",
+        keywords: &["plugins", "extensions", "install", "uninstall", "remove", "sandbox", "security", "permissions"],
     },
     SectionMeta {
         id: SectionId::Integrations,
@@ -550,8 +550,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Plugins,
         group: Some("Installed Plugins"),
         label: "Installed plugins",
-        description: Some("Turn installed plugins on or off and review their granted permissions."),
-        keywords: &["installed", "plugins", "extensions", "permissions", "toggle"],
+        description: Some("Install new plugins, turn them on or off, review permissions, or remove them."),
+        keywords: &["installed", "plugins", "extensions", "install", "uninstall", "remove", "permissions", "toggle"],
     },
     // ---- Integrations
     SettingMeta {

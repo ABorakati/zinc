@@ -26,13 +26,17 @@ use crate::citations_overlay::{
     ActiveReaderPopover, DocumentIntelligence, POPOVER_CARD_WIDTH, PopoverAction, PopoverRefView,
     place_floating_card, render_citation_popover,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ink_and_area::{default_area_export_filename, export_area_crop_png};
 use crate::ink_and_area::{
-    AreaDraft, InkDraft, append_ink_point, default_area_export_filename, erase_ink_near,
-    export_area_crop_png, ink_bounding_rect, render_ink_canvas, save_annotations_to_pdf,
+    AreaDraft, InkDraft, append_ink_point, erase_ink_near, ink_bounding_rect, render_ink_canvas,
+    save_annotations_to_pdf,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pdf_engine::rasterize_page_bgra;
 use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch, TextWord,
-    crop_figure_thumbnails_batch, extract_page_to_file, rasterize_page, rasterize_page_bgra,
+    crop_figure_thumbnails_batch, extract_page_to_file, rasterize_page,
 };
 use crate::reading_view::{
     ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, render_reading_view,
@@ -1400,63 +1404,78 @@ impl ReaderView {
     }
 
     fn export_area_annotation_png(&mut self, ann_id: String, cx: &mut Context<Self>) {
-        let Some(doc) = self.doc.clone() else {
-            return;
-        };
-        let Some(ann) = self.annotations.iter().find(|a| a.id == ann_id).cloned() else {
-            return;
-        };
-        let Some(rect) = ann.rects.first().copied().and_then(sanitize_overlay_rect) else {
-            return;
-        };
-        let page_idx = ann.page_index;
-        if page_idx >= doc.page_count() {
-            return;
-        }
-        let out_dir = self
-            .file_path
-            .as_deref()
-            .filter(|_| !doc.is_demo)
-            .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
-            .unwrap_or_else(std::env::temp_dir);
-        let out_path = out_dir.join(default_area_export_filename(page_idx, &ann_id));
-        let bytes = Arc::clone(&doc.bytes);
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let (w, h, bgra) = rasterize_page_bgra(
-                        &bytes,
-                        page_idx,
-                        2.0,
-                        0,
-                        PageAppearance::Normal,
-                    )
-                    .ok_or_else(|| anyhow::anyhow!("could not render page for image export"))?;
-                    export_area_crop_png(&bgra, w, h, rect, &out_path)?;
-                    Ok::<_, anyhow::Error>(out_path)
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(path) => {
-                    view.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Exported area PNG",
-                            Some(path.display().to_string()),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    });
-                }
-                Err(e) => {
-                    view.state.update(cx, |s, cx| {
-                        s.toast("PNG export failed", Some(e.to_string()), ToastKind::Error, cx);
-                    });
-                }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ann_id;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "PNG export unavailable in browser",
+                    Some("Desktop Zinc exports cropped area PNGs directly to disk.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
             });
-        })
-        .detach();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(doc) = self.doc.clone() else {
+                return;
+            };
+            let Some(ann) = self.annotations.iter().find(|a| a.id == ann_id).cloned() else {
+                return;
+            };
+            let Some(rect) = ann.rects.first().copied().and_then(sanitize_overlay_rect) else {
+                return;
+            };
+            let page_idx = ann.page_index;
+            if page_idx >= doc.page_count() {
+                return;
+            }
+            let out_dir = self
+                .file_path
+                .as_deref()
+                .filter(|_| !doc.is_demo)
+                .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir);
+            let out_path = out_dir.join(default_area_export_filename(page_idx, &ann_id));
+            let bytes = Arc::clone(&doc.bytes);
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (w, h, bgra) = rasterize_page_bgra(
+                            &bytes,
+                            page_idx,
+                            2.0,
+                            0,
+                            PageAppearance::Normal,
+                        )
+                        .ok_or_else(|| anyhow::anyhow!("could not render page for image export"))?;
+                        export_area_crop_png(&bgra, w, h, rect, &out_path)?;
+                        Ok::<_, anyhow::Error>(out_path)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(path) => {
+                        view.state.update(cx, |s, cx| {
+                            s.toast(
+                                "Exported area PNG",
+                                Some(path.display().to_string()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        view.state.update(cx, |s, cx| {
+                            s.toast("PNG export failed", Some(e.to_string()), ToastKind::Error, cx);
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn handle_annotation_popup_action(
@@ -2073,35 +2092,50 @@ impl ReaderView {
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return;
         }
-        #[cfg(target_os = "windows")]
-        let spawn_res = std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn();
-        #[cfg(target_os = "macos")]
-        let spawn_res = std::process::Command::new("open").arg(trimmed).spawn();
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        let spawn_res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        #[cfg(target_arch = "wasm32")]
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_owned()));
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Copied link URL",
+                    Some(trimmed.to_owned()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(target_os = "windows")]
+            let spawn_res = std::process::Command::new("cmd")
+                .args(["/C", "start", "", trimmed])
+                .spawn();
+            #[cfg(target_os = "macos")]
+            let spawn_res = std::process::Command::new("open").arg(trimmed).spawn();
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            let spawn_res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
 
-        match spawn_res {
-            Ok(_) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened link in browser",
-                        Some(trimmed.to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
-            Err(err) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Could not open URL",
-                        Some(err.to_string()),
-                        ToastKind::Error,
-                        cx,
-                    );
-                });
+            match spawn_res {
+                Ok(_) => {
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Opened link in browser",
+                            Some(trimmed.to_owned()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Could not open URL",
+                            Some(err.to_string()),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
             }
         }
     }
@@ -2438,46 +2472,49 @@ impl ReaderView {
     }
 
     fn print_document(&mut self, cx: &mut Context<Self>) {
-        let is_demo = self.doc.as_ref().is_some_and(|d| d.is_demo);
-        if !is_demo {
-            if let Some(ref path) = self.file_path {
-                if std::path::Path::new(path).is_file() {
-                    #[cfg(target_os = "windows")]
-                    let spawn_res = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", path.as_str()])
-                        .spawn();
-                    #[cfg(target_os = "macos")]
-                    let spawn_res = std::process::Command::new("open").arg(path).spawn();
-                    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-                    let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let is_demo = self.doc.as_ref().is_some_and(|d| d.is_demo);
+            if !is_demo {
+                if let Some(ref path) = self.file_path {
+                    if std::path::Path::new(path).is_file() {
+                        #[cfg(target_os = "windows")]
+                        let spawn_res = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", path.as_str()])
+                            .spawn();
+                        #[cfg(target_os = "macos")]
+                        let spawn_res = std::process::Command::new("open").arg(path).spawn();
+                        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                        let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
 
-                    match spawn_res {
-                        Ok(_) => {
-                            let name = std::path::Path::new(path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| self.title.clone());
-                            self.state.update(cx, |s, cx| {
-                                s.toast(
-                                    "Opened PDF for printing",
-                                    Some(name),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
+                        match spawn_res {
+                            Ok(_) => {
+                                let name = std::path::Path::new(path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| self.title.clone());
+                                self.state.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Opened PDF for printing",
+                                        Some(name),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                self.state.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Could not open PDF for printing",
+                                        Some(err.to_string()),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
                         }
-                        Err(err) => {
-                            self.state.update(cx, |s, cx| {
-                                s.toast(
-                                    "Could not open PDF for printing",
-                                    Some(err.to_string()),
-                                    ToastKind::Error,
-                                    cx,
-                                );
-                            });
-                        }
+                        return;
                     }
-                    return;
                 }
             }
         }

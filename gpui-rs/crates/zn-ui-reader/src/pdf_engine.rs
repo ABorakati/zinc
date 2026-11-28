@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{Hsla, RenderImage, rgb};
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
@@ -204,6 +204,33 @@ pub struct NativePdfLink {
     pub target: PdfLinkTarget,
 }
 
+static MEMORY_PDF_REGISTRY: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+
+fn memory_pdf_registry() -> &'static Mutex<HashMap<String, Vec<u8>>> {
+    MEMORY_PDF_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register raw PDF bytes under `key_or_path` (for example `"mem://demo-article.pdf"`) so
+/// [`PdfDocumentData::load`] can open the document directly from memory without filesystem access.
+pub fn register_memory_pdf(key_or_path: impl Into<String>, bytes: Vec<u8>) {
+    let key = key_or_path.into();
+    if let Ok(mut guard) = memory_pdf_registry().lock() {
+        guard.insert(key, bytes);
+    }
+}
+
+/// Look up raw PDF bytes previously registered with [`register_memory_pdf`].
+pub fn lookup_memory_pdf(path: &str) -> Option<Vec<u8>> {
+    let guard = memory_pdf_registry().lock().ok()?;
+    guard.get(path).cloned()
+}
+
+/// Remove a previously registered in-memory PDF entry, returning its bytes if present.
+pub fn unregister_memory_pdf(path: &str) -> Option<Vec<u8>> {
+    let mut guard = memory_pdf_registry().lock().ok()?;
+    guard.remove(path)
+}
+
 /// Parsed, thread-safe PDF document metadata, text layers, outline, and annotations.
 pub struct PdfDocumentData {
     pub bytes: Arc<Vec<u8>>,
@@ -216,9 +243,16 @@ pub struct PdfDocumentData {
 }
 
 impl PdfDocumentData {
-    /// Load a PDF from disk bytes, falling back cleanly to a synthetic multi-page scholarly demo PDF.
+    /// Load a PDF from the in-memory PDF registry or disk bytes, falling back cleanly to a
+    /// synthetic multi-page scholarly demo PDF.
     pub fn load(file_path: Option<&str>, title: &str) -> Self {
         if let Some(path) = file_path {
+            if let Some(raw) = lookup_memory_pdf(path) {
+                if let Some(doc) = Self::from_pdf_bytes(raw, false, title) {
+                    return doc;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Ok(raw) = std::fs::read(path) {
                 if let Some(doc) = Self::from_pdf_bytes(raw, false, title) {
                     return doc;
@@ -2205,6 +2239,7 @@ pub fn extract_single_page_pdf_bytes(orig_bytes: &[u8], page_index: usize) -> Op
 
 /// Extract `page_index` to disk: prefers a lossless 1-page `.pdf` next to the source file
 /// (or in the system temp dir for demo documents), falling back to a crisp 2x `.png`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_page_to_file(
     doc: &PdfDocumentData,
     file_path: Option<&str>,
@@ -2269,6 +2304,19 @@ pub fn extract_page_to_file(
     let out_path = dir.join(format!("{stem}_page_{page_num}.png"));
     img.save_with_format(&out_path, image::ImageFormat::Png)?;
     Ok(out_path)
+}
+
+/// Browser/WASM stub for page extraction (no local filesystem writes).
+#[cfg(target_arch = "wasm32")]
+pub fn extract_page_to_file(
+    doc: &PdfDocumentData,
+    _file_path: Option<&str>,
+    _title: &str,
+    page_index: usize,
+    _rotation: u16,
+) -> anyhow::Result<std::path::PathBuf> {
+    let _ = extract_single_page_pdf_bytes(&doc.bytes, page_index);
+    anyhow::bail!("Extracting a PDF page to a local file is not supported in the browser")
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2396,5 +2444,23 @@ mod tests {
             links[0][1].target,
             PdfLinkTarget::Page { page: 1, .. }
         ));
+    }
+
+    #[test]
+    fn memory_pdf_registry_loads_before_disk_and_marks_non_demo() {
+        let key = "mem://test-memory-article.pdf";
+        let demo = PdfDocumentData::load(None, "In-Memory Registry Article");
+        assert!(demo.is_demo);
+        register_memory_pdf(key, (*demo.bytes).clone());
+
+        let found = lookup_memory_pdf(key).expect("registered PDF bytes should be found");
+        assert_eq!(found, *demo.bytes);
+
+        let loaded = PdfDocumentData::load(Some(key), "In-Memory Registry Article");
+        assert!(!loaded.is_demo, "in-memory registered PDF must load as non-demo");
+        assert_eq!(loaded.page_count(), demo.page_count());
+
+        assert!(unregister_memory_pdf(key).is_some());
+        assert!(lookup_memory_pdf(key).is_none());
     }
 }

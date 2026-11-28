@@ -1,12 +1,17 @@
 //! Freehand ink drawing, vector GPUI canvas rendering, area-crop PNG export,
 //! and incremental PDF annotation write-back via `zn-pdf-annot`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write as _;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 use gpui::{Hsla, IntoElement, PathBuilder, Styled, canvas, point, px};
+#[cfg(not(target_arch = "wasm32"))]
 use image::{ImageFormat, RgbaImage};
 use zn_pdf_annot::{AnnotationPosition, PdfAnnotation};
 
@@ -339,6 +344,7 @@ pub fn default_area_export_filename(page_index: usize, ann_id: &str) -> String {
 /// swizzle BGRA -> RGBA, and export a PNG to `out_path`.
 ///
 /// Returns the exported `(crop_width, crop_height)` in pixels.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_area_crop_png(
     page_bgra: &[u8],
     img_w: u32,
@@ -405,6 +411,18 @@ pub fn export_area_crop_png(
         .with_context(|| format!("writing area crop PNG to {}", out_path.display()))?;
 
     Ok((crop_w, crop_h))
+}
+
+/// Browser/WASM stub: writing PNG files to local disk is unavailable on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn export_area_crop_png(
+    _page_bgra: &[u8],
+    _img_w: u32,
+    _img_h: u32,
+    _rect: NormalizedRect,
+    _out_path: &Path,
+) -> Result<(u32, u32)> {
+    bail!("Exporting PNG files to disk is not supported in the browser")
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -517,15 +535,31 @@ pub fn reader_annotation_to_pdf_annot(
 /// Convert `annotations` and write them to `pdf_path` via a pure-Rust PDF incremental update
 /// (`zn_pdf_annot::write_pdf_annotations`), preserving every original PDF byte verbatim.
 ///
-/// Writes atomically via a sibling temporary file + rename and returns the number of
-/// annotations written.
+/// On desktop, writes atomically via a sibling temporary file + rename.
+/// On `wasm32`, updates an in-memory PDF registered via `register_memory_pdf`.
+/// Returns the number of annotations written.
 pub fn save_annotations_to_pdf(
     pdf_path: &Path,
     annotations: &[ReaderAnnotation],
     page_sizes_pt: &[(f32, f32)],
 ) -> Result<usize> {
-    let orig_bytes =
-        std::fs::read(pdf_path).with_context(|| format!("reading PDF {}", pdf_path.display()))?;
+    let key_str = pdf_path.to_str();
+    let in_memory = key_str.and_then(crate::pdf_engine::lookup_memory_pdf);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (orig_bytes, write_to_memory) = match in_memory {
+        Some(bytes) => (bytes, true),
+        None => (
+            std::fs::read(pdf_path)
+                .with_context(|| format!("reading PDF {}", pdf_path.display()))?,
+            false,
+        ),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let orig_bytes = match in_memory {
+        Some(bytes) => bytes,
+        None => bail!("Saving PDF annotations to local disk is not supported in the browser"),
+    };
 
     let pdf_annots: Vec<PdfAnnotation> = annotations
         .iter()
@@ -556,48 +590,66 @@ pub fn save_annotations_to_pdf(
     let updated_bytes = zn_pdf_annot::write_pdf_annotations(&orig_bytes, &pdf_annots)
         .map_err(|e| anyhow::anyhow!("PDF incremental annotation write failed: {e}"))?;
 
-    // Atomic write: write + flush to a unique sibling temp file, then rename over `pdf_path`.
-    let parent = pdf_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_stem = pdf_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document.pdf");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_stem}.{}.{nonce}.tmp", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("creating temp PDF {}", tmp_path.display()))?;
-        file.write_all(&updated_bytes)
-            .with_context(|| format!("writing temp PDF {}", tmp_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing temp PDF {}", tmp_path.display()))?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(key) = key_str {
+            crate::pdf_engine::register_memory_pdf(key, updated_bytes);
+        }
+        return Ok(count);
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, pdf_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "atomically replacing {} with {}",
-                pdf_path.display(),
-                tmp_path.display()
-            )
-        });
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if write_to_memory {
+            if let Some(key) = key_str {
+                crate::pdf_engine::register_memory_pdf(key, updated_bytes);
+            }
+            return Ok(count);
+        }
 
-    Ok(count)
+        // Atomic write: write + flush to a unique sibling temp file, then rename over `pdf_path`.
+        let parent = pdf_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_stem = pdf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document.pdf");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{file_stem}.{}.{nonce}.tmp", std::process::id()));
+
+        let write_res = (|| -> Result<()> {
+            let mut file = std::fs::File::create(&tmp_path)
+                .with_context(|| format!("creating temp PDF {}", tmp_path.display()))?;
+            file.write_all(&updated_bytes)
+                .with_context(|| format!("writing temp PDF {}", tmp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("syncing temp PDF {}", tmp_path.display()))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, pdf_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "atomically replacing {} with {}",
+                    pdf_path.display(),
+                    tmp_path.display()
+                )
+            });
+        }
+
+        Ok(count)
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

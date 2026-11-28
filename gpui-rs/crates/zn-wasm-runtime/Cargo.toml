@@ -8,11 +8,8 @@ license.workspace = true
 anyhow.workspace = true
 log.workspace = true
 regex = "1"
-rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-wasmtime.workspace = true
-ureq.workspace = true
 zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
@@ -22,3 +19,8 @@ zn-io.workspace = true
 zn-connector.workspace = true
 zn-plugin-sup.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rquickjs.workspace = true
+wasmtime.workspace = true
+ureq.workspace = true

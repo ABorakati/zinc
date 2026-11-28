@@ -741,7 +741,10 @@ impl ItemPaneView {
         match mode {
             AttachFormMode::LocalFile => {
                 let p = Path::new(&raw_target);
+                #[cfg(not(target_arch = "wasm32"))]
                 let exists = p.is_file();
+                #[cfg(target_arch = "wasm32")]
+                let exists = false;
                 let title = if !raw_title.is_empty() {
                     raw_title
                 } else {

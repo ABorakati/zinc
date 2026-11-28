@@ -13,7 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 log.workspace = true
-ureq.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-services = { path = "../zn-services" }
@@ -23,3 +22,6 @@ zn-notes.workspace = true
 zn-connector.workspace = true
 zn-pdf-annot.workspace = true
 zn-pdf.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq.workspace = true

@@ -141,6 +141,7 @@ pub struct OverlayHostView {
     plugin_dialog_selects: HashMap<String, String>,
     plugin_dialog_toggles: HashMap<String, bool>,
     plugin_dialog_sliders: HashMap<String, f32>,
+    confirm_uninstall_plugin: Option<String>,
 }
 
 impl OverlayHostView {
@@ -304,6 +305,7 @@ impl OverlayHostView {
                         this.needs_input_focus = false;
                     }
                     Some(ActiveDialog::PluginManager) => {
+                        this.confirm_uninstall_plugin = None;
                         this.needs_input_focus = false;
                     }
                     Some(ActiveDialog::PluginDialog { .. }) => {
@@ -395,6 +397,7 @@ impl OverlayHostView {
             plugin_dialog_selects: HashMap::new(),
             plugin_dialog_toggles: HashMap::new(),
             plugin_dialog_sliders: HashMap::new(),
+            confirm_uninstall_plugin: None,
         }
     }
 
@@ -443,10 +446,36 @@ impl OverlayHostView {
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.confirm_uninstall_plugin = None;
         self.state.update(cx, |st, cx| {
             st.open_dialog = None;
             cx.notify();
         });
+    }
+
+    fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                "Select a Zinc plugin package (.znplugin, .zip) or plugin folder".into(),
+            ),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.confirm_uninstall_plugin = None;
+                        this.state.update(cx, |st, cx| {
+                            let _ = st.install_plugin_from_path(&path, cx);
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn browse_import_file(&mut self, cx: &mut Context<Self>) {
@@ -3696,10 +3725,16 @@ impl OverlayHostView {
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            #[cfg(not(target_arch = "wasm32"))]
                             let target = if log_path.is_file() {
                                 log_path.clone()
                             } else {
                                 let _ = std::fs::create_dir_all(&log_dir_path);
+                                log_dir_path.clone()
+                            };
+                            #[cfg(target_arch = "wasm32")]
+                            let target = {
+                                let _ = &log_path;
                                 log_dir_path.clone()
                             };
                             if let Err(err) = zn_ui_theme::platform::reveal_in_file_manager(&target) {
@@ -4948,7 +4983,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(theme.border_soft)
@@ -4967,12 +5002,27 @@ impl OverlayHostView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Add plugin files to your plugins folder to extend Zinc."),
+                            .child("Install a plugin package (.znplugin, .zip) or folder to extend Zinc."),
+                    )
+                    .child(
+                        button(
+                            "dialog-plugins-empty-install",
+                            "Install Plugin…",
+                            Some("plus"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.browse_install_plugin(cx))),
                     ),
             );
         } else {
             for (idx, plugin) in plugins.iter().enumerate() {
                 let plugin_id = plugin.id.clone();
+                let pid_for_confirm = plugin.id.clone();
+                let pid_for_uninstall = plugin.id.clone();
+                let confirming =
+                    self.confirm_uninstall_plugin.as_deref() == Some(plugin.id.as_str());
                 let header_left = div()
                     .flex()
                     .items_center()
@@ -5038,6 +5088,68 @@ impl OverlayHostView {
                     );
                 }
 
+                let mut actions_row = div().flex().items_center().gap(px(6.));
+                if confirming {
+                    actions_row = actions_row
+                        .child(
+                            button(
+                                ("dialog-plugin-confirm-uninstall", idx),
+                                "Confirm Uninstall",
+                                None,
+                                ButtonVariant::Danger,
+                                24.,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let pid = pid_for_uninstall.clone();
+                                this.confirm_uninstall_plugin = None;
+                                this.state.update(cx, |st, cx| {
+                                    let _ = st.uninstall_plugin(&pid, cx);
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            button(
+                                ("dialog-plugin-cancel-uninstall", idx),
+                                "Cancel",
+                                None,
+                                ButtonVariant::Outline,
+                                24.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_uninstall_plugin = None;
+                                cx.notify();
+                            })),
+                        );
+                } else {
+                    actions_row = actions_row
+                        .child(
+                            button(
+                                ("dialog-plugin-uninstall", idx),
+                                "Uninstall",
+                                None,
+                                ButtonVariant::Ghost,
+                                24.,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_uninstall_plugin = Some(pid_for_confirm.clone());
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            toggle_switch(("dialog-plugin-toggle", idx), plugin.enabled, theme)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let pid = plugin_id.clone();
+                                    this.state.update(cx, |st, cx| {
+                                        st.toggle_plugin_enabled(&pid, cx);
+                                    });
+                                })),
+                        );
+                }
+
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -5054,15 +5166,7 @@ impl OverlayHostView {
                             .justify_between()
                             .gap(px(10.))
                             .child(header_left)
-                            .child(
-                                toggle_switch(("dialog-plugin-toggle", idx), plugin.enabled, theme)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let pid = plugin_id.clone();
-                                        this.state.update(cx, |st, cx| {
-                                            st.toggle_plugin_enabled(&pid, cx);
-                                        });
-                                    })),
-                            ),
+                            .child(actions_row),
                     );
 
                 if !plugin.description.is_empty() {
@@ -5115,7 +5219,19 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-plugins-install",
+                            "Install Plugin…",
+                            Some("plus"),
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.browse_install_plugin(cx))),
+                    )
                     .child(
                         button(
                             "dialog-plugins-done",
@@ -7333,102 +7449,123 @@ fn export_suggested_filename(fmt: &str) -> &'static str {
 }
 
 fn default_export_dir(current_text: &str) -> PathBuf {
-    let trimmed = current_text.trim().trim_matches('"');
-    if !trimmed.is_empty() {
-        let p = PathBuf::from(trimmed);
-        if p.is_dir() {
-            return p;
-        }
-        if let Some(parent) = p.parent() {
-            if parent.is_dir() {
-                return parent.to_path_buf();
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let trimmed = profile.trim();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let trimmed = current_text.trim().trim_matches('"');
         if !trimmed.is_empty() {
-            let docs = PathBuf::from(trimmed).join("Documents");
-            if docs.is_dir() {
-                return docs;
-            }
             return PathBuf::from(trimmed);
         }
+        return PathBuf::from(".");
     }
-    #[cfg(not(target_os = "windows"))]
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let trimmed = current_text.trim().trim_matches('"');
         if !trimmed.is_empty() {
-            let docs = PathBuf::from(trimmed).join("Documents");
-            if docs.is_dir() {
-                return docs;
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
             }
-            return PathBuf::from(trimmed);
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-fn resolve_import_path(raw: &str, format: &str) -> String {
-    let mut expanded = raw.trim().trim_matches('"').to_owned();
-    if expanded.contains("%LOCALAPPDATA%") {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            expanded = expanded.replace("%LOCALAPPDATA%", &local);
-        }
-    }
-    if expanded.contains("%APPDATA%") {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            expanded = expanded.replace("%APPDATA%", &appdata);
-        }
-    }
-    if expanded.contains("%USERPROFILE%") {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            expanded = expanded.replace("%USERPROFILE%", &profile);
-        }
-    }
-    if expanded.contains("$HOME") {
-        if let Ok(home) = std::env::var("HOME") {
-            expanded = expanded.replace("$HOME", &home);
-        }
-    }
-    if let Some(rest) = expanded.strip_prefix("~/").or_else(|| expanded.strip_prefix(r"~\")) {
-        let home_opt = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()));
-        if let Some(home) = home_opt {
-            expanded = PathBuf::from(home).join(rest).to_string_lossy().into_owned();
-        }
-    }
-    if format == "mendeley" && (expanded.contains('*') || std::path::Path::new(&expanded).is_dir()) {
-        let dir = if expanded.contains('*') {
-            std::path::Path::new(&expanded)
-                .parent()
-                .map(std::path::Path::to_path_buf)
-        } else {
-            Some(std::path::PathBuf::from(&expanded))
-        };
-        if let Some(dir_path) = dir {
-            if let Ok(entries) = std::fs::read_dir(&dir_path) {
-                let mut candidates: Vec<std::path::PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
-                    })
-                    .collect();
-                candidates.sort();
-                if let Some(first) = candidates.into_iter().next() {
-                    return first.to_string_lossy().into_owned();
+            if let Some(parent) = p.parent() {
+                if parent.is_dir() {
+                    return parent.to_path_buf();
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                let docs = PathBuf::from(trimmed).join("Documents");
+                if docs.is_dir() {
+                    return docs;
+                }
+                return PathBuf::from(trimmed);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                let docs = PathBuf::from(trimmed).join("Documents");
+                if docs.is_dir() {
+                    return docs;
+                }
+                return PathBuf::from(trimmed);
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
-    expanded
+}
+
+fn resolve_import_path(raw: &str, format: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = format;
+        raw.trim().trim_matches('"').to_owned()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut expanded = raw.trim().trim_matches('"').to_owned();
+        if expanded.contains("%LOCALAPPDATA%") {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                expanded = expanded.replace("%LOCALAPPDATA%", &local);
+            }
+        }
+        if expanded.contains("%APPDATA%") {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                expanded = expanded.replace("%APPDATA%", &appdata);
+            }
+        }
+        if expanded.contains("%USERPROFILE%") {
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                expanded = expanded.replace("%USERPROFILE%", &profile);
+            }
+        }
+        if expanded.contains("$HOME") {
+            if let Ok(home) = std::env::var("HOME") {
+                expanded = expanded.replace("$HOME", &home);
+            }
+        }
+        if let Some(rest) = expanded.strip_prefix("~/").or_else(|| expanded.strip_prefix(r"~\")) {
+            let home_opt = std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()));
+            if let Some(home) = home_opt {
+                expanded = PathBuf::from(home).join(rest).to_string_lossy().into_owned();
+            }
+        }
+        if format == "mendeley"
+            && (expanded.contains('*') || std::path::Path::new(&expanded).is_dir())
+        {
+            let dir = if expanded.contains('*') {
+                std::path::Path::new(&expanded)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            } else {
+                Some(std::path::PathBuf::from(&expanded))
+            };
+            if let Some(dir_path) = dir {
+                if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                    let mut candidates: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+                        })
+                        .collect();
+                    candidates.sort();
+                    if let Some(first) = candidates.into_iter().next() {
+                        return first.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        expanded
+    }
 }
 
 fn open_browser_url(url: &str) -> Result<(), String> {
@@ -7436,7 +7573,11 @@ fn open_browser_url(url: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Empty URL".into());
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        zn_ui_theme::platform::open_external_url(trimmed)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
@@ -7444,7 +7585,7 @@ fn open_browser_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         std::process::Command::new("open")
             .arg(trimmed)
@@ -7452,7 +7593,11 @@ fn open_browser_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)

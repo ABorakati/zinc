@@ -22,18 +22,18 @@ pub use tokens::{
     item_type_icon, item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
 
-#[cfg(feature = "hot-reload")]
+#[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
 pub use subsecond;
 
 /// Wraps a GPUI render/handler closure in `subsecond::call` when `hot-reload` is active,
 /// enabling sub-second live UI hot-patching via `dx serve --hotpatch` without restarting the app.
 #[inline]
 pub fn hot_call<R>(mut f: impl FnMut() -> R) -> R {
-    #[cfg(feature = "hot-reload")]
+    #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
     {
         subsecond::call(move || f())
     }
-    #[cfg(not(feature = "hot-reload"))]
+    #[cfg(not(all(feature = "hot-reload", not(target_arch = "wasm32"))))]
     {
         f()
     }
@@ -41,11 +41,11 @@ pub fn hot_call<R>(mut f: impl FnMut() -> R) -> R {
 
 /// Registers a callback invoked whenever `subsecond` applies a live patch so GPUI repaints all windows.
 pub fn register_hot_reload_handler(handler: impl Fn() + Send + Sync + 'static) {
-    #[cfg(feature = "hot-reload")]
+    #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
     {
         subsecond::register_handler(std::sync::Arc::new(handler));
     }
-    #[cfg(not(feature = "hot-reload"))]
+    #[cfg(not(all(feature = "hot-reload", not(target_arch = "wasm32"))))]
     {
         let _ = handler;
     }

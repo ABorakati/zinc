@@ -16,13 +16,17 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::Agent;
 
 /// Maximum accepted manifest JSON size (256 KiB).
@@ -32,6 +36,7 @@ pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Streaming buffer size (64 KiB) for installer downloads.
+#[cfg(not(target_arch = "wasm32"))]
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Signed update manifest (`latest.json` / `latest-<platform>.json`).
@@ -1032,42 +1037,50 @@ pub fn configured_public_key() -> Option<String> {
 
 /// Default local directory for downloaded verified update installers.
 pub fn default_updates_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("ZN_UPDATE_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
     {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data)
-                .join("zotero-next-gpui")
-                .join("updates");
-        }
+        PathBuf::from("updates")
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_arch = "wasm32"))]
     {
+        if let Ok(override_dir) = std::env::var("ZN_UPDATE_DIR") {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                return PathBuf::from(local_app_data)
+                    .join("zotero-next-gpui")
+                    .join("updates");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("Zinc")
+                    .join("updates");
+            }
+        }
+        if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg_cache).join("zinc").join("updates");
+        }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
-                .join("Library")
-                .join("Caches")
-                .join("Zinc")
+                .join(".cache")
+                .join("zinc")
                 .join("updates");
         }
+        std::env::temp_dir().join("zinc-updates")
     }
-    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
-        return PathBuf::from(xdg_cache).join("zinc").join("updates");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("zinc")
-            .join("updates");
-    }
-    std::env::temp_dir().join("zinc-updates")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn updater_agent(timeout: Duration) -> Agent {
     let config = Agent::config_builder()
         .http_status_as_error(false)
@@ -1077,6 +1090,7 @@ fn updater_agent(timeout: Duration) -> Agent {
     Agent::new_with_config(config)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_manifest_text(feed_url: &str) -> Result<String, UpdateError> {
     assert_secure_url(feed_url)?;
     let agent = updater_agent(Duration::from_secs(20));
@@ -1128,6 +1142,7 @@ fn fetch_manifest_text(feed_url: &str) -> Result<String, UpdateError> {
         .map_err(|_| UpdateError::Malformed("update manifest is not valid UTF-8".to_owned()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check_for_update_from_url(
     feed_url: &str,
     current_version: &str,
@@ -1203,6 +1218,7 @@ fn check_for_update_from_url(
 }
 
 /// Check the configured update feed for a newer verified release of Zinc.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn check_for_update(current_version: &str, channel: &str) -> UpdateCheckOutcome {
     let Some(feed_url) = configured_feed_url(channel) else {
         return UpdateCheckOutcome::NoFeedConfigured;
@@ -1222,6 +1238,13 @@ pub fn check_for_update(current_version: &str, channel: &str) -> UpdateCheckOutc
     )
 }
 
+/// Check for updates (not applicable in browser WASM builds).
+#[cfg(target_arch = "wasm32")]
+pub fn check_for_update(_current_version: &str, _channel: &str) -> UpdateCheckOutcome {
+    UpdateCheckOutcome::NoFeedConfigured
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn sanitize_version_for_filename(version: &str) -> String {
     version
         .chars()
@@ -1235,6 +1258,7 @@ fn sanitize_version_for_filename(version: &str) -> String {
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn installer_filename(manifest: &UpdateManifest) -> String {
     let v = sanitize_version_for_filename(&manifest.version);
     match manifest_platform(manifest) {
@@ -1262,6 +1286,7 @@ fn installer_filename(manifest: &UpdateManifest) -> String {
 /// Stream-download an update installer into `dest_dir`, enforcing HTTPS, platform matching,
 /// strict byte cap (`min(manifest.size, MAX_INSTALLER_BYTES)`), exact byte count, and SHA-256
 /// digest before renaming the file into its final verified path.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn download_verified_update(
     manifest: &UpdateManifest,
     dest_dir: &Path,
@@ -1376,7 +1401,18 @@ pub fn download_verified_update(
     Ok(final_path)
 }
 
-#[cfg(test)]
+/// Download a verified update installer (unavailable in browser WASM builds).
+#[cfg(target_arch = "wasm32")]
+pub fn download_verified_update(
+    _manifest: &UpdateManifest,
+    _dest_dir: &Path,
+) -> Result<PathBuf, UpdateError> {
+    Err(UpdateError::Disabled(
+        "Automatic updates are not available in browser WASM builds.".to_owned(),
+    ))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::http_client::encode_base64;

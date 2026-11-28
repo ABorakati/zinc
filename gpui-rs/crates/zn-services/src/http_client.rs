@@ -1,29 +1,36 @@
 //! Blocking `ureq` 3.x implementation of `zn_base::traits::HttpBackend` plus small HTTP helpers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::Agent;
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::http::{Method, Request as HttpCrateRequest};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 
 /// Default response body cap (64 MiB) for outbound HTTP calls.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Synchronous `HttpBackend` powered by `ureq` 3.x.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct UreqHttpBackend {
     agent: Agent,
     user_agent: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for UreqHttpBackend {
     fn default() -> Self {
         Self::new(0, Duration::from_secs(30))
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl UreqHttpBackend {
     /// Create a new `UreqHttpBackend`.
     ///
@@ -59,6 +66,7 @@ impl UreqHttpBackend {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpBackend for UreqHttpBackend {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let method = Method::from_bytes(req.method.as_bytes())
@@ -127,6 +135,47 @@ impl HttpBackend for UreqHttpBackend {
             headers,
             body,
         })
+    }
+}
+
+/// Stub `HttpBackend` on `wasm32` targets where blocking `ureq` networking is unavailable.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone)]
+pub struct UreqHttpBackend {
+    user_agent: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for UreqHttpBackend {
+    fn default() -> Self {
+        Self::new(0, Duration::from_secs(30))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl UreqHttpBackend {
+    pub fn new(_max_redirects: u32, _default_timeout: Duration) -> Self {
+        Self {
+            user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    pub fn web() -> Self {
+        Self::new(8, Duration::from_secs(15))
+    }
+
+    pub fn zotero_api() -> Self {
+        Self::new(0, Duration::from_secs(30))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl HttpBackend for UreqHttpBackend {
+    fn send(&self, _req: HttpRequest) -> CoreResult<HttpResponse> {
+        let _ = &self.user_agent;
+        Err(CoreError::Io(
+            "blocking HTTP client is not available on wasm32".to_owned(),
+        ))
     }
 }
 

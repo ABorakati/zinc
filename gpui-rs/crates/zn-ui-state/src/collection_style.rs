@@ -12,6 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -223,6 +224,19 @@ impl Default for CollectionStyleStore {
 ///
 /// `ZN_COLLECTION_STYLE="off"` disables persistence; another non-empty value redirects it.
 /// In demo mode, returns `None` unless `ZN_COLLECTION_STYLE` is explicitly set.
+#[cfg(target_arch = "wasm32")]
+pub fn collection_style_path(_is_demo: bool) -> Option<PathBuf> {
+    None
+}
+
+/// Resolve the sidecar path:
+/// - Windows: `%APPDATA%\zotero-next-gpui\collection-style.json`
+/// - macOS: `$HOME/Library/Application Support/zotero-next-gpui/collection-style.json`
+/// - Linux: `$XDG_CONFIG_HOME/zotero-next-gpui/collection-style.json` or `$HOME/.config/zotero-next-gpui/collection-style.json`
+///
+/// `ZN_COLLECTION_STYLE="off"` disables persistence; another non-empty value redirects it.
+/// In demo mode, returns `None` unless `ZN_COLLECTION_STYLE` is explicitly set.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn collection_style_path(is_demo: bool) -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_COLLECTION_STYLE") {
         let trimmed = env.trim();
@@ -330,6 +344,7 @@ impl CollectionStyleStore {
     /// Load from a sidecar JSON file, falling back to defaults on missing or invalid data.
     pub fn load(path: Option<PathBuf>) -> Self {
         let mut store = Self::new_in_memory();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref p) = path {
             if let Ok(raw) = std::fs::read_to_string(p) {
                 store = Self::from_json_str(&raw);
@@ -462,7 +477,14 @@ impl CollectionStyleStore {
         serde_json::to_string_pretty(&out)
     }
 
+    /// Atomically write the JSON sidecar to disk (no-op when `path` is `None` or on `wasm32`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_atomic(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Atomically write the JSON sidecar to disk (no-op when `path` is `None`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save_atomic(&self) -> std::io::Result<()> {
         let Some(ref path) = self.path else {
             return Ok(());
@@ -1217,6 +1239,7 @@ mod tests {
         assert_eq!(headers, vec!["pinned", "sec:EmptySec", "sec:Work", "sec-default"]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn save_atomic_and_load_roundtrip() {
         let dir = std::env::temp_dir().join(format!(

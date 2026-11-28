@@ -20,11 +20,12 @@ use zn_ui_theme::{
 
 use crate::plugin_view::render_plugin_section;
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::util::format_file_size;
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, citation_key_of, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
-    format_file_size, is_image_attachment, open_external_url, parse_css_color,
-    reveal_in_file_manager,
+    is_image_attachment, open_external_url, parse_css_color, reveal_in_file_manager,
 };
 use crate::views::render_note_editor_box;
 use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
@@ -1663,11 +1664,17 @@ pub fn render_attachments_section(
             if let Some(att) = preview_att {
                 let (path_opt, _) = resolve_attachment_path_and_url(view, &att.key, cx);
                 let is_img = is_image_attachment(att, path_opt.as_deref());
-                let file_meta = path_opt
-                    .as_deref()
-                    .and_then(|p| std::fs::metadata(p).ok());
-                let file_size_str = file_meta.as_ref().map(|m| format_file_size(m.len()));
-                let disk_exists = file_meta.is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let (file_size_str, disk_exists) = {
+                    let file_meta = path_opt
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok());
+                    let size = file_meta.as_ref().map(|m| format_file_size(m.len()));
+                    let exists = file_meta.is_some();
+                    (size, exists)
+                };
+                #[cfg(target_arch = "wasm32")]
+                let (file_size_str, disk_exists): (Option<String>, bool) = (None, false);
 
                 let badge_label = if is_img { "IMAGE" } else { "PDF" };
                 let doc_title = if !att.title.trim().is_empty() {

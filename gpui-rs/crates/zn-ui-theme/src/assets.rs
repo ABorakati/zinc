@@ -209,9 +209,21 @@ pub fn register_bundled_fonts(cx: &mut App) {
         static INTER_TTF: &[u8] = include_bytes!("../../../../gpui-ui/assets/fonts/Inter-Variable.ttf");
         static SERIF_TTF: &[u8] =
             include_bytes!("../../../../gpui-ui/assets/fonts/SourceSerif4-Variable.ttf");
+        static LITERATA_TTF: &[u8] =
+            include_bytes!("../../../../gpui-ui/assets/fonts/Literata-Variable.ttf");
+        static MANROPE_TTF: &[u8] =
+            include_bytes!("../../../../gpui-ui/assets/fonts/Manrope-Variable.ttf");
+        static IBM_PLEX_TTF: &[u8] =
+            include_bytes!("../../../../gpui-ui/assets/fonts/IBMPlexSans-Variable.ttf");
+        static SOURCE_SANS_TTF: &[u8] =
+            include_bytes!("../../../../gpui-ui/assets/fonts/SourceSans3-Variable.ttf");
         let _ = cx.text_system().add_fonts(vec![
             Cow::Borrowed(INTER_TTF),
             Cow::Borrowed(SERIF_TTF),
+            Cow::Borrowed(LITERATA_TTF),
+            Cow::Borrowed(MANROPE_TTF),
+            Cow::Borrowed(IBM_PLEX_TTF),
+            Cow::Borrowed(SOURCE_SANS_TTF),
         ]);
         return;
     }

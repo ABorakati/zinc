@@ -9,8 +9,10 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ureq.workspace = true
-rquickjs.workspace = true
 zn-base.workspace = true
 zn-cite.workspace = true
 zn-bbt.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq.workspace = true
+rquickjs.workspace = true

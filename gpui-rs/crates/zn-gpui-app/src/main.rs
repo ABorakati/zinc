@@ -1,22 +1,25 @@
-mod app;
-mod layout_editor;
-mod win_native;
+#[cfg(target_arch = "wasm32")]
+fn main() {}
 
+#[cfg(not(target_arch = "wasm32"))]
 use gpui::{
     App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowOptions, prelude::*, px, size,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_gpui_app::{
+    DismissOverlay, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
+    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp, sync_native_window_theme, win_native,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{AppState, ToastKind, ViewMode};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
     register_hot_reload_handler, telemetry,
 };
 
-use crate::app::{
-    DismissOverlay, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
-    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp,
-};
-
+#[cfg(not(target_arch = "wasm32"))]
 struct LaunchArgs {
     db_path: Option<String>,
     demo: bool,
@@ -30,6 +33,7 @@ struct LaunchArgs {
     height: Option<f32>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_args() -> LaunchArgs {
     let mut args = std::env::args().skip(1);
     let mut out = LaunchArgs {
@@ -83,23 +87,7 @@ fn parse_args() -> LaunchArgs {
     out
 }
 
-fn hsla_to_rgb24(c: gpui::Hsla) -> u32 {
-    let rgba = c.to_rgb();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (r << 16) | (g << 8) | b
-}
-
-pub(crate) fn sync_native_window_theme(tokens: &zn_ui_theme::ThemeTokens) {
-    win_native::apply_dwm_frame_theme(
-        tokens.dark,
-        hsla_to_rgb24(tokens.canvas),
-        hsla_to_rgb24(tokens.foreground),
-        hsla_to_rgb24(tokens.border),
-    );
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_default_db_path_in(
     explicit: Option<String>,
     demo: bool,
@@ -125,6 +113,7 @@ fn resolve_default_db_path_in(
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<String> {
     let env_db = std::env::var("ZN_DB").ok();
     let data_dir = platform::app_data_dir();
@@ -132,6 +121,7 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
     resolve_default_db_path_in(explicit, demo, env_db, &data_dir, &config_dir)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_titlebar_options() -> TitlebarOptions {
     TitlebarOptions {
         title: Some("Zinc".into()),
@@ -140,6 +130,7 @@ fn build_titlebar_options() -> TitlebarOptions {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
@@ -377,7 +368,7 @@ fn main() {
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

@@ -1,48 +1,84 @@
 //! In-process local HTTP server (`tiny_http`) for Zotero Browser Connector,
 //! Better BibTeX JSON-RPC, MCP (`/mcp`), library API (`/api/items`), and UI reveal triggers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::OnceCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::{Map, json};
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_base::error::CoreError;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_base::types::{ApiRequest, ApiResponse};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
     CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, search_styles,
     user_styles_dir,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::items::save_translated_item;
 use zn_connector::connector::session::SessionManager;
 use zn_connector::connector::state::{
     ConnectorState, RevealOpen, SelectionKind, UiSelection, is_valid_key_token,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::targets::selected_collection;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_core::http::route_core_api;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::items::{ExtraFilter, ListOptions, get_item_detail, item_index, list_items};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::libraries::{LibraryType, list_libraries};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::NativeFs;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::http::{handle_mcp, handle_mcp_with};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::plugin_tools::{
     PluginTool, PluginToolAnnotations, PluginToolProvider, PluginToolSource,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::tools::McpOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_zport::bbt_rpc::{NoopBbtHost, handle_bbt_request, handle_rpc, rpc_parse_error};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::{UreqHttpBackend, percent_encode};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::integrations::handle_integrations_api;
+
+#[cfg(target_arch = "wasm32")]
+use zn_cite_runtime as _;
+#[cfg(target_arch = "wasm32")]
+use zn_core as _;
 
 /// Standard Zotero / Zinc local connector port.
 pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;
@@ -59,6 +95,7 @@ pub fn configured_api_port() -> u16 {
 }
 
 /// Maximum incoming HTTP request body size (32 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_REQUEST_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Live UI selection & reveal snapshot shared across GPUI and both loopback listeners (`23119` & `23120`).
@@ -155,10 +192,12 @@ impl PluginMcpBridge for FnPluginMcpBridge {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PluginMcpProviderAdapter {
     bridge: Arc<dyn PluginMcpBridge>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PluginToolProvider for PluginMcpProviderAdapter {
     fn list(&self) -> zn_base::error::CoreResult<Vec<PluginToolSource>> {
         let specs = self.bridge.list_tools();
@@ -492,6 +531,7 @@ impl Default for ConnectorServerConfig {
 /// Running handle to Zinc's in-process background HTTP server.
 ///
 /// Dropping the handle signals shutdown, unblocks the listener loop, and joins the worker thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ConnectorServerHandle {
     port: u16,
     bind_addr: String,
@@ -503,6 +543,7 @@ pub struct ConnectorServerHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ConnectorServerHandle {
     /// Start the local HTTP server on `127.0.0.1:<cfg.port>` (falling back to an ephemeral port
     /// when `cfg.fallback_ephemeral` is true and the preferred port is occupied).
@@ -564,7 +605,7 @@ impl ConnectorServerHandle {
         let thread = thread::Builder::new()
             .name(format!("zn-connector-http-{port}"))
             .spawn(move || {
-                run_server_loop(
+                native_impl::run_server_loop(
                     worker_server,
                     worker_stop,
                     worker_events,
@@ -638,6 +679,75 @@ impl ConnectorServerHandle {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ConnectorServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Stub HTTP server handle on `wasm32` where loopback TCP listeners are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub struct ConnectorServerHandle {
+    port: u16,
+    bind_addr: String,
+    db_path: Option<String>,
+    events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    ui_selection: Arc<UiSelectionState>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ConnectorServerHandle {
+    pub fn start(_cfg: ConnectorServerConfig) -> Result<Self> {
+        anyhow::bail!("local HTTP connector server is not available on wasm32")
+    }
+
+    pub fn start_with_shared(
+        _cfg: ConnectorServerConfig,
+        _events: Arc<Mutex<Vec<ConnectorEvent>>>,
+        _ui_selection: Arc<UiSelectionState>,
+        _sessions: Arc<SessionManager>,
+    ) -> Result<Self> {
+        anyhow::bail!("local HTTP connector server is not available on wasm32")
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.bind_addr)
+    }
+
+    pub fn db_path(&self) -> Option<&str> {
+        self.db_path.as_deref()
+    }
+
+    pub fn ui_selection(&self) -> &Arc<UiSelectionState> {
+        &self.ui_selection
+    }
+
+    pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
+        self.ui_selection.set_plugin_mcp_bridge(bridge);
+    }
+
+    pub fn is_running(&self) -> bool {
+        false
+    }
+
+    pub fn pending_events(&self) -> usize {
+        self.events.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn drain_events(&self) -> Vec<ConnectorEvent> {
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+#[cfg(target_arch = "wasm32")]
 impl Drop for ConnectorServerHandle {
     fn drop(&mut self) {
         self.stop();
@@ -658,6 +768,10 @@ impl crate::ServicesManager {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_impl {
+    use super::*;
+
 fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
     match db_path {
         Some(path) if !path.trim().is_empty() && path != ":memory:" => {
@@ -673,7 +787,7 @@ fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
     }
 }
 
-fn run_server_loop(
+pub(super) fn run_server_loop(
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
@@ -4230,3 +4344,4 @@ mod reader_tests {
         mgr.stop_connector();
     }
 }
+} // mod native_impl

@@ -8,13 +8,18 @@
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
 pub mod csl_convert;
+#[cfg(not(target_arch = "wasm32"))]
 mod quickjs_worker;
 mod styles;
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -22,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use csl_convert::zotero_item_to_csl_json;
+#[cfg(not(target_arch = "wasm32"))]
 pub use quickjs_worker::compile_bytecode_cache;
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
@@ -32,8 +38,48 @@ pub use styles::{
 };
 
 use csl_convert::normalize_item_for_bbt;
+#[cfg(not(target_arch = "wasm32"))]
 use quickjs_worker::CiteprocWorker;
-use styles::{StyleRegistry, discover_citeproc_js};
+use styles::StyleRegistry;
+#[cfg(not(target_arch = "wasm32"))]
+use styles::discover_citeproc_js;
+
+/// Compile a JavaScript bundle (such as `citeproc_commonjs.js`) into QuickJS-NG serialized
+/// module bytecode. Unavailable on `wasm32` targets.
+#[cfg(target_arch = "wasm32")]
+pub fn compile_bytecode_cache(_js_source: &str) -> Result<Vec<u8>> {
+    Err(anyhow!(
+        "QuickJS bytecode compilation is not available on wasm32 targets"
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ElapsedTimer(Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ElapsedTimer {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ElapsedTimer;
+
+#[cfg(target_arch = "wasm32")]
+impl ElapsedTimer {
+    fn start() -> Self {
+        Self
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        0.0
+    }
+}
 
 /// Which citation formatting backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -131,7 +177,9 @@ pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
 /// Thread-safe (`Send + Sync`) native citation runtime, cheap to wrap in `Arc<CiteRuntime>`.
 pub struct CiteRuntime {
     styles: StyleRegistry,
+    #[cfg(not(target_arch = "wasm32"))]
     citeproc_path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     citeproc: OnceLock<Option<CiteprocWorker>>,
 }
 
@@ -147,20 +195,28 @@ impl CiteRuntime {
     /// so application startup stays instantaneous and uses zero JS heap until needed.
     pub fn new() -> Self {
         let styles = StyleRegistry::load();
-        let citeproc_path = discover_citeproc_js();
-        if citeproc_path.is_none() {
-            log::info!(
-                "citeproc_commonjs.js not found on disk; CiteRuntime will fall back to Hayagriva"
-            );
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let citeproc_path = discover_citeproc_js();
+            if citeproc_path.is_none() {
+                log::info!(
+                    "citeproc_commonjs.js not found on disk; CiteRuntime will fall back to Hayagriva"
+                );
+            }
 
-        Self {
-            styles,
-            citeproc_path,
-            citeproc: OnceLock::new(),
+            Self {
+                styles,
+                citeproc_path,
+                citeproc: OnceLock::new(),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self { styles }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn citeproc_worker(&self) -> Option<&CiteprocWorker> {
         self.citeproc
             .get_or_init(|| match &self.citeproc_path {
@@ -181,7 +237,14 @@ impl CiteRuntime {
 
     /// Returns `true` when `citeproc_commonjs.js` is available for QuickJS-NG formatting.
     pub fn citeproc_available(&self) -> bool {
-        self.citeproc_path.is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.citeproc_path.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// List available CSL styles as `(id, title)` pairs.
@@ -202,12 +265,21 @@ impl CiteRuntime {
 
     /// Compile the discovered `citeproc_commonjs.js` bundle into QuickJS-NG bytecode.
     pub fn compile_citeproc_bytecode(&self) -> Result<Vec<u8>> {
-        let path = self
-            .citeproc_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("citeproc_commonjs.js not found on disk"))?;
-        let source = fs::read_to_string(path)?;
-        compile_bytecode_cache(&source)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self
+                .citeproc_path
+                .as_ref()
+                .ok_or_else(|| anyhow!("citeproc_commonjs.js not found on disk"))?;
+            let source = fs::read_to_string(path)?;
+            compile_bytecode_cache(&source)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(anyhow!(
+                "citeproc_commonjs.js is not available on wasm32 targets"
+            ))
+        }
     }
 
     /// Format a list of Zotero (or CSL-JSON) items into an in-text citation and bibliography.
@@ -221,7 +293,7 @@ impl CiteRuntime {
         items: &[Value],
         format: CiteOutputFormat,
     ) -> Result<FormattedCitation> {
-        let started = Instant::now();
+        let started = ElapsedTimer::start();
         let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
         let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
 
@@ -236,37 +308,35 @@ impl CiteRuntime {
                 engine_used: effective_engine,
                 citation: String::new(),
                 bibliography: String::new(),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                elapsed_ms: started.elapsed_ms(),
             });
         }
 
-        match engine {
-            CiteRuntimeEngine::CiteprocJs => {
-                if let Some(worker) = self.citeproc_worker() {
-                    let locale_xml = self.styles.locale_xml(&default_locale);
-                    let items_json = serde_json::to_string(&csl_items)?;
-                    let out = worker.format_items(
-                        &style_xml,
-                        locale_xml,
-                        &items_json,
-                        "both",
-                        format.as_str(),
-                    )?;
-                    let citation = out.citations.into_iter().next().unwrap_or_default();
-                    return Ok(FormattedCitation {
-                        engine_used: CiteRuntimeEngine::CiteprocJs,
-                        citation,
-                        bibliography: out.bibliography,
-                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    });
-                }
-                // Graceful fallback to Hayagriva when citeproc_commonjs.js is absent.
-                self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
-            }
-            CiteRuntimeEngine::Hayagriva => {
-                self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
+        #[cfg(not(target_arch = "wasm32"))]
+        if engine == CiteRuntimeEngine::CiteprocJs {
+            if let Some(worker) = self.citeproc_worker() {
+                let locale_xml = self.styles.locale_xml(&default_locale);
+                let items_json = serde_json::to_string(&csl_items)?;
+                let out = worker.format_items(
+                    &style_xml,
+                    locale_xml,
+                    &items_json,
+                    "both",
+                    format.as_str(),
+                )?;
+                let citation = out.citations.into_iter().next().unwrap_or_default();
+                return Ok(FormattedCitation {
+                    engine_used: CiteRuntimeEngine::CiteprocJs,
+                    citation,
+                    bibliography: out.bibliography,
+                    elapsed_ms: started.elapsed_ms(),
+                });
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = engine;
+
+        self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
     }
 
     /// Format an ordered sequence of document citation clusters (`clusters[i]` = item IDs in
@@ -286,37 +356,32 @@ impl CiteRuntime {
             return Ok((Vec::new(), String::new()));
         }
 
-        match engine {
-            CiteRuntimeEngine::CiteprocJs => {
-                if let Some(worker) = self.citeproc_worker() {
-                    let locale_xml = self.styles.locale_xml(&default_locale);
-                    let items_json = serde_json::to_string(&csl_items)?;
-                    let clusters_json = serde_json::to_string(clusters)?;
-                    let out = worker.format_document(
-                        &style_xml,
-                        locale_xml,
-                        &items_json,
-                        &clusters_json,
-                        format.as_str(),
-                    )?;
-                    return Ok((out.citations, out.bibliography));
-                }
-                self.format_document_hayagriva(
+        #[cfg(not(target_arch = "wasm32"))]
+        if engine == CiteRuntimeEngine::CiteprocJs {
+            if let Some(worker) = self.citeproc_worker() {
+                let locale_xml = self.styles.locale_xml(&default_locale);
+                let items_json = serde_json::to_string(&csl_items)?;
+                let clusters_json = serde_json::to_string(clusters)?;
+                let out = worker.format_document(
                     &style_xml,
-                    &default_locale,
-                    csl_items,
-                    clusters,
-                    format,
-                )
+                    locale_xml,
+                    &items_json,
+                    &clusters_json,
+                    format.as_str(),
+                )?;
+                return Ok((out.citations, out.bibliography));
             }
-            CiteRuntimeEngine::Hayagriva => self.format_document_hayagriva(
-                &style_xml,
-                &default_locale,
-                csl_items,
-                clusters,
-                format,
-            ),
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = engine;
+
+        self.format_document_hayagriva(
+            &style_xml,
+            &default_locale,
+            csl_items,
+            clusters,
+            format,
+        )
     }
 
     /// Generate a Better BibTeX citekey for `item` using the default BBT formula.
@@ -330,7 +395,7 @@ impl CiteRuntime {
         lang: &str,
         csl_items: Vec<Value>,
         format: CiteOutputFormat,
-        started: Instant,
+        started: ElapsedTimer,
     ) -> Result<FormattedCitation> {
         let locales = self.styles.all_locales_map();
         let fmt_name = format.as_str().to_owned();
@@ -373,7 +438,7 @@ impl CiteRuntime {
             engine_used: CiteRuntimeEngine::Hayagriva,
             citation: citation.trim().to_owned(),
             bibliography: bibliography.trim().to_owned(),
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms: started.elapsed_ms(),
         })
     }
 

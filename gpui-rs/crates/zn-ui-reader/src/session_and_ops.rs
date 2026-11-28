@@ -1,4 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +71,7 @@ struct SessionStore {
     entries: Vec<SessionEntry>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sessions_file_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -101,6 +106,7 @@ fn sessions_file_path() -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,6 +114,14 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn now_epoch_ms() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MONOTONIC_TICK: AtomicU64 = AtomicU64::new(1);
+    MONOTONIC_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_store_from_path(path: &Path) -> SessionStore {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return SessionStore::default();
@@ -115,6 +129,7 @@ fn read_store_from_path(path: &Path) -> SessionStore {
     serde_json::from_str::<SessionStore>(&raw).unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_reader_session_from_path(path: &Path, doc_id: &str) -> Option<ReaderSession> {
     let key = doc_id.trim();
     if key.is_empty() {
@@ -128,6 +143,7 @@ fn load_reader_session_from_path(path: &Path, doc_id: &str) -> Option<ReaderSess
         .map(|e| e.session)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_reader_session_to_path(path: &Path, doc_id: &str, session: &ReaderSession) {
     let key = doc_id.trim();
     if key.is_empty() {
@@ -167,18 +183,65 @@ fn save_reader_session_to_path(path: &Path, doc_id: &str, session: &ReaderSessio
     let _ = std::fs::write(path, json);
 }
 
-/// Load a previously saved reader session for `doc_id` from the user config directory.
+#[cfg(target_arch = "wasm32")]
+fn memory_session_store() -> &'static Mutex<SessionStore> {
+    static STORE: OnceLock<Mutex<SessionStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(SessionStore::default()))
+}
+
+/// Load a previously saved reader session for `doc_id` from the user config directory
+/// (or in-memory session cache on `wasm32`).
 pub fn load_reader_session(doc_id: &str) -> Option<ReaderSession> {
-    let path = sessions_file_path()?;
-    load_reader_session_from_path(&path, doc_id)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = sessions_file_path()?;
+        load_reader_session_from_path(&path, doc_id)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let key = doc_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let store = memory_session_store().lock().ok()?;
+        store
+            .entries
+            .iter()
+            .find(|e| e.doc_id == key)
+            .map(|e| e.session.clone())
+    }
 }
 
 /// Persist the reader session for `doc_id`, keeping up to `MAX_RECENT_SESSIONS` (200) recent documents.
 pub fn save_reader_session(doc_id: &str, session: &ReaderSession) {
-    let Some(path) = sessions_file_path() else {
-        return;
-    };
-    save_reader_session_to_path(&path, doc_id, session);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(path) = sessions_file_path() else {
+            return;
+        };
+        save_reader_session_to_path(&path, doc_id, session);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let key = doc_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut store) = memory_session_store().lock() {
+            store.entries.retain(|e| e.doc_id != key);
+            store.entries.insert(
+                0,
+                SessionEntry {
+                    doc_id: key.to_owned(),
+                    updated_ms: now_epoch_ms(),
+                    session: session.clone(),
+                },
+            );
+            if store.entries.len() > MAX_RECENT_SESSIONS {
+                store.entries.truncate(MAX_RECENT_SESSIONS);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

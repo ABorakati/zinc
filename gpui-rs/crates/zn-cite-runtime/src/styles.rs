@@ -2,9 +2,12 @@
 //! CSL styles, and CSL locales.
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::env;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
@@ -18,7 +21,19 @@ pub const ZOTERO_STYLES_INDEX_URL: &str = "https://www.zotero.org/styles-files/s
 pub const ZOTERO_STYLE_DOWNLOAD_BASE: &str = "https://www.zotero.org/styles/";
 
 /// Cached Zotero Style Repository index lifetime (24 hours).
+#[cfg(not(target_arch = "wasm32"))]
 const REPO_INDEX_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[cfg(target_arch = "wasm32")]
+const BUNDLED_APA_CSL: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
+
+#[cfg(target_arch = "wasm32")]
+const BUNDLED_VANCOUVER_CSL: &str =
+    include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
+
+#[cfg(target_arch = "wasm32")]
+const BUNDLED_LOCALE_EN_US_XML: &str =
+    include_str!("../../../../core/test/cite/fixtures/locales-en-US.xml");
 
 /// Public metadata for an entry in the Zotero Style Repository (~10,000 CSL styles).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +96,7 @@ impl StyleCatalogEntry {
 ///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 ///    - `<exe_dir>/vendor/` (Windows / portable bundle)
 /// 3. Workspace `core/node_modules/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     if let Ok(p) = env::var("ZN_CITEPROC_JS") {
         let candidate = PathBuf::from(p.trim());
@@ -157,7 +173,11 @@ fn app_config_dir() -> PathBuf {
             }
         }
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_arch = "wasm32")
+    ))]
     {
         if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();
@@ -179,6 +199,7 @@ fn app_config_dir() -> PathBuf {
 
 /// Cache path for the Zotero Style Repository index (`<app_config_dir>/styles-index.json`).
 pub fn styles_index_cache_path() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(custom) = env::var("ZN_STYLES_INDEX_PATH") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -195,6 +216,7 @@ pub fn styles_index_cache_path() -> PathBuf {
 /// - macOS: `~/Library/Application Support/zotero-next-gpui/styles`
 /// - Linux/other: `$XDG_CONFIG_HOME/zotero-next-gpui/styles` or `~/.config/zotero-next-gpui/styles`
 pub fn user_styles_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(custom) = env::var("ZN_STYLES_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -217,6 +239,7 @@ fn is_valid_repo_style_id(id: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_installed_style_ids() -> HashSet<String> {
     let mut ids = HashSet::new();
     for spec in BUILTIN_CATALOG {
@@ -340,6 +363,7 @@ pub fn parse_zotero_styles_index(
     Ok(parsed.into_iter().map(|(_, entry)| entry).collect())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -348,6 +372,7 @@ fn build_http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cache_is_fresh(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -366,6 +391,7 @@ fn cache_is_fresh(path: &Path) -> bool {
 /// The raw JSON index is cached at `<app_config_dir>/styles-index.json` for 24 hours.
 /// When `force_refresh` is `false` and a fresh cache exists, no network request is made.
 /// If a network fetch fails while a stale cache is available on disk, falls back to the cache.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_or_load_repo_index(force_refresh: bool) -> std::result::Result<Vec<RepoStyleEntry>, String> {
     let cache_path = styles_index_cache_path();
     let installed_ids = collect_installed_style_ids();
@@ -414,6 +440,29 @@ pub fn fetch_or_load_repo_index(force_refresh: bool) -> std::result::Result<Vec<
             Err(net_err)
         }
     }
+}
+
+/// On `wasm32`, remote Zotero Style Repository fetching is unavailable; return the bundled style
+/// catalogue as installed `RepoStyleEntry` records.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_or_load_repo_index(
+    _force_refresh: bool,
+) -> std::result::Result<Vec<RepoStyleEntry>, String> {
+    Ok(BUILTIN_CATALOG
+        .iter()
+        .map(|spec| RepoStyleEntry {
+            id: spec.id.to_owned(),
+            title: spec.title.to_owned(),
+            format: spec.category.to_owned(),
+            fields: spec
+                .keywords
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            updated: None,
+            installed: true,
+        })
+        .collect())
 }
 
 /// Filter and rank entries from the Zotero Style Repository index by search text and optional
@@ -492,6 +541,7 @@ pub fn search_repo_styles(
 }
 
 /// Validate raw CSL XML and install it into `target_dir`, returning its `StyleCatalogEntry`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_csl_xml_to_dir(
     id_hint: &str,
     xml: &str,
@@ -538,11 +588,23 @@ pub fn install_csl_xml_to_dir(
     })
 }
 
+/// Validate raw CSL XML. Installing custom styles to disk is unavailable on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn install_csl_xml_to_dir(
+    _id_hint: &str,
+    xml: &str,
+    _target_dir: &Path,
+) -> std::result::Result<StyleCatalogEntry, String> {
+    validate_csl_xml(xml)?;
+    Err("Installing custom CSL styles to disk is not supported in WebAssembly".to_owned())
+}
+
 /// Download a `.csl` style from `https://www.zotero.org/styles/{id}`, validate its XML,
 /// install it into `user_styles_dir()/{id}.csl`, and return its `StyleCatalogEntry`.
 ///
 /// For dependent journal styles (those linking to an `independent-parent`), also downloads
 /// and installs the independent parent style so citations can be formatted immediately.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCatalogEntry, String> {
     let trimmed = id.trim().strip_suffix(".csl").unwrap_or(id.trim());
     if !is_valid_repo_style_id(trimmed) {
@@ -583,6 +645,18 @@ pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCat
     Ok(entry)
 }
 
+/// On `wasm32`, remote CSL style downloads are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCatalogEntry, String> {
+    let trimmed = id.trim().strip_suffix(".csl").unwrap_or(id.trim());
+    if !is_valid_repo_style_id(trimmed) {
+        return Err(format!("Invalid citation style identifier: '{id}'"));
+    }
+    Err(format!(
+        "Downloading remote CSL style '{trimmed}' is not supported in WebAssembly; using bundled styles only"
+    ))
+}
+
 /// Search the CSL style catalogue (built-in 36+ academic styles plus any discovered/user-installed
 /// `.csl` files) by text query and optional category filter (`"all"`, `"author-date"`, `"numeric"`,
 /// `"note"` — case-insensitive).
@@ -598,6 +672,7 @@ pub fn install_csl_from_file(path: &Path) -> std::result::Result<StyleCatalogEnt
 }
 
 /// Validate and install a local `.csl` file into an explicit target directory.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_csl_from_file_to_dir(
     path: &Path,
     target_dir: &Path,
@@ -659,6 +734,15 @@ pub fn install_csl_from_file_to_dir(
     })
 }
 
+/// On `wasm32`, installing local `.csl` files from disk is unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn install_csl_from_file_to_dir(
+    _path: &Path,
+    _target_dir: &Path,
+) -> std::result::Result<StyleCatalogEntry, String> {
+    Err("Installing local .csl files is not supported in WebAssembly".to_owned())
+}
+
 fn validate_csl_xml(xml: &str) -> std::result::Result<(), String> {
     let trimmed = xml.trim();
     if trimmed.is_empty() {
@@ -693,6 +777,7 @@ fn sanitize_style_slug(raw: &str) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -1038,9 +1123,14 @@ impl StyleRegistry {
         locales.insert("en-US".to_owned(), FALLBACK_LOCALE_EN_US.to_owned());
 
         // 2. Scan bundled vendor/fixture directories and user style directories (later take priority).
+        #[cfg(not(target_arch = "wasm32"))]
         for (dir, is_user_dir) in candidate_style_dirs() {
             load_styles_and_locales_from_dir(&dir, is_user_dir, &mut styles, &mut locales);
         }
+
+        // 2 (wasm32). Override core styles and locale with compiled-in fixture XML.
+        #[cfg(target_arch = "wasm32")]
+        load_bundled_wasm_fixtures(&mut styles, &mut locales);
 
         // 3. Build stable display ordering: built-in catalogue order first, then any extra styles.
         let mut ordered_ids = Vec::with_capacity(styles.len());
@@ -1220,6 +1310,7 @@ impl StyleRegistry {
         bail!("unknown CSL style '{style_id}'")
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn locale_xml(&self, lang: &str) -> &str {
         self.locales
             .get(lang)
@@ -1236,6 +1327,44 @@ impl StyleRegistry {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load_bundled_wasm_fixtures(
+    styles: &mut BTreeMap<String, StyleRecord>,
+    locales: &mut BTreeMap<String, String>,
+) {
+    for (id, xml) in [("apa", BUNDLED_APA_CSL), ("vancouver", BUNDLED_VANCOUVER_CSL)] {
+        if xml.contains("<style") {
+            let title = extract_style_title(xml).unwrap_or_else(|| id.to_owned());
+            let default_locale =
+                extract_default_locale(xml).unwrap_or_else(|| "en-US".to_owned());
+            let existing = styles.get(id);
+            let category = extract_style_category_explicit(xml)
+                .or_else(|| existing.map(|e| e.category.clone()))
+                .unwrap_or_else(|| infer_style_category(xml));
+            let keywords = existing
+                .map(|e| e.keywords.clone())
+                .unwrap_or_else(|| id.replace('-', " "));
+            styles.insert(
+                id.to_owned(),
+                StyleRecord {
+                    id: id.to_owned(),
+                    title,
+                    category,
+                    keywords,
+                    xml: xml.to_owned(),
+                    default_locale,
+                    is_custom: false,
+                    path: None,
+                },
+            );
+        }
+    }
+    if BUNDLED_LOCALE_EN_US_XML.contains("<locale") {
+        locales.insert("en-US".to_owned(), BUNDLED_LOCALE_EN_US_XML.to_owned());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_dynamic_user_style(normalized_id: &str) -> Option<(String, String)> {
     let candidate = user_styles_dir().join(format!("{normalized_id}.csl"));
     if !candidate.is_file() {
@@ -1249,11 +1378,17 @@ fn load_dynamic_user_style(normalized_id: &str) -> Option<(String, String)> {
     Some((xml, loc))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load_dynamic_user_style(_normalized_id: &str) -> Option<(String, String)> {
+    None
+}
+
 /// Candidate bundled style/locale directories in priority search order:
 /// 1. `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 /// 2. `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 /// 3. `<exe_dir>/vendor/`, `<exe_dir>/styles`, `<exe_dir>/locales` (Windows / portable bundle)
 /// 4. Workspace `core/vendor/zotero/styles` & `core/test/cite/fixtures` fallback
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -1297,6 +1432,7 @@ pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
 
@@ -1345,6 +1481,7 @@ fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
     dirs
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -1352,6 +1489,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_styles_and_locales_from_dir(
     dir: &Path,
     is_user_dir: bool,
@@ -1438,6 +1576,7 @@ fn extract_style_title(xml: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_style_id(xml: &str) -> Option<String> {
     let info_start = xml.find("<info")?;
     let info_slice = &xml[info_start..];
@@ -1489,6 +1628,7 @@ fn infer_style_category(xml: &str) -> String {
     "author-date".to_owned()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_style_category(xml: &str) -> String {
     extract_style_category_explicit(xml).unwrap_or_else(|| infer_style_category(xml))
 }
@@ -2177,6 +2317,7 @@ const FALLBACK_LOCALE_EN_US: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn style_search_dirs_prioritizes_packaged_vendor_before_workspace() {
         let dirs = style_search_dirs();

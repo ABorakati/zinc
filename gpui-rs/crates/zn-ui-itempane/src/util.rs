@@ -465,6 +465,7 @@ pub fn is_image_attachment(att: &ChildSummary, path: Option<&str>) -> bool {
     path.is_some_and(check_ext) || check_ext(&att.title)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -897,7 +898,11 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Empty URL".into());
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        zn_ui_theme::platform::open_external_url(trimmed)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
@@ -905,7 +910,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         std::process::Command::new("open")
             .arg(trimmed)
@@ -913,7 +918,11 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
     {
         std::process::Command::new("xdg-open")
             .arg(trimmed)
@@ -950,7 +959,11 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("No file path available".into());
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        zn_ui_theme::platform::reveal_in_file_manager(Path::new(trimmed))
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         let normalized = trimmed.replace('/', "\\");
         std::process::Command::new("explorer")
@@ -959,7 +972,7 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         std::process::Command::new("open")
             .args(["-R", trimmed])
@@ -967,7 +980,11 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
     {
         let p = Path::new(trimmed);
         let target = if p.is_dir() {

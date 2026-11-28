@@ -193,12 +193,20 @@ impl Default for DockLayoutState {
     }
 }
 
-/// Resolve `<config_dir>/pane-layout.json` cross-platform (in-memory `None` in demo mode).
+/// Resolve `<config_dir>/pane-layout.json` cross-platform (in-memory `None` in demo mode or on `wasm32`).
 pub fn pane_layout_path(is_demo: bool) -> Option<PathBuf> {
-    if is_demo {
-        return None;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = is_demo;
+        None
     }
-    Some(zn_ui_theme::platform::app_config_dir().join("pane-layout.json"))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if is_demo {
+            return None;
+        }
+        Some(zn_ui_theme::platform::app_config_dir().join("pane-layout.json"))
+    }
 }
 
 fn columns_from_order(order: [PaneSlot; 3]) -> Vec<Vec<PaneStack>> {
@@ -248,7 +256,9 @@ impl DockLayoutState {
     }
 
     pub fn load(path: Option<PathBuf>) -> Self {
+        #[allow(unused_mut)]
         let mut st = Self::new_in_memory();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref p) = path {
             if let Ok(raw) = std::fs::read_to_string(p) {
                 if let Some(columns) = Self::from_json(&raw) {
@@ -261,13 +271,20 @@ impl DockLayoutState {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(ref path) = self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(())
         }
-        std::fs::write(path, self.to_json())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(ref path) = self.path else {
+                return Ok(());
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, self.to_json())
+        }
     }
 
     pub fn is_slot_visible(slot: PaneSlot, left_open: bool, right_open: bool) -> bool {
@@ -1322,28 +1339,32 @@ mod tests {
         );
         assert_eq!(DockLayoutState::from_json("not json"), None);
 
-        // Disk round-trip in temp dir
-        let unique = format!(
-            "zinc_pane_layout_test_{}_{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let temp_path = std::env::temp_dir().join(unique);
-        let mut saved = DockLayoutState::load(Some(temp_path.clone()));
-        assert!(saved.apply_drop(
-            PaneSlot::Inspector,
-            DockDropTarget::SplitBelow { col: 1, stack: 0 }
-        ));
-        saved.save().expect("save layout json");
+        // Disk round-trip in temp dir (native desktop only)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unique = format!(
+                "zinc_pane_layout_test_{}_{}.json",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let temp_path = std::env::temp_dir().join(unique);
+            let mut saved = DockLayoutState::load(Some(temp_path.clone()));
+            assert!(saved.apply_drop(
+                PaneSlot::Inspector,
+                DockDropTarget::SplitBelow { col: 1, stack: 0 }
+            ));
+            saved.save().expect("save layout json");
 
-        let reloaded = DockLayoutState::load(Some(temp_path.clone()));
-        assert_eq!(reloaded.columns, saved.columns);
-        let _ = std::fs::remove_file(&temp_path);
+            let reloaded = DockLayoutState::load(Some(temp_path.clone()));
+            assert_eq!(reloaded.columns, saved.columns);
+            let _ = std::fs::remove_file(&temp_path);
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pane_layout_path_uses_cross_platform_config_dir() {
         assert_eq!(pane_layout_path(true), None);

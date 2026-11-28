@@ -119,15 +119,19 @@ impl FontChoice {
             Self::Plex => "IBM Plex Sans",
             Self::Source => "Source Sans 3",
             Self::System => {
-                #[cfg(target_os = "windows")]
+                #[cfg(target_arch = "wasm32")]
+                {
+                    "Inter"
+                }
+                #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
                 {
                     "Segoe UI"
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
                 {
                     ".AppleSystemUIFont"
                 }
-                #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows"), not(target_os = "macos")))]
                 {
                     "DejaVu Sans"
                 }
@@ -218,6 +222,9 @@ impl ThemeTokens {
                 scale,
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
+                #[cfg(target_arch = "wasm32")]
+                font_mono: SharedString::from("Inter"),
+                #[cfg(not(target_arch = "wasm32"))]
                 font_mono: SharedString::from("Cascadia Mono"),
                 canvas: rgb(0xF7F6F3).into(),
                 topbar: rgb(0xF1EFEA).into(),
@@ -266,6 +273,9 @@ impl ThemeTokens {
                 scale,
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
+                #[cfg(target_arch = "wasm32")]
+                font_mono: SharedString::from("Inter"),
+                #[cfg(not(target_arch = "wasm32"))]
                 font_mono: SharedString::from("Cascadia Mono"),
                 canvas: rgb(0x141413).into(),
                 topbar: rgb(0x1A1917).into(),

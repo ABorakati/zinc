@@ -14,11 +14,27 @@
 //!    evaluates risk-tiered permissions via `zn-plugin-sup`, AOT-caches `.cwasm` artifacts, and
 //!    inspects component/module exports and contributions.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host_bridge;
+#[cfg(target_arch = "wasm32")]
+#[path = "host_bridge_wasm.rs"]
+pub mod host_bridge;
+
 pub mod io_bridge;
 pub mod plugin_ui;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
+#[cfg(target_arch = "wasm32")]
+#[path = "plugins_wasm.rs"]
+pub mod plugins;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sandbox;
+#[cfg(target_arch = "wasm32")]
+#[path = "sandbox_wasm.rs"]
+pub mod sandbox;
+
 pub mod translator_js;
 pub mod translators;
 
@@ -47,10 +63,11 @@ pub use sandbox::{
     ComponentImportDispatcher, ComponentImportError, ComponentInstanceHandle, DEFAULT_FUEL_LIMIT,
     DEFAULT_MAX_IMPORT_CALLS, DEFAULT_MEMORY_LIMIT_BYTES, MAX_COMPONENT_BYTES_LIST,
     PrecompileArtifact, ResIds, SandboxPolicy, SandboxState, TranslatorExecResult,
-    WasmArtifactKind, WasmSandboxEngine, ZhwBridge, ZhwVersionInfo, camel_case,
-    component_val_to_json, json_to_component_val, kebab_case, short_iface_name,
-    strip_iface_version,
+    WasmArtifactKind, WasmSandboxEngine, ZhwBridge, ZhwVersionInfo, camel_case, kebab_case,
+    short_iface_name, strip_iface_version,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use sandbox::{component_val_to_json, json_to_component_val};
 pub use translator_js::{
     JsTranslatorResult, extract_embedded_metadata_fallback, is_safe_public_url,
     run_web_translator_source,
@@ -60,7 +77,7 @@ pub use translators::{
     TranslatorMeta, extract_leading_json_object, parse_translator_file, parse_translator_header,
 };
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use serde_json::{Value, json};

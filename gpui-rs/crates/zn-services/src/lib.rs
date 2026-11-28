@@ -21,6 +21,7 @@ pub mod updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
 use anyhow::Result;
@@ -31,7 +32,6 @@ use zn_bbt::export_bibtex::{BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
 use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
-use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_zport::bbt_rpc::export_better_format;
 
@@ -286,26 +286,43 @@ impl ServicesManager {
         items: Vec<(String, String, Option<String>, Option<String>)>,
     ) {
         let total = items.len();
-        if let Ok(mut guard) = self.fulltext_progress.lock() {
-            *guard = FullTextJobProgress {
-                active: total > 0,
-                total,
-                completed: 0,
-                found: 0,
-                failed: 0,
-                current_title: String::new(),
-            };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(mut guard) = self.fulltext_progress.lock() {
+                *guard = FullTextJobProgress {
+                    active: total > 0,
+                    total,
+                    completed: 0,
+                    found: 0,
+                    failed: 0,
+                    current_title: String::new(),
+                };
+            }
+            if total == 0 {
+                return;
+            }
+            let progress = Arc::clone(&self.fulltext_progress);
+            let _ = thread::Builder::new()
+                .name("zn-fulltext-batch".to_owned())
+                .spawn(move || {
+                    let http = UreqHttpBackend::web();
+                    let _ = run_fulltext_batch_with(&http, items, &progress);
+                });
         }
-        if total == 0 {
-            return;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = items;
+            if let Ok(mut guard) = self.fulltext_progress.lock() {
+                *guard = FullTextJobProgress {
+                    active: false,
+                    total,
+                    completed: total,
+                    found: 0,
+                    failed: total,
+                    current_title: String::new(),
+                };
+            }
         }
-        let progress = Arc::clone(&self.fulltext_progress);
-        let _ = thread::Builder::new()
-            .name("zn-fulltext-batch".to_owned())
-            .spawn(move || {
-                let http = UreqHttpBackend::web();
-                let _ = run_fulltext_batch_with(&http, items, &progress);
-            });
     }
 
     /// Returns pending interactive sync conflicts awaiting user resolution.
@@ -346,12 +363,12 @@ impl ServicesManager {
         Ok(summary)
     }
 
-    /// Runs a full two-way Zotero sync cycle against an open [`RusqliteBackend`] with a custom
+    /// Runs a full two-way Zotero sync cycle against an open [`SqlBackend`] with a custom
     /// [`zn_base::traits::HttpBackend`], pushing any detected conflicts into
     /// [`Self::sync_conflicts`].
     pub fn sync_zotero_with_http(
         &self,
-        db: &RusqliteBackend,
+        db: &dyn SqlBackend,
         db_path: Option<&str>,
         cfg: &ZoteroSyncConfig,
         http: &dyn zn_base::traits::HttpBackend,
@@ -372,7 +389,7 @@ impl ServicesManager {
         &self,
         conflict_id: &str,
         resolution: ConflictResolution,
-        db: Option<&RusqliteBackend>,
+        db: Option<&dyn SqlBackend>,
         remote_data: Option<&serde_json::Map<String, Value>>,
     ) -> std::result::Result<SyncConflictResolutionOutcome, String> {
         let conflict = {
@@ -561,7 +578,7 @@ pub fn export_bibtex_bbt(
         .map_err(|e| anyhow::anyhow!("Better BibTeX export failed: {e}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use serde_json::json;
