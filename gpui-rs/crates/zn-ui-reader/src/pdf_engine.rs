@@ -365,6 +365,54 @@ impl PdfDocumentData {
         ];
 
         if doc.annotations.is_empty() {
+            let hl1_rects = doc
+                .search_document("Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive")
+                .into_iter()
+                .find(|m| m.page == 0 && !m.rects.is_empty())
+                .map(|m| m.rects)
+                .unwrap_or_else(|| {
+                    vec![NormalizedRect {
+                        x: 0.118,
+                        y: 0.258,
+                        w: 0.57,
+                        h: 0.017,
+                    }]
+                });
+            let note2_rects = doc
+                .search_document("Figure 1.")
+                .into_iter()
+                .find(|m| m.page == 1 && !m.rects.is_empty())
+                .map(|m| {
+                    let first = m.rects[0];
+                    vec![NormalizedRect {
+                        x: (first.x - 0.036).max(0.04),
+                        y: first.y,
+                        w: 0.028,
+                        h: 0.022,
+                    }]
+                })
+                .unwrap_or_else(|| {
+                    vec![NormalizedRect {
+                        x: 0.08,
+                        y: 0.48,
+                        w: 0.028,
+                        h: 0.022,
+                    }]
+                });
+            let ul3_rects = doc
+                .search_document("Incremental PDF annotation updates")
+                .into_iter()
+                .find(|m| m.page == 2 && !m.rects.is_empty())
+                .map(|m| m.rects)
+                .unwrap_or_else(|| {
+                    vec![NormalizedRect {
+                        x: 0.118,
+                        y: 0.275,
+                        w: 0.56,
+                        h: 0.017,
+                    }]
+                });
+
             doc.annotations = vec![
                 ReaderAnnotation {
                     id: "DEMO_HL_1".into(),
@@ -376,12 +424,7 @@ impl PdfDocumentData {
                     comment: "Key architectural highlight for native GPUI reader.".into(),
                     color: "#ffd400".into(),
                     page_index: 0,
-                    rects: vec![NormalizedRect {
-                        x: 0.115,
-                        y: 0.281,
-                        w: 0.68,
-                        h: 0.022,
-                    }],
+                    rects: hl1_rects,
                     author_name: "Demo Reviewer".into(),
                 },
                 ReaderAnnotation {
@@ -392,12 +435,7 @@ impl PdfDocumentData {
                         .into(),
                     color: "#2ea8e5".into(),
                     page_index: 1,
-                    rects: vec![NormalizedRect {
-                        x: 0.115,
-                        y: 0.48,
-                        w: 0.032,
-                        h: 0.024,
-                    }],
+                    rects: note2_rects,
                     author_name: "Demo Reviewer".into(),
                 },
                 ReaderAnnotation {
@@ -410,12 +448,7 @@ impl PdfDocumentData {
                     comment: "Handled natively by zn-pdf-annot.".into(),
                     color: "#5fb236".into(),
                     page_index: 2,
-                    rects: vec![NormalizedRect {
-                        x: 0.115,
-                        y: 0.275,
-                        w: 0.68,
-                        h: 0.022,
-                    }],
+                    rects: ul3_rects,
                     author_name: "Demo Reviewer".into(),
                 },
             ];
