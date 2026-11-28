@@ -166,6 +166,9 @@ pub fn render_sidebar_with_controls(
                 .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sidebar_tab = tab;
+                    if tab == SidebarTab::FindResults {
+                        this.needs_sidebar_find_focus = true;
+                    }
                     cx.notify();
                 }))
                 .child(icon(tab.icon_name(), 15., fg)),
@@ -1173,9 +1176,133 @@ fn render_find_results_body(
     theme: &ThemeTokens,
     scroll_handle: &ScrollHandle,
     cx: &mut Context<ReaderView>,
-) -> Stateful<Div> {
+) -> Div {
     let hover_bg = with_alpha(theme.foreground, 0.05);
     let active_bg = with_alpha(theme.primary, 0.14);
+    let has_query = !view.find_query.trim().is_empty();
+    let match_count = view.find_matches.len();
+
+    let mut search_box = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .h(px(30.))
+        .px(px(8.))
+        .gap(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.input)
+        .bg(theme.background)
+        .child(icon("search", 13., theme.muted_foreground))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(view.sidebar_find_input.clone()),
+        );
+
+    if has_query {
+        search_box = search_box.child(
+            div()
+                .id("reader-sb-find-clear")
+                .flex()
+                .flex_none()
+                .size(px(18.))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_find_query(cx);
+                }))
+                .child(icon("x", 12., theme.muted_foreground)),
+        );
+    }
+
+    let mut search_header = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(8.))
+        .gap(px(6.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(with_alpha(theme.muted, 0.35))
+        .child(search_box);
+
+    if has_query {
+        let status_label = if match_count == 0 {
+            "No matches".to_owned()
+        } else {
+            format!(
+                "{} of {} match{}",
+                view.active_match_idx + 1,
+                match_count,
+                if match_count == 1 { "" } else { "es" }
+            )
+        };
+        search_header = search_header.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(status_label),
+                )
+                .when(match_count > 0, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("reader-sb-find-prev")
+                                    .flex()
+                                    .size(px(20.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_find(-1, cx);
+                                    }))
+                                    .child(icon("chevron-up", 12., theme.muted_foreground)),
+                            )
+                            .child(
+                                div()
+                                    .id("reader-sb-find-next")
+                                    .flex()
+                                    .size(px(20.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_find(1, cx);
+                                    }))
+                                    .child(icon("chevron-down", 12., theme.muted_foreground)),
+                            ),
+                    )
+                }),
+        );
+    }
 
     let mut list = div()
         .id("reader-sb-find")
@@ -1184,67 +1311,82 @@ fn render_find_results_body(
         .flex_col()
         .min_h_0()
         .w_full()
+        .min_w_0()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
         .p(px(6.))
         .gap(px(4.));
 
-    if view.find_query.trim().is_empty() {
-        return list.child(empty_sidebar_state(
-            "Open Find in the toolbar and enter text to search across pages.",
+    if !has_query {
+        list = list.child(empty_sidebar_state(
+            "Type above to search across all pages in this document.",
             theme,
         ));
-    }
-    if view.find_matches.is_empty() {
-        return list.child(empty_sidebar_state(
+    } else if view.find_matches.is_empty() {
+        list = list.child(empty_sidebar_state(
             "No matches found in this document.",
             theme,
         ));
+    } else {
+        for (idx, m) in view.find_matches.iter().enumerate() {
+            let is_active = idx == view.active_match_idx;
+            let page = m.page;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("reader-find-hit-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_l_2()
+                    .border_color(if is_active {
+                        theme.primary
+                    } else {
+                        gpui::Hsla::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .when(is_active, |d| d.bg(active_bg))
+                    .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_find_match(idx, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(format!("Page {}", page + 1)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5 * theme.scale))
+                            .line_height(px(15.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(m.snippet.clone()),
+                    ),
+            );
+        }
     }
 
-    for (idx, m) in view.find_matches.iter().enumerate() {
-        let is_active = idx == view.active_match_idx;
-        let page = m.page;
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("reader-find-hit-{idx}")))
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(px(2.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(is_active, |d| d.bg(active_bg))
-                .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_match_idx = idx;
-                    this.go_to_page(page, cx);
-                }))
-                .child(
-                    div()
-                        .text_size(px(10.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_active {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(format!("Page {}", page + 1)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .line_height(px(15.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .child(m.snippet.clone()),
-                ),
-        );
-    }
-
-    list
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .child(search_header)
+        .child(list)
 }
 
 fn empty_sidebar_state(msg: &str, theme: &ThemeTokens) -> Div {
@@ -1252,11 +1394,15 @@ fn empty_sidebar_state(msg: &str, theme: &ThemeTokens) -> Div {
         .flex()
         .flex_1()
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_center()
         .p(px(16.))
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .text_center()
                 .text_size(px(12. * theme.scale))
                 .line_height(px(17. * theme.scale))
                 .text_color(theme.muted_foreground)

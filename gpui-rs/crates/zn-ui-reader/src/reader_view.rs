@@ -477,7 +477,9 @@ pub struct ReaderView {
 
     find_open: bool,
     needs_find_focus: bool,
+    pub(crate) needs_sidebar_find_focus: bool,
     find_input: Entity<ZnTextInput>,
+    pub(crate) sidebar_find_input: Entity<ZnTextInput>,
     pub(crate) find_query: String,
     pub(crate) find_matches: Vec<SearchMatch>,
     pub(crate) active_match_idx: usize,
@@ -577,6 +579,11 @@ impl ReaderView {
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
+        let sidebar_find_input = cx.new(|cx| {
+            ZnTextInput::new("Search in document…", cx)
+                .with_transparent_bg()
+                .with_font_size(12.0)
+        });
         let selection_comment_input = cx.new(|cx| {
             ZnTextInput::new("Add a comment…", cx)
                 .with_bordered()
@@ -605,6 +612,10 @@ impl ReaderView {
 
         let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed(q) => {
+                if this.sidebar_find_input.read(cx).text() != q.as_str() {
+                    this.sidebar_find_input
+                        .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
+                }
                 this.run_find(q.clone(), cx);
             }
             TextInputEvent::Submit(_) => {
@@ -616,6 +627,25 @@ impl ReaderView {
                 cx.notify();
             }
         });
+
+        let sub_sidebar_find = cx.subscribe(
+            &sidebar_find_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(q) => {
+                    if this.find_input.read(cx).text() != q.as_str() {
+                        this.find_input
+                            .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
+                    }
+                    this.run_find(q.clone(), cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    this.step_find(1, cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.clear_find_query(cx);
+                }
+            },
+        );
 
         let sub_popup_comment = cx.subscribe(
             &popup_comment_input,
@@ -824,7 +854,9 @@ impl ReaderView {
             reading_options: initial_reading_options,
             find_open: false,
             needs_find_focus: false,
+            needs_sidebar_find_focus: false,
             find_input,
+            sidebar_find_input,
             find_query: String::new(),
             find_matches: Vec::new(),
             active_match_idx: 0,
@@ -839,6 +871,7 @@ impl ReaderView {
             pending_scroll_target: None,
             _subscriptions: vec![
                 sub_find,
+                sub_sidebar_find,
                 sub_popup_comment,
                 sub_ref_filter,
                 sub_annot_tag,
@@ -899,6 +932,8 @@ impl ReaderView {
         if let Some(q) = query_opt.filter(|s| !s.trim().is_empty()) {
             self.find_open = true;
             self.find_input
+                .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
+            self.sidebar_find_input
                 .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
             self.run_find(q, cx);
             if page_idx > 0 {
@@ -1049,6 +1084,7 @@ impl ReaderView {
     fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         [
             &self.find_input,
+            &self.sidebar_find_input,
             &self.ref_filter_input,
             &self.selection_comment_input,
             &self.annot_comment_input,
@@ -1084,7 +1120,13 @@ impl ReaderView {
         }
 
         // If Find input is focused: Shift+Enter steps backward; never swallow normal typing!
-        if self.find_input.read(cx).focus_handle(cx).is_focused(window) {
+        if self.find_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .sidebar_find_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
             if key == "enter" && mods.shift {
                 cx.stop_propagation();
                 self.step_find(-1, cx);
@@ -2414,14 +2456,21 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn step_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn step_find(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.find_matches.len();
         if len == 0 {
             return;
         }
         let next = ((self.active_match_idx as isize + delta).rem_euclid(len as isize)) as usize;
-        self.active_match_idx = next;
-        let m = &self.find_matches[next];
+        self.jump_to_find_match(next, cx);
+    }
+
+    pub(crate) fn jump_to_find_match(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.find_matches.len() {
+            return;
+        }
+        self.active_match_idx = idx;
+        let m = &self.find_matches[idx];
         let page = m.page;
         let y_frac = m
             .rects
@@ -2429,6 +2478,16 @@ impl ReaderView {
             .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
             .unwrap_or(0.0);
         self.go_to_page_at(page, y_frac, cx);
+    }
+
+    pub(crate) fn clear_find_query(&mut self, cx: &mut Context<Self>) {
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.active_match_idx = 0;
+        self.find_input.update(cx, |inp, cx| inp.set_text("", cx));
+        self.sidebar_find_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        cx.notify();
     }
 
     fn effective_zoom(&self, viewport_w: f32, viewport_h: f32) -> f32 {
@@ -4673,6 +4732,14 @@ impl ReaderView {
             let fh = self.find_input.read(cx).focus_handle(cx);
             window.focus(&fh);
             self.needs_find_focus = false;
+        }
+        if self.sidebar_open
+            && self.sidebar_tab == SidebarTab::FindResults
+            && self.needs_sidebar_find_focus
+        {
+            let fh = self.sidebar_find_input.read(cx).focus_handle(cx);
+            window.focus(&fh);
+            self.needs_sidebar_find_focus = false;
         }
         if self.popup_editing_comment && self.needs_popup_comment_focus {
             let fh = self.popup_comment_input.read(cx).focus_handle(cx);
