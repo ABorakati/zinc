@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
+use zn_base::error::CoreError;
 use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_cite_runtime::{
@@ -32,7 +33,11 @@ use zn_db::db::items::{ExtraFilter, ListOptions, get_item_detail, item_index, li
 use zn_db::db::libraries::{LibraryType, list_libraries};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
-use zn_mcp::mcp::http::handle_mcp;
+use zn_mcp::mcp::http::{handle_mcp, handle_mcp_with};
+use zn_mcp::mcp::plugin_tools::{
+    PluginTool, PluginToolAnnotations, PluginToolProvider, PluginToolSource,
+};
+use zn_mcp::mcp::tools::McpOptions;
 use zn_search::searches::eval::{compile_search_now, normalize_search};
 use zn_zport::bbt_rpc::{NoopBbtHost, handle_bbt_request, handle_rpc, rpc_parse_error};
 
@@ -83,17 +88,179 @@ impl Default for UiSelectionSnapshot {
     }
 }
 
-/// Thread-safe UI selection & reveal state shared between GPUI, the `23119` connector server,
-/// and the `23120` API server.
-#[derive(Debug, Default)]
+/// Specification of one exposed plugin MCP tool bridged into `/mcp` without creating a
+/// crate dependency from `zn-services` on `zn-wasm-runtime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMcpToolSpec {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed_name: Option<String>,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub destructive: Option<bool>,
+    #[serde(default)]
+    pub idempotent: Option<bool>,
+}
+
+/// Decoupled host hook bridging exposed plugin MCP tools into `/mcp` (`tools/list` and `tools/call`).
+pub trait PluginMcpBridge: Send + Sync {
+    fn list_tools(&self) -> Vec<PluginMcpToolSpec>;
+    fn call_tool(
+        &self,
+        plugin_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> std::result::Result<Value, String>;
+}
+
+/// Closure-backed [`PluginMcpBridge`] helper for easy registration from `zn-ui-state` and tests.
+pub struct FnPluginMcpBridge {
+    list_fn: Box<dyn Fn() -> Vec<PluginMcpToolSpec> + Send + Sync>,
+    call_fn: Box<dyn Fn(&str, &str, Value) -> std::result::Result<Value, String> + Send + Sync>,
+}
+
+impl FnPluginMcpBridge {
+    pub fn new<L, C>(list_fn: L, call_fn: C) -> Self
+    where
+        L: Fn() -> Vec<PluginMcpToolSpec> + Send + Sync + 'static,
+        C: Fn(&str, &str, Value) -> std::result::Result<Value, String> + Send + Sync + 'static,
+    {
+        Self {
+            list_fn: Box::new(list_fn),
+            call_fn: Box::new(call_fn),
+        }
+    }
+}
+
+impl PluginMcpBridge for FnPluginMcpBridge {
+    fn list_tools(&self) -> Vec<PluginMcpToolSpec> {
+        (self.list_fn)()
+    }
+
+    fn call_tool(
+        &self,
+        plugin_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> std::result::Result<Value, String> {
+        (self.call_fn)(plugin_id, tool_name, args)
+    }
+}
+
+struct PluginMcpProviderAdapter {
+    bridge: Arc<dyn PluginMcpBridge>,
+}
+
+impl PluginToolProvider for PluginMcpProviderAdapter {
+    fn list(&self) -> zn_base::error::CoreResult<Vec<PluginToolSource>> {
+        let specs = self.bridge.list_tools();
+        let mut by_plugin: BTreeMap<String, PluginToolSource> = BTreeMap::new();
+        for spec in specs {
+            let entry = by_plugin
+                .entry(spec.plugin_id.clone())
+                .or_insert_with(|| PluginToolSource {
+                    id: spec.plugin_id.clone(),
+                    name: if spec.plugin_name.trim().is_empty() {
+                        spec.plugin_id.clone()
+                    } else {
+                        spec.plugin_name.clone()
+                    },
+                    tools: Vec::new(),
+                });
+            entry.tools.push(PluginTool {
+                name: spec.tool_name,
+                description: spec.description,
+                input_schema: spec.input_schema,
+                output_schema: spec.output_schema,
+                annotations: Some(PluginToolAnnotations {
+                    read_only: spec.read_only,
+                    destructive: spec.destructive,
+                    idempotent: spec.idempotent,
+                }),
+            });
+        }
+        Ok(by_plugin.into_values().collect())
+    }
+
+    fn call(
+        &self,
+        plugin: &str,
+        tool: &str,
+        args: &Map<String, Value>,
+    ) -> zn_base::error::CoreResult<String> {
+        let res = self
+            .bridge
+            .call_tool(plugin, tool, Value::Object(args.clone()))
+            .map_err(CoreError::InvalidInput)?;
+        match res {
+            Value::String(s) => Ok(s),
+            other => Ok(other.to_string()),
+        }
+    }
+}
+
+/// Thread-safe UI selection, reveal, and plugin MCP bridge state shared between GPUI,
+/// the `23119` connector server, and the `23120` API server.
 pub struct UiSelectionState {
     inner: Mutex<UiSelectionSnapshot>,
     connector_state: ConnectorState,
+    plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
+}
+
+impl std::fmt::Debug for UiSelectionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiSelectionState")
+            .field("snapshot", &self.snapshot())
+            .field(
+                "has_plugin_mcp_bridge",
+                &self
+                    .plugin_mcp_bridge
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false),
+            )
+            .finish()
+    }
+}
+
+impl Default for UiSelectionState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(UiSelectionSnapshot::default()),
+            connector_state: ConnectorState::default(),
+            plugin_mcp_bridge: Mutex::new(None),
+        }
+    }
 }
 
 impl UiSelectionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers or clears the decoupled plugin MCP bridge served via `POST /mcp`.
+    pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
+        let mut guard = self
+            .plugin_mcp_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = bridge;
+    }
+
+    /// Returns the currently registered plugin MCP bridge, if any.
+    pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
+        self.plugin_mcp_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Current live selection snapshot.
@@ -440,6 +607,11 @@ impl ConnectorServerHandle {
         &self.ui_selection
     }
 
+    /// Registers or clears the plugin MCP bridge served on this server's `/mcp` endpoint.
+    pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
+        self.ui_selection.set_plugin_mcp_bridge(bridge);
+    }
+
     /// True while the background thread has not been stopped.
     pub fn is_running(&self) -> bool {
         !self.stop.load(Ordering::Relaxed) && self.thread.is_some()
@@ -469,6 +641,20 @@ impl ConnectorServerHandle {
 impl Drop for ConnectorServerHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+impl crate::ServicesManager {
+    /// Registers or clears a decoupled [`PluginMcpBridge`] so both `:23119/mcp` and `:23120/mcp`
+    /// append exposed plugin MCP tools (`<short>__<name>`) to `tools/list` and route `tools/call`
+    /// straight to the plugin host runtime.
+    pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
+        self.ui_selection.set_plugin_mcp_bridge(bridge);
+    }
+
+    /// Returns the currently registered [`PluginMcpBridge`], if any.
+    pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
+        self.ui_selection.plugin_mcp_bridge()
     }
 }
 
@@ -958,7 +1144,17 @@ fn route_request(
 
     // 9. MCP Streamable HTTP (`POST /mcp`)
     if path == "/mcp" {
-        if let Some(res) = handle_mcp(db, req) {
+        if let Some(bridge) = ui_selection.plugin_mcp_bridge() {
+            let adapter = PluginMcpProviderAdapter { bridge };
+            let opts = McpOptions {
+                plugin_tools: Some(&adapter),
+                use_global_plugin_tools: false,
+                ..Default::default()
+            };
+            if let Some(res) = handle_mcp_with(db, req, &opts) {
+                return res;
+            }
+        } else if let Some(res) = handle_mcp(db, req) {
             return res;
         }
     }
@@ -3919,5 +4115,118 @@ mod reader_tests {
         assert_eq!(r503.status, 503);
         let parsed: Value = serde_json::from_slice(&r503.body).expect("json body");
         assert_eq!(parsed["offline"], true);
+    }
+
+    #[test]
+    fn mcp_endpoint_exposes_and_dispatches_bridged_plugin_tools() {
+        let mut mgr = crate::ServicesManager::new();
+        let bridge = Arc::new(FnPluginMcpBridge::new(
+            || {
+                vec![PluginMcpToolSpec {
+                    plugin_id: "mcp-tools@zinc.example".to_owned(),
+                    plugin_name: "MCP Tools".to_owned(),
+                    tool_name: "count_tagged".to_owned(),
+                    exposed_name: Some("mcp-tools__count_tagged".to_owned()),
+                    description: "Count items matching a tag.".to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "tag": { "type": "string" } },
+                        "required": ["tag"]
+                    }),
+                    output_schema: None,
+                    read_only: Some(true),
+                    destructive: Some(false),
+                    idempotent: Some(true),
+                }]
+            },
+            |plugin_id, tool_name, args| {
+                Ok(json!({
+                    "plugin": plugin_id,
+                    "tool": tool_name,
+                    "tag": args["tag"],
+                    "count": 7
+                }))
+            },
+        ));
+        mgr.set_plugin_mcp_bridge(Some(bridge));
+
+        let (conn_port, api_port) = mgr
+            .start_dual(0, 0, None)
+            .expect("start dual connector + api servers");
+        assert!(conn_port > 0 && api_port > 0);
+
+        for base in [
+            mgr.connector_base_url().expect("connector base"),
+            mgr.api_base_url().expect("api base"),
+        ] {
+            // 1. tools/list appends `mcp-tools__count_tagged` alongside the 17 built-in tools
+            let list_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list"
+            });
+            let list_body = ureq::post(&format!("{base}/mcp"))
+                .header("Content-Type", "application/json")
+                .send(list_req.to_string())
+                .expect("POST /mcp tools/list")
+                .body_mut()
+                .read_to_string()
+                .expect("list body");
+            let list_json: Value = serde_json::from_str(&list_body).expect("list json");
+            let tools = list_json["result"]["tools"]
+                .as_array()
+                .expect("tools array");
+            assert!(
+                tools.iter().any(|t| t["name"] == "mcp-tools__count_tagged"),
+                "expected plugin tool mcp-tools__count_tagged in {tools:?}"
+            );
+
+            // 2. tools/call dispatches `mcp-tools__count_tagged` straight to the PluginMcpBridge
+            let call_req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp-tools__count_tagged",
+                    "arguments": { "tag": "hepatology" }
+                }
+            });
+            let call_body = ureq::post(&format!("{base}/mcp"))
+                .header("Content-Type", "application/json")
+                .send(call_req.to_string())
+                .expect("POST /mcp tools/call")
+                .body_mut()
+                .read_to_string()
+                .expect("call body");
+            let call_json: Value = serde_json::from_str(&call_body).expect("call json");
+            assert!(call_json["result"]["isError"].is_null());
+            let content_text = call_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            let inner: Value = serde_json::from_str(content_text).expect("inner tool json");
+            assert_eq!(inner["plugin"], "mcp-tools@zinc.example");
+            assert_eq!(inner["tool"], "count_tagged");
+            assert_eq!(inner["tag"], "hepatology");
+            assert_eq!(inner["count"], 7);
+        }
+
+        // Clearing the bridge removes the plugin tool dynamically
+        mgr.set_plugin_mcp_bridge(None);
+        let base = mgr.connector_base_url().expect("connector base");
+        let list_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string())
+            .expect("POST /mcp tools/list after clear")
+            .body_mut()
+            .read_to_string()
+            .expect("list body");
+        let list_json: Value = serde_json::from_str(&list_body).expect("list json");
+        let tools = list_json["result"]["tools"].as_array().expect("tools array");
+        assert!(
+            !tools.iter().any(|t| t["name"] == "mcp-tools__count_tagged"),
+            "plugin tool should disappear after clearing bridge"
+        );
+
+        mgr.stop_connector();
     }
 }

@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
 use serde_json::{Map, Value, json};
 use zn_cite_runtime::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
     ConflictResolution, FullTextJobProgress, OAuthCallbackHandle, OAuthCallbackPayload,
     ServiceEvent, ServicesManager, SyncConflict,
 };
 use zn_wasm_runtime::{
-    ContributionKind, PluginHostRuntime, PluginUiAction, PluginUiTree, TranslatorCatalog,
+    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiAction, PluginUiTree,
+    TranslatorCatalog,
 };
 use zn_db::db::{
     attachments::get_attachment_with_base,
@@ -57,7 +59,7 @@ pub struct AppState {
     pub is_demo: bool,
     cite_runtime: Arc<CiteRuntime>,
     translators: TranslatorCatalog,
-    plugin_host: PluginHostRuntime,
+    plugin_host: Arc<Mutex<PluginHostRuntime>>,
     services: ServicesManager,
 
     // Tabs & layout
@@ -190,8 +192,65 @@ enum BgHydrateMsg {
 }
 
 struct BgServicesReady {
-    plugin_host: PluginHostRuntime,
+    plugin_host: Arc<Mutex<PluginHostRuntime>>,
     services: ServicesManager,
+}
+
+fn build_plugin_host_context(
+    db_path: &str,
+    is_demo: bool,
+    attachments_base_dir: Option<&str>,
+    cite_runtime: Arc<CiteRuntime>,
+) -> PluginHostContext {
+    let db_opt = if is_demo || db_path.trim().is_empty() || db_path == ":memory:" {
+        None
+    } else {
+        Some(PathBuf::from(db_path))
+    };
+    let att_opt = attachments_base_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    PluginHostContext::new(db_opt, cite_runtime, att_opt, None)
+}
+
+fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn PluginMcpBridge> {
+    let list_host = Arc::clone(&host);
+    let call_host = host;
+    Arc::new(FnPluginMcpBridge::new(
+        move || {
+            let Ok(ph) = list_host.lock() else {
+                return Vec::new();
+            };
+            ph.list_exposed_mcp_tools()
+                .into_iter()
+                .map(|(exposed_name, def)| {
+                    let plugin_name = ph
+                        .get_plugin(&def.plugin_id)
+                        .map(|s| s.name)
+                        .unwrap_or_else(|| def.plugin_id.clone());
+                    PluginMcpToolSpec {
+                        plugin_id: def.plugin_id,
+                        plugin_name,
+                        tool_name: def.name,
+                        exposed_name: Some(exposed_name),
+                        description: def.description,
+                        input_schema: def.input_schema,
+                        output_schema: def.output_schema,
+                        read_only: Some(def.annotations.read_only),
+                        destructive: Some(def.annotations.destructive),
+                        idempotent: Some(def.annotations.idempotent),
+                    }
+                })
+                .collect()
+        },
+        move |plugin_id, tool_name, args| {
+            let mut ph = call_host
+                .lock()
+                .map_err(|_| "plugin host mutex poisoned".to_owned())?;
+            ph.invoke_mcp_tool(plugin_id, tool_name, args)
+        },
+    ))
 }
 
 impl AppState {
@@ -268,29 +327,49 @@ impl AppState {
         let translators = TranslatorCatalog::discover_background();
         let defer_services = fast_boot && !is_demo;
         let (plugin_host, services) = if defer_services {
-            (PluginHostRuntime::empty(), ServicesManager::new())
+            let mut ph = PluginHostRuntime::empty();
+            ph.set_host_context(build_plugin_host_context(
+                &db_path,
+                is_demo,
+                attachments_base_dir.as_deref(),
+                Arc::clone(&cite_runtime),
+            ));
+            (Arc::new(Mutex::new(ph)), ServicesManager::new())
         } else {
-            let ph = PluginHostRuntime::discover();
+            let mut ph = PluginHostRuntime::discover();
+            ph.set_host_context(build_plugin_host_context(
+                &db_path,
+                is_demo,
+                attachments_base_dir.as_deref(),
+                Arc::clone(&cite_runtime),
+            ));
+            let _ = ph.start_enabled_plugins();
+            let ph_arc = Arc::new(Mutex::new(ph));
             let mut svcs = ServicesManager::new();
+            svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
             let connector_db = if is_demo { None } else { Some(db_path.clone()) };
             let _ = svcs.start_default(connector_db);
             if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
                 svcs.start_db_watcher(&db_path);
             }
-            (ph, svcs)
+            (ph_arc, svcs)
         };
         let svc_st = services.status();
         let sync_conflicts = services.sync_conflicts();
         let fulltext_progress = services.fulltext_progress();
         let citeproc_ready = cite_runtime.citeproc_available();
         let translator_count = translators.count();
+        let plugin_count = plugin_host
+            .lock()
+            .map(|ph| ph.list_plugins().len())
+            .unwrap_or(0);
         trace_mark(
             "services_init",
             &format!(
                 "deferred={} translators={} plugins={}",
                 defer_services,
                 translator_count,
-                plugin_host.list_plugins().len()
+                plugin_count
             ),
         );
 
@@ -742,13 +821,26 @@ impl AppState {
     fn spawn_background_services(&mut self) {
         let db_path = self.db_path.clone();
         let is_demo = self.is_demo;
+        let attachments_base_dir = self.attachments_base_dir.clone();
+        let cite_runtime = Arc::clone(&self.cite_runtime);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
             .spawn(move || {
                 let _span = TraceSpan::start("bg_services", "");
-                let plugin_host = PluginHostRuntime::discover();
+                let mut ph = PluginHostRuntime::discover();
+                ph.set_host_context(build_plugin_host_context(
+                    &db_path,
+                    is_demo,
+                    attachments_base_dir.as_deref(),
+                    cite_runtime,
+                ));
+                let _ = ph.start_enabled_plugins();
+                let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
+                services.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(
+                    &plugin_host,
+                ))));
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = services.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -814,6 +906,23 @@ impl AppState {
                 self.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
                 self.services = ready.services;
+                if let Ok(mut ph) = self.plugin_host.lock() {
+                    if ph.host_context().is_none() {
+                        ph.set_host_context(build_plugin_host_context(
+                            &self.db_path,
+                            self.is_demo,
+                            self.attachments_base_dir.as_deref(),
+                            Arc::clone(&self.cite_runtime),
+                        ));
+                    }
+                    let _ = ph.start_enabled_plugins();
+                }
+                if self.services.plugin_mcp_bridge().is_none() {
+                    self.services
+                        .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(
+                            &self.plugin_host,
+                        ))));
+                }
                 self.sync_services_selection();
                 let svc_st = self.services.status();
                 self.service_status.connector_running = svc_st.running;
@@ -822,12 +931,17 @@ impl AppState {
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
                 self.sync_plugins_ui();
+                let plugin_count = self
+                    .plugin_host
+                    .lock()
+                    .map(|ph| ph.list_plugins().len())
+                    .unwrap_or(0);
                 trace_mark(
                     "bg_services_ready",
                     &format!(
                         "connector={} plugins={}",
                         svc_st.running,
-                        self.plugin_host.list_plugins().len()
+                        plugin_count
                     ),
                 );
                 true
@@ -2269,6 +2383,17 @@ impl AppState {
             content_type,
         });
         self.active_tab = ActiveTab::Reader(att_key.to_owned());
+        if let Ok(ph) = self.plugin_host.lock() {
+            if let Some(ctx) = ph.host_context() {
+                ctx.set_reader_active(
+                    Some(att_key.to_owned()),
+                    Some(item_key.to_owned()),
+                    0,
+                    1.0,
+                    None,
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -2276,6 +2401,11 @@ impl AppState {
         self.reader_tabs.retain(|t| t.id != att_key);
         if self.active_tab == ActiveTab::Reader(att_key.to_owned()) {
             self.active_tab = ActiveTab::Library;
+            if let Ok(ph) = self.plugin_host.lock() {
+                if let Some(ctx) = ph.host_context() {
+                    ctx.set_reader_active(None, None, 0, 1.0, None);
+                }
+            }
         }
         cx.notify();
     }
@@ -2360,8 +2490,11 @@ impl AppState {
     }
 
     pub fn sync_plugins_ui(&mut self) {
-        let plugins = self
-            .plugin_host
+        let item_ctx = self.selected_item_plugin_context();
+        let Ok(mut ph) = self.plugin_host.lock() else {
+            return;
+        };
+        let plugins = ph
             .list_plugins()
             .into_iter()
             .map(|p| InstalledPluginInfo {
@@ -2374,8 +2507,7 @@ impl AppState {
                 aot_cached: p.aot_cached,
             })
             .collect();
-        let item_ctx = self.selected_item_plugin_context();
-        let contributions = self.plugin_host.contributions();
+        let contributions = ph.contributions();
         let mut menus = Vec::new();
         let mut columns = Vec::new();
         let mut sections = Vec::new();
@@ -2402,7 +2534,7 @@ impl AppState {
                     width: 110.0,
                 }),
                 ContributionKind::ItemPaneSection => {
-                    let body = match self.plugin_host.render_ui_tree(
+                    let body = match ph.render_ui_tree(
                         &c.plugin_id,
                         "item-pane-section",
                         item_ctx.clone(),
@@ -2431,6 +2563,7 @@ impl AppState {
                 _ => {}
             }
         }
+        drop(ph);
         self.plugins = PluginUiRegistry {
             plugins,
             menus,
@@ -2442,11 +2575,11 @@ impl AppState {
 
     pub fn refresh_plugin_sections(&mut self) {
         let item_ctx = self.selected_item_plugin_context();
+        let Ok(mut ph) = self.plugin_host.lock() else {
+            return;
+        };
         for sec in &mut self.plugins.sections {
-            if let Ok(tree) =
-                self.plugin_host
-                    .render_ui_tree(&sec.plugin_id, "item-pane-section", item_ctx.clone())
-            {
+            if let Ok(tree) = ph.render_ui_tree(&sec.plugin_id, "item-pane-section", item_ctx.clone()) {
                 sec.body = serialize_plugin_ui_tree(&tree);
             }
         }
@@ -2487,7 +2620,12 @@ impl AppState {
             payload: merged_payload,
         };
 
-        match self.plugin_host.invoke_ui_action(ui_action) {
+        let action_res = self
+            .plugin_host
+            .lock()
+            .map_err(|_| "plugin host lock poisoned".to_owned())
+            .and_then(|mut ph| ph.invoke_ui_action(ui_action));
+        match action_res {
             Ok(tree) => {
                 let serialized = serialize_plugin_ui_tree(&tree);
                 let mut updated = false;
@@ -3537,7 +3675,12 @@ impl AppState {
             p.enabled = !p.enabled;
             let enabled = p.enabled;
             let name = p.name.clone();
-            let _ = self.plugin_host.set_enabled(plugin_id, enabled);
+            if let Ok(mut ph) = self.plugin_host.lock() {
+                let _ = ph.set_enabled(plugin_id, enabled);
+                if enabled {
+                    let _ = ph.start_enabled_plugins();
+                }
+            }
             self.sync_plugins_ui();
             let state_label = if enabled { "enabled" } else { "disabled" };
             self.toast(format!("Plugin {state_label}"), Some(name), ToastKind::Info, cx);

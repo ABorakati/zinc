@@ -505,6 +505,12 @@ pub enum ActiveDialog {
     DiagnosticReport,
     FirstRun,
     SyncStatus,
+    PluginDialog {
+        plugin_id: String,
+        title: String,
+        subtitle: Option<String>,
+        tree_json: String,
+    },
 }
 
 fn default_true() -> bool {

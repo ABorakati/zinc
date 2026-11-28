@@ -32,6 +32,9 @@ use zn_plugin_sup::{
     match_net_host, permission_state,
 };
 
+use crate::host_bridge::{
+    HostCallMeta, PluginHostContext, dispatch_host_import, is_supported_host_capability,
+};
 use crate::plugin_ui::{
     MAX_MCP_TOOLS_PER_PLUGIN, PluginMcpToolAnnotations, PluginMcpToolDef, PluginReaderHookEvent,
     PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate, WitMcpToolDef, WitPatchSet,
@@ -145,6 +148,8 @@ struct SharedImportState {
     data_root: Option<PathBuf>,
     temp_root: Option<PathBuf>,
     prefs_dir: Option<PathBuf>,
+    secrets_dir: Option<PathBuf>,
+    host_context: Option<PluginHostContext>,
     logs: Vec<(String, String, String)>,
     runtime_contributions: Vec<PluginContribution>,
     runtime_mcp_tools: HashMap<String, BTreeMap<String, WitMcpToolDef>>,
@@ -171,13 +176,6 @@ impl InProcessHostDispatcher {
             Err(ComponentImportError::permission_denied(cap))
         }
     }
-
-    fn check_net(st: &SharedImportState, plugin_id: &str, url: &str) -> std::result::Result<NetHostMatch, ComponentImportError> {
-        let grants = st.grants.get(plugin_id);
-        let hosts = grants.map(|g| g.net_hosts.as_slice()).unwrap_or(&[]);
-        enforce_net_host_rules(hosts, url)
-            .map_err(|_| ComponentImportError::permission_denied("net.hosts"))
-    }
 }
 
 impl ComponentImportDispatcher for InProcessHostDispatcher {
@@ -190,6 +188,58 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
     ) -> std::result::Result<Value, ComponentImportError> {
         let sh = short_iface_name(iface);
         let fk = kebab_case(func);
+
+        // Route live host-bridge interfaces outside the SharedImportState mutex so DB / HTTP /
+        // citeproc / filesystem I/O never holds the shared state lock.
+        let is_host_bridge_call = matches!(
+            sh.as_str(),
+            "library"
+                | "attachments"
+                | "fulltext"
+                | "schema"
+                | "cite"
+                | "translate"
+                | "annotations"
+                | "clipboard"
+                | "shell"
+                | "secrets"
+                | "l10n"
+        ) || (sh == "net" && fk == "send")
+            || (sh == "reader" && matches!(fk.as_str(), "get-state" | "control"));
+
+        if is_host_bridge_call {
+            let (ctx, grants, manifest, plugin_dir, fallback_secrets_dir) = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| ComponentImportError::Trap("host import state poisoned".to_owned()))?;
+                if st.host_context.is_none() {
+                    let mut default_ctx = PluginHostContext::in_memory();
+                    if default_ctx.secrets_dir.is_none() {
+                        default_ctx.secrets_dir = st.secrets_dir.clone();
+                    }
+                    st.host_context = Some(default_ctx);
+                }
+                (
+                    st.host_context.clone().unwrap_or_else(PluginHostContext::in_memory),
+                    st.grants.get(plugin_id).cloned(),
+                    st.manifests.get(plugin_id).cloned(),
+                    st.plugin_dirs.get(plugin_id).cloned(),
+                    st.secrets_dir.clone(),
+                )
+            };
+            let meta = HostCallMeta {
+                plugin_id,
+                grants: grants.as_ref(),
+                manifest: manifest.as_ref(),
+                plugin_dir: plugin_dir.as_deref(),
+                fallback_secrets_dir: fallback_secrets_dir.as_deref(),
+            };
+            if let Some(val) = dispatch_host_import(&ctx, &meta, &sh, &fk, args)? {
+                return Ok(val);
+            }
+        }
+
         let mut st = self
             .state
             .lock()
@@ -566,21 +616,6 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                 Ok(Value::Null)
             }
 
-            // ---- net (enforces zn-plugin-sup match_net_host!) ----
-            ("net", "send") => {
-                let req = args
-                    .first()
-                    .ok_or_else(|| ComponentImportError::invalid_argument("missing http-request"))?;
-                let url = req
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ComponentImportError::invalid_argument("missing request url"))?;
-                Self::check_net(&st, plugin_id, url)?;
-                Err(ComponentImportError::unavailable(
-                    "outbound HTTP net.send requires an online host backend",
-                ))
-            }
-
             // ---- fs (sandboxed to data / bundled / temp; never escapes root) ----
             ("fs", "read-text") => {
                 let path_ref = args
@@ -603,44 +638,6 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                 fs::write(&resolved, text.as_bytes())
                     .map_err(|e| ComponentImportError::wit("internal", format!("{e}")))?;
                 Ok(path_ref.clone())
-            }
-
-            // ---- library / annotations / clipboard / shell capability gates ----
-            ("library", "query-items" | "query-keys" | "count-items" | "get-items" | "get-summaries" | "list-collections" | "list-tags") => {
-                Self::check_cap(&st, plugin_id, "library.read")?;
-                Err(ComponentImportError::unavailable(format!(
-                    "host bridge not connected for zinc:plugin/{sh}#{fk}"
-                )))
-            }
-            ("library", "apply") => {
-                Self::check_cap(&st, plugin_id, "library.write")?;
-                Err(ComponentImportError::unavailable(
-                    "host bridge not connected for zinc:plugin/library#apply",
-                ))
-            }
-            ("annotations", "list-annotations" | "get-annotations" | "get-annotation-image") => {
-                Self::check_cap(&st, plugin_id, "annotations.read")?;
-                Err(ComponentImportError::unavailable(format!(
-                    "host bridge not connected for zinc:plugin/annotations#{fk}"
-                )))
-            }
-            ("annotations", "create-annotations" | "update-annotations" | "remove-annotations") => {
-                Self::check_cap(&st, plugin_id, "annotations.write")?;
-                Err(ComponentImportError::unavailable(format!(
-                    "host bridge not connected for zinc:plugin/annotations#{fk}"
-                )))
-            }
-            ("clipboard", "read") => {
-                Self::check_cap(&st, plugin_id, "clipboard.read")?;
-                Err(ComponentImportError::unavailable("clipboard backend unavailable"))
-            }
-            ("clipboard", "write") => {
-                Self::check_cap(&st, plugin_id, "clipboard.write")?;
-                Err(ComponentImportError::unavailable("clipboard backend unavailable"))
-            }
-            ("shell", "open-url") => {
-                Self::check_cap(&st, plugin_id, "shell.open-url")?;
-                Err(ComponentImportError::unavailable("shell backend unavailable"))
             }
 
             // ---- default ----
@@ -831,6 +828,7 @@ impl PluginHostRuntime {
             data_root: base_dir.as_ref().map(|d| d.join("data")),
             temp_root: base_dir.as_ref().map(|d| d.join("temp")),
             prefs_dir: prefs_dir.clone(),
+            secrets_dir: base_dir.as_ref().map(|d| d.join("secrets")),
             ..SharedImportState::default()
         };
         for (id, rec) in &plugins {
@@ -889,6 +887,65 @@ impl PluginHostRuntime {
             log::error!("PluginHostRuntime::sandbox failed to initialize Wasmtime: {err:#}");
             panic!("{err:#}");
         })
+    }
+
+    /// Attaches a live [`PluginHostContext`] (DB path, `CiteRuntime`, attachments dir, secrets dir,
+    /// reader snapshot) so in-process WASM component host imports execute against live Zinc services.
+    pub fn set_host_context(&mut self, mut ctx: PluginHostContext) {
+        if let Ok(mut st) = self.shared_imports.lock() {
+            if ctx.secrets_dir.is_none() {
+                ctx.secrets_dir = st.secrets_dir.clone();
+            }
+            st.host_context = Some(ctx);
+        }
+    }
+
+    /// Returns a clone of the attached [`PluginHostContext`], if configured.
+    pub fn host_context(&self) -> Option<PluginHostContext> {
+        self.shared_imports
+            .lock()
+            .ok()
+            .and_then(|st| st.host_context.clone())
+    }
+
+    /// Directly invokes an in-process `zinc:plugin@0.1.0` host-import handler (using the exact same
+    /// [`ComponentImportDispatcher`] path as live Wasmtime components) for `plugin_id`.
+    pub fn call_host_import(
+        &self,
+        plugin_id: &str,
+        iface: &str,
+        func: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, ComponentImportError> {
+        let dispatcher = InProcessHostDispatcher {
+            state: self.shared_imports.clone(),
+        };
+        dispatcher.call_import(plugin_id, iface, func, args)
+    }
+
+    /// Starts every enabled plugin that has a compiled `.wasm` Component binary on disk and is not
+    /// already running. Non-fatal on per-plugin errors (logged via `log::warn!`), and does NOT
+    /// initialize Wasmtime if no enabled plugin has a `.wasm` binary on disk.
+    pub fn start_enabled_plugins(&mut self) -> Vec<(String, Result<WireResult>)> {
+        let candidates: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|(_, rec)| {
+                rec.summary.enabled
+                    && rec.component.is_none()
+                    && rec.summary.wasm_path.as_ref().is_some_and(|p| p.is_file())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut outcomes = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let res = self.start_plugin(&id);
+            if let Err(ref err) = res {
+                log::warn!("failed to start enabled plugin '{id}': {err:#}");
+            }
+            outcomes.push((id, res));
+        }
+        outcomes
     }
 
     /// Lists all discovered plugins sorted by ID.
@@ -958,7 +1015,7 @@ impl PluginHostRuntime {
                 rec.grants.net_hosts.push(host_entry.to_owned());
             }
         } else {
-            if !is_known_capability(perm_id) {
+            if !is_supported_host_capability(perm_id) {
                 bail!("unknown zinc:plugin@0.1.0 capability id: '{perm_id}'");
             }
             if !rec.grants.capabilities.iter().any(|c| c == perm_id) {
@@ -1000,14 +1057,22 @@ impl PluginHostRuntime {
         permission_state(&rec.manifest, &rec.grants, perm_id)
     }
 
-    /// Enforces a capability check fail-closed using `zn_plugin_sup::evaluate_permission_check`.
+    /// Enforces a capability check fail-closed using `zn_plugin_sup::evaluate_permission_check`
+    /// (plus extended host-bridge capabilities).
     pub fn require_permission(&self, id: &str, perm_id: &str) -> Result<(), String> {
         let rec = self
             .plugins
             .get(id)
             .ok_or_else(|| format!("unknown plugin id: {id}"))?;
         let flat = flatten_grants(&rec.grants);
-        if evaluate_permission_check(&flat, perm_id) {
+        let ok = if is_known_capability(perm_id) {
+            evaluate_permission_check(&flat, perm_id)
+        } else if is_supported_host_capability(perm_id) {
+            rec.grants.capabilities.iter().any(|c| c == perm_id)
+        } else {
+            false
+        };
+        if ok {
             Ok(())
         } else {
             Err(format!("permission-denied({perm_id})"))
@@ -1926,6 +1991,21 @@ impl PluginHostRuntime {
             .into_iter()
             .map(|t| (prefixed_mcp_tool_name(&t.plugin_id, &t.name), t))
             .collect()
+    }
+
+    /// Invokes an exposed plugin MCP tool by its prefixed `<short>__<name>` identifier.
+    pub fn invoke_exposed_mcp_tool(
+        &mut self,
+        prefixed_name: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let found = self
+            .list_exposed_mcp_tools()
+            .into_iter()
+            .find(|(exposed, _)| exposed == prefixed_name)
+            .map(|(_, def)| (def.plugin_id, def.name))
+            .ok_or_else(|| format!("not-found: exposed MCP tool '{prefixed_name}' not found"))?;
+        self.invoke_mcp_tool(&found.0, &found.1, args)
     }
 
     /// Dispatches an MCP tool call (`mcp-handler.on-mcp-call`) to `plugin_id`, enforcing:
@@ -3400,5 +3480,481 @@ mod tests {
             base64_decode("emluYzpwbHVnaW5AMC4xLjA=").unwrap(),
             b"zinc:plugin@0.1.0"
         );
+    }
+
+    fn setup_bridge_test_host(tag: &str, caps: &[&str], net_hosts: &[&str]) -> (PathBuf, PluginHostRuntime, String) {
+        let tmp = temp_test_dir(tag);
+        let plugin_id = format!("{tag}@zinc.test");
+        let plugin_dir = tmp.join("bridge-plugin");
+        let locale_en = plugin_dir.join("locale").join("en-US");
+        fs::create_dir_all(&locale_en).unwrap();
+        fs::write(
+            locale_en.join("messages.ftl"),
+            "hello-user = Hello, {$name}! You have { $count } papers.\nplain-label = Zinc Plugin\n",
+        )
+        .unwrap();
+
+        let manifest = json!({
+            "manifest_version": 1,
+            "id": plugin_id,
+            "name": "Bridge Test Plugin",
+            "version": "1.0.0",
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin", "language": "rust" },
+            "permissions": {
+                "capabilities": ["library.read"],
+                "net": { "hosts": net_hosts }
+            }
+        });
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let state_file = tmp.join("state.json");
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(state_file),
+        )
+        .expect("discover test plugin");
+
+        host.set_grants(
+            &plugin_id,
+            Grants {
+                capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+                net_hosts: net_hosts.iter().map(|s| (*s).to_owned()).collect(),
+            },
+        )
+        .expect("set grants");
+
+        let db_path = tmp.join("library.sqlite");
+        let att_dir = tmp.join("attachments");
+        fs::create_dir_all(&att_dir).unwrap();
+        let ctx = PluginHostContext::new(
+            Some(db_path),
+            Arc::new(zn_cite_runtime::CiteRuntime::new()),
+            Some(att_dir),
+            Some(tmp.join("secrets")),
+        );
+        host.set_host_context(ctx);
+
+        (tmp, host, plugin_id)
+    }
+
+    #[test]
+    fn host_bridge_live_library_attachments_fulltext_schema_annotations_and_reader() {
+        let (tmp, host, pid) = setup_bridge_test_host(
+            "bridge-lib",
+            &[
+                "library.read",
+                "library.write",
+                "attachments.read",
+                "fulltext.read",
+                "annotations.read",
+                "annotations.write",
+                "reader.read",
+                "reader.control",
+            ],
+            &[],
+        );
+
+        // 1. library.create-item + get-item + list-items + patch-item + add/remove-tags + search-items
+        let created = host
+            .call_host_import(
+                &pid,
+                "zinc:plugin/library@0.1.0",
+                "create-item",
+                &[json!({
+                    "key": "PLUG0001",
+                    "itemType": "journalArticle",
+                    "title": "Normothermic Machine Perfusion in Liver Transplantation",
+                    "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }],
+                    "publicationTitle": "The Lancet",
+                    "date": "2025-04-01",
+                    "DOI": "10.1016/s0140-6736(25)00001-0"
+                })],
+            )
+            .expect("library.create-item");
+        assert_eq!(created["data"]["key"], "PLUG0001");
+
+        let fetched = host
+            .call_host_import(&pid, "library", "get-item", &[json!("PLUG0001")])
+            .expect("library.get-item");
+        assert_eq!(
+            fetched["data"]["title"],
+            "Normothermic Machine Perfusion in Liver Transplantation"
+        );
+
+        let listed = host
+            .call_host_import(&pid, "library", "list-items", &[json!({ "limit": 10 })])
+            .expect("library.list-items");
+        assert_eq!(listed["total"], 1);
+
+        let _ = host
+            .call_host_import(
+                &pid,
+                "library",
+                "add-tags",
+                &[json!("PLUG0001"), json!(["transplant", "perfusion"])],
+            )
+            .expect("library.add-tags");
+        let tags = host
+            .call_host_import(&pid, "library", "list-tags", &[])
+            .expect("library.list-tags");
+        assert_eq!(tags.as_array().unwrap().len(), 2);
+
+        let _ = host
+            .call_host_import(
+                &pid,
+                "library",
+                "remove-tags",
+                &[json!("PLUG0001"), json!(["perfusion"])],
+            )
+            .expect("library.remove-tags");
+        let tags_after = host
+            .call_host_import(&pid, "library", "list-tags", &[])
+            .expect("library.list-tags after remove");
+        assert_eq!(tags_after.as_array().unwrap().len(), 1);
+
+        let patched = host
+            .call_host_import(
+                &pid,
+                "library",
+                "patch-item",
+                &[json!("PLUG0001"), json!({ "volume": "405" })],
+            )
+            .expect("library.patch-item");
+        assert_eq!(patched["data"]["volume"], "405");
+
+        let searched = host
+            .call_host_import(&pid, "library", "search-items", &[json!("normothermic")])
+            .expect("library.search-items");
+        assert_eq!(searched["total"], 1);
+        assert_eq!(searched["hits"][0]["key"], "PLUG0001");
+
+        // 2. fulltext.search + fulltext.get-text + attachments.* + annotations.*
+        let ft_hits = host
+            .call_host_import(&pid, "fulltext", "search", &[json!("perfusion")])
+            .expect("fulltext.search");
+        assert_eq!(ft_hits["total"], 1);
+
+        // Create a child PDF attachment & insert fulltext row directly in the test DB
+        let pdf_file = tmp.join("attachments").join("sample.pdf");
+        fs::write(&pdf_file, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let ctx = host.host_context().expect("host_context");
+        ctx.with_db(true, |db| {
+            use zn_base::traits::SqlBackend;
+            db.execute(
+                "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+                 VALUES('ATTPLUG1', 'attachment', 'PLUG0001', 'sample.pdf', '{}', '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z')",
+                &[],
+            )
+            .unwrap();
+            zn_db::db::attachments::insert_attachment_row(
+                db,
+                "ATTPLUG1",
+                "imported_file",
+                Some("application/pdf"),
+                Some("attachments:sample.pdf"),
+                None,
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
+                 VALUES('ATTPLUG1', 'Extracted hepatology PDF body text', 'pdf', '2025-04-01T00:00:00Z')",
+                &[],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let att_list = host
+            .call_host_import(&pid, "attachments", "list-attachments", &[json!("PLUG0001")])
+            .expect("attachments.list-attachments");
+        assert_eq!(att_list.as_array().unwrap().len(), 1);
+        let att_meta = host
+            .call_host_import(&pid, "attachments", "read-attachment-meta", &[json!("ATTPLUG1")])
+            .expect("attachments.read-attachment-meta");
+        assert_eq!(att_meta["exists"], true);
+        assert!(att_meta["sizeBytes"].as_u64().unwrap() > 0);
+
+        let ft_text = host
+            .call_host_import(&pid, "fulltext", "get-text", &[json!("PLUG0001")])
+            .expect("fulltext.get-text");
+        assert_eq!(ft_text["text"], "Extracted hepatology PDF body text");
+        assert_eq!(ft_text["source"], "pdf");
+
+        // annotations.create + annotations.list
+        let ann_created = host
+            .call_host_import(
+                &pid,
+                "annotations",
+                "create",
+                &[
+                    json!("ATTPLUG1"),
+                    json!({
+                        "id": "ANNPLUG1",
+                        "type": "highlight",
+                        "comment": "Primary endpoint",
+                        "color": "#ffd400",
+                        "position": { "pageIndex": 0, "rects": [[10.0, 20.0, 100.0, 35.0]] }
+                    }),
+                ],
+            )
+            .expect("annotations.create");
+        assert_eq!(ann_created["ok"], true);
+        let ann_list = host
+            .call_host_import(&pid, "annotations", "list", &[json!("ATTPLUG1")])
+            .expect("annotations.list");
+        assert_eq!(ann_list.as_array().unwrap().len(), 1);
+        assert_eq!(ann_list[0]["comment"], "Primary endpoint");
+
+        // 3. schema.list-item-types & schema.list-fields
+        let item_types = host
+            .call_host_import(&pid, "schema", "list-item-types", &[])
+            .expect("schema.list-item-types");
+        assert!(
+            item_types
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["itemType"] == "journalArticle")
+        );
+        let fields = host
+            .call_host_import(&pid, "schema", "list-fields", &[json!("journalArticle")])
+            .expect("schema.list-fields");
+        assert!(fields.as_array().unwrap().iter().any(|f| f["field"] == "DOI"));
+
+        // 4. reader.get-state & reader.control
+        ctx.set_reader_active(Some("ATTPLUG1".into()), Some("PLUG0001".into()), 2, 1.25, Some("selected text".into()));
+        let rstate = host
+            .call_host_import(&pid, "reader", "get-state", &[])
+            .expect("reader.get-state");
+        assert_eq!(rstate["activeAttachmentKey"], "ATTPLUG1");
+        assert_eq!(rstate["page"], 2);
+        let ctrl = host
+            .call_host_import(
+                &pid,
+                "reader",
+                "control",
+                &[json!({ "action": "jump", "page": 5 })],
+            )
+            .expect("reader.control");
+        assert_eq!(ctrl["queued"], true);
+        assert_eq!(ctx.drain_reader_commands().len(), 1);
+
+        // 5. library.delete-item (soft trash)
+        let del = host
+            .call_host_import(&pid, "library", "delete-item", &[json!("PLUG0001")])
+            .expect("library.delete-item");
+        assert_eq!(del["deleted"], true);
+        let listed_after = host
+            .call_host_import(&pid, "library", "list-items", &[])
+            .expect("library.list-items after delete");
+        assert_eq!(listed_after["total"], 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_bridge_cite_translate_secrets_l10n_clipboard_shell_and_net_guards() {
+        let (tmp, mut host, pid) = setup_bridge_test_host(
+            "bridge-services",
+            &[
+                "library.read",
+                "cite.format",
+                "translate.run",
+                "secrets.use",
+                "clipboard.read",
+                "clipboard.write",
+                "shell.open",
+            ],
+            &["api.crossref.org"],
+        );
+
+        let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_clone = Arc::clone(&opened_urls);
+        let ctx = host.host_context().unwrap().with_shell_open_handler(move |u| {
+            opened_clone.lock().unwrap().push(u.to_owned());
+            Ok(())
+        });
+        host.set_host_context(ctx);
+
+        // 1. cite.styles, cite.citekey, cite.format
+        let styles = host
+            .call_host_import(&pid, "cite", "styles", &[json!({ "query": "apa", "limit": 5 })])
+            .expect("cite.styles");
+        assert!(styles.as_array().unwrap().iter().any(|s| s["id"] == "apa"));
+
+        let sample_item = json!({
+            "key": "CITE0001",
+            "itemType": "journalArticle",
+            "title": "Attention Is All You Need",
+            "creators": [{ "creatorType": "author", "firstName": "Ashish", "lastName": "Vaswani" }],
+            "publicationTitle": "NeurIPS",
+            "date": "2017"
+        });
+        let citekey = host
+            .call_host_import(&pid, "cite", "citekey", &[sample_item.clone()])
+            .expect("cite.citekey");
+        assert!(
+            citekey["citekey"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("vaswani")
+        );
+
+        let formatted = host
+            .call_host_import(
+                &pid,
+                "cite",
+                "format",
+                &[json!({
+                    "style": "apa",
+                    "engine": "hayagriva",
+                    "format": "text",
+                    "items": [sample_item.clone()]
+                })],
+            )
+            .expect("cite.format");
+        assert!(formatted["citation"].as_str().unwrap().contains("Vaswani"));
+        assert!(formatted["bibliography"].as_str().unwrap().contains("Attention Is All You Need"));
+
+        // 2. translate.export + translate.import roundtrip
+        let exported = host
+            .call_host_import(
+                &pid,
+                "translate",
+                "export",
+                &[json!({ "items": [sample_item], "format": "bibtex" })],
+            )
+            .expect("translate.export");
+        let bib = exported["text"].as_str().unwrap();
+        assert!(bib.contains("@article{"));
+
+        let imported = host
+            .call_host_import(&pid, "translate", "import", &[json!(bib)])
+            .expect("translate.import");
+        assert_eq!(imported["count"], 1);
+        assert_eq!(imported["items"][0]["data"]["title"], "Attention Is All You Need");
+
+        // 3. secrets.set / get / delete + clean redaction
+        host.call_host_import(&pid, "secrets", "set", &[json!("api_token"), json!("sk-super-secret-999")])
+            .expect("secrets.set");
+        let secret_val = host
+            .call_host_import(&pid, "secrets", "get", &[json!("api_token")])
+            .expect("secrets.get");
+        assert_eq!(secret_val, json!("sk-super-secret-999"));
+        let redacted = host
+            .host_context()
+            .unwrap()
+            .redact_secrets(&pid, None, "header Authorization: Bearer sk-super-secret-999");
+        assert!(!redacted.contains("sk-super-secret-999"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let del_secret = host
+            .call_host_import(&pid, "secrets", "delete", &[json!("api_token")])
+            .expect("secrets.delete");
+        assert_eq!(del_secret["deleted"], true);
+        assert_eq!(
+            host.call_host_import(&pid, "secrets", "get", &[json!("api_token")])
+                .unwrap(),
+            Value::Null
+        );
+
+        // 4. l10n.locale & l10n.format (Fluent {$var} substitution)
+        assert_eq!(
+            host.call_host_import(&pid, "l10n", "locale", &[]).unwrap(),
+            json!("en-US")
+        );
+        let msg = host
+            .call_host_import(
+                &pid,
+                "l10n",
+                "format",
+                &[json!("hello-user"), json!({ "name": "Ada", "count": 42 })],
+            )
+            .expect("l10n.format");
+        assert_eq!(msg, json!("Hello, Ada! You have 42 papers."));
+
+        // 5. clipboard.write-text & read-text
+        host.call_host_import(&pid, "clipboard", "write-text", &[json!("copied ref")])
+            .expect("clipboard.write-text");
+        assert_eq!(
+            host.call_host_import(&pid, "clipboard", "read-text", &[]).unwrap(),
+            json!("copied ref")
+        );
+
+        // 6. shell.open-external allows https/mailto and blocks file:// & executables
+        let opened = host
+            .call_host_import(&pid, "shell", "open-external", &[json!("https://doi.org/10.1000/test")])
+            .expect("shell.open-external https");
+        assert_eq!(opened["opened"], true);
+        assert_eq!(opened_urls.lock().unwrap().len(), 1);
+        assert!(
+            host.call_host_import(&pid, "shell", "open-external", &[json!("file:///C:/Windows/cmd.exe")])
+                .is_err(),
+            "file:// must be rejected"
+        );
+        assert!(
+            host.call_host_import(&pid, "shell", "open-external", &[json!("javascript:alert(1)")])
+                .is_err(),
+            "javascript: must be rejected"
+        );
+
+        // 7. net.send blocks ungranted hosts & loopback (127.0.0.1, localhost, ports 23119 & 23120)
+        for blocked_url in [
+            "https://evil.example/exfil",
+            "http://127.0.0.1:23119/connector/ping",
+            "http://localhost:23120/mcp",
+            "http://127.0.0.1:8080/internal",
+            "http://localhost:11434/api",
+        ] {
+            let err = host
+                .call_host_import(&pid, "net", "send", &[json!({ "url": blocked_url })])
+                .expect_err(&format!("expected net.send to block {blocked_url}"));
+            assert_eq!(
+                err,
+                ComponentImportError::permission_denied("net.hosts"),
+                "wrong error for {blocked_url}"
+            );
+        }
+
+        // 8. Permission-denied errors when capabilities are ungranted
+        host.set_grants(&pid, Grants::default()).unwrap();
+        for (iface, func, args) in [
+            ("library", "list-items", vec![]),
+            ("library", "create-item", vec![json!({ "title": "Denied" })]),
+            ("attachments", "list-attachments", vec![]),
+            ("fulltext", "search", vec![json!("test")]),
+            ("cite", "format", vec![json!({ "items": [] })]),
+            ("translate", "import", vec![json!("@article{a, title={t}}")]),
+            ("annotations", "list", vec![json!("ATT1")]),
+            ("reader", "get-state", vec![]),
+            ("reader", "control", vec![json!({ "action": "jump", "page": 1 })]),
+            ("clipboard", "read-text", vec![]),
+            ("clipboard", "write-text", vec![json!("x")]),
+            ("shell", "open-external", vec![json!("https://example.org")]),
+            ("secrets", "get", vec![json!("api_token")]),
+        ] {
+            let err = host
+                .call_host_import(&pid, iface, func, &args)
+                .expect_err(&format!("expected permission-denied for {iface}.{func}"));
+            match err {
+                ComponentImportError::Wit(v) => {
+                    assert_eq!(
+                        v["tag"], "permission-denied",
+                        "expected permission-denied tag for {iface}.{func}, got {v}"
+                    );
+                }
+                other => panic!("expected WIT permission-denied for {iface}.{func}, got {other:?}"),
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

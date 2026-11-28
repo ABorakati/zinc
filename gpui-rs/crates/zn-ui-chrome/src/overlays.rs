@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla,
+    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, rgb, rgba,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative, rgb,
+    rgba,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
@@ -134,6 +136,11 @@ pub struct OverlayHostView {
     zotero_oauth_started: bool,
     sync_conflict_policy: String,
     sync_last_time: Option<String>,
+    plugin_dialog_tabs: HashMap<String, String>,
+    plugin_dialog_accordions: HashMap<String, bool>,
+    plugin_dialog_selects: HashMap<String, String>,
+    plugin_dialog_toggles: HashMap<String, bool>,
+    plugin_dialog_sliders: HashMap<String, f32>,
 }
 
 impl OverlayHostView {
@@ -299,6 +306,14 @@ impl OverlayHostView {
                     Some(ActiveDialog::PluginManager) => {
                         this.needs_input_focus = false;
                     }
+                    Some(ActiveDialog::PluginDialog { .. }) => {
+                        this.plugin_dialog_tabs.clear();
+                        this.plugin_dialog_accordions.clear();
+                        this.plugin_dialog_selects.clear();
+                        this.plugin_dialog_toggles.clear();
+                        this.plugin_dialog_sliders.clear();
+                        this.needs_input_focus = false;
+                    }
                     Some(ActiveDialog::ZoteroSignIn) => {
                         this.zotero_oauth_started = false;
                         this.dialog_input.update(cx, |inp, cx| {
@@ -375,6 +390,11 @@ impl OverlayHostView {
             zotero_oauth_started: false,
             sync_conflict_policy: "ask".into(),
             sync_last_time: None,
+            plugin_dialog_tabs: HashMap::new(),
+            plugin_dialog_accordions: HashMap::new(),
+            plugin_dialog_selects: HashMap::new(),
+            plugin_dialog_toggles: HashMap::new(),
+            plugin_dialog_sliders: HashMap::new(),
         }
     }
 
@@ -1047,7 +1067,8 @@ impl OverlayHostView {
             ActiveDialog::ZoteroSignIn | ActiveDialog::SyncStatus => 490.,
             ActiveDialog::ShortcutHelp
             | ActiveDialog::DiagnosticReport
-            | ActiveDialog::FirstRun => 520.,
+            | ActiveDialog::FirstRun
+            | ActiveDialog::PluginDialog { .. } => 520.,
             ActiveDialog::DuplicateMerge | ActiveDialog::PluginManager => 540.,
             ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
             _ => 400.,
@@ -1225,6 +1246,21 @@ impl OverlayHostView {
                 .into_any_element(),
             ActiveDialog::ZoteroSignIn => self
                 .render_zotero_sign_in_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::PluginDialog {
+                plugin_id,
+                title,
+                subtitle,
+                tree_json,
+            } => self
+                .render_plugin_dialog(
+                    plugin_id,
+                    title,
+                    subtitle.as_deref(),
+                    tree_json,
+                    theme,
+                    cx,
+                )
                 .into_any_element(),
         };
 
@@ -5094,6 +5130,1621 @@ impl OverlayHostView {
             )
     }
 
+    fn render_plugin_dialog(
+        &self,
+        plugin_id: &str,
+        title: &str,
+        subtitle: Option<&str>,
+        tree_json: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let plugin_display = self
+            .state
+            .read(cx)
+            .plugins
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| plugin_id.to_owned());
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon("puzzle", 16., theme.primary_deep))
+                            .child(dialog_title(title, theme)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme.primary_soft)
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(plugin_display),
+                    ),
+            );
+
+        if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+            col = col.child(dialog_description(sub, theme));
+        }
+
+        let trimmed = tree_json.trim();
+        let body_el: AnyElement = if let Some(parsed) = parse_mini_json(trimmed) {
+            let root_node = parsed.get("root").unwrap_or(&parsed);
+            let mut id_counter = 0usize;
+            self.render_plugin_dialog_node(root_node, plugin_id, &mut id_counter, theme, cx)
+        } else if trimmed.is_empty() {
+            div()
+                .text_size(px(12.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("No content to display.")
+                .into_any_element()
+        } else {
+            let mut lines = div().flex().flex_col().gap(px(4.)).w_full();
+            for line in trimmed.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                lines = lines.child(
+                    div()
+                        .text_size(px(12.5 * theme.scale))
+                        .line_height(px(18. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(l.to_owned()),
+                );
+            }
+            lines.into_any_element()
+        };
+
+        col.child(
+            div()
+                .id("plugin-dialog-body-scroll")
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_h(px(380.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.background)
+                .p(px(12.))
+                .child(body_el),
+        )
+        .child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    button(
+                        "dialog-plugin-close",
+                        "Close",
+                        None,
+                        ButtonVariant::Primary,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                ),
+        )
+    }
+
+    fn render_plugin_dialog_node(
+        &self,
+        val: &MiniJson,
+        plugin_id: &str,
+        id_counter: &mut usize,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let nid = *id_counter;
+        *id_counter += 1;
+
+        if val.get("hidden").and_then(MiniJson::as_bool) == Some(true) {
+            return div().into_any_element();
+        }
+
+        let ty = val
+            .get("type")
+            .and_then(MiniJson::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        match ty.as_str() {
+            "stack" | "box" | "row" | "column" | "vstack" | "hstack" | "card" | "group"
+            | "toolbar" | "form" | "scroll" | "grid" | "split" | "deck" => {
+                let raw_dir = mj_prop(val, "direction")
+                    .or_else(|| mj_prop(val, "orientation"))
+                    .and_then(MiniJson::as_str)
+                    .or_else(|| {
+                        val.get("style")
+                            .and_then(|s| s.get("direction"))
+                            .and_then(MiniJson::as_str)
+                    });
+                let is_row = match raw_dir.map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("row" | "horizontal" | "row-reverse") => true,
+                    Some("column" | "col" | "vertical" | "column-reverse") => false,
+                    _ => matches!(ty.as_str(), "row" | "hstack" | "toolbar"),
+                };
+                let gap = mj_prop(val, "gap")
+                    .or_else(|| val.get("style").and_then(|s| s.get("gap")))
+                    .and_then(mj_space_px)
+                    .unwrap_or(8.0);
+                let wrap = mj_prop(val, "wrap")
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(is_row);
+
+                let mut el = div().flex().gap(px(gap));
+                el = if is_row {
+                    el.flex_row().items_center().when(wrap, |d| d.flex_wrap())
+                } else {
+                    el.flex_col().w_full()
+                };
+                if let Some(caption) = mj_prop(val, "caption").and_then(mj_text) {
+                    if !caption.trim().is_empty() {
+                        el = el.child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(caption),
+                        );
+                    }
+                }
+                if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
+                    for child in children {
+                        el = el.child(self.render_plugin_dialog_node(
+                            child, plugin_id, id_counter, theme, cx,
+                        ));
+                    }
+                }
+                el.into_any_element()
+            }
+            "text" | "rich-text" => {
+                let content = mj_prop(val, "text")
+                    .or_else(|| mj_prop(val, "content"))
+                    .or_else(|| mj_prop(val, "source"))
+                    .or_else(|| mj_prop(val, "value"))
+                    .and_then(mj_text)
+                    .unwrap_or_default();
+                let kind = mj_prop(val, "kind")
+                    .or_else(|| mj_prop(val, "variant"))
+                    .and_then(MiniJson::as_str)
+                    .map(|s| s.to_ascii_lowercase());
+                let (size, default_fg, default_weight, mono) = match kind.as_deref() {
+                    Some("heading" | "heading1" | "heading2" | "heading3" | "title") => {
+                        (13.5, theme.foreground, FontWeight::SEMIBOLD, false)
+                    }
+                    Some("label") => (11.5, theme.muted_foreground, FontWeight::MEDIUM, false),
+                    Some("caption" | "muted" | "secondary") => {
+                        (12.0, theme.muted_foreground, FontWeight::NORMAL, false)
+                    }
+                    Some("mono" | "code") => (11.5, theme.foreground, FontWeight::NORMAL, true),
+                    _ => (12.5, theme.foreground, FontWeight::NORMAL, false),
+                };
+                let bold = mj_prop(val, "bold").and_then(MiniJson::as_bool).unwrap_or(false);
+                let fg = mj_resolve_color(
+                    mj_prop(val, "color").and_then(mj_color_str).as_deref(),
+                    theme,
+                    default_fg,
+                );
+                let mut el = div()
+                    .text_size(px(size * theme.scale))
+                    .line_height(px((size + 5.0) * theme.scale))
+                    .font_weight(if bold {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        default_weight
+                    })
+                    .text_color(fg);
+                if mono {
+                    el = el.font_family(theme.font_mono.clone());
+                }
+                el.child(content).into_any_element()
+            }
+            "badge" => {
+                let label = mj_prop(val, "label")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_default();
+                let (bg, border, fg) = mj_tone_colors(
+                    mj_prop(val, "tone")
+                        .or_else(|| mj_prop(val, "variant"))
+                        .and_then(MiniJson::as_str),
+                    theme,
+                );
+                let ic = mj_prop(val, "icon").and_then(mj_icon_name);
+                let mut badge = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .px(px(8.))
+                    .py(px(2.));
+                if let Some(name) = ic.as_deref() {
+                    badge = badge.child(icon(name, 11., fg));
+                }
+                badge
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .into_any_element()
+            }
+            "kv" | "key-value" | "keyvalue" | "stat" => {
+                let key = mj_prop(val, "key")
+                    .or_else(|| mj_prop(val, "label"))
+                    .and_then(mj_text)
+                    .unwrap_or_default();
+                let value = mj_prop(val, "value")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "—".into());
+                let mono = mj_prop(val, "mono").and_then(MiniJson::as_bool).unwrap_or(false);
+                let mut val_el = div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.foreground);
+                if mono {
+                    val_el = val_el.font_family(theme.font_mono.clone());
+                }
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(10.))
+                    .w_full()
+                    .py(px(2.))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_none()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(key),
+                    )
+                    .child(val_el.child(value))
+                    .into_any_element()
+            }
+            "divider" | "separator" | "hr" => div()
+                .my(px(4.))
+                .h(px(1.))
+                .w_full()
+                .bg(theme.border_soft)
+                .into_any_element(),
+            "callout" | "alert" | "banner" => {
+                let tone = mj_prop(val, "tone")
+                    .or_else(|| mj_prop(val, "variant"))
+                    .and_then(MiniJson::as_str);
+                let (bg, border, fg) = mj_tone_colors(tone, theme);
+                let lead_icon = mj_prop(val, "icon")
+                    .and_then(mj_icon_name)
+                    .unwrap_or_else(|| mj_tone_icon(tone).to_owned());
+                let title = mj_prop(val, "title").and_then(mj_text);
+                let msg = mj_prop(val, "message")
+                    .or_else(|| mj_prop(val, "text"))
+                    .or_else(|| mj_prop(val, "body"))
+                    .and_then(mj_text)
+                    .unwrap_or_default();
+
+                let mut body = div().flex().flex_col().flex_1().min_w_0().gap(px(3.));
+                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                    body = body.child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(t),
+                    );
+                }
+                if !msg.trim().is_empty() {
+                    body = body.child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .line_height(px(16.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(msg),
+                    );
+                }
+                if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
+                    for child in children {
+                        body = body.child(self.render_plugin_dialog_node(
+                            child, plugin_id, id_counter, theme, cx,
+                        ));
+                    }
+                }
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(with_alpha(bg, 0.72))
+                    .overflow_hidden()
+                    .child(div().w(px(3.)).flex_none().bg(fg))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .child(div().pt(px(1.)).child(icon(&lead_icon, 14., fg)))
+                            .child(body),
+                    )
+                    .into_any_element()
+            }
+            "progress" => {
+                let max = mj_prop(val, "max").and_then(MiniJson::as_f64);
+                let frac = mj_prop(val, "value").and_then(MiniJson::as_f64).map(|raw| {
+                    if let Some(m) = max.filter(|m| *m > 0.0) {
+                        (raw / m).clamp(0.0, 1.0) as f32
+                    } else if raw > 1.0 {
+                        (raw / 100.0).clamp(0.0, 1.0) as f32
+                    } else {
+                        raw.clamp(0.0, 1.0) as f32
+                    }
+                });
+                let label = mj_prop(val, "label")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Progress".into());
+                let (_, _, tone_fg) = mj_tone_colors(
+                    mj_prop(val, "tone").and_then(MiniJson::as_str),
+                    theme,
+                );
+                let fill = if mj_prop(val, "tone").is_some() {
+                    tone_fg
+                } else {
+                    theme.primary
+                };
+                let pct = match frac {
+                    Some(v) => format!("{}%", (v * 100.0).round() as u32),
+                    None => "In progress".into(),
+                };
+                let track = match frac {
+                    Some(v) => div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(v)).rounded_full().bg(fill)),
+                    None => div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(0.38))
+                                .rounded_full()
+                                .bg(with_alpha(fill, 0.55)),
+                        ),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(pct),
+                            ),
+                    )
+                    .child(track)
+                    .into_any_element()
+            }
+            "button" => {
+                let label = mj_prop(val, "label")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Run".into());
+                let action_id = mj_event_handler(val, &["press", "click", "activate"])
+                    .unwrap_or_else(|| label.to_ascii_lowercase());
+                let disabled = mj_prop(val, "disabled")
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(false);
+                let variant = match mj_prop(val, "look")
+                    .or_else(|| mj_prop(val, "variant"))
+                    .and_then(MiniJson::as_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("primary") => ButtonVariant::Primary,
+                    Some("ghost" | "link") => ButtonVariant::Ghost,
+                    Some("destructive" | "danger") => ButtonVariant::Danger,
+                    _ => ButtonVariant::Outline,
+                };
+                let ic = mj_prop(val, "icon").and_then(mj_icon_name);
+                let mut btn = button(
+                    SharedString::from(format!("pdlg-btn-{nid}")),
+                    label,
+                    ic.as_deref(),
+                    variant,
+                    28.,
+                    theme,
+                );
+                if disabled {
+                    btn = btn.opacity(0.45);
+                } else {
+                    let pid = plugin_id.to_owned();
+                    btn = btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let p = pid.clone();
+                        let a = action_id.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.run_menu_action(
+                                MenuAction::RunPluginAction {
+                                    plugin_id: p,
+                                    action_id: a,
+                                },
+                                cx,
+                            );
+                        });
+                    }));
+                }
+                btn.into_any_element()
+            }
+            "toggle" | "switch" | "checkbox" => {
+                let label = mj_prop(val, "label")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Option".into());
+                let initial = mj_prop(val, "checked")
+                    .or_else(|| mj_prop(val, "on"))
+                    .or_else(|| mj_prop(val, "value"))
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(false);
+                let action_id = mj_event_handler(val, &["toggle", "change", "press"])
+                    .unwrap_or_else(|| format!("toggle:{nid}"));
+                let disabled = mj_prop(val, "disabled")
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(false);
+                let skey = format!("tog:{nid}:{action_id}");
+                let checked = self
+                    .plugin_dialog_toggles
+                    .get(&skey)
+                    .copied()
+                    .unwrap_or(initial);
+                let next_checked = !checked;
+
+                let mut sw = toggle_switch(
+                    SharedString::from(format!("pdlg-tog-{nid}")),
+                    checked,
+                    theme,
+                );
+                if !disabled {
+                    let pid = plugin_id.to_owned();
+                    let aid = action_id.clone();
+                    sw = sw.on_click(cx.listener(move |this, _, _, cx| {
+                        this.plugin_dialog_toggles.insert(skey.clone(), next_checked);
+                        let p = pid.clone();
+                        let a = aid.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.run_menu_action(
+                                MenuAction::RunPluginAction {
+                                    plugin_id: p,
+                                    action_id: a,
+                                },
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                    }));
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .w_full()
+                    .py(px(2.))
+                    .when(disabled, |d| d.opacity(0.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(label),
+                    )
+                    .child(sw)
+                    .into_any_element()
+            }
+            "select" | "radio-group" | "segmented" => {
+                let label = mj_prop(val, "label").and_then(mj_text);
+                let action_id = mj_event_handler(val, &["change", "select", "press"])
+                    .unwrap_or_else(|| format!("select:{nid}"));
+                let disabled = mj_prop(val, "disabled")
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(false);
+                let skey = format!("sel:{nid}:{action_id}");
+                let mut opts: Vec<(String, String)> = Vec::new();
+                if let Some(arr) = mj_prop(val, "options")
+                    .or_else(|| mj_prop(val, "choices"))
+                    .and_then(MiniJson::as_array)
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            opts.push((s.to_owned(), s.to_owned()));
+                        } else if item.is_object() {
+                            let v = item
+                                .get("value")
+                                .or_else(|| item.get("id"))
+                                .and_then(mj_text);
+                            let l = item
+                                .get("label")
+                                .or_else(|| item.get("text"))
+                                .and_then(mj_text);
+                            if let Some(v_str) = v.or_else(|| l.clone()) {
+                                opts.push((v_str.clone(), l.unwrap_or(v_str)));
+                            }
+                        }
+                    }
+                }
+                let active = self
+                    .plugin_dialog_selects
+                    .get(&skey)
+                    .cloned()
+                    .or_else(|| {
+                        mj_prop(val, "value")
+                            .or_else(|| mj_prop(val, "selected"))
+                            .and_then(mj_text)
+                    })
+                    .or_else(|| opts.first().map(|(v, _)| v.clone()));
+
+                let mut wrap = div().flex().flex_col().w_full().gap(px(5.));
+                if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
+                    wrap = wrap.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(l),
+                    );
+                }
+                let mut pills = div().flex().flex_row().flex_wrap().gap(px(5.)).w_full();
+                let hover_bg = theme.accent;
+                for (oidx, (oval, olabel)) in opts.into_iter().enumerate() {
+                    let selected = active.as_deref() == Some(oval.as_str());
+                    let (bg, border, fg) = if selected {
+                        (theme.primary_tint, theme.primary_line, theme.primary_deep)
+                    } else {
+                        (theme.card, theme.border, theme.foreground)
+                    };
+                    let mut pill = div()
+                        .id(SharedString::from(format!("pdlg-sel-{nid}-{oidx}")))
+                        .flex()
+                        .flex_none()
+                        .h(px(25.))
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .px(px(10.))
+                        .when(disabled, |d| d.opacity(0.45))
+                        .when(!disabled && !selected, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .when(!disabled && selected, |d| d.cursor_pointer())
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(fg)
+                                .child(olabel),
+                        );
+                    if !disabled {
+                        let k = skey.clone();
+                        let chosen = oval.clone();
+                        let pid = plugin_id.to_owned();
+                        let aid = action_id.clone();
+                        pill = pill.on_click(cx.listener(move |this, _, _, cx| {
+                            this.plugin_dialog_selects.insert(k.clone(), chosen.clone());
+                            let p = pid.clone();
+                            let a = aid.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.run_menu_action(
+                                    MenuAction::RunPluginAction {
+                                        plugin_id: p,
+                                        action_id: a,
+                                    },
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                        }));
+                    }
+                    pills = pills.child(pill);
+                }
+                wrap.child(pills).into_any_element()
+            }
+            "tabs" => {
+                let raw_tabs = mj_prop(val, "tabs")
+                    .or_else(|| mj_prop(val, "items"))
+                    .and_then(MiniJson::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if raw_tabs.is_empty() {
+                    return div().into_any_element();
+                }
+                let child_panels = mj_prop(val, "children")
+                    .and_then(MiniJson::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let tab_keys: Vec<(String, String)> = raw_tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let k = t
+                            .get("key")
+                            .or_else(|| t.get("id"))
+                            .and_then(mj_text)
+                            .unwrap_or_else(|| format!("tab-{i}"));
+                        let l = t
+                            .get("label")
+                            .or_else(|| t.get("title"))
+                            .and_then(mj_text)
+                            .unwrap_or_else(|| k.clone());
+                        (k, l)
+                    })
+                    .collect();
+                let skey = format!("tabs:{nid}");
+                let active_key = self
+                    .plugin_dialog_tabs
+                    .get(&skey)
+                    .cloned()
+                    .filter(|k| tab_keys.iter().any(|(tk, _)| tk == k))
+                    .or_else(|| {
+                        mj_prop(val, "selected")
+                            .or_else(|| mj_prop(val, "active"))
+                            .and_then(mj_text)
+                            .filter(|k| tab_keys.iter().any(|(tk, _)| tk == k))
+                    })
+                    .unwrap_or_else(|| tab_keys[0].0.clone());
+
+                let mut strip = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(3.))
+                    .w_full()
+                    .rounded(px(7.))
+                    .bg(theme.muted)
+                    .p(px(3.));
+                let hover_bg = with_alpha(theme.background, 0.7);
+                for (tidx, (tkey, tlabel)) in tab_keys.iter().enumerate() {
+                    let is_active = *tkey == active_key;
+                    let k = skey.clone();
+                    let next = tkey.clone();
+                    strip = strip.child(
+                        div()
+                            .id(SharedString::from(format!("pdlg-tab-{nid}-{tidx}")))
+                            .flex()
+                            .flex_none()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .px(px(9.))
+                            .cursor_pointer()
+                            .when(is_active, |d| {
+                                d.bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border_soft)
+                            })
+                            .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.plugin_dialog_tabs.insert(k.clone(), next.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(tlabel.clone()),
+                            ),
+                    );
+                }
+
+                let active_idx = tab_keys
+                    .iter()
+                    .position(|(k, _)| *k == active_key)
+                    .unwrap_or(0);
+                let panel_node = raw_tabs
+                    .get(active_idx)
+                    .and_then(|t| t.get("content").or_else(|| t.get("body")))
+                    .or_else(|| child_panels.get(active_idx));
+
+                let mut out = div().flex().flex_col().w_full().gap(px(8.)).child(strip);
+                if let Some(pnode) = panel_node {
+                    let body = if pnode.is_object() {
+                        self.render_plugin_dialog_node(pnode, plugin_id, id_counter, theme, cx)
+                    } else {
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(mj_text(pnode).unwrap_or_default())
+                            .into_any_element()
+                    };
+                    out = out.child(
+                        div()
+                            .w_full()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(theme.card)
+                            .p(px(9.))
+                            .child(body),
+                    );
+                }
+                out.into_any_element()
+            }
+            "table" => {
+                let mut cols: Vec<(String, String)> = Vec::new();
+                if let Some(arr) = mj_prop(val, "columns")
+                    .or_else(|| mj_prop(val, "headers"))
+                    .and_then(MiniJson::as_array)
+                {
+                    for (i, c) in arr.iter().enumerate() {
+                        if let Some(s) = c.as_str() {
+                            cols.push((s.to_owned(), s.to_owned()));
+                        } else if c.is_object() {
+                            let k = c
+                                .get("key")
+                                .or_else(|| c.get("id"))
+                                .and_then(mj_text)
+                                .unwrap_or_else(|| format!("col-{i}"));
+                            let l = c
+                                .get("label")
+                                .or_else(|| c.get("title"))
+                                .and_then(mj_text)
+                                .unwrap_or_else(|| k.clone());
+                            cols.push((k, l));
+                        }
+                    }
+                }
+                let mut table = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+                    .overflow_hidden();
+
+                if !cols.is_empty() {
+                    let mut head = div()
+                        .flex()
+                        .flex_row()
+                        .w_full()
+                        .bg(theme.muted)
+                        .border_b_1()
+                        .border_color(theme.border_soft)
+                        .px(px(8.))
+                        .py(px(5.))
+                        .gap(px(8.));
+                    for (_, label) in &cols {
+                        head = head.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(label.clone()),
+                        );
+                    }
+                    table = table.child(head);
+                }
+
+                if let Some(rows) = mj_prop(val, "rows").and_then(MiniJson::as_array) {
+                    for (ridx, r) in rows.iter().enumerate() {
+                        let cells: Vec<String> = if let Some(arr) = r.as_array() {
+                            arr.iter().map(|c| mj_text(c).unwrap_or_default()).collect()
+                        } else if let Some(carr) = r.get("cells").and_then(MiniJson::as_array) {
+                            carr.iter()
+                                .map(|c| {
+                                    c.get("text")
+                                        .or_else(|| c.get("value"))
+                                        .and_then(mj_text)
+                                        .or_else(|| mj_text(c))
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        } else {
+                            cols.iter()
+                                .map(|(k, _)| r.get(k).and_then(mj_text).unwrap_or_default())
+                                .collect()
+                        };
+                        let mut row_el = div()
+                            .flex()
+                            .flex_row()
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .gap(px(8.))
+                            .when(ridx > 0, |d| d.border_t_1().border_color(theme.border_soft))
+                            .when(ridx % 2 == 1, |d| d.bg(with_alpha(theme.muted, 0.45)));
+                        for cell in cells {
+                            row_el = row_el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(cell),
+                            );
+                        }
+                        table = table.child(row_el);
+                    }
+                }
+                table.into_any_element()
+            }
+            "code" | "code-block" => {
+                let source = mj_prop(val, "source")
+                    .or_else(|| mj_prop(val, "code"))
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .unwrap_or_default();
+                let lang = mj_prop(val, "language")
+                    .or_else(|| mj_prop(val, "lang"))
+                    .and_then(MiniJson::as_str)
+                    .unwrap_or("Code")
+                    .to_owned();
+                let hover_bg = with_alpha(theme.foreground, 0.08);
+                let src_copy = source.clone();
+
+                let mut body = div().flex().flex_col().w_full().px(px(9.)).py(px(7.)).gap(px(1.));
+                for line in source.lines() {
+                    body = body.child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(if line.is_empty() {
+                                " ".to_owned()
+                            } else {
+                                line.to_owned()
+                            }),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme.border_soft)
+                            .bg(with_alpha(theme.background, 0.6))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(10. * theme.scale))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(lang),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pdlg-code-copy-{nid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(4.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            src_copy.clone(),
+                                        ));
+                                        this.state.update(cx, |st, cx| {
+                                            st.toast(
+                                                "Copied code to clipboard",
+                                                None,
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                    .child(icon("copy", 10.5, theme.muted_foreground))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5 * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child("Copy"),
+                                    ),
+                            ),
+                    )
+                    .child(body)
+                    .into_any_element()
+            }
+            "canvas" => {
+                let h = mj_prop(val, "height")
+                    .and_then(MiniJson::as_f64)
+                    .unwrap_or(110.0)
+                    .clamp(36.0, 280.0) as f32;
+                let mut wrap = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+                    .p(px(8.));
+                if let Some(t) = mj_prop(val, "title").and_then(mj_text) {
+                    wrap = wrap.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(t),
+                    );
+                }
+                let mut items: Vec<&MiniJson> = Vec::new();
+                for k in ["ops", "commands", "bars"] {
+                    if let Some(arr) = mj_prop(val, k).and_then(MiniJson::as_array) {
+                        items.extend(arr.iter());
+                    }
+                }
+                let bars: Vec<(&MiniJson, f32)> = items
+                    .iter()
+                    .filter_map(|it| {
+                        let op = it
+                            .get("op")
+                            .or_else(|| it.get("kind"))
+                            .or_else(|| it.get("type"))
+                            .and_then(MiniJson::as_str);
+                        if op == Some("bar") || (op.is_none() && it.get("value").is_some()) {
+                            let v = it.get("value").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                            Some((*it, v))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !bars.is_empty() {
+                    let max_v = bars
+                        .iter()
+                        .map(|(it, v)| {
+                            it.get("max")
+                                .and_then(MiniJson::as_f64)
+                                .map(|m| m as f32)
+                                .unwrap_or(*v)
+                        })
+                        .fold(0.0f32, f32::max)
+                        .max(1.0);
+                    for (bidx, (it, v)) in bars.iter().enumerate() {
+                        let lbl = it
+                            .get("label")
+                            .or_else(|| it.get("name"))
+                            .and_then(mj_text)
+                            .unwrap_or_default();
+                        let denom = it
+                            .get("max")
+                            .and_then(MiniJson::as_f64)
+                            .map(|m| m as f32)
+                            .unwrap_or(max_v)
+                            .max(1.0);
+                        let frac = (*v / denom).clamp(0.0, 1.0);
+                        let bar_col = if bidx % 2 == 0 {
+                            theme.primary
+                        } else {
+                            theme.success_foreground
+                        };
+                        wrap = wrap.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .child(lbl)
+                                        .child(format!("{:.0}", v)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(frac))
+                                                .rounded_full()
+                                                .bg(bar_col),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+                let mut surface = div()
+                    .relative()
+                    .w_full()
+                    .h(px(h))
+                    .rounded(px(5.))
+                    .bg(with_alpha(theme.muted, 0.4))
+                    .overflow_hidden();
+                let mut has_prim = false;
+                for it in &items {
+                    let op = it
+                        .get("op")
+                        .or_else(|| it.get("kind"))
+                        .or_else(|| it.get("type"))
+                        .and_then(MiniJson::as_str);
+                    let col = mj_resolve_color(
+                        it.get("color")
+                            .or_else(|| it.get("fill"))
+                            .or_else(|| it.get("style").and_then(|s| s.get("fill")))
+                            .and_then(mj_color_str)
+                            .as_deref(),
+                        theme,
+                        theme.primary,
+                    );
+                    match op {
+                        Some("rect" | "box") => {
+                            has_prim = true;
+                            let x = it.get("x").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                            let y = it.get("y").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                            let rw = it
+                                .get("width")
+                                .or_else(|| it.get("w"))
+                                .and_then(MiniJson::as_f64)
+                                .unwrap_or(16.0) as f32;
+                            let rh = it
+                                .get("height")
+                                .or_else(|| it.get("h"))
+                                .and_then(MiniJson::as_f64)
+                                .unwrap_or(16.0) as f32;
+                            surface = surface.child(
+                                div()
+                                    .absolute()
+                                    .left(px(x))
+                                    .top(px(y))
+                                    .w(px(rw.max(1.0)))
+                                    .h(px(rh.max(1.0)))
+                                    .rounded(px(2.))
+                                    .bg(col),
+                            );
+                        }
+                        Some("circle" | "dot" | "ellipse") => {
+                            has_prim = true;
+                            let cx_p = it
+                                .get("cx")
+                                .or_else(|| it.get("x"))
+                                .and_then(MiniJson::as_f64)
+                                .unwrap_or(0.0) as f32;
+                            let cy_p = it
+                                .get("cy")
+                                .or_else(|| it.get("y"))
+                                .and_then(MiniJson::as_f64)
+                                .unwrap_or(0.0) as f32;
+                            let r = it
+                                .get("r")
+                                .or_else(|| it.get("rx"))
+                                .and_then(MiniJson::as_f64)
+                                .unwrap_or(4.0) as f32;
+                            surface = surface.child(
+                                div()
+                                    .absolute()
+                                    .left(px(cx_p - r))
+                                    .top(px(cy_p - r))
+                                    .w(px(r * 2.0))
+                                    .h(px(r * 2.0))
+                                    .rounded_full()
+                                    .bg(col),
+                            );
+                        }
+                        Some("text") => {
+                            has_prim = true;
+                            let x = it.get("x").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                            let y = it.get("y").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                            let txt = it.get("text").and_then(mj_text).unwrap_or_default();
+                            surface = surface.child(
+                                div()
+                                    .absolute()
+                                    .left(px(x))
+                                    .top(px(y))
+                                    .text_size(px(10.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(txt),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if has_prim {
+                    wrap = wrap.child(surface);
+                }
+                wrap.into_any_element()
+            }
+            "embed" | "web-view" | "webview" => {
+                let url = mj_prop(val, "url")
+                    .or_else(|| mj_prop(val, "src"))
+                    .and_then(MiniJson::as_str)
+                    .or_else(|| {
+                        mj_prop(val, "source").and_then(|s| {
+                            s.as_str().or_else(|| s.get("url").and_then(MiniJson::as_str))
+                        })
+                    })
+                    .map(str::to_owned);
+                let title = mj_prop(val, "title")
+                    .or_else(|| mj_prop(val, "label"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Embedded View".into());
+                let summary = mj_prop(val, "summary")
+                    .or_else(|| mj_prop(val, "description"))
+                    .and_then(mj_text);
+                let safe_url = url
+                    .as_deref()
+                    .filter(|u| mj_is_safe_http_url(u))
+                    .map(str::to_owned);
+
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+                    .p(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon("globe", 13.5, theme.primary_deep))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            ),
+                    );
+                if let Some(ref u) = url {
+                    card = card.child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(10.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(u.clone()),
+                    );
+                }
+                if let Some(s) = summary {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.secondary_foreground)
+                            .child(s),
+                    );
+                }
+                if let Some(href) = safe_url {
+                    card = card.child(
+                        div().flex().justify_end().child(
+                            button(
+                                SharedString::from(format!("pdlg-embed-open-{nid}")),
+                                "Open in Tab",
+                                Some("external-link"),
+                                ButtonVariant::Primary,
+                                26.,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = open_browser_url(&href) {
+                                    this.state.update(cx, |st, cx| {
+                                        st.toast(
+                                            "Could not open page",
+                                            Some(err),
+                                            ToastKind::Error,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            })),
+                        ),
+                    );
+                }
+                card.into_any_element()
+            }
+            "slider" => {
+                let label = mj_prop(val, "label")
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Value".into());
+                let min = mj_prop(val, "min").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
+                let max = mj_prop(val, "max")
+                    .and_then(MiniJson::as_f64)
+                    .map(|m| m as f32)
+                    .filter(|m| *m > min)
+                    .unwrap_or(min + 100.0);
+                let initial = mj_prop(val, "value")
+                    .and_then(MiniJson::as_f64)
+                    .map(|v| (v as f32).clamp(min, max))
+                    .unwrap_or(min);
+                let step = mj_prop(val, "step")
+                    .and_then(MiniJson::as_f64)
+                    .map(|s| (s as f32).max(0.1))
+                    .unwrap_or(((max - min) / 10.0).max(0.5));
+                let skey = format!("sld:{nid}");
+                let current = self
+                    .plugin_dialog_sliders
+                    .get(&skey)
+                    .copied()
+                    .unwrap_or(initial)
+                    .clamp(min, max);
+                let frac = ((current - min) / (max - min)).clamp(0.0, 1.0);
+                let dec_v = (current - step).clamp(min, max);
+                let inc_v = (current + step).clamp(min, max);
+                let k1 = skey.clone();
+                let k2 = skey;
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.5 * theme.scale))
+                            .child(label)
+                            .child(format!("{current:.0}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                button(
+                                    SharedString::from(format!("pdlg-sld-dec-{nid}")),
+                                    "−",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    22.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.plugin_dialog_sliders.insert(k1.clone(), dec_v);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.muted)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(frac))
+                                            .rounded_full()
+                                            .bg(theme.primary),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("pdlg-sld-inc-{nid}")),
+                                    "+",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    22.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.plugin_dialog_sliders.insert(k2.clone(), inc_v);
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            "accordion" | "disclosure" | "section" | "collapsible" => {
+                let title = mj_prop(val, "title")
+                    .or_else(|| mj_prop(val, "label"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Details".into());
+                let default_open = mj_prop(val, "open")
+                    .or_else(|| mj_prop(val, "expanded"))
+                    .and_then(MiniJson::as_bool)
+                    .unwrap_or(false);
+                let skey = format!("acc:{nid}:{title}");
+                let is_open = self
+                    .plugin_dialog_accordions
+                    .get(&skey)
+                    .copied()
+                    .unwrap_or(default_open);
+                let next_open = !is_open;
+                let hover_bg = with_alpha(theme.foreground, 0.04);
+
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pdlg-acc-{nid}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.plugin_dialog_accordions
+                                    .insert(skey.clone(), next_open);
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if is_open {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                12.,
+                                theme.muted_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            ),
+                    );
+                if is_open {
+                    let mut body = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .border_t_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.background)
+                        .px(px(9.))
+                        .py(px(8.));
+                    if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
+                        for child in children {
+                            body = body.child(self.render_plugin_dialog_node(
+                                child, plugin_id, id_counter, theme, cx,
+                            ));
+                        }
+                    } else if let Some(b) =
+                        mj_prop(val, "body").or_else(|| mj_prop(val, "content"))
+                    {
+                        if b.is_object() {
+                            body = body.child(self.render_plugin_dialog_node(
+                                b, plugin_id, id_counter, theme, cx,
+                            ));
+                        } else if let Some(t) = mj_text(b) {
+                            body = body.child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(t),
+                            );
+                        }
+                    }
+                    card = card.child(body);
+                }
+                card.into_any_element()
+            }
+            "empty-state" | "empty_state" | "emptystate" | "empty" => {
+                let ic = mj_prop(val, "icon")
+                    .and_then(mj_icon_name)
+                    .unwrap_or_else(|| "inbox".into());
+                let title = mj_prop(val, "title")
+                    .or_else(|| mj_prop(val, "heading"))
+                    .and_then(mj_text)
+                    .unwrap_or_else(|| "Nothing to show".into());
+                let sub = mj_prop(val, "subtitle")
+                    .or_else(|| mj_prop(val, "description"))
+                    .and_then(mj_text);
+                let mut box_el = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w_full()
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(with_alpha(theme.muted, 0.55))
+                    .px(px(14.))
+                    .py(px(18.))
+                    .child(icon(&ic, 20., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(title),
+                    );
+                if let Some(s) = sub {
+                    box_el = box_el.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(s),
+                    );
+                }
+                box_el.into_any_element()
+            }
+            "link" => {
+                let url = mj_prop(val, "url")
+                    .or_else(|| mj_prop(val, "href"))
+                    .and_then(MiniJson::as_str)
+                    .or_else(|| {
+                        mj_prop(val, "target")
+                            .and_then(|t| t.get("url"))
+                            .and_then(MiniJson::as_str)
+                    })
+                    .map(str::to_owned);
+                let label = mj_prop(val, "label")
+                    .or_else(|| mj_prop(val, "text"))
+                    .and_then(mj_text)
+                    .or_else(|| url.clone())
+                    .unwrap_or_else(|| "Open link".into());
+                let fg = theme.primary;
+                let hover_fg = theme.primary_deep;
+                div()
+                    .id(SharedString::from(format!("pdlg-lnk-{nid}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .hover(move |s| s.text_color(hover_fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ref href) = url {
+                            if mj_is_safe_http_url(href) {
+                                let _ = open_browser_url(href);
+                            } else {
+                                this.state.update(cx, |st, cx| {
+                                    st.toast(
+                                        "Blocked unsafe link",
+                                        Some("Only http and https links can be opened.".into()),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    }))
+                    .child(icon("external-link", 12., fg))
+                    .child(div().underline().child(label))
+                    .into_any_element()
+            }
+            "icon" => {
+                let name = mj_prop(val, "icon")
+                    .or_else(|| mj_prop(val, "name"))
+                    .and_then(mj_icon_name)
+                    .unwrap_or_else(|| "puzzle".into());
+                let size = mj_prop(val, "size")
+                    .and_then(MiniJson::as_f64)
+                    .unwrap_or(14.0)
+                    .clamp(10.0, 32.0) as f32;
+                let fg = mj_resolve_color(
+                    mj_prop(val, "color").and_then(mj_color_str).as_deref(),
+                    theme,
+                    theme.muted_foreground,
+                );
+                icon(&name, size, fg).into_any_element()
+            }
+            _ => div().into_any_element(),
+        }
+    }
+
     fn render_zotero_sign_in_dialog(
         &self,
         theme: &ThemeTokens,
@@ -5528,6 +7179,9 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::DuplicateMerge => "duplicate-merge".into(),
         ActiveDialog::PluginManager => "plugin-manager".into(),
         ActiveDialog::ZoteroSignIn => "zotero-sign-in".into(),
+        ActiveDialog::PluginDialog {
+            plugin_id, title, ..
+        } => format!("plugin-dialog:{plugin_id}:{title}"),
     }
 }
 
@@ -5808,9 +7462,449 @@ fn open_browser_url(url: &str) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-dependency JSON parser & helpers for ActiveDialog::PluginDialog
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum MiniJson {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<MiniJson>),
+    Obj(Vec<(String, MiniJson)>),
+}
+
+impl MiniJson {
+    fn is_object(&self) -> bool {
+        matches!(self, MiniJson::Obj(_))
+    }
+
+    fn get(&self, key: &str) -> Option<&MiniJson> {
+        match self {
+            MiniJson::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            MiniJson::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            MiniJson::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            MiniJson::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&Vec<MiniJson>> {
+        match self {
+            MiniJson::Arr(arr) => Some(arr),
+            _ => None,
+        }
+    }
+}
+
+struct MiniJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MiniJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<MiniJson> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(MiniJson::Str),
+            b't' => self.consume_lit(b"true").map(|()| MiniJson::Bool(true)),
+            b'f' => self.consume_lit(b"false").map(|()| MiniJson::Bool(false)),
+            b'n' => self.consume_lit(b"null").map(|()| MiniJson::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(MiniJson::Num),
+            _ => None,
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                .ok()?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let start = self.pos - 1;
+                    while self.pos < self.bytes.len()
+                        && self.bytes[self.pos] != b'"'
+                        && self.bytes[self.pos] != b'\\'
+                    {
+                        self.pos += 1;
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                    out.push_str(slice);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<f64>()
+            .ok()
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<MiniJson> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(MiniJson::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<MiniJson> {
+        self.pos += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(MiniJson::Obj(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Obj(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_mini_json(input: &str) -> Option<MiniJson> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let mut parser = MiniJsonParser::new(trimmed);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos == parser.bytes.len() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn mj_prop<'a>(val: &'a MiniJson, key: &str) -> Option<&'a MiniJson> {
+    val.get(key).or_else(|| val.get("props").and_then(|p| p.get(key)))
+}
+
+fn mj_text(val: &MiniJson) -> Option<String> {
+    match val {
+        MiniJson::Str(s) => Some(s.clone()),
+        MiniJson::Num(n) => {
+            if n.fract() == 0.0 {
+                Some(format!("{}", *n as i64))
+            } else {
+                Some(n.to_string())
+            }
+        }
+        MiniJson::Bool(b) => Some(b.to_string()),
+        MiniJson::Obj(_) => val
+            .get("fallback")
+            .and_then(MiniJson::as_str)
+            .or_else(|| val.get("text").and_then(MiniJson::as_str))
+            .or_else(|| val.get("label").and_then(MiniJson::as_str))
+            .or_else(|| val.get("id").and_then(MiniJson::as_str))
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn mj_icon_name(val: &MiniJson) -> Option<String> {
+    match val {
+        MiniJson::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        MiniJson::Obj(_) => val
+            .get("name")
+            .and_then(MiniJson::as_str)
+            .or_else(|| val.get("builtin").and_then(MiniJson::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned()),
+        _ => None,
+    }
+}
+
+fn mj_color_str(val: &MiniJson) -> Option<String> {
+    match val {
+        MiniJson::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        MiniJson::Obj(_) => val
+            .get("token")
+            .and_then(MiniJson::as_str)
+            .or_else(|| val.get("light").and_then(MiniJson::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned()),
+        _ => None,
+    }
+}
+
+fn mj_space_px(val: &MiniJson) -> Option<f32> {
+    match val {
+        MiniJson::Num(n) => {
+            let f = *n as f32;
+            if f <= 8.0 && f.fract() == 0.0 {
+                Some((f * 4.0).clamp(0.0, 48.0))
+            } else {
+                Some(f.clamp(0.0, 48.0))
+            }
+        }
+        MiniJson::Str(s) => s
+            .trim()
+            .strip_suffix("px")
+            .unwrap_or(s.trim())
+            .parse::<f32>()
+            .ok()
+            .map(|v| v.clamp(0.0, 48.0)),
+        _ => None,
+    }
+}
+
+fn mj_event_handler(val: &MiniJson, events: &[&str]) -> Option<String> {
+    for key in ["actionId", "action_id", "action", "handler"] {
+        if let Some(s) = mj_prop(val, key)
+            .and_then(MiniJson::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(s.trim().to_owned());
+        }
+    }
+    if let Some(on_obj) = mj_prop(val, "on") {
+        for ev in events {
+            if let Some(binding) = on_obj.get(ev) {
+                if let Some(s) = binding.as_str().filter(|s| !s.trim().is_empty()) {
+                    return Some(s.trim().to_owned());
+                }
+                if let Some(h) = binding
+                    .get("handler")
+                    .and_then(MiniJson::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Some(h.trim().to_owned());
+                }
+            }
+        }
+    }
+    for key in ["id", "key", "name"] {
+        if let Some(s) = mj_prop(val, key)
+            .and_then(MiniJson::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(s.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn mj_tone_colors(tone: Option<&str>, theme: &ThemeTokens) -> (Hsla, Hsla, Hsla) {
+    match tone.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("info" | "primary" | "accent") => {
+            (theme.primary_soft, theme.primary_line, theme.primary_deep)
+        }
+        Some("success" | "ok" | "positive" | "green") => (
+            theme.success,
+            with_alpha(theme.success_foreground, 0.25),
+            theme.success_foreground,
+        ),
+        Some("warning" | "warn" | "amber") => (
+            theme.warning,
+            with_alpha(theme.warning_foreground, 0.28),
+            theme.warning_foreground,
+        ),
+        Some("error" | "danger" | "destructive" | "red") => (
+            theme.error,
+            with_alpha(theme.destructive, 0.35),
+            theme.destructive,
+        ),
+        _ => (theme.muted, theme.border, theme.secondary_foreground),
+    }
+}
+
+fn mj_tone_icon(tone: Option<&str>) -> &'static str {
+    match tone.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("info" | "primary" | "accent") => "info",
+        Some("success" | "ok" | "positive" | "green") => "circle-check",
+        Some("warning" | "warn" | "amber") => "triangle-alert",
+        Some("error" | "danger" | "destructive" | "red") => "circle-alert",
+        _ => "bell",
+    }
+}
+
+fn mj_resolve_color(color: Option<&str>, theme: &ThemeTokens, fallback: Hsla) -> Hsla {
+    let Some(raw) = color else {
+        return fallback;
+    };
+    let s = raw.trim();
+    if s.starts_with('#') {
+        return parse_hex_color(s).unwrap_or(fallback);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "primary" | "palette-blue" => theme.primary,
+        "primary-deep" => theme.primary_deep,
+        "muted" | "muted-foreground" => theme.muted_foreground,
+        "foreground" => theme.foreground,
+        "success" | "success-foreground" => theme.success_foreground,
+        "warning" | "warning-foreground" => theme.warning_foreground,
+        "destructive" | "error" | "error-foreground" => theme.destructive,
+        _ => fallback,
+    }
+}
+
+fn mj_is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("https://") && trimmed.len() > "https://".len())
+        || (lower.starts_with("http://") && trimmed.len() > "http://".len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_dialog_identity_and_mini_json_parse_tree() {
+        let dlg = ActiveDialog::PluginDialog {
+            plugin_id: "citations".into(),
+            title: "Citation Summary".into(),
+            subtitle: Some("Live overview".into()),
+            tree_json: r#"{"rev":2,"root":{"type":"box","children":[{"type":"callout","tone":"info","title":"Ready","message":"42 citations found."}]}}"#.into(),
+        };
+        assert_eq!(
+            dialog_identity_tag(&dlg),
+            "plugin-dialog:citations:Citation Summary"
+        );
+        let ActiveDialog::PluginDialog { tree_json, .. } = dlg else {
+            unreachable!();
+        };
+        let parsed = parse_mini_json(&tree_json).expect("valid plugin dialog tree JSON");
+        let root = parsed.get("root").expect("root node");
+        assert_eq!(root.get("type").and_then(MiniJson::as_str), Some("box"));
+        let kids = root.get("children").and_then(MiniJson::as_array).expect("children");
+        assert_eq!(kids.len(), 1);
+        assert_eq!(
+            kids[0].get("message").and_then(MiniJson::as_str),
+            Some("42 citations found.")
+        );
+    }
 
     #[test]
     fn detect_import_format_from_path_matches_extensions() {

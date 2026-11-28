@@ -9989,12 +9989,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui",
+ "hayro",
  "serde_json",
+ "ureq",
  "zn-base",
+ "zn-cite",
  "zn-cite-runtime",
  "zn-db",
+ "zn-notes",
+ "zn-pdf-annot",
  "zn-search",
  "zn-services",
+ "zn-sync",
  "zn-ui-chrome",
  "zn-ui-itempane",
  "zn-ui-list",
@@ -10043,9 +10049,14 @@ dependencies = [
  "ureq",
  "wasmtime",
  "zn-base",
+ "zn-cite-runtime",
  "zn-connector",
+ "zn-db",
  "zn-io",
+ "zn-ops",
+ "zn-pdf-annot",
  "zn-plugin-sup",
+ "zn-search",
 ]
 
 [[package]]

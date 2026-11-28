@@ -14,6 +14,7 @@
 //!    evaluates risk-tiered permissions via `zn-plugin-sup`, AOT-caches `.cwasm` artifacts, and
 //!    inspects component/module exports and contributions.
 
+pub mod host_bridge;
 pub mod io_bridge;
 pub mod plugin_ui;
 pub mod plugins;
@@ -21,6 +22,11 @@ pub mod sandbox;
 pub mod translator_js;
 pub mod translators;
 
+pub use host_bridge::{
+    EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS, HostCallMeta, PluginHostContext,
+    PluginReaderCommand, PluginReaderSnapshot, dispatch_host_import, is_supported_host_capability,
+    substitute_fluent_vars, validate_external_shell_url,
+};
 pub use io_bridge::{
     UreqHttpBackend, export_items, import_text_auto, resolve_identifier_online,
 };

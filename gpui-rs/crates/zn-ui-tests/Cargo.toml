@@ -20,6 +20,12 @@ zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-settings = { path = "../zn-ui-settings" }
 
 [dev-dependencies]
+hayro.workspace = true
+ureq.workspace = true
+zn-cite.workspace = true
+zn-notes.workspace = true
+zn-pdf-annot.workspace = true
+zn-sync.workspace = true
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
