@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, Application, Entity};
+use gpui::{App, AppContext as _, Entity};
 use serde_json::{Map, Value, json};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::{
@@ -736,7 +736,7 @@ pub fn run_headless_gpui<R: Send + 'static>(
     let slot: Arc<Mutex<Option<std::thread::Result<R>>>> = Arc::new(Mutex::new(None));
     let slot_inner = Arc::clone(&slot);
 
-    Application::headless().run(move |cx: &mut App| {
+    gpui_platform::headless().run(move |cx: &mut App| {
         cx.set_global(ThemeTokens::default());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
         *slot_inner.lock().unwrap() = Some(outcome);
@@ -765,7 +765,7 @@ pub fn run_headless_gpui_with_fixture<R: Send + 'static>(
     let slot: Arc<Mutex<Option<std::thread::Result<R>>>> = Arc::new(Mutex::new(None));
     let slot_inner = Arc::clone(&slot);
 
-    Application::headless().run(move |cx: &mut App| {
+    gpui_platform::headless().run(move |cx: &mut App| {
         cx.set_global(ThemeTokens::default());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&fixture, cx)));
         *slot_inner.lock().unwrap() = Some(outcome);

@@ -287,7 +287,7 @@ impl ZincApp {
             .or(self.last_focused_slot);
         if let Some(target) = next_pane_slot(&visible, current, reverse) {
             let fh = self.focus_handle_for_slot(target, cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
             self.last_focused_slot = Some(target);
             cx.notify();
         }

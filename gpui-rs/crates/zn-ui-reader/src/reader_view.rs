@@ -252,13 +252,6 @@ struct PageBoundsTracker {
     bounds_map: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
 }
 
-impl IntoElement for PageBoundsTracker {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for PageBoundsTracker {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -312,13 +305,6 @@ impl Element for PageBoundsTracker {
 /// Invisible overlay element capturing the PDF canvas pane's window bounds for anchored popovers.
 struct PaneBoundsTracker {
     slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
-}
-
-impl IntoElement for PaneBoundsTracker {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for PaneBoundsTracker {
@@ -1121,7 +1107,7 @@ impl ReaderView {
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_open = false;
         self.needs_find_focus = false;
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1263,7 +1249,9 @@ impl ReaderView {
         self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
         let hide_gen = self.popover_hide_gen;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            gpui::Timer::after(std::time::Duration::from_millis(240)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(240))
+                .await;
             let _ = this.update(cx, |view, cx| {
                 if view.popover_hide_gen == hide_gen
                     && !view.popover_pinned
@@ -1568,7 +1556,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.page_ops_menu_open = false;
         self.selected_annotation_id = None;
         self.popup_editing_comment = false;
@@ -1636,7 +1624,7 @@ impl ReaderView {
             self.selection_comment_input
                 .update(cx, |inp, cx| inp.set_text("", cx));
             let fh = self.selection_comment_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
             cx.notify();
             return;
         }
@@ -1932,7 +1920,7 @@ impl ReaderView {
         self.annot_comment_input
             .update(cx, |inp, cx| inp.set_text(comment, cx));
         let fh = self.annot_comment_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
         cx.notify();
     }
 
@@ -3550,7 +3538,7 @@ impl ReaderView {
                         this.selection_comment_open = !this.selection_comment_open;
                         if this.selection_comment_open {
                             let fh = this.selection_comment_input.read(cx).focus_handle(cx);
-                            window.focus(&fh);
+                            window.focus(&fh, cx);
                         }
                         cx.notify();
                     }))
@@ -4804,7 +4792,7 @@ impl ReaderView {
         // Focus deferred inputs once they are mounted in the element tree.
         if self.find_open && self.needs_find_focus {
             let fh = self.find_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
             self.needs_find_focus = false;
         }
         if self.sidebar_open
@@ -4812,12 +4800,12 @@ impl ReaderView {
             && self.needs_sidebar_find_focus
         {
             let fh = self.sidebar_find_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
             self.needs_sidebar_find_focus = false;
         }
         if self.popup_editing_comment && self.needs_popup_comment_focus {
             let fh = self.popup_comment_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
             self.needs_popup_comment_focus = false;
         }
 
@@ -4877,7 +4865,7 @@ impl ReaderView {
                         if this.tagging_annotation_id.is_some() {
                             this.annot_tag_input.update(cx, |i, cx| i.set_text("", cx));
                             let fh = this.annot_tag_input.read(cx).focus_handle(cx);
-                            window.focus(&fh);
+                            window.focus(&fh, cx);
                         }
                         cx.notify();
                     }),

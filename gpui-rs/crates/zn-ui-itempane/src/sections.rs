@@ -2565,7 +2565,7 @@ pub fn render_related_section(
                 this.related_search_input
                     .update(cx, |inp, cx| inp.set_text("", cx));
                 let fh = this.related_search_input.read(cx).focus_handle(cx);
-                window.focus(&fh);
+                window.focus(&fh, cx);
             }
             cx.notify();
         }))

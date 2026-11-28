@@ -335,7 +335,7 @@ impl ZnTextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
@@ -492,13 +492,6 @@ struct PrepaintState {
     x_offset: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextElement {
@@ -658,6 +651,8 @@ impl Element for TextElement {
             let _ = line.paint(
                 point(bounds.origin.x + x_offset, bounds.origin.y),
                 window.line_height(),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );

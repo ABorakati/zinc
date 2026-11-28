@@ -336,18 +336,21 @@ impl ThemeTokens {
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x00000040).into(),
                     offset: point(px(0.), px(2.)),
                     blur_radius: px(4.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x00000059).into(),
                     offset: point(px(0.), px(12.)),
                     blur_radius: px(32.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ]
         } else {
@@ -357,18 +360,21 @@ impl ThemeTokens {
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x23221F0A).into(),
                     offset: point(px(0.), px(2.)),
                     blur_radius: px(4.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x23221F14).into(),
                     offset: point(px(0.), px(12.)),
                     blur_radius: px(32.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ]
         }
@@ -383,12 +389,14 @@ impl ThemeTokens {
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(2.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x0000004D).into(),
                     offset: point(px(0.), px(4.)),
                     blur_radius: px(12.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ]
         } else {
@@ -398,12 +406,14 @@ impl ThemeTokens {
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(2.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x23221F14).into(),
                     offset: point(px(0.), px(4.)),
                     blur_radius: px(12.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ]
         }
@@ -425,12 +435,14 @@ impl ThemeTokens {
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(2.),
                 spread_radius: px(0.),
+                inset: false,
             },
             BoxShadow {
                 color: with_alpha(self.primary, 0.25),
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(14.),
                 spread_radius: px(0.),
+                inset: false,
             },
         ]
     }
@@ -443,12 +455,14 @@ impl ThemeTokens {
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(3.),
                 spread_radius: px(0.),
+                inset: false,
             },
             BoxShadow {
                 color: rgba(0x00000014).into(),
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(2.),
                 spread_radius: px(-1.),
+                inset: false,
             },
         ]
     }
@@ -461,12 +475,14 @@ impl ThemeTokens {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
                 spread_radius: px(1.),
+                inset: false,
             },
             BoxShadow {
                 color: with_alpha(self.primary, 0.14),
                 offset: point(px(0.), px(4.)),
                 blur_radius: px(12.),
                 spread_radius: px(0.),
+                inset: false,
             },
         ]
     }

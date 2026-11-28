@@ -796,7 +796,7 @@ impl OverlayHostView {
         if self.needs_input_focus {
             self.needs_input_focus = false;
             let fh = self.dialog_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
         }
 
         let theme = cx.global::<ThemeTokens>().clone();
@@ -6828,7 +6828,7 @@ impl OverlayHostView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.zotero_oauth_started = true;
                                     let fh = this.dialog_input.read(cx).focus_handle(cx);
-                                    window.focus(&fh);
+                                    window.focus(&fh, cx);
                                     this.state.update(cx, |st, cx| {
                                         st.start_zotero_oauth(cx);
                                     });
@@ -6853,7 +6853,7 @@ impl OverlayHostView {
                                             match open_browser_url(ZOTERO_OAUTH_KEY_URL) {
                                                 Ok(()) => {
                                                     let fh = this.dialog_input.read(cx).focus_handle(cx);
-                                                    window.focus(&fh);
+                                                    window.focus(&fh, cx);
                                                     this.state.update(cx, |st, cx| {
                                                         st.toast(
                                                             "Opened Zotero API key page",

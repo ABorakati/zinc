@@ -386,7 +386,7 @@ impl ItemPaneView {
             inp.set_text(initial, cx);
         });
         let fh = self.field_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
         self.state.update(cx, |s, cx| {
             s.editing_field = Some(field.to_owned());
             cx.notify();
@@ -606,7 +606,7 @@ impl ItemPaneView {
         }
         if mode != NoteViewMode::Rich {
             let fh = self.note_input.read(cx).focus_handle(cx);
-            window.focus(&fh);
+            window.focus(&fh, cx);
         }
         cx.notify();
     }
@@ -663,7 +663,7 @@ impl ItemPaneView {
         };
         self.note_input.update(cx, |inp, cx| inp.set_text(updated, cx));
         let fh = self.note_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
         cx.notify();
     }
 
@@ -715,7 +715,7 @@ impl ItemPaneView {
             inp.set_text("", cx);
         });
         let fh = self.attach_path_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
         cx.notify();
     }
 

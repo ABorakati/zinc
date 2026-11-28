@@ -548,7 +548,7 @@ pub(crate) fn render_table_view(
             }),
         )
         .size_full()
-        .track_scroll(scroll_handle);
+        .track_scroll(&scroll_handle);
 
         div()
             .flex()
@@ -1074,7 +1074,7 @@ fn render_table_row(
             },
         )
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
-            focus_click.focus(window);
+            focus_click.focus(window, cx);
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
             let shift = mods.shift;
@@ -1097,7 +1097,7 @@ fn render_table_row(
             MouseButton::Right,
             move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
-                focus_ctx.focus(window);
+                focus_ctx.focus(window, cx);
                 state_ctx.update(cx, |st, cx| {
                     if !st.is_selected(&item_ctx.key) {
                         st.select_item(item_ctx.key.clone(), item_index, false, false, cx);
@@ -1439,7 +1439,7 @@ fn render_table_child_row(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
-            focus_c.focus(window);
+            focus_c.focus(window, cx);
             state_c.update(cx, |st, cx| {
                 st.select_item(p_key.clone(), parent_index, false, false, cx);
                 if ev.click_count() >= 2 && child_type == "attachment" {

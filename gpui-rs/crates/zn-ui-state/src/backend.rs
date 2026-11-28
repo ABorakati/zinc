@@ -2843,7 +2843,9 @@ impl AppState {
                 // Spawn background poll waiting for the loopback callback (up to 5 minutes).
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                     for _ in 0..1200 {
-                        gpui::Timer::after(Duration::from_millis(250)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
                         let done = this
                             .update(cx, |st, cx| {
                                 st.check_oauth_callback(cx) || st.oauth_listener.is_none()

@@ -561,7 +561,7 @@ impl SidebarView {
                     }
                     st.set_view(view, cx);
                 });
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
             }))
             .child(icon(icon_name, 16., icon_color))
             .child(
@@ -710,7 +710,7 @@ impl SidebarView {
                             this.state.update(cx, |st, cx| {
                                 st.set_view(LibraryView::SavedSearch(k), cx);
                             });
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -1218,7 +1218,7 @@ impl SidebarView {
                 this.state.update(cx, |st, cx| {
                     st.set_view(LibraryView::Collection(k), cx);
                 });
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
             }))
             .child(icon(&icon_name, 15., tint))
             .child(
@@ -1539,7 +1539,7 @@ impl SidebarView {
                             st.load_selected_detail_sync();
                             cx.notify();
                         });
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                     }))
                     .child(icon("users", 16., icon_color))
                     .child(

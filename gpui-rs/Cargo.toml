@@ -23,7 +23,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-gpui = "0.2.2"
+gpui = { package = "gpui-unofficial", version = "1.30.2", default-features = false }
+gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "1.30.2", default-features = false }
+wasm-bindgen = "0.2.127"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "Storage", "Location", "console"] }
+js-sys = "0.3"
 subsecond = "0.7.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -59,6 +64,7 @@ zn-core = { path = "../core/native/crates/zn-core" }
 
 [profile.dev]
 debug = 0
+strip = "debuginfo"
 incremental = true
 
 [profile.dev.package."*"]
@@ -66,7 +72,12 @@ opt-level = 2
 debug = 0
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = "symbols"
 opt-level = 3
+
+# Full fat-LTO single-CGU profile for final CI release builds (`cargo build --profile dist`)
+[profile.dist]
+inherits = "release"
+lto = true
+codegen-units = 1

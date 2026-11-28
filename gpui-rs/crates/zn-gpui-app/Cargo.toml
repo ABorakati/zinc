@@ -14,6 +14,7 @@ hot-reload = ["zn-ui-theme/hot-reload"]
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
 anyhow.workspace = true
 log.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
@@ -24,3 +25,9 @@ zn-ui-itempane = { path = "../zn-ui-itempane" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-ui-settings = { path = "../zn-ui-settings" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { workspace = true, features = ["font-kit"] }

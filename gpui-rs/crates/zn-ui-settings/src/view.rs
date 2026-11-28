@@ -4084,7 +4084,7 @@ impl SettingsView {
 
         let scroll_wrapper = div()
             .w_full()
-            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+            .on_scroll(|_ev, _window, cx| cx.stop_propagation())
             .child(list);
 
         div()

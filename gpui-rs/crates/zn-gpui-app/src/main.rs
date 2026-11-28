@@ -3,8 +3,8 @@ mod layout_editor;
 mod win_native;
 
 use gpui::{
-    App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds,
-    WindowDecorations, WindowOptions, prelude::*, px, size,
+    App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions, prelude::*, px, size,
 };
 use zn_ui_state::{AppState, ToastKind, ViewMode};
 use zn_ui_theme::{
@@ -146,7 +146,7 @@ fn main() {
     telemetry::trace_mark("app_start", "");
     let launch = parse_args();
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(ZincAssets::discover())
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
@@ -289,7 +289,9 @@ fn main() {
             cx.spawn(async move |cx| {
                 let mut seen = 0u64;
                 loop {
-                    gpui::Timer::after(std::time::Duration::from_millis(80)).await;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(80))
+                        .await;
                     let cur = patch_gen.load(std::sync::atomic::Ordering::SeqCst);
                     if cur != seen {
                         seen = cur;
@@ -303,7 +305,7 @@ fn main() {
             // apply native DWM titlebar/border colors and `.ico` app icon.
             let _ = window.update(cx, |view, window, cx| {
                 let fh = view.focus_handle(cx);
-                window.focus(&fh);
+                window.focus(&fh, cx);
                 window.activate_window();
                 cx.activate(true);
             });
@@ -313,7 +315,9 @@ fn main() {
 
             let win_handle = window;
             cx.spawn(async move |cx| {
-                gpui::Timer::after(std::time::Duration::from_millis(180)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(180))
+                    .await;
                 let _ = cx.update(|cx| {
                     let _ = win_handle.update(cx, |_view, window, _cx| {
                         window.activate_window();
@@ -330,15 +334,13 @@ fn main() {
             let state_poll = app_state.clone();
             cx.spawn(async move |cx| {
                 loop {
-                    let fast = cx
-                        .update(|cx| state_poll.read(cx).has_pending_startup_work())
-                        .unwrap_or(false);
+                    let fast = cx.update(|cx| state_poll.read(cx).has_pending_startup_work());
                     let delay = if fast {
                         std::time::Duration::from_millis(50)
                     } else {
                         std::time::Duration::from_millis(400)
                     };
-                    gpui::Timer::after(delay).await;
+                    cx.background_executor().timer(delay).await;
                     let _ = cx.update(|cx| {
                         state_poll.update(cx, |st, cx| st.poll_service_events(cx));
                     });

@@ -681,8 +681,8 @@ impl ItemsPaneView {
                 .on_key_down(cx.listener(Self::on_key_down))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, window, _| {
-                        this.focus_handle.focus(window);
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
                     }),
                 )
                 .child(body),
