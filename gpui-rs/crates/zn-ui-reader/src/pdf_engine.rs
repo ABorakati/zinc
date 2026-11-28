@@ -1,0 +1,1665 @@
+use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use gpui::{Hsla, RenderImage, rgb};
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, TransformExt, interpret_page,
+};
+use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
+};
+use hayro::kurbo::{Affine, BezPath, Point, Rect, Shape};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::{RenderCache, RenderSettings, render_into};
+use image::{Frame, RgbaImage};
+use smallvec::smallvec;
+use zn_pdf_annot::PdfAnnotation;
+
+/// Largest rendered side in device pixels (`hayro`'s `RenderContext` uses `u16`).
+const MAX_SIDE: f32 = 8192.0;
+/// Cap rendered bitmap pixel count (16 Mpx = 64 MiB BGRA) to keep zoom snappy and memory bounded.
+const MAX_PIXELS: f64 = 16.0 * 1024.0 * 1024.0;
+const UNITS_PER_EM: f64 = 1000.0;
+const MAX_OUTLINE_ITEMS: usize = 2_000;
+const MAX_OUTLINE_DEPTH: usize = 16;
+const MAX_NAMED_DESTS: usize = 50_000;
+
+/// Page appearance mode (recoloring applied directly during RGBA -> BGRA rasterization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PageAppearance {
+    #[default]
+    Normal,
+    Dark,
+    Sepia,
+}
+
+impl PageAppearance {
+    pub fn from_pref(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "sepia" => Self::Sepia,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Normal => Self::Dark,
+            Self::Dark => Self::Sepia,
+            Self::Sepia => Self::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Dark => "Dark",
+            Self::Sepia => "Sepia",
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::Normal => "sun",
+            Self::Dark => "moon",
+            Self::Sepia => "book-open",
+        }
+    }
+
+    pub fn paper_color(self) -> Hsla {
+        match self {
+            Self::Normal => rgb(0xFFFFFF).into(),
+            Self::Dark => rgb(0x18181A).into(),
+            Self::Sepia => rgb(0xF4ECD8).into(),
+        }
+    }
+
+    pub fn reading_text_color(self) -> Hsla {
+        match self {
+            Self::Normal => rgb(0x23221F).into(),
+            Self::Dark => rgb(0xE8E6E0).into(),
+            Self::Sepia => rgb(0x3B3022).into(),
+        }
+    }
+
+    pub fn reading_muted_color(self) -> Hsla {
+        match self {
+            Self::Normal => rgb(0x6B675F).into(),
+            Self::Dark => rgb(0x9E9A90).into(),
+            Self::Sepia => rgb(0x74634C).into(),
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+}
+
+/// Top-left normalized rectangle in `[0.0, 1.0]` page coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalizedRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl NormalizedRect {
+    /// Rotate an unrotated top-left normalized rect by clockwise degrees (`0`/`90`/`180`/`270`).
+    pub fn rotate(self, rot_deg: u16) -> Self {
+        match rot_deg % 360 {
+            90 => Self {
+                x: (1.0 - self.y - self.h).clamp(0.0, 1.0),
+                y: self.x.clamp(0.0, 1.0),
+                w: self.h.clamp(0.0, 1.0),
+                h: self.w.clamp(0.0, 1.0),
+            },
+            180 => Self {
+                x: (1.0 - self.x - self.w).clamp(0.0, 1.0),
+                y: (1.0 - self.y - self.h).clamp(0.0, 1.0),
+                w: self.w.clamp(0.0, 1.0),
+                h: self.h.clamp(0.0, 1.0),
+            },
+            270 => Self {
+                x: self.y.clamp(0.0, 1.0),
+                y: (1.0 - self.x - self.w).clamp(0.0, 1.0),
+                w: self.h.clamp(0.0, 1.0),
+                h: self.w.clamp(0.0, 1.0),
+            },
+            _ => self,
+        }
+    }
+}
+
+/// Extracted word on a PDF page with normalized top-left bounding box.
+#[derive(Debug, Clone)]
+pub struct TextWord {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub line: u32,
+}
+
+/// Document outline (table of contents) entry.
+#[derive(Debug, Clone)]
+pub struct OutlineEntry {
+    pub title: String,
+    pub level: usize,
+    pub page: usize,
+    pub y_frac: Option<f32>,
+}
+
+/// In-document search match with merged line highlight boxes and snippet.
+#[derive(Debug, Clone)]
+pub struct SearchMatch {
+    pub page: usize,
+    pub rects: Vec<NormalizedRect>,
+    pub snippet: String,
+}
+
+/// Reader annotation displayed both in the Annotations sidebar and as page overlays.
+#[derive(Debug, Clone)]
+pub struct ReaderAnnotation {
+    pub id: String,
+    pub annotation_type: String,
+    pub text: Option<String>,
+    pub comment: String,
+    pub color: String,
+    pub page_index: usize,
+    pub rects: Vec<NormalizedRect>,
+    pub author_name: String,
+}
+
+/// Structured page section for reflowed Reading View.
+#[derive(Debug, Clone)]
+pub struct PageSection {
+    pub page_index: usize,
+    pub heading: Option<String>,
+    pub paragraphs: Vec<String>,
+}
+
+/// Parsed, thread-safe PDF document metadata, text layers, outline, and annotations.
+pub struct PdfDocumentData {
+    pub bytes: Arc<Vec<u8>>,
+    pub is_demo: bool,
+    pub page_dims: Vec<(f32, f32)>,
+    pub page_words: Vec<Vec<TextWord>>,
+    pub page_texts: Vec<String>,
+    pub outline: Vec<OutlineEntry>,
+    pub annotations: Vec<ReaderAnnotation>,
+}
+
+impl PdfDocumentData {
+    /// Load a PDF from disk bytes, falling back cleanly to a synthetic multi-page scholarly demo PDF.
+    pub fn load(file_path: Option<&str>, title: &str) -> Self {
+        if let Some(path) = file_path {
+            if let Ok(raw) = std::fs::read(path) {
+                if let Some(doc) = Self::from_pdf_bytes(raw, false, title) {
+                    return doc;
+                }
+            }
+        }
+        Self::build_demo(title)
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_dims.len()
+    }
+
+    pub fn rotated_dims(&self, page_index: usize, rotation: u16) -> (f32, f32) {
+        let (w, h) = self
+            .page_dims
+            .get(page_index)
+            .copied()
+            .unwrap_or((612.0, 792.0));
+        if (rotation % 360) % 180 == 0 {
+            (w.max(1.0), h.max(1.0))
+        } else {
+            (h.max(1.0), w.max(1.0))
+        }
+    }
+
+    fn from_pdf_bytes(raw: Vec<u8>, is_demo: bool, title: &str) -> Option<Self> {
+        let bytes = Arc::new(raw);
+        let parsed = catch_unwind(AssertUnwindSafe(|| Pdf::new(Arc::clone(&bytes))))
+            .ok()?
+            .ok()?;
+        let pages = parsed.pages();
+        if pages.is_empty() {
+            return None;
+        }
+
+        let page_dims: Vec<(f32, f32)> = pages
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                (
+                    if w.is_finite() && w > 1.0 { w } else { 612.0 },
+                    if h.is_finite() && h > 1.0 { h } else { 792.0 },
+                )
+            })
+            .collect();
+
+        // Extract word layers (for exact in-document Find highlight rects & Reading View).
+        let mut page_words = Vec::with_capacity(pages.len());
+        let mut page_texts = Vec::with_capacity(pages.len());
+        let mut interp_cache = InterpreterCache::new();
+        for (idx, page) in pages.iter().enumerate() {
+            // Limit deep text extraction on massive books to keep open latency instant.
+            if idx < 120 {
+                let words = match catch_unwind(AssertUnwindSafe(|| {
+                    extract_page_words(page, &interp_cache)
+                })) {
+                    Ok(w) => w,
+                    Err(_) => {
+                        interp_cache = InterpreterCache::new();
+                        Vec::new()
+                    }
+                };
+                let plain = words_to_plain_text(&words);
+                page_words.push(words);
+                page_texts.push(plain);
+            } else {
+                page_words.push(Vec::new());
+                page_texts.push(String::new());
+            }
+        }
+
+        // Fallback via `zn-pdf` if per-page word extraction yielded no text at all.
+        if page_texts.iter().all(|t| t.trim().is_empty()) {
+            if let Ok(extracted) = zn_pdf::pdf_hayro::extract_pdf_text(&bytes, Some(64), Some(200_000))
+            {
+                if !extracted.text.trim().is_empty() && !page_texts.is_empty() {
+                    page_texts[0] = extracted.text;
+                }
+            }
+        }
+
+        // Extract PDF outline (bookmarks), falling back to page entries when absent.
+        let mut outline = catch_unwind(AssertUnwindSafe(|| extract_outline(&parsed)))
+            .unwrap_or_default();
+        if outline.is_empty() {
+            outline = fallback_outline(page_dims.len(), title);
+        }
+
+        // Import embedded PDF annotations via `zn-pdf-annot`.
+        let imported = zn_pdf_annot::read_pdf_annotations(&bytes).unwrap_or_default();
+        let annotations = imported
+            .into_iter()
+            .map(|ann| convert_pdf_annotation(ann, &page_dims, &page_words))
+            .collect();
+
+        Some(Self {
+            bytes,
+            is_demo,
+            page_dims,
+            page_words,
+            page_texts,
+            outline,
+            annotations,
+        })
+    }
+
+    fn build_demo(title: &str) -> Self {
+        let clean_title = if title.trim().is_empty() {
+            "Quiet Paper Scholarly Reader Demo"
+        } else {
+            title.trim()
+        };
+        let pdf_bytes = build_synthetic_demo_pdf(clean_title);
+        let mut doc = Self::from_pdf_bytes(pdf_bytes, true, clean_title).unwrap_or_else(|| {
+            Self {
+                bytes: Arc::new(Vec::new()),
+                is_demo: true,
+                page_dims: vec![(612.0, 792.0), (612.0, 792.0), (612.0, 792.0)],
+                page_words: vec![Vec::new(), Vec::new(), Vec::new()],
+                page_texts: vec![
+                    format!("{clean_title}\n\nAbstract\nThis is a live demo document shown when no local PDF attachment is stored on disk."),
+                    "Methods & Architecture\nZinc renders PDF pages directly in pure Rust via hayro on background worker threads.".into(),
+                    "Discussion & References\nAnnotations, full-text search, sepia/dark appearance, and reflowed Reading View operate natively.".into(),
+                ],
+                outline: Vec::new(),
+                annotations: Vec::new(),
+            }
+        });
+
+        doc.outline = vec![
+            OutlineEntry {
+                title: "1. Abstract & Motivation".into(),
+                level: 0,
+                page: 0,
+                y_frac: Some(0.16),
+            },
+            OutlineEntry {
+                title: "1.1 Quiet Paper Design Goals".into(),
+                level: 1,
+                page: 0,
+                y_frac: Some(0.45),
+            },
+            OutlineEntry {
+                title: "2. Pure-Rust Rasterization Pipeline".into(),
+                level: 0,
+                page: 1,
+                y_frac: Some(0.12),
+            },
+            OutlineEntry {
+                title: "2.1 Color-Preserving Dark & Sepia Modes".into(),
+                level: 1,
+                page: 1,
+                y_frac: Some(0.48),
+            },
+            OutlineEntry {
+                title: "3. Annotations & Reflowed Reading View".into(),
+                level: 0,
+                page: 2,
+                y_frac: Some(0.12),
+            },
+        ];
+
+        if doc.annotations.is_empty() {
+            doc.annotations = vec![
+                ReaderAnnotation {
+                    id: "DEMO_HL_1".into(),
+                    annotation_type: "highlight".into(),
+                    text: Some(
+                        "Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive."
+                            .into(),
+                    ),
+                    comment: "Key architectural highlight for native GPUI reader.".into(),
+                    color: "#ffd400".into(),
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.115,
+                        y: 0.281,
+                        w: 0.68,
+                        h: 0.022,
+                    }],
+                    author_name: "Demo Reviewer".into(),
+                },
+                ReaderAnnotation {
+                    id: "DEMO_NOTE_2".into(),
+                    annotation_type: "note".into(),
+                    text: None,
+                    comment: "Verify hue-preserving dark inversion on color figures and plots."
+                        .into(),
+                    color: "#2ea8e5".into(),
+                    page_index: 1,
+                    rects: vec![NormalizedRect {
+                        x: 0.115,
+                        y: 0.48,
+                        w: 0.032,
+                        h: 0.024,
+                    }],
+                    author_name: "Demo Reviewer".into(),
+                },
+                ReaderAnnotation {
+                    id: "DEMO_UL_3".into(),
+                    annotation_type: "underline".into(),
+                    text: Some(
+                        "Incremental PDF annotation updates preserve every original byte verbatim."
+                            .into(),
+                    ),
+                    comment: "Handled natively by zn-pdf-annot.".into(),
+                    color: "#5fb236".into(),
+                    page_index: 2,
+                    rects: vec![NormalizedRect {
+                        x: 0.115,
+                        y: 0.275,
+                        w: 0.68,
+                        h: 0.022,
+                    }],
+                    author_name: "Demo Reviewer".into(),
+                },
+            ];
+        }
+
+        doc
+    }
+
+    /// Case-insensitive in-document phrase search across extracted page words (with plain-text fallback).
+    pub fn search_document(&self, raw_query: &str) -> Vec<SearchMatch> {
+        let needle = raw_query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        for page_idx in 0..self.page_count() {
+            let words = self.page_words.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
+            if !words.is_empty() {
+                search_words_on_page(page_idx, words, &needle, &mut results);
+            } else if let Some(text) = self.page_texts.get(page_idx) {
+                search_plain_text_on_page(page_idx, text, &needle, &mut results);
+            }
+            if results.len() >= 400 {
+                break;
+            }
+        }
+        results
+    }
+
+    /// Build clean reflowed scholarly sections for Reading View.
+    pub fn extract_reading_sections(&self, title: &str) -> Vec<PageSection> {
+        let mut sections = Vec::with_capacity(self.page_count());
+        for page_idx in 0..self.page_count() {
+            let words = self.page_words.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
+            let (heading, paragraphs) = if !words.is_empty() {
+                build_paragraphs_from_words(words)
+            } else {
+                let raw = self.page_texts.get(page_idx).map(String::as_str).unwrap_or("");
+                let paras: Vec<String> = raw
+                    .split("\n\n")
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                (None, paras)
+            };
+
+            let section_heading = heading.or_else(|| {
+                self.outline
+                    .iter()
+                    .find(|o| o.page == page_idx)
+                    .map(|o| o.title.clone())
+            });
+
+            let paragraphs = if paragraphs.is_empty() {
+                vec![format!(
+                    "Page {} of \"{}\" contains graphical or non-extractable content.",
+                    page_idx + 1,
+                    title
+                )]
+            } else {
+                paragraphs
+            };
+
+            sections.push(PageSection {
+                page_index: page_idx,
+                heading: section_heading,
+                paragraphs,
+            });
+        }
+        sections
+    }
+}
+
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation` and `appearance` directly into a GPUI `RenderImage` (BGRA8).
+pub fn rasterize_page(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return render_placeholder_sheet(612, 792, appearance);
+    }
+
+    let bytes_clone = Arc::clone(bytes);
+    let rendered = catch_unwind(AssertUnwindSafe(move || {
+        let pdf = Pdf::new(bytes_clone).ok()?;
+        let pages = pdf.pages();
+        let page = pages.get(page_index)?;
+        let (pw, ph) = page.render_dimensions();
+        let rot = rotation % 360;
+        let (bw, bh) = if rot % 180 == 0 { (pw, ph) } else { (ph, pw) };
+        let eff_scale = clamp_scale(bw, bh, scale);
+        let fw = ((bw * eff_scale) as u16).max(1) as u32;
+        let fh = ((bh * eff_scale) as u16).max(1) as u32;
+
+        let rotm = match rot {
+            90 => Affine::new([0.0, 1.0, -1.0, 0.0, ph as f64, 0.0]),
+            180 => Affine::new([-1.0, 0.0, 0.0, -1.0, pw as f64, ph as f64]),
+            270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
+            _ => Affine::IDENTITY,
+        };
+        let transform = Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
+
+        let cache = RenderCache::new();
+        let interp_settings = InterpreterSettings::default();
+        let render_settings = RenderSettings::default();
+        let mut ctx = RenderContext::new(fw as u16, fh as u16);
+        render_into(page, &cache, &interp_settings, &render_settings, &mut ctx, transform);
+        ctx.flush();
+
+        let mut pm = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(
+            &mut pm,
+            &mut Resources::default(),
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
+        );
+        drop(ctx);
+
+        let w = pm.width() as u32;
+        let h = pm.height() as u32;
+        let mut buf = pm.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+        recolor_rgba_to_bgra(&mut buf, appearance);
+        Some((w, h, buf))
+    }))
+    .ok()
+    .flatten();
+
+    let (w, h, bgra_bytes) = rendered?;
+    let rgba_img = RgbaImage::from_raw(w, h, bgra_bytes)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
+fn render_placeholder_sheet(w: u32, h: u32, appearance: PageAppearance) -> Option<Arc<RenderImage>> {
+    let mut buf = vec![255u8; (w as usize) * (h as usize) * 4];
+    recolor_rgba_to_bgra(&mut buf, appearance);
+    let rgba_img = RgbaImage::from_raw(w, h, buf)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
+fn clamp_scale(pw: f32, ph: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let side = pw.max(ph).max(1.0) * scale;
+    let scale = if side > MAX_SIDE {
+        scale * MAX_SIDE / side
+    } else {
+        scale
+    };
+    let area = f64::from(pw.max(1.0)) * f64::from(ph.max(1.0)) * f64::from(scale) * f64::from(scale);
+    if area > MAX_PIXELS {
+        (f64::from(scale) * (MAX_PIXELS / area).sqrt() * 0.999) as f32
+    } else {
+        scale
+    }
+}
+
+/// Convert opaque RGBA8 bytes into GPUI's native BGRA8 order in place, applying `PageAppearance` recoloring.
+fn recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
+    match appearance {
+        PageAppearance::Normal => {
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+        }
+        PageAppearance::Dark => {
+            // CSS `invert(0.92) hue-rotate(180deg)`: flips luminance while preserving image hues.
+            const INV_AMOUNT: f32 = 0.92;
+            for px in buf.chunks_exact_mut(4) {
+                let r0 = px[0] as f32 / 255.0;
+                let g0 = px[1] as f32 / 255.0;
+                let b0 = px[2] as f32 / 255.0;
+                let r = INV_AMOUNT * (1.0 - r0) + (1.0 - INV_AMOUNT) * r0;
+                let g = INV_AMOUNT * (1.0 - g0) + (1.0 - INV_AMOUNT) * g0;
+                let b = INV_AMOUNT * (1.0 - b0) + (1.0 - INV_AMOUNT) * b0;
+                let or = (-0.574 * r + 1.430 * g + 0.144 * b).clamp(0.0, 1.0);
+                let og = (0.426 * r + 0.430 * g + 0.144 * b).clamp(0.0, 1.0);
+                let ob = (0.426 * r + 1.430 * g - 0.856 * b).clamp(0.0, 1.0);
+                px[0] = (ob * 255.0 + 0.5) as u8;
+                px[1] = (og * 255.0 + 0.5) as u8;
+                px[2] = (or * 255.0 + 0.5) as u8;
+                px[3] = 255;
+            }
+        }
+        PageAppearance::Sepia => {
+            // Multiply onto warm parchment `#F4ECD8`.
+            const SR: f32 = 244.0 / 255.0;
+            const SG: f32 = 236.0 / 255.0;
+            const SB: f32 = 216.0 / 255.0;
+            for px in buf.chunks_exact_mut(4) {
+                let r = (px[0] as f32 * SR + 0.5) as u8;
+                let g = (px[1] as f32 * SG + 0.5) as u8;
+                let b = (px[2] as f32 * SB + 0.5) as u8;
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Text extraction (custom hayro Device)
+// ------------------------------------------------------------------------------------------------
+
+struct GlyphBox {
+    text: String,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    space: bool,
+    font: u128,
+    adv: f32,
+    run: u32,
+}
+
+struct TextCollector {
+    glyphs: Vec<GlyphBox>,
+    run: u32,
+}
+
+impl<'a> Device<'a> for TextCollector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _mode: &DrawMode) {
+        self.run += 1;
+        for glyph in run.glyphs() {
+            self.push_glyph(glyph, props.transform * glyph.transform());
+        }
+    }
+}
+
+impl TextCollector {
+    fn push_glyph(&mut self, glyph: &Glyph<'_>, m: Affine) {
+        let mut text = match glyph.as_unicode() {
+            Some(BfString::Char(c)) => c.to_string(),
+            Some(BfString::String(s)) => s,
+            None => return,
+        };
+        if text.contains('\0') {
+            text.retain(|c| c != '\0');
+            if text.is_empty() {
+                return;
+            }
+        }
+
+        let (font, raw_adv) = match glyph {
+            Glyph::Outline(o) => (o.font_cache_key(), o.advance_width()),
+            Glyph::Type3(_) => (0, None),
+        };
+        let adv = raw_adv.filter(|a| *a > 0.0).map(f64::from);
+        let adv_em = adv.map_or(0.0, |a| (a / UNITS_PER_EM) as f32);
+
+        if text.chars().all(char::is_whitespace) {
+            let p = m.translation();
+            if p.x.is_finite() && p.y.is_finite() {
+                self.glyphs.push(GlyphBox {
+                    text: " ".into(),
+                    x0: p.x as f32,
+                    y0: p.y as f32,
+                    x1: p.x as f32,
+                    y1: p.y as f32,
+                    space: true,
+                    font,
+                    adv: adv_em,
+                    run: self.run,
+                });
+            }
+            return;
+        }
+
+        let (gx0, gx1) = match (adv, glyph) {
+            (Some(a), _) => (0.0, a),
+            (None, Glyph::Outline(o)) => {
+                let b = o.outline().bounding_box();
+                (b.x0, b.x1)
+            }
+            _ => (0.0, UNITS_PER_EM * 0.5),
+        };
+        let corners = [
+            m * Point::new(gx0, -0.2 * UNITS_PER_EM),
+            m * Point::new(gx1, -0.2 * UNITS_PER_EM),
+            m * Point::new(gx1, 0.8 * UNITS_PER_EM),
+            m * Point::new(gx0, 0.8 * UNITS_PER_EM),
+        ];
+        let r = corners.iter().fold(
+            Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+            |acc, c| Rect::new(acc.x0.min(c.x), acc.y0.min(c.y), acc.x1.max(c.x), acc.y1.max(c.y)),
+        );
+        let (x0, y0, x1, y1) = (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32);
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return;
+        }
+        self.glyphs.push(GlyphBox {
+            text,
+            x0,
+            y0,
+            x1,
+            y1,
+            space: false,
+            font,
+            adv: adv_em,
+            run: self.run,
+        });
+    }
+}
+
+fn median(v: &mut [f32]) -> Option<f32> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    Some(v[v.len() / 2])
+}
+
+fn font_thresholds(glyphs: &[GlyphBox]) -> HashMap<u128, f32> {
+    let mut letters: HashMap<u128, Vec<f32>> = HashMap::new();
+    let mut spaces: HashMap<u128, Vec<f32>> = HashMap::new();
+    for g in glyphs.iter().filter(|g| g.font != 0 && g.adv > 0.0) {
+        (if g.space { &mut spaces } else { &mut letters })
+            .entry(g.font)
+            .or_default()
+            .push(g.adv);
+    }
+    let mut out = HashMap::new();
+    for (font, mut l) in letters {
+        let space = spaces
+            .get_mut(&font)
+            .and_then(|s| median(s))
+            .or_else(|| median(&mut l).map(|m| m * 0.55));
+        if let Some(sp) = space {
+            out.insert(font, (sp * 0.33).clamp(0.05, 0.25));
+        }
+    }
+    out
+}
+
+fn unit(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+fn extract_page_words<'a>(
+    page: &hayro::hayro_syntax::page::Page<'a>,
+    cache: &InterpreterCache<'a>,
+) -> Vec<TextWord> {
+    let (pw, ph) = page.render_dimensions();
+    if pw <= 0.0 || ph <= 0.0 {
+        return Vec::new();
+    }
+    let initial = page.initial_transform(true).to_kurbo();
+    let mut ctx = InterpretContext::new(
+        initial,
+        Rect::new(0.0, 0.0, pw as f64, ph as f64),
+        cache,
+        page.xref(),
+        InterpreterSettings::default(),
+    );
+    let mut col = TextCollector {
+        glyphs: Vec::new(),
+        run: 0,
+    };
+    interpret_page(page, &mut ctx, &mut col);
+
+    const DEFAULT_THR: f32 = 0.12;
+    let thr = font_thresholds(&col.glyphs);
+    let mut run_gaps: HashMap<u32, Vec<f32>> = HashMap::new();
+    {
+        let mut prev: Option<&GlyphBox> = None;
+        for g in &col.glyphs {
+            if g.space {
+                prev = None;
+                continue;
+            }
+            if let Some(p) = prev.filter(|p| p.run == g.run) {
+                let lh = (g.y1 - g.y0).max(p.y1 - p.y0).max(0.5);
+                if ((g.y0 + g.y1) / 2.0 - (p.y0 + p.y1) / 2.0).abs() <= lh * 0.6 && g.x0 >= p.x0 {
+                    run_gaps.entry(g.run).or_default().push((g.x0 - p.x1) / lh);
+                }
+            }
+            prev = Some(g);
+        }
+    }
+    let tracking: HashMap<u32, f32> = run_gaps
+        .into_iter()
+        .filter_map(|(r, mut v)| (v.len() >= 4).then(|| median(&mut v).map(|m| (r, m))).flatten())
+        .collect();
+
+    struct RawWord {
+        text: String,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        line: u32,
+    }
+
+    let mut raw_words: Vec<RawWord> = Vec::new();
+    let mut cur: Option<RawWord> = None;
+    let mut prev: Option<(f32, f32, f32, f32)> = None;
+    let mut line = 0u32;
+
+    for g in &col.glyphs {
+        if g.space {
+            if let Some(w) = cur.take() {
+                raw_words.push(w);
+            }
+            continue;
+        }
+        let h = (g.y1 - g.y0).max(0.5);
+        let mut brk = false;
+        if let Some((px0, py0, px1, py1)) = prev {
+            let ph_ = (py1 - py0).max(0.5);
+            let lh = h.max(ph_);
+            let new_line = ((g.y0 + g.y1) / 2.0 - (py0 + py1) / 2.0).abs() > lh * 0.6;
+            let gap = g.x0 - px1;
+            let base = thr.get(&g.font).copied().unwrap_or(DEFAULT_THR);
+            let track = tracking
+                .get(&g.run)
+                .copied()
+                .filter(|t| *t > base * 0.6)
+                .unwrap_or(0.0);
+            if new_line {
+                line += 1;
+                brk = true;
+            } else if gap > lh * (base + track) || g.x0 < px0 - lh * 0.1 {
+                brk = true;
+            }
+        }
+        if brk {
+            if let Some(w) = cur.take() {
+                raw_words.push(w);
+            }
+        }
+        match cur.as_mut() {
+            Some(w) => {
+                w.text.push_str(&g.text);
+                w.x0 = w.x0.min(g.x0);
+                w.y0 = w.y0.min(g.y0);
+                w.x1 = w.x1.max(g.x1);
+                w.y1 = w.y1.max(g.y1);
+            }
+            None => {
+                cur = Some(RawWord {
+                    text: g.text.clone(),
+                    x0: g.x0,
+                    y0: g.y0,
+                    x1: g.x1,
+                    y1: g.y1,
+                    line,
+                })
+            }
+        }
+        prev = Some((g.x0, g.y0, g.x1, g.y1));
+    }
+    if let Some(w) = cur.take() {
+        raw_words.push(w);
+    }
+
+    raw_words
+        .into_iter()
+        .map(|w| TextWord {
+            text: w.text,
+            x: unit(w.x0 / pw),
+            y: unit(w.y0 / ph),
+            w: unit((w.x1 - w.x0) / pw),
+            h: unit((w.y1 - w.y0) / ph),
+            line: w.line,
+        })
+        .collect()
+}
+
+fn words_to_plain_text(words: &[TextWord]) -> String {
+    let mut out = String::new();
+    let mut last_line: Option<u32> = None;
+    for w in words {
+        if let Some(prev) = last_line {
+            if prev != w.line {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(&w.text);
+        last_line = Some(w.line);
+    }
+    out
+}
+
+fn build_paragraphs_from_words(words: &[TextWord]) -> (Option<String>, Vec<String>) {
+    struct LineRow {
+        text: String,
+        y: f32,
+        h: f32,
+    }
+
+    let mut lines: Vec<LineRow> = Vec::new();
+    for w in words {
+        if let Some(last) = lines.last_mut() {
+            if (w.y - last.y).abs() <= last.h.max(w.h) * 0.65 {
+                last.text.push(' ');
+                last.text.push_str(&w.text);
+                last.h = last.h.max(w.h);
+                continue;
+            }
+        }
+        lines.push(LineRow {
+            text: w.text.clone(),
+            y: w.y,
+            h: w.h.max(0.01),
+        });
+    }
+
+    if lines.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let mut heights: Vec<f32> = lines.iter().map(|l| l.h).collect();
+    let body_h = median(&mut heights).unwrap_or(0.015).max(0.008);
+
+    let mut heading: Option<String> = None;
+    let mut start_idx = 0usize;
+    if let Some(first) = lines.first() {
+        if first.h > body_h * 1.18 && first.text.len() <= 120 {
+            heading = Some(first.text.clone());
+            start_idx = 1;
+        }
+    }
+
+    let mut paragraphs = Vec::new();
+    let mut cur = String::new();
+    let mut prev_bottom = 0.0f32;
+
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let gap = if idx > start_idx {
+            line.y - prev_bottom
+        } else {
+            0.0
+        };
+        let is_new_para = !cur.is_empty() && (gap > body_h * 1.15 || line.h > body_h * 1.18);
+        if is_new_para {
+            paragraphs.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            if cur.ends_with('-') && !cur.ends_with("--") {
+                cur.pop();
+            } else {
+                cur.push(' ');
+            }
+        }
+        cur.push_str(line.text.trim());
+        prev_bottom = line.y + line.h;
+    }
+    if !cur.trim().is_empty() {
+        paragraphs.push(cur);
+    }
+
+    (heading, paragraphs)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Search helpers
+// ------------------------------------------------------------------------------------------------
+
+fn search_words_on_page(
+    page_idx: usize,
+    words: &[TextWord],
+    needle: &str,
+    out: &mut Vec<SearchMatch>,
+) {
+    let mut starts: Vec<usize> = Vec::with_capacity(words.len());
+    let mut joined = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            joined.push(' ');
+        }
+        starts.push(joined.len());
+        joined.push_str(&w.text);
+    }
+    let lower = joined.to_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let byte_start = search_from + rel;
+        let byte_end = byte_start + needle.len();
+        search_from = byte_end;
+
+        // Map byte span back to word indices (approximate safely when lowercase length shifts).
+        let clamped_start = byte_start.min(joined.len());
+        let clamped_end = byte_end.min(joined.len());
+        let first_word = match starts.binary_search(&clamped_start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+
+        let mut rects: Vec<NormalizedRect> = Vec::new();
+        let mut cur_line: Option<(u32, NormalizedRect)> = None;
+        for k in first_word..words.len() {
+            if starts[k] >= clamped_end && k > first_word {
+                break;
+            }
+            let w = &words[k];
+            match cur_line.as_mut() {
+                Some((ln, r)) if *ln == w.line => {
+                    let x2 = (r.x + r.w).max(w.x + w.w);
+                    let y1 = r.y.min(w.y);
+                    let y2 = (r.y + r.h).max(w.y + w.h);
+                    r.x = r.x.min(w.x);
+                    r.y = y1;
+                    r.w = (x2 - r.x).max(0.002);
+                    r.h = (y2 - y1).max(0.002);
+                }
+                _ => {
+                    if let Some((_, finished)) = cur_line.take() {
+                        rects.push(finished);
+                    }
+                    cur_line = Some((
+                        w.line,
+                        NormalizedRect {
+                            x: w.x,
+                            y: w.y,
+                            w: w.w.max(0.004),
+                            h: w.h.max(0.008),
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some((_, finished)) = cur_line {
+            rects.push(finished);
+        }
+
+        let snippet = make_snippet(&lower, byte_start, byte_end);
+        out.push(SearchMatch {
+            page: page_idx,
+            rects,
+            snippet,
+        });
+        if out.len() >= 400 {
+            break;
+        }
+    }
+}
+
+fn search_plain_text_on_page(
+    page_idx: usize,
+    text: &str,
+    needle: &str,
+    out: &mut Vec<SearchMatch>,
+) {
+    let lower = text.to_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        from = end;
+        out.push(SearchMatch {
+            page: page_idx,
+            rects: Vec::new(),
+            snippet: make_snippet(&lower, start, end),
+        });
+        if out.len() >= 400 {
+            break;
+        }
+    }
+}
+
+fn make_snippet(text: &str, byte_start: usize, byte_end: usize) -> String {
+    let mut a = byte_start.saturating_sub(28);
+    while a > 0 && !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = (byte_end + 56).min(text.len());
+    while b < text.len() && !text.is_char_boundary(b) {
+        b += 1;
+    }
+    let core = text[a..b].replace('\n', " ");
+    let prefix = if a > 0 { "…" } else { "" };
+    let suffix = if b < text.len() { "…" } else { "" };
+    format!("{prefix}{core}{suffix}")
+}
+
+// ------------------------------------------------------------------------------------------------
+// PDF outline extraction (hayro_syntax)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct PdfDest {
+    page: usize,
+    y: Option<f32>,
+}
+
+struct OutlineWalker<'a> {
+    pdf: &'a Pdf,
+    page_ids: HashMap<ObjectIdentifier, usize>,
+    named: Option<HashMap<Vec<u8>, PdfDest>>,
+}
+
+impl<'a> OutlineWalker<'a> {
+    fn new(pdf: &'a Pdf) -> Self {
+        let mut page_ids = HashMap::new();
+        for (i, p) in pdf.pages().iter().enumerate() {
+            if let Some(id) = p.raw().obj_id() {
+                page_ids.insert(id, i);
+            }
+        }
+        Self {
+            pdf,
+            page_ids,
+            named: None,
+        }
+    }
+
+    fn resolve(&self, m: MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+        match m {
+            MaybeRef::Ref(r) => self.pdf.xref().get::<Object>(r.into()),
+            MaybeRef::NotRef(o) => Some(o),
+        }
+    }
+
+    fn norm_y(&self, page: usize, x: f32, y: f32) -> Option<f32> {
+        let pages = self.pdf.pages();
+        let p = pages.get(page)?;
+        let (_, ph) = p.render_dimensions();
+        if ph <= 0.0 {
+            return None;
+        }
+        let pt = p.initial_transform(true).to_kurbo() * Point::new(x as f64, y as f64);
+        Some(((pt.y as f32) / ph).clamp(0.0, 1.0))
+    }
+
+    fn dest_from_array(&self, arr: &Array<'a>) -> Option<PdfDest> {
+        let mut it = arr.raw_iter();
+        let MaybeRef::Ref(r) = it.next()? else {
+            return None;
+        };
+        let id: ObjectIdentifier = r.into();
+        let page = *self.page_ids.get(&id)?;
+        let kind = match it.next() {
+            Some(MaybeRef::NotRef(Object::Name(n))) => n.as_str().to_owned(),
+            _ => String::new(),
+        };
+        let num = |m: Option<MaybeRef<Object<'_>>>| match m {
+            Some(MaybeRef::NotRef(Object::Number(n))) => Some(n.as_f32()),
+            _ => None,
+        };
+        let (left, top) = match kind.as_str() {
+            "XYZ" => {
+                let l = num(it.next());
+                (l, num(it.next()))
+            }
+            "FitH" | "FitBH" => (None, num(it.next())),
+            "FitR" => {
+                let l = num(it.next());
+                let _b = it.next();
+                let _r = it.next();
+                (l, num(it.next()))
+            }
+            _ => (None, None),
+        };
+        let y = top.and_then(|t| self.norm_y(page, left.unwrap_or(0.0), t));
+        Some(PdfDest { page, y })
+    }
+
+    fn dest_from_obj(&self, o: Object<'a>) -> Option<PdfDest> {
+        match o {
+            Object::Array(a) => self.dest_from_array(&a),
+            Object::Dict(d) => d.get::<Array>("D").and_then(|a| self.dest_from_array(&a)),
+            _ => None,
+        }
+    }
+
+    fn named(&mut self) -> &HashMap<Vec<u8>, PdfDest> {
+        if self.named.is_none() {
+            let mut map = HashMap::new();
+            let xref = self.pdf.xref();
+            if let Some(cat) = xref.get::<Dict>(xref.root_id()) {
+                if let Some(d) = cat.get::<Dict>("Dests") {
+                    for (k, v) in d.entries() {
+                        if map.len() >= MAX_NAMED_DESTS {
+                            break;
+                        }
+                        if let Some(dest) = self.resolve(v).and_then(|o| self.dest_from_obj(o)) {
+                            map.insert(k.as_str().as_bytes().to_vec(), dest);
+                        }
+                    }
+                }
+                if let Some(root) = cat.get::<Dict>("Names").and_then(|n| n.get::<Dict>("Dests")) {
+                    let mut seen = HashSet::new();
+                    self.walk_name_tree(&root, 0, &mut map, &mut seen);
+                }
+            }
+            self.named = Some(map);
+        }
+        self.named.as_ref().unwrap()
+    }
+
+    fn walk_name_tree(
+        &self,
+        node: &Dict<'a>,
+        depth: usize,
+        map: &mut HashMap<Vec<u8>, PdfDest>,
+        seen: &mut HashSet<usize>,
+    ) {
+        if depth > 16 || map.len() >= MAX_NAMED_DESTS || !seen.insert(node.data().as_ptr() as usize)
+        {
+            return;
+        }
+        if let Some(arr) = node.get::<Array>("Names") {
+            let mut it = arr.raw_iter();
+            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                let key = match k {
+                    MaybeRef::NotRef(Object::String(s)) => s.as_bytes().to_vec(),
+                    _ => continue,
+                };
+                if let Some(dest) = self.resolve(v).and_then(|o| self.dest_from_obj(o)) {
+                    map.insert(key, dest);
+                }
+            }
+        }
+        if let Some(kids) = node.get::<Array>("Kids") {
+            for kid in kids.iter::<Dict>() {
+                self.walk_name_tree(&kid, depth + 1, map, seen);
+            }
+        }
+    }
+
+    fn dest_of(&mut self, holder: &Dict<'a>) -> Option<PdfDest> {
+        if let Some(a) = holder.get::<Array>("Dest") {
+            return self.dest_from_array(&a);
+        }
+        if let Some(n) = holder.get::<Name>("Dest") {
+            return self.named().get(n.as_str().as_bytes()).copied();
+        }
+        if let Some(s) = holder.get::<PdfString>("Dest") {
+            return self.named().get(s.as_bytes()).copied();
+        }
+        let action = holder.get::<Dict>("A")?;
+        if action.get::<Name>("S")?.as_str() != "GoTo" {
+            return None;
+        }
+        if let Some(a) = action.get::<Array>("D") {
+            return self.dest_from_array(&a);
+        }
+        if let Some(n) = action.get::<Name>("D") {
+            return self.named().get(n.as_str().as_bytes()).copied();
+        }
+        let s = action.get::<PdfString>("D")?;
+        self.named().get(s.as_bytes()).copied()
+    }
+
+    fn walk(
+        &mut self,
+        start: ObjRef,
+        level: usize,
+        visited: &mut HashSet<ObjRef>,
+        out: &mut Vec<OutlineEntry>,
+    ) {
+        if level > MAX_OUTLINE_DEPTH {
+            return;
+        }
+        let xref = self.pdf.xref();
+        let mut cur = Some(start);
+        while let Some(r) = cur {
+            if out.len() >= MAX_OUTLINE_ITEMS || !visited.insert(r) {
+                return;
+            }
+            let Some(item) = xref.get::<Dict>(r.into()) else {
+                return;
+            };
+            if let Some(title) = item.get::<PdfString>("Title") {
+                let decoded = decode_pdf_string(title.as_bytes());
+                if !decoded.is_empty() {
+                    if let Some(dest) = self.dest_of(&item) {
+                        out.push(OutlineEntry {
+                            title: decoded,
+                            level,
+                            page: dest.page,
+                            y_frac: dest.y,
+                        });
+                    }
+                }
+            }
+            if let Some(child) = item.get_ref("First") {
+                self.walk(child, level + 1, visited, out);
+            }
+            cur = item.get_ref("Next");
+        }
+    }
+}
+
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units).trim().to_owned()
+    } else {
+        bytes
+            .iter()
+            .map(|&b| b as char)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+}
+
+fn extract_outline(pdf: &Pdf) -> Vec<OutlineEntry> {
+    let mut out = Vec::new();
+    let xref = pdf.xref();
+    let first = xref
+        .get::<Dict>(xref.root_id())
+        .and_then(|c| c.get::<Dict>("Outlines"))
+        .and_then(|o| o.get_ref("First"));
+    if let Some(first) = first {
+        let mut walker = OutlineWalker::new(pdf);
+        let mut visited = HashSet::new();
+        walker.walk(first, 0, &mut visited, &mut out);
+    }
+    out
+}
+
+fn fallback_outline(page_count: usize, title: &str) -> Vec<OutlineEntry> {
+    let mut out = Vec::with_capacity(page_count.min(40));
+    for i in 0..page_count.min(40) {
+        let label = if i == 0 && !title.trim().is_empty() {
+            title.trim().to_owned()
+        } else {
+            format!("Page {}", i + 1)
+        };
+        out.push(OutlineEntry {
+            title: label,
+            level: 0,
+            page: i,
+            y_frac: Some(0.0),
+        });
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Annotation conversion (`zn-pdf-annot` bottom-left PDF pts -> top-left normalized 0..1)
+// ------------------------------------------------------------------------------------------------
+
+fn convert_pdf_annotation(
+    ann: PdfAnnotation,
+    page_dims: &[(f32, f32)],
+    page_words: &[Vec<TextWord>],
+) -> ReaderAnnotation {
+    let page_index = ann.position.page_index;
+    let (pw, ph) = page_dims.get(page_index).copied().unwrap_or((612.0, 792.0));
+    let mut rects = Vec::new();
+    if let Some(raw_rects) = ann.position.rects {
+        for [x0, y0, x1, y1] in raw_rects {
+            let nx0 = ((x0 as f32) / pw).clamp(0.0, 1.0);
+            let nx1 = ((x1 as f32) / pw).clamp(0.0, 1.0);
+            // PDF origin is bottom-left; top-left Y is `1.0 - y / ph`.
+            let ny_top = (1.0 - (y1 as f32) / ph).clamp(0.0, 1.0);
+            let ny_bot = (1.0 - (y0 as f32) / ph).clamp(0.0, 1.0);
+            let x = nx0.min(nx1);
+            let y = ny_top.min(ny_bot);
+            let w = (nx1 - nx0).abs().max(0.008);
+            let h = (ny_bot - ny_top).abs().max(0.008);
+            rects.push(NormalizedRect { x, y, w, h });
+        }
+    }
+
+    // If quote text is absent on a highlight/underline, extract overlapping words from the text layer.
+    let text = ann.text.filter(|t| !t.trim().is_empty()).or_else(|| {
+        if rects.is_empty() {
+            return None;
+        }
+        let words = page_words.get(page_index)?;
+        let matched: Vec<&str> = words
+            .iter()
+            .filter(|w| {
+                let cx = w.x + w.w * 0.5;
+                let cy = w.y + w.h * 0.5;
+                rects
+                    .iter()
+                    .any(|r| cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h)
+            })
+            .map(|w| w.text.as_str())
+            .collect();
+        if matched.is_empty() {
+            None
+        } else {
+            Some(matched.join(" "))
+        }
+    });
+
+    let color = if ann.color.trim().is_empty() {
+        "#ffd400".to_owned()
+    } else {
+        ann.color
+    };
+
+    ReaderAnnotation {
+        id: ann.id,
+        annotation_type: ann.annotation_type,
+        text,
+        comment: ann.comment,
+        color,
+        page_index,
+        rects,
+        author_name: ann.author_name,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Synthetic multi-page demo PDF generator (spec-valid PDF-1.4 with standard-14 fonts)
+// ------------------------------------------------------------------------------------------------
+
+fn pdf_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            c if c.is_ascii() && (c as u32) >= 32 => out.push(c),
+            '—' | '–' => out.push('-'),
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn wrap_demo_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.len() + 1 + word.len() > max_chars {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
+    let title_lines = wrap_demo_lines(title, 44);
+    let mut page1 = String::new();
+    page1.push_str("0.15 0.14 0.12 rg\n");
+    page1.push_str("BT /F2 9 Tf 72 742 Td (ZINC SCHOLARLY READER  |  DEMO EDITION) Tj ET\n");
+    page1.push_str("0.85 0.84 0.80 RG 0.7 w 72 732 m 540 732 l S\n");
+    let mut y = 696.0f32;
+    for line in title_lines.iter().take(3) {
+        page1.push_str(&format!(
+            "BT /F2 18 Tf 72 {y:.1} Td ({}) Tj ET\n",
+            pdf_escape(line)
+        ));
+        y -= 24.0;
+    }
+    y -= 6.0;
+    page1.push_str(&format!(
+        "0.42 0.40 0.37 rg BT /F1 10.5 Tf 72 {y:.1} Td (Zinc Research Collective  -  Pure-Rust GPUI Native Workspace) Tj ET\n"
+    ));
+    y -= 30.0;
+    page1.push_str(&format!(
+        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y:.1} Td (1. Abstract & Motivation) Tj ET\n"
+    ));
+    y -= 20.0;
+    let p1_paras = [
+        "Pure-Rust hayro rasterization off the UI thread keeps scrolling and zooming responsive across dense academic articles, vector figures, and multi-column layouts.",
+        "This built-in demo manuscript is generated directly as a standards-compliant PDF-1.4 document so every Zinc reader feature - zooming, 90-degree rotation, Dark and Sepia page appearances, two-up spreads, in-document Find, annotations, and Reading View - can be explored even when no PDF attachment is present on disk.",
+        "Quiet Paper typography pairs crisp vector page surfaces with a distraction-free toolbar and collapsible navigation sidebar for thumbnails, document outline, annotations, and search results.",
+    ];
+    for para in p1_paras {
+        for line in wrap_demo_lines(para, 76) {
+            page1.push_str(&format!(
+                "BT /F3 11 Tf 72 {y:.1} Td ({}) Tj ET\n",
+                pdf_escape(&line)
+            ));
+            y -= 16.5;
+        }
+        y -= 10.0;
+    }
+    y -= 8.0;
+    page1.push_str(&format!(
+        "BT /F2 12 Tf 72 {y:.1} Td (1.1 Quiet Paper Design Goals) Tj ET\n"
+    ));
+    y -= 20.0;
+    let p1_sub = "Every page is rendered directly into GPUI native BGRA8 RenderImage textures in the background executor, avoiding frame drops during rapid scrolling or zoom adjustments. Cached thumbnails and pages are automatically recolored when toggling Normal, Dark, and Sepia themes.";
+    for line in wrap_demo_lines(p1_sub, 76) {
+        page1.push_str(&format!(
+            "BT /F3 11 Tf 72 {y:.1} Td ({}) Tj ET\n",
+            pdf_escape(&line)
+        ));
+        y -= 16.5;
+    }
+    page1.push_str("0.50 0.48 0.45 rg BT /F1 9 Tf 294 36 Td (1) Tj ET\n");
+
+    let mut page2 = String::new();
+    page2.push_str("0.15 0.14 0.12 rg\n");
+    page2.push_str("BT /F2 13 Tf 72 720 Td (2. Pure-Rust Rasterization Pipeline) Tj ET\n");
+    let mut y2 = 694.0f32;
+    let p2_paras = [
+        "Each PDF page is parsed with hayro-syntax and interpreted into a vello-cpu RenderContext with exact affine transforms for scale and clockwise rotation (0, 90, 180, or 270 degrees). The resulting premultiplied RGBA pixmap is converted in place to BGRA8 for zero-copy GPU upload inside GPUI.",
+        "Text layers are extracted via a lightweight hayro-interpret Device that records glyph bounding boxes without rasterizing paths or images. Words are grouped adaptively per font so full-text search highlights align accurately across lines and paragraphs.",
+    ];
+    for para in p2_paras {
+        for line in wrap_demo_lines(para, 76) {
+            page2.push_str(&format!(
+                "BT /F3 11 Tf 72 {y2:.1} Td ({}) Tj ET\n",
+                pdf_escape(&line)
+            ));
+            y2 -= 16.5;
+        }
+        y2 -= 12.0;
+    }
+    // Simple vector diagram box on page 2 to showcase graphics rendering and dark-mode hue preservation.
+    page2.push_str("0.94 0.96 0.99 rg 72 456 468 88 re f\n");
+    page2.push_str("0.17 0.37 0.66 RG 1.2 w 72 456 468 88 re S\n");
+    page2.push_str("0.17 0.37 0.66 rg BT /F2 10.5 Tf 92 518 Td (Figure 1: Background Rasterization & Recoloring Flow) Tj ET\n");
+    page2.push_str("0.20 0.20 0.20 rg BT /F1 9.5 Tf 92 496 Td (PDF Bytes  ->  hayro::render_into  ->  BGRA8 + Appearance Filter  ->  GPUI RenderImage) Tj ET\n");
+    page2.push_str("0.12 0.48 0.38 rg BT /F1 9.5 Tf 92 476 Td (Off-UI-thread background_executor keeps 60fps interaction on large documents.) Tj ET\n");
+
+    let mut y2b = 414.0f32;
+    page2.push_str(&format!(
+        "0.15 0.14 0.12 rg BT /F2 12 Tf 72 {y2b:.1} Td (2.1 Color-Preserving Dark & Sepia Modes) Tj ET\n"
+    ));
+    y2b -= 20.0;
+    let p2_sub = "Dark page appearance applies a luminance-inverting 180-degree hue rotation matrix so black text becomes soft off-white ink on charcoal paper while colored charts and photographs keep their original hues. Sepia mode multiplies page luminance onto warm #F4ECD8 parchment for extended evening reading.";
+    for line in wrap_demo_lines(p2_sub, 76) {
+        page2.push_str(&format!(
+            "BT /F3 11 Tf 72 {y2b:.1} Td ({}) Tj ET\n",
+            pdf_escape(&line)
+        ));
+        y2b -= 16.5;
+    }
+    page2.push_str("0.50 0.48 0.45 rg BT /F1 9 Tf 294 36 Td (2) Tj ET\n");
+
+    let mut page3 = String::new();
+    page3.push_str("0.15 0.14 0.12 rg\n");
+    page3.push_str("BT /F2 13 Tf 72 720 Td (3. Annotations & Reflowed Reading View) Tj ET\n");
+    let mut y3 = 694.0f32;
+    let p3_paras = [
+        "Embedded PDF highlights, underlines, sticky notes, and area annotations are imported natively by zn-pdf-annot. Incremental PDF annotation updates preserve every original byte verbatim while maintaining full Zotero compatibility.",
+        "Toggling Reading View in the top-right toolbar reflows extracted document headings and paragraphs into a single 680px column set in Source Serif 4 and Literata with generous 1.65 line height for comfortable long-form study on any display width.",
+        "Use the toolbar controls above to test zooming, Fit Width / Fit Page, clockwise rotation, two-up spreads, Normal / Dark / Sepia themes, annotation tools, and live in-document Find.",
+    ];
+    for para in p3_paras {
+        for line in wrap_demo_lines(para, 76) {
+            page3.push_str(&format!(
+                "BT /F3 11 Tf 72 {y3:.1} Td ({}) Tj ET\n",
+                pdf_escape(&line)
+            ));
+            y3 -= 16.5;
+        }
+        y3 -= 12.0;
+    }
+    page3.push_str("0.50 0.48 0.45 rg BT /F1 9 Tf 294 36 Td (3) Tj ET\n");
+
+    let streams = [page1, page2, page3];
+    // Objects:
+    // 1: Catalog, 2: Pages, 3: Font F1 (Helvetica), 4: Font F2 (Helvetica-Bold), 5: Font F3 (Times-Roman)
+    // 6,7: Page 1 + Stream 1; 8,9: Page 2 + Stream 2; 10,11: Page 3 + Stream 3
+    let total_objs = 5 + streams.len() * 2;
+    let mut offsets = vec![0usize; total_objs + 1];
+    let mut out = Vec::with_capacity(8192);
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    offsets[1] = out.len();
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[2] = out.len();
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 6 0 R 8 0 R 10 0 R ] /Count 3 >>\nendobj\n");
+
+    offsets[3] = out.len();
+    out.extend_from_slice(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+
+    offsets[4] = out.len();
+    out.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+    );
+
+    offsets[5] = out.len();
+    out.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>\nendobj\n",
+    );
+
+    for (i, content) in streams.iter().enumerate() {
+        let page_obj = 6 + i * 2;
+        let stream_obj = page_obj + 1;
+        offsets[page_obj] = out.len();
+        out.extend_from_slice(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {stream_obj} 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        offsets[stream_obj] = out.len();
+        out.extend_from_slice(
+            format!(
+                "{stream_obj} 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                content.len(),
+                content
+            )
+            .as_bytes(),
+        );
+    }
+
+    let xref_offset = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            total_objs + 1
+        )
+        .as_bytes(),
+    );
+    out
+}

@@ -1,0 +1,24 @@
+[package]
+name = "zn-gpui-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zinc-gpui"
+path = "src/main.rs"
+
+[features]
+default = ["hot-reload"]
+hot-reload = ["zn-ui-theme/hot-reload"]
+
+[dependencies]
+gpui.workspace = true
+anyhow.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-ui-state = { path = "../zn-ui-state" }
+zn-ui-chrome = { path = "../zn-ui-chrome" }
+zn-ui-list = { path = "../zn-ui-list" }
+zn-ui-itempane = { path = "../zn-ui-itempane" }
+zn-ui-reader = { path = "../zn-ui-reader" }
+zn-ui-settings = { path = "../zn-ui-settings" }

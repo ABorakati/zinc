@@ -1,0 +1,13 @@
+[package]
+name = "zn-ui-itempane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+serde_json.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-ui-state = { path = "../zn-ui-state" }
+zn-db.workspace = true
+zn-notes.workspace = true

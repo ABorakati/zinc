@@ -1,0 +1,579 @@
+use gpui::{BoxShadow, FontWeight, Global, Hsla, SharedString, point, px, rgb, rgba};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorSchemeId {
+    #[default]
+    Paper,
+    Blue,
+    Teal,
+    Violet,
+    Rose,
+    Amber,
+    Graphite,
+    Custom,
+}
+
+impl ColorSchemeId {
+    pub const ALL: &'static [ColorSchemeId] = &[
+        ColorSchemeId::Paper,
+        ColorSchemeId::Blue,
+        ColorSchemeId::Teal,
+        ColorSchemeId::Violet,
+        ColorSchemeId::Rose,
+        ColorSchemeId::Amber,
+        ColorSchemeId::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paper => "Quiet Paper",
+            Self::Blue => "Blue",
+            Self::Teal => "Teal",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+            Self::Amber => "Amber",
+            Self::Graphite => "Graphite",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn id_str(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Blue => "blue",
+            Self::Teal => "teal",
+            Self::Violet => "violet",
+            Self::Rose => "rose",
+            Self::Amber => "amber",
+            Self::Graphite => "graphite",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn swatch_hex(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (Self::Paper, false) => 0x2B5FA8,
+            (Self::Paper, true) => 0x7BA3E6,
+            (Self::Blue, false) => 0x2A63C4,
+            (Self::Blue, true) => 0x7AA2F0,
+            (Self::Teal, false) => 0x167A72,
+            (Self::Teal, true) => 0x5CC8BE,
+            (Self::Violet, false) => 0x6B46C1,
+            (Self::Violet, true) => 0xA98BF0,
+            (Self::Rose, false) => 0xC53055,
+            (Self::Rose, true) => 0xF07B97,
+            (Self::Amber, false) => 0xB76A12,
+            (Self::Amber, true) => 0xE8A94E,
+            (Self::Graphite, false) => 0x4A4D55,
+            (Self::Graphite, true) => 0xC8CBD4,
+            (Self::Custom, _) => 0x2F6FDC,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FontChoice {
+    #[default]
+    Inter,
+    Manrope,
+    Plex,
+    Source,
+    System,
+}
+
+impl FontChoice {
+    pub const ALL: &'static [FontChoice] = &[
+        FontChoice::Inter,
+        FontChoice::Manrope,
+        FontChoice::Plex,
+        FontChoice::Source,
+        FontChoice::System,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inter => "Inter (default)",
+            Self::Manrope => "Manrope",
+            Self::Plex => "IBM Plex Sans",
+            Self::Source => "Source Sans 3",
+            Self::System => "System font",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Inter => "Inter",
+            Self::Manrope => "Manrope",
+            Self::Plex => "IBM Plex Sans",
+            Self::Source => "Source Sans 3",
+            Self::System => "Segoe UI",
+        }
+    }
+}
+
+/// Exact Quiet Paper palette and typography tokens matching `gpui-ui/src/theme.ts`.
+#[derive(Debug, Clone)]
+pub struct ThemeTokens {
+    pub dark: bool,
+    pub mode: ThemeMode,
+    pub scheme: ColorSchemeId,
+    pub custom_accent: String,
+    pub font_choice: FontChoice,
+    pub base_size: f32,
+    pub scale: f32,
+
+    pub font_sans: SharedString,
+    pub font_title: SharedString,
+    pub font_mono: SharedString,
+
+    pub canvas: Hsla,
+    pub topbar: Hsla,
+    pub background: Hsla,
+    pub foreground: Hsla,
+    pub card: Hsla,
+    pub muted: Hsla,
+    pub muted_foreground: Hsla,
+    pub popover: Hsla,
+    pub popover_foreground: Hsla,
+    pub border: Hsla,
+    pub border_soft: Hsla,
+    pub input: Hsla,
+    pub secondary: Hsla,
+    pub secondary_foreground: Hsla,
+    pub accent: Hsla,
+    pub accent_foreground: Hsla,
+    pub primary: Hsla,
+    pub ring: Hsla,
+    pub primary_foreground: Hsla,
+    pub primary_soft: Hsla,
+    pub primary_tint: Hsla,
+    pub primary_line: Hsla,
+    pub primary_deep: Hsla,
+    pub header_tint: Hsla,
+    pub journal: Hsla,
+    pub destructive: Hsla,
+    pub destructive_foreground: Hsla,
+    pub success: Hsla,
+    pub success_foreground: Hsla,
+    pub warning: Hsla,
+    pub warning_foreground: Hsla,
+    pub error: Hsla,
+    pub error_foreground: Hsla,
+    pub orange: Hsla,
+    pub amber: Hsla,
+}
+
+impl Global for ThemeTokens {}
+
+impl Default for ThemeTokens {
+    fn default() -> Self {
+        Self::build(ThemeMode::Light, ColorSchemeId::Paper, "#2f6fdc", FontChoice::Inter, 13.0)
+    }
+}
+
+impl ThemeTokens {
+    pub fn build(
+        mode: ThemeMode,
+        scheme: ColorSchemeId,
+        custom_accent: &str,
+        font_choice: FontChoice,
+        base_size: f32,
+    ) -> Self {
+        let dark = matches!(mode, ThemeMode::Dark);
+        let scale = (base_size / 13.0).clamp(0.85, 1.35);
+
+        let mut t = if !dark {
+            Self {
+                dark: false,
+                mode,
+                scheme,
+                custom_accent: custom_accent.to_owned(),
+                font_choice,
+                base_size,
+                scale,
+                font_sans: SharedString::from(font_choice.family()),
+                font_title: SharedString::from("Source Serif 4"),
+                font_mono: SharedString::from("Cascadia Mono"),
+                canvas: rgb(0xF7F6F3).into(),
+                topbar: rgb(0xF1EFEA).into(),
+                background: rgb(0xFFFFFF).into(),
+                foreground: rgb(0x23221F).into(),
+                card: rgb(0xFBFAF8).into(),
+                muted: rgb(0xF4F2EE).into(),
+                muted_foreground: rgb(0x6B675F).into(),
+                popover: rgb(0xFFFFFF).into(),
+                popover_foreground: rgb(0x23221F).into(),
+                border: rgb(0xE4E1DA).into(),
+                border_soft: rgb(0xECE9E3).into(),
+                input: rgb(0xD2CEC5).into(),
+                secondary: rgb(0xF1EFEA).into(),
+                secondary_foreground: rgb(0x3B3934).into(),
+                accent: rgb(0xF1EFEA).into(),
+                accent_foreground: rgb(0x23221F).into(),
+                primary: rgb(0x2B5FA8).into(),
+                ring: rgb(0x2B5FA8).into(),
+                primary_foreground: rgb(0xFFFFFF).into(),
+                primary_soft: rgb(0xEEF3FA).into(),
+                primary_tint: rgb(0xE3ECF9).into(),
+                primary_line: rgb(0xC9D7EC).into(),
+                primary_deep: rgb(0x1D467F).into(),
+                header_tint: rgb(0xF6F8FC).into(),
+                journal: rgb(0x1F7A62).into(),
+                destructive: rgb(0xC6352E).into(),
+                destructive_foreground: rgb(0xFCFCFC).into(),
+                success: rgb(0xE7F6EC).into(),
+                success_foreground: rgb(0x1F6B3B).into(),
+                warning: rgb(0xFAF2D8).into(),
+                warning_foreground: rgb(0x805B10).into(),
+                error: rgb(0xFBE9E8).into(),
+                error_foreground: rgb(0xB32A24).into(),
+                orange: rgb(0xD9622B).into(),
+                amber: rgb(0xF59E0B).into(),
+            }
+        } else {
+            Self {
+                dark: true,
+                mode,
+                scheme,
+                custom_accent: custom_accent.to_owned(),
+                font_choice,
+                base_size,
+                scale,
+                font_sans: SharedString::from(font_choice.family()),
+                font_title: SharedString::from("Source Serif 4"),
+                font_mono: SharedString::from("Cascadia Mono"),
+                canvas: rgb(0x141413).into(),
+                topbar: rgb(0x1A1917).into(),
+                background: rgb(0x1E1D1B).into(),
+                foreground: rgb(0xEDEBE6).into(),
+                card: rgb(0x1A1917).into(),
+                muted: rgb(0x272623).into(),
+                muted_foreground: rgb(0xA29E94).into(),
+                popover: rgb(0x242320).into(),
+                popover_foreground: rgb(0xEDEBE6).into(),
+                border: rgb(0x35332F).into(),
+                border_soft: rgb(0x2C2A27).into(),
+                input: rgb(0x47443E).into(),
+                secondary: rgb(0x2A2926).into(),
+                secondary_foreground: rgb(0xE4E1DA).into(),
+                accent: rgb(0x2A2926).into(),
+                accent_foreground: rgb(0xEDEBE6).into(),
+                primary: rgb(0x7BA3E6).into(),
+                ring: rgb(0x7BA3E6).into(),
+                primary_foreground: rgb(0x0E121C).into(),
+                primary_soft: rgb(0x1D2431).into(),
+                primary_tint: rgb(0x243350).into(),
+                primary_line: rgb(0x35507E).into(),
+                primary_deep: rgb(0xA9C4F0).into(),
+                header_tint: rgb(0x1B212D).into(),
+                journal: rgb(0x55C2A0).into(),
+                destructive: rgb(0xE06055).into(),
+                destructive_foreground: rgb(0x1A0F0E).into(),
+                success: rgb(0x1B3B28).into(),
+                success_foreground: rgb(0x74D498).into(),
+                warning: rgb(0x3D3219).into(),
+                warning_foreground: rgb(0xE8C76A).into(),
+                error: rgb(0x3E1D1B).into(),
+                error_foreground: rgb(0xF0877E).into(),
+                orange: rgb(0xD9622B).into(),
+                amber: rgb(0xF59E0B).into(),
+            }
+        };
+
+        if scheme != ColorSchemeId::Paper {
+            let p = if scheme == ColorSchemeId::Custom {
+                parse_hex_color(custom_accent).unwrap_or_else(|| rgb(0x2F6FDC).into())
+            } else {
+                rgb(scheme.swatch_hex(dark)).into()
+            };
+            t.primary = p;
+            t.ring = p;
+            t.header_tint = mix_hsla(p, 0.04, t.background);
+            t.primary_soft = mix_hsla(p, 0.08, t.background);
+            t.primary_tint = mix_hsla(p, 0.15, t.background);
+            t.primary_line = mix_hsla(p, 0.30, t.background);
+            t.primary_deep = mix_hsla(p, if dark { 0.70 } else { 0.80 }, if dark { rgb(0xFFFFFF).into() } else { rgb(0x000000).into() });
+        }
+
+        t
+    }
+
+    pub fn sp(&self, v: f32) -> gpui::Pixels {
+        px(v * self.scale)
+    }
+
+    /// Card elevation shadow matching `raised-shadow` in `theme.ts`.
+    pub fn raised_shadow(&self) -> Vec<BoxShadow> {
+        if self.dark {
+            vec![
+                BoxShadow {
+                    color: rgba(0xFFFFFF0D).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                },
+                BoxShadow {
+                    color: rgba(0x00000040).into(),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                },
+                BoxShadow {
+                    color: rgba(0x00000059).into(),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(32.),
+                    spread_radius: px(0.),
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x23221F0D).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                },
+                BoxShadow {
+                    color: rgba(0x23221F0A).into(),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                },
+                BoxShadow {
+                    color: rgba(0x23221F14).into(),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(32.),
+                    spread_radius: px(0.),
+                },
+            ]
+        }
+    }
+
+    /// Sidebar selected treeitem shadow matching `pill-shadow` in `theme.ts`.
+    pub fn pill_shadow(&self) -> Vec<BoxShadow> {
+        if self.dark {
+            vec![
+                BoxShadow {
+                    color: rgba(0x0000004D).into(),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                },
+                BoxShadow {
+                    color: rgba(0x0000004D).into(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(0.),
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x23221F0F).into(),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                },
+                BoxShadow {
+                    color: rgba(0x23221F14).into(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(0.),
+                },
+            ]
+        }
+    }
+
+    pub fn pill_ring_color(&self) -> Hsla {
+        if self.dark {
+            rgba(0xFFFFFF12).into()
+        } else {
+            rgba(0x23221F0F).into()
+        }
+    }
+
+    /// Primary button glow matching `primary-shadow` in `theme.ts`.
+    pub fn primary_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: with_alpha(self.primary, 0.35),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+            },
+            BoxShadow {
+                color: with_alpha(self.primary, 0.25),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(14.),
+                spread_radius: px(0.),
+            },
+        ]
+    }
+
+    /// Small tab / chip shadow (`shadow-sm`).
+    pub fn sm_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: rgba(0x0000001A).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(3.),
+                spread_radius: px(0.),
+            },
+            BoxShadow {
+                color: rgba(0x00000014).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(-1.),
+            },
+        ]
+    }
+
+    /// Selected card ring + soft glow (`Card.tsx` lines 318-321).
+    pub fn selected_card_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: with_alpha(self.primary, 0.32),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(1.),
+            },
+            BoxShadow {
+                color: with_alpha(self.primary, 0.14),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+            },
+        ]
+    }
+}
+
+pub fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = (c.a * a).clamp(0.0, 1.0);
+    c
+}
+
+/// Linear sRGB color mix (`a * t + b * (1 - t)`), matching CSS `color-mix(in srgb, a pct%, b)`.
+pub fn mix_hsla(a: Hsla, t: f32, b: Hsla) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let ra: gpui::Rgba = a.into();
+    let rb: gpui::Rgba = b.into();
+    let alpha = ra.a * t + rb.a * (1.0 - t);
+    if alpha <= 0.0001 {
+        return Hsla::transparent_black();
+    }
+    let out = gpui::Rgba {
+        r: (ra.r * ra.a * t + rb.r * rb.a * (1.0 - t)) / alpha,
+        g: (ra.g * ra.a * t + rb.g * rb.a * (1.0 - t)) / alpha,
+        b: (ra.b * ra.a * t + rb.b * rb.a * (1.0 - t)) / alpha,
+        a: alpha,
+    };
+    out.into()
+}
+
+pub fn parse_hex_color(s: &str) -> Option<Hsla> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() == 6 {
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        Some(rgb(n).into())
+    } else if hex.len() == 8 {
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        Some(rgba(n).into())
+    } else if hex.len() == 3 {
+        let r = u32::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u32::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u32::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        Some(rgb((r << 16) | (g << 8) | b).into())
+    } else {
+        None
+    }
+}
+
+/// Deterministic Quiet Paper folder color (FNV-1a hash matching `sidebar/parts.tsx`).
+const FOLDER_COLORS: [u32; 7] = [
+    0x2B5FA8, 0xB2457A, 0xB76A12, 0x1F7A62, 0x6A4FC8, 0xC0532E, 0x5F6B7A,
+];
+
+pub fn collection_folder_color(key: &str, dark: bool) -> Hsla {
+    let mut h: u32 = 0x811c9dc5;
+    for b in key.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    let hex = FOLDER_COLORS[(h as usize) % FOLDER_COLORS.len()];
+    if !dark {
+        return rgb(hex).into();
+    }
+    let r = (((hex >> 16) & 0xFF) as f32 * 1.25).min(255.0) as u32;
+    let g = (((hex >> 8) & 0xFF) as f32 * 1.25).min(255.0) as u32;
+    let b = ((hex & 0xFF) as f32 * 1.25).min(255.0) as u32;
+    rgb((r << 16) | (g << 8) | b).into()
+}
+
+pub fn item_type_icon(item_type: &str) -> &'static str {
+    match item_type {
+        "journalArticle" => "file-text",
+        "magazineArticle" | "newspaperArticle" => "newspaper",
+        "book" => "book",
+        "bookSection" => "book-open",
+        "webpage" | "blogPost" => "globe",
+        "conferencePaper" => "presentation",
+        "thesis" => "graduation-cap",
+        "report" => "scroll-text",
+        "preprint" => "file-clock",
+        "note" => "sticky-note",
+        "attachment" => "paperclip",
+        _ => "file",
+    }
+}
+
+pub fn item_type_label(item_type: &str) -> &'static str {
+    match item_type {
+        "journalArticle" => "Journal Article",
+        "magazineArticle" => "Magazine Article",
+        "newspaperArticle" => "Newspaper Article",
+        "book" => "Book",
+        "bookSection" => "Book Section",
+        "webpage" => "Web Page",
+        "blogPost" => "Blog Post",
+        "conferencePaper" => "Conference Paper",
+        "thesis" => "Thesis",
+        "report" => "Report",
+        "preprint" => "Preprint",
+        "note" => "Note",
+        "attachment" => "Attachment",
+        _ => "Document",
+    }
+}
+
+pub fn attachment_icon(content_type: Option<&str>, link_mode: Option<&str>) -> &'static str {
+    let ct = content_type.unwrap_or("");
+    if ct.to_ascii_lowercase().contains("pdf") {
+        "file-text"
+    } else if ct.to_ascii_lowercase().contains("epub") {
+        "book-open"
+    } else if link_mode == Some("linked_url") {
+        "link"
+    } else {
+        "paperclip"
+    }
+}
+
+pub fn font_weight_medium() -> FontWeight {
+    FontWeight::MEDIUM
+}
+
+pub fn font_weight_semibold() -> FontWeight {
+    FontWeight::SEMIBOLD
+}

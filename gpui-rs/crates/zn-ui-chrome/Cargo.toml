@@ -1,0 +1,10 @@
+[package]
+name = "zn-ui-chrome"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-ui-state = { path = "../zn-ui-state" }

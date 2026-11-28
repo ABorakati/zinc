@@ -1,0 +1,7 @@
+[application]
+name = "zinc-gpui"
+default_platform = "desktop"
+
+[bundle]
+identifier = "dev.zinc.gpui"
+publisher = "Zinc"

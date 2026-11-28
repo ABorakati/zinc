@@ -1,0 +1,17 @@
+[package]
+name = "zn-ui-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+hayro.workspace = true
+image.workspace = true
+smallvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-ui-state = { path = "../zn-ui-state" }
+zn-pdf-annot.workspace = true
+zn-pdf.workspace = true

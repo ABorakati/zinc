@@ -1,0 +1,590 @@
+use gpui::{
+    Context, CursorStyle, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString, Window,
+    div, point, prelude::*, px,
+};
+use zn_ui_state::{ItemDetail, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_theme::{ThemeTokens, icon, item_type_icon, item_type_label, with_alpha};
+
+use crate::ItemPaneView;
+use crate::util::{
+    MAX_HEADER_AUTHORS, container_venue, data_str, has_pdf_attachment, header_authors,
+    primary_attachment, reader_button_label, venue_rest_parts,
+};
+
+pub const SECTIONS: &[(&str, &str, &str)] = &[
+    ("info", "Details", "info"),
+    ("abstract", "Abstract", "align-left"),
+    ("notes", "Notes", "sticky-note"),
+    ("attachments", "Files", "paperclip"),
+    ("collections", "Collections", "library"),
+    ("tags", "Tags", "tag"),
+    ("related", "Related", "link-2"),
+];
+
+pub fn section_index(id: &str) -> usize {
+    SECTIONS.iter().position(|(s, _, _)| *s == id).unwrap_or(0)
+}
+
+pub fn render_header(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let item_key = data_str(detail, "key").to_owned();
+    let item_type = data_str(detail, "itemType");
+    let type_icon = item_type_icon(item_type);
+    let type_label = item_type_label(item_type).to_uppercase();
+
+    let title = data_str(detail, "title").to_owned();
+    let doi = data_str(detail, "DOI").trim().to_owned();
+    let is_starred = detail.tags.iter().any(|t| t.tag == "Starred");
+
+    let authors = header_authors(detail);
+    let venue = container_venue(detail).to_owned();
+    let venue_rest = venue_rest_parts(detail);
+
+    let reader_att = primary_attachment(&detail.children).cloned();
+    let has_pdf = has_pdf_attachment(&detail.children);
+
+    let editing_title = view.state.read(cx).editing_field.as_deref() == Some("header:title");
+
+    // Item-type badge pill
+    let type_badge = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .bg(theme.primary_tint)
+        .px(px(10.))
+        .py(px(4.))
+        .child(icon(type_icon, 14., theme.primary_deep))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.primary_deep)
+                .whitespace_nowrap()
+                .child(type_label),
+        );
+
+    // Title (click-to-edit)
+    let title_block = if editing_title {
+        div()
+            .mt(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.ring)
+                    .bg(theme.background)
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(view.field_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("ip-title-save")
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(theme.primary)
+                            .px(px(10.))
+                            .cursor_pointer()
+                            .hover({
+                                let hover_bg = with_alpha(theme.primary, 0.9);
+                                move |s| s.bg(hover_bg)
+                            })
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.commit_field_edit(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary_foreground)
+                                    .child("Save"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ip-title-cancel")
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .hover({
+                                let hover_bg = theme.muted;
+                                move |s| s.bg(hover_bg)
+                            })
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.cancel_field_edit(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Cancel"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let current_title = title.clone();
+        let display_title = if title.is_empty() {
+            "Untitled".to_owned()
+        } else {
+            title.clone()
+        };
+        let title_color = if title.is_empty() {
+            with_alpha(theme.muted_foreground, 0.7)
+        } else {
+            theme.foreground
+        };
+        let hover_bg = with_alpha(theme.muted, 0.65);
+
+        div()
+            .id("ip-header-title")
+            .mt(px(10.))
+            .w_full()
+            .rounded(px(5.))
+            .px(px(6.))
+            .py(px(2.))
+            .cursor(CursorStyle::IBeam)
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.begin_field_edit("header:title", current_title.clone(), 17.0, window, cx);
+            }))
+            .child(
+                div()
+                    .font_family(theme.font_title.clone())
+                    .text_size(px(21. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(27. * theme.scale))
+                    .text_color(title_color)
+                    .child(display_title),
+            )
+            .into_any_element()
+    };
+
+    // Creators line (up to 6 + `+N` link)
+    let creators_block = if !authors.is_empty() {
+        let shown: Vec<&str> = authors
+            .iter()
+            .take(MAX_HEADER_AUTHORS)
+            .map(String::as_str)
+            .collect();
+        let extra = authors.len().saturating_sub(MAX_HEADER_AUTHORS);
+        let primary_color = theme.primary;
+        let primary_deep = theme.primary_deep;
+
+        Some(
+            div()
+                .mt(px(10.))
+                .px(px(6.))
+                .flex()
+                .items_start()
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13. * theme.scale))
+                        .line_height(px(19. * theme.scale))
+                        .text_color(theme.secondary_foreground)
+                        .child(shown.join(", ")),
+                )
+                .when(extra > 0, |row| {
+                    row.child(
+                        div()
+                            .id("ip-header-more-creators")
+                            .ml(px(6.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_size(px(13. * theme.scale))
+                            .line_height(px(19. * theme.scale))
+                            .text_color(primary_color)
+                            .hover(move |s| s.text_color(primary_deep))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.expanded_creators = true;
+                                this.jump_to_section("info", cx);
+                            }))
+                            .child(format!("+{extra}")),
+                    )
+                }),
+        )
+    } else {
+        None
+    };
+
+    // Publication / venue line
+    let venue_block = if !venue.is_empty() || !venue_rest.is_empty() {
+        let has_venue = !venue.is_empty();
+        Some(
+            div()
+                .mt(px(10.))
+                .px(px(6.))
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .w_full()
+                .when(has_venue, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(19. * theme.scale))
+                            .text_color(theme.journal)
+                            .child(venue.clone()),
+                    )
+                })
+                .children(venue_rest.iter().enumerate().map(|(i, part)| {
+                    let prefix = if i > 0 || has_venue { " · " } else { "" };
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .line_height(px(19. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{prefix}{part}"))
+                })),
+        )
+    } else {
+        None
+    };
+
+    // Action buttons row (w_full prevents Taffy wrap over-measurement in flex_col)
+    let mut actions_row = div()
+        .mt(px(14.))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.));
+
+    // 1. Primary Open PDF / EPUB / snapshot button
+    if let Some(att) = reader_att {
+        let label = reader_button_label(&att);
+        let att_key = att.key.clone();
+        let tab_title = if !title.is_empty() {
+            title.clone()
+        } else if !att.title.is_empty() {
+            att.title.clone()
+        } else {
+            "Reader".to_owned()
+        };
+        let parent_key = item_key.clone();
+        let hover_bg = with_alpha(theme.primary, 0.92);
+
+        actions_row = actions_row.child(
+            div()
+                .id("ip-action-open-reader")
+                .flex()
+                .flex_none()
+                .h(px(32.))
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(px(7.))
+                .px(px(14.))
+                .bg(theme.primary)
+                .shadow(theme.primary_shadow())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
+                    });
+                }))
+                .child(icon("book-open", 14., theme.primary_foreground))
+                .child(
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_foreground)
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        );
+    }
+
+    // 2. Outlined Cite button
+    {
+        let cite_key = item_key.clone();
+        let hover_bg = theme.muted;
+        actions_row = actions_row.child(
+            div()
+                .id("ip-action-cite")
+                .flex()
+                .flex_none()
+                .h(px(32.))
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(px(7.))
+                .px(px(12.))
+                .border_1()
+                .border_color(theme.input)
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.copy_citation(&cite_key, false, cx);
+                    });
+                }))
+                .child(icon("quote", 14., theme.foreground))
+                .child(
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child("Cite"),
+                ),
+        );
+    }
+
+    // 3. Tinted "Find full text" button when no PDF exists
+    if !has_pdf {
+        let hover_bg = theme.primary_tint;
+        actions_row = actions_row.child(
+            div()
+                .id("ip-action-find-fulltext")
+                .flex()
+                .flex_none()
+                .h(px(32.))
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(px(7.))
+                .px(px(12.))
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.primary_soft)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Find full text",
+                            Some("Looking up open-access PDF via DOI/Unpaywall…".into()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    });
+                }))
+                .child(icon("download", 14., theme.primary_deep))
+                .child(
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child("Find full text"),
+                ),
+        );
+    }
+
+    // 4. Square 32x32 ellipsis More button opening PopupMenuItem menu
+    {
+        let more_key = item_key.clone();
+        let more_doi = doi.clone();
+        let hover_bg = theme.muted;
+
+        actions_row = actions_row.child(
+            div()
+                .id("ip-action-more")
+                .flex()
+                .flex_none()
+                .size(px(32.))
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.input)
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
+                        cx.stop_propagation();
+                        let menu_items = vec![
+                            PopupMenuItem::Action {
+                                label: "Copy Bibliography".into(),
+                                icon: Some("list".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::CopyBibliography(more_key.clone()),
+                            },
+                            PopupMenuItem::Action {
+                                label: "Copy DOI".into(),
+                                icon: Some("copy".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: more_doi.is_empty(),
+                                action: MenuAction::CopyDoi(more_doi.clone()),
+                            },
+                            PopupMenuItem::Separator,
+                            PopupMenuItem::Action {
+                                label: if is_starred {
+                                    "Remove Star".into()
+                                } else {
+                                    "Star Item".into()
+                                },
+                                icon: Some("star".into()),
+                                shortcut: None,
+                                checked: is_starred,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::ToggleStar(more_key.clone()),
+                            },
+                            PopupMenuItem::Separator,
+                            PopupMenuItem::Action {
+                                label: "Move to Trash".into(),
+                                icon: Some("trash-2".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: true,
+                                disabled: false,
+                                action: MenuAction::MoveItemsToTrash(vec![more_key.clone()]),
+                            },
+                        ];
+                        let pos = point(
+                            (ev.position.x - px(188.)).max(px(8.)),
+                            ev.position.y + px(12.),
+                        );
+                        this.state.update(cx, |s, cx| {
+                            s.open_popup_menu(pos, 212.0, menu_items, cx);
+                        });
+                    }),
+                )
+                .child(icon("ellipsis", 14., theme.foreground)),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .px(px(20.))
+        .pt(px(20.))
+        .pb(px(16.))
+        .bg(theme.header_tint)
+        .rounded_t(px(14.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .child(div().flex().items_start().child(type_badge))
+        .child(title_block)
+        .when_some(creators_block, |d, el| d.child(el))
+        .when_some(venue_block, |d, el| d.child(el))
+        .child(actions_row)
+}
+
+pub fn render_section_tabs(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let active_section = view.state.read(cx).active_itempane_section.clone();
+    let notes_count = detail.children.iter().filter(|c| c.item_type == "note").count();
+    let files_count = detail
+        .children
+        .iter()
+        .filter(|c| c.item_type == "attachment")
+        .count();
+    let collections_count = detail.collections.len();
+    let tags_count = detail.tags.len();
+    let related_count = detail.related.as_ref().map(Vec::len).unwrap_or(0);
+
+    let count_for = |id: &str| -> usize {
+        match id {
+            "notes" => notes_count,
+            "attachments" => files_count,
+            "collections" => collections_count,
+            "tags" => tags_count,
+            "related" => related_count,
+            _ => 0,
+        }
+    };
+
+    div()
+        .flex()
+        .flex_none()
+        .w_full()
+        .h(px(38.))
+        .px(px(20.))
+        .gap(px(14.))
+        .items_center()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .children(SECTIONS.iter().map(|&(id, label, icon_name)| {
+            let active = active_section == id;
+            let cnt = count_for(id);
+            let border_color = if active {
+                theme.foreground
+            } else {
+                Hsla::transparent_black()
+            };
+            let fg = if active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+
+            div()
+                .id(SharedString::from(format!("ip-tab-{id}")))
+                .flex()
+                .flex_none()
+                .h(px(38.))
+                .items_center()
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(border_color)
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.jump_to_section(id, cx);
+                }))
+                .child(icon(icon_name, 14., fg))
+                .when(active, |tab| {
+                    tab.child(
+                        div()
+                            .ml(px(6.))
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                })
+                .when(cnt > 0, |tab| {
+                    tab.child(
+                        div()
+                            .ml(px(4.))
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(cnt.to_string()),
+                    )
+                })
+        }))
+}

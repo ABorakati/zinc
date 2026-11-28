@@ -1,0 +1,385 @@
+use zn_ui_state::{
+    AppState, GroupBy, ItemSummary, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode,
+    SortLevel,
+};
+
+use crate::groups::{field_str, is_starred, open_label};
+
+pub const SORT_OPTION_KEYS: &[&str] = &[
+    "title",
+    "creator",
+    "year",
+    "dateAdded",
+    "dateModified",
+    "itemType",
+    "publication",
+    "publisher",
+    "language",
+    "attachmentCount",
+    "noteCount",
+    "citationKey",
+    "DOI",
+];
+
+pub const TABLE_PICKER_COLUMNS: &[(&str, &str)] = &[
+    ("title", "Title"),
+    ("creator", "Creator"),
+    ("itemType", "Item Type"),
+    ("year", "Year"),
+    ("publicationTitle", "Publication"),
+    ("publisher", "Publisher"),
+    ("language", "Language"),
+    ("dateAdded", "Date Added"),
+    ("dateModified", "Date Modified"),
+    ("volume", "Volume"),
+    ("issue", "Issue"),
+    ("pages", "Pages"),
+    ("citationKey", "Citation Key"),
+    ("DOI", "DOI"),
+    ("attachments", "Attachments"),
+    ("notes", "Notes"),
+];
+
+pub fn column_label(id: &str) -> &'static str {
+    for &(k, lbl) in TABLE_PICKER_COLUMNS {
+        if k == id {
+            return lbl;
+        }
+    }
+    SortLevel::key_label(id)
+}
+
+fn action_item(
+    label: impl Into<String>,
+    icon: Option<&str>,
+    shortcut: Option<&str>,
+    checked: bool,
+    danger: bool,
+    disabled: bool,
+    action: MenuAction,
+) -> PopupMenuItem {
+    PopupMenuItem::Action {
+        label: label.into(),
+        icon: icon.map(str::to_owned),
+        shortcut: shortcut.map(str::to_owned),
+        checked,
+        danger,
+        disabled,
+        action,
+    }
+}
+
+pub fn quick_search_mode_menu(current: QuickSearchMode) -> Vec<PopupMenuItem> {
+    QuickSearchMode::ALL
+        .iter()
+        .map(|&m| {
+            action_item(
+                m.label(),
+                None,
+                None,
+                m == current,
+                false,
+                false,
+                MenuAction::SetQuickSearchMode(m),
+            )
+        })
+        .collect()
+}
+
+pub fn tools_menu() -> Vec<PopupMenuItem> {
+    vec![
+        action_item(
+            "Rebuild Search Index",
+            Some("refresh-cw"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::SyncNow,
+        ),
+        action_item(
+            "Customize Cards",
+            Some("sliders-horizontal"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenSettingsSection("appearance".into()),
+        ),
+        PopupMenuItem::Separator,
+        action_item(
+            "Settings…",
+            Some("settings"),
+            Some("Ctrl+,"),
+            false,
+            false,
+            false,
+            MenuAction::OpenSettingsSection("general".into()),
+        ),
+    ]
+}
+
+pub fn add_menu() -> Vec<PopupMenuItem> {
+    vec![
+        action_item(
+            "Add by Identifier (DOI/ISBN)…",
+            Some("wand-sparkles"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenAddByIdentifierDialog,
+        ),
+        PopupMenuItem::Separator,
+        PopupMenuItem::Heading("New Item".into()),
+        action_item(
+            "New Journal Article",
+            Some("file-text"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewItemDialog("journalArticle".into()),
+        ),
+        action_item(
+            "New Book",
+            Some("book"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewItemDialog("book".into()),
+        ),
+        action_item(
+            "New Conference Paper",
+            Some("presentation"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewItemDialog("conferencePaper".into()),
+        ),
+        action_item(
+            "New Preprint",
+            Some("file-clock"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewItemDialog("preprint".into()),
+        ),
+        action_item(
+            "New Web Page",
+            Some("globe"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewItemDialog("webpage".into()),
+        ),
+        PopupMenuItem::Separator,
+        action_item(
+            "New Collection…",
+            Some("folder-plus"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenNewCollectionDialog(None),
+        ),
+    ]
+}
+
+pub fn group_by_menu(current: GroupBy) -> Vec<PopupMenuItem> {
+    let mut out = vec![PopupMenuItem::Heading("Group by".into())];
+    for &g in GroupBy::ALL {
+        out.push(action_item(
+            g.label(),
+            None,
+            None,
+            g == current,
+            false,
+            false,
+            MenuAction::SetGroupBy(g),
+        ));
+    }
+    out
+}
+
+pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<PopupMenuItem> {
+    let mut out = vec![PopupMenuItem::Heading(format!("Sort level {} by", index + 1))];
+    for &k in SORT_OPTION_KEYS {
+        let dir = SortLevel::default_dir_for(k);
+        out.push(action_item(
+            SortLevel::key_label(k),
+            None,
+            None,
+            k == current_key,
+            false,
+            false,
+            MenuAction::SetSortLevel {
+                index,
+                key: k.to_owned(),
+                dir,
+            },
+        ));
+    }
+    if removable {
+        out.push(PopupMenuItem::Separator);
+        out.push(action_item(
+            "Remove level",
+            Some("trash-2"),
+            None,
+            false,
+            true,
+            false,
+            MenuAction::RemoveSortLevel { index },
+        ));
+    }
+    out
+}
+
+pub fn add_sort_level_menu(existing: &[SortLevel]) -> Vec<PopupMenuItem> {
+    let mut out = vec![PopupMenuItem::Heading("Then sort by".into())];
+    for &k in SORT_OPTION_KEYS {
+        if existing.iter().any(|l| l.key == k) {
+            continue;
+        }
+        out.push(action_item(
+            SortLevel::key_label(k),
+            None,
+            None,
+            false,
+            false,
+            false,
+            MenuAction::AddSortLevel { key: k.to_owned() },
+        ));
+    }
+    out
+}
+
+pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem> {
+    let in_trash = st.view == LibraryView::Trash;
+    let keys = if st.is_selected(&item.key) && st.selected_keys.len() > 1 {
+        st.selected_keys.clone()
+    } else {
+        vec![item.key.clone()]
+    };
+    let starred = is_starred(item);
+    let mut out = Vec::new();
+
+    if let Some(ref pa) = item.primary_attachment {
+        out.push(action_item(
+            open_label(&pa.content_type),
+            Some("file-text"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::OpenItemPrimary(item.key.clone()),
+        ));
+        out.push(PopupMenuItem::Separator);
+    }
+
+    out.push(action_item(
+        "Copy Citation",
+        Some("copy"),
+        Some("Ctrl+Shift+A"),
+        false,
+        false,
+        false,
+        MenuAction::CopyCitation(item.key.clone()),
+    ));
+    out.push(action_item(
+        "Copy Bibliography",
+        Some("quote"),
+        Some("Ctrl+Shift+C"),
+        false,
+        false,
+        false,
+        MenuAction::CopyBibliography(item.key.clone()),
+    ));
+
+    if let Some(doi) = field_str(item, "DOI") {
+        out.push(action_item(
+            "Copy DOI",
+            Some("link"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::CopyDoi(doi),
+        ));
+    }
+
+    out.push(PopupMenuItem::Separator);
+    out.push(action_item(
+        if starred { "Remove Star" } else { "Star Item" },
+        Some("star"),
+        None,
+        starred,
+        false,
+        false,
+        MenuAction::ToggleStar(item.key.clone()),
+    ));
+
+    out.push(PopupMenuItem::Separator);
+    if in_trash {
+        out.push(action_item(
+            if keys.len() > 1 {
+                format!("Restore {} Items", keys.len())
+            } else {
+                "Restore from Trash".into()
+            },
+            Some("rotate-ccw"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::RestoreItems(keys),
+        ));
+    } else {
+        out.push(action_item(
+            if keys.len() > 1 {
+                format!("Move {} Items to Trash", keys.len())
+            } else {
+                "Move to Trash".into()
+            },
+            Some("trash-2"),
+            Some("Del"),
+            false,
+            true,
+            false,
+            MenuAction::MoveItemsToTrash(keys),
+        ));
+    }
+
+    out
+}
+
+pub fn column_picker_menu(visible_columns: &[String]) -> Vec<PopupMenuItem> {
+    let mut out = vec![PopupMenuItem::Heading("Visible Columns".into())];
+    for &(id, label) in TABLE_PICKER_COLUMNS {
+        let checked = visible_columns.iter().any(|c| c == id);
+        out.push(action_item(
+            label,
+            None,
+            None,
+            checked,
+            false,
+            id == "title",
+            MenuAction::ToggleColumn(id.to_owned()),
+        ));
+    }
+    out.push(PopupMenuItem::Separator);
+    out.push(action_item(
+        "Restore Column Order",
+        Some("rotate-ccw"),
+        None,
+        false,
+        false,
+        false,
+        MenuAction::RestoreColumnOrder,
+    ));
+    out
+}
