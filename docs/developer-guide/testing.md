@@ -1,21 +1,35 @@
 # Testing
 
-Everything runs under Bun's test runner. There is no Node and no separate test tool. Typecheck with `bun check`, not `tsc`.
+Zinc's primary pure-Rust workspaces (`gpui-rs/` and `core/native/`) run under `cargo test`. The TypeScript core compatibility suite, Word sidebar/Office.js suites, and legacy `gpui-ui` frontend run under Bun's test runner (never Node). Typecheck TypeScript packages with `bun check`, not `tsc`.
 
-The same commands run in CI (`.github/workflows/ci.yml`). Set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `bun core/scripts/fetch-zotero-vendor.ts`, and the fulltext placeholder file.
+The same commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `bun core/scripts/fetch-zotero-vendor.ts`, and the fulltext placeholder file.
 
 ## The checks
 
+### Pure-Rust GPUI & shared core (primary)
+
 | Project | Command | Notes |
 | --- | --- | --- |
-| `core` | `cd core && bun check && bun test --timeout 30000` | Includes the quick fuzz suite |
-| `gpui-ui` | `cd gpui-ui && bun check && bun test --timeout 30000` | Logic and component tests; no app is started |
-| `gpui-ui`, the UI | `cd gpui-ui && bun run test:ui` | The real app, in the background, driven with real input (Windows and macOS). See [The UI harness](#the-ui-harness) |
-| `word/sidebar` | `cd word/sidebar && bun check && bun test` | The Word end-to-end tests skip unless enabled |
+| `gpui-rs` workspace | `cargo test --offline --manifest-path gpui-rs/Cargo.toml --workspace` | All 15 crates: UI state, PDF reader, Wasmtime plugins, E2E workflows (`zn-ui-tests`), Word/connector checks |
+| `gpui-rs` fuzz suite | `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust` | 8 deterministic pure-Rust fuzz targets (`ZN_FUZZ_RUNS`, `ZN_FUZZ_SEED`) |
+| `zn-gpui-web` (WASM) | `cargo check --offline --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target wasm32-unknown-unknown` | Verifies the browser & MV3 extension build on stable Rust (or `./gpui-rs/scripts/check-wasm.ps1`) |
+| `zn-bench` | `cargo run --release --manifest-path gpui-rs/Cargo.toml -p zn-bench -- <db-copy>` | Reproducible startup, search, PDF rasterization, Reading View reflow & memory benchmarks |
+| `core/native` workspace | `cargo test --offline --manifest-path core/native/Cargo.toml --workspace --target-dir core/native/target` | All 20 shared Rust core crates (`zn-db`, `zn-search`, `zn-pdf`, `zn-cite`, `zn-sync`, `zn-mcp`, ...) |
+| `zn-core-wasm` | `cargo check --offline --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --target-dir core/native/target` | Ensures the shared core stays portable to `wasm32` |
+
+### Bun, Word & legacy checks
+
+| Project | Command | Notes |
+| --- | --- | --- |
+| `core` | `cd core && bun check && bun test --timeout 30000` | Includes the quick TypeScript fuzz suite |
+| `gpui-ui` (legacy) | `cd gpui-ui && bun check && bun test --timeout 30000` | Legacy Bun/GPUIX logic and component tests; no app is started |
+| `gpui-ui` UI harness (legacy) | `cd gpui-ui && bun run test:ui` | Legacy packaged app driven with real input (Windows and macOS). See [The legacy UI harness](#the-ui-harness) |
+| `word/sidebar` | `cd word/sidebar && bun check && bun test` | Live Word COM tests (`word-e2e.test.ts`, `word-track.test.ts`) skip unless `ZN_WORD_E2E=1` |
+| `word/officejs` | `cd word/officejs && bun test` | Cross-platform Office.js host and citation formatting tests |
 | `word/addin` | `dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$TEMP/addin-out"` | `-o` keeps the build out of `word/dist` |
 | `connector-host` | `cd connector-host && bun run build && bun test` | Not in CI; the test needs the compiled exe |
 
-The same commands work on Linux and macOS, apart from the `word/addin` and `connector-host` rows, which are Windows only. The `--timeout 30000` matters on a cold Windows machine: a few translator tests copy about 750 files and exceed Bun's 5 s default.
+The Rust and Bun commands work on Windows, Linux, and macOS, apart from `word/addin`, live Word COM tests, and `connector-host`, which are Windows only. The `--timeout 30000` matters on a cold Windows machine: a few translator tests copy about 750 files and exceed Bun's 5 s default.
 
 `core/package.json` still has a `typecheck` script that calls `bunx tsc --noEmit`; use `bun check` instead, as CI does.
 
@@ -23,11 +37,15 @@ The same commands work on Linux and macOS, apart from the `word/addin` and `conn
 
 | Location | What |
 | --- | --- |
-| `core/test/**/*.test.ts` | Core unit and integration tests, one folder per area (`sync/`, `websync/`, `translate/`, `cite/`, `connector/`, `mcp/`, `zport/`, `update/`, ...) and top-level files such as `migrations.test.ts`, `api.test.ts`, `server.test.ts` and `item-index.test.ts` (`GET /api/items/index` must give each item's position exactly as `GET /api/items` lists it, for ten sorts, filters and views, and `-1` for an item outside the listing) |
+| `gpui-rs/crates/*/src/**` | Unit tests across all 15 pure-Rust GPUI crates |
+| `gpui-rs/crates/zn-ui-tests/tests/` | Headless E2E workflows (`end_to_end_workflows.rs`), Word/connector/tracked-changes & WASM integration tests (`connectors_and_wasm.rs`), and the 8-target pure-Rust fuzz suite (`fuzz_rust.rs`) |
+| `core/native/crates/*/src/**` | Unit and integration tests for all 20 shared Rust core crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-cite`, `zn-sync`, `zn-zport`, `zn-mcp`, ...) |
+| `core/test/**/*.test.ts` | Core unit and integration tests, one folder per area (`sync/`, `websync/`, `translate/`, `cite/`, `connector/`, `mcp/`, `zport/`, `update/`, ...) and top-level files such as `migrations.test.ts`, `api.test.ts`, `server.test.ts` and `item-index.test.ts` |
 | `core/test/fixture.ts` | Helpers that create a temporary library and insert items and attachments |
-| `core/test/fuzz/` | Property-based tests (fast-check) |
-| `gpui-ui/src/**/*.test.ts` | Pure-logic tests next to the code they test (`*.fuzz.test.ts` for fuzzed ones) |
-| `word/sidebar/test/` | Sidebar, field-code and agent tests, and the Word end-to-end tests |
+| `core/test/fuzz/` | TypeScript property-based tests (fast-check) |
+| `gpui-ui/src/**/*.test.ts` | Legacy GPUIX pure-logic tests (`*.fuzz.test.ts` for fuzzed ones) |
+| `word/sidebar/test/` | Sidebar, field-code, agent, and live Word COM end-to-end / Track Changes tests |
+| `word/officejs/test/` | Office.js task-pane host and formatting tests |
 | `connector-host/test/` | Native-messaging host tests |
 
 `core/bunfig.toml` preloads `core/test/tmp-preload.ts`. It points `os.tmpdir()` at one per-run folder under `%TEMP%` (`zn-test-run-<pid>-<time>`) and removes it afterwards, plus the folders of earlier runs whose process has ended, because several tests make large library copies. Tests only use temporary folders and databases, never your library, and never the network. The HTTP tests start their own server on a free port.
@@ -49,13 +67,19 @@ The first two rules are in `core/test/needs.ts`. To see what a CI machine sees, 
 
 ## Fuzzing
 
-The fuzz suite (`core/test/fuzz/*.fuzz.test.ts`, plus `gpui-ui/src/**/*.fuzz.test.ts`) feeds random and mutated input to code that reads untrusted data: importers, zip handling, Word field codes, the Better BibTeX formula parser, sync apply, the HTTP API and the saved-search compiler. The full table is in `core/test/fuzz/README.md`. It runs inside `bun test` with about 150 cases per property and a random seed per run.
+Zinc has two complementary fuzz suites:
+
+1. **Pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`): 8 deterministic, seed-replayable targets exercising BibTeX/RIS/NBIB/CSL/EndNote/MODS/RDF importers, SQLite FTS5 query parsing, plugin `.znplugin`/`.zip` & `manifest.json` installation, pure-Rust `hayro` PDF & Reading View extraction, `hayagriva` CSL formatting, Better BibTeX citekey generation, and Word tracked-changes payloads.
+   ```
+   ZN_FUZZ_RUNS=1000 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
+   ```
+2. **TypeScript fast-check fuzz suite** (`core/test/fuzz/*.fuzz.test.ts`, plus `gpui-ui/src/**/*.fuzz.test.ts`): feeds random and mutated input to importers, zip handling, Word field codes, the Better BibTeX formula parser, sync apply, the HTTP API, and the saved-search compiler. The full table is in `core/test/fuzz/README.md`. It runs inside `bun test` with about 150 cases per property and a random seed per run.
 
 | Variable | Effect |
 | --- | --- |
-| `ZN_FUZZ_RUNS` | Cases per property (default about 150) |
+| `ZN_FUZZ_RUNS` | Cases per property / target (default ~150 in TS, 250 in Rust) |
 | `ZN_FUZZ_SEED` | Fixed starting seed (default random) |
-| `ZN_FUZZ_PATH` | With a seed, replays one shrunk counterexample |
+| `ZN_FUZZ_PATH` | With a seed (TypeScript), replays one shrunk counterexample |
 
 ```
 cd core
@@ -63,13 +87,13 @@ bun test test/fuzz                       # normal
 ZN_FUZZ_RUNS=5000 bun test test/fuzz     # long run
 ```
 
-A failing property prints `[fuzz] FAILED <name>`, the shrunk counterexample and a `replay:` line:
+A failing TypeScript property prints `[fuzz] FAILED <name>`, the shrunk counterexample and a `replay:` line:
 
 ```
 ZN_FUZZ_SEED=123 ZN_FUZZ_PATH="4:2:1" bun test core/test/fuzz/<file> -t "<property name>"
 ```
 
-Run that line (with the real file and property name) to reproduce exactly the failing case. After fixing the bug, add the shrunk input as a plain `test()` in the same file so it stays covered without the fuzzer. A case that runs longer than its time box (3 s by default) fails; that is how hangs and quadratic blow-ups are caught. The Rust crate `gpui-ui/native/pdf` is not fuzzed.
+Run that line (with the real file and property name) to reproduce exactly the failing case. After fixing the bug, add the shrunk input as a plain `test()` in the same file so it stays covered without the fuzzer. A case that runs longer than its time box (3 s by default) fails; that is how hangs and quadratic blow-ups are caught.
 
 ## The UI harness
 
@@ -138,13 +162,14 @@ Other scripts in `gpui-ui/scripts/`: `scroll-test.tsx` and `scroll-bench.ts` (sc
 
 ### Word
 
-`word/sidebar/test/` has fast tests (`agent.test.ts`, `app.test.ts`, `fields.test.ts`, `popup.test.ts`) that run by default. The end-to-end tests drive the real add-in in a private invisible Word and are off by default:
+`word/sidebar/test/` has fast tests (`agent.test.ts`, `app.test.ts`, `fields.test.ts`, `popup.test.ts`) that run by default, and `word/officejs/test/` covers the cross-platform Office.js task-pane host and formatting logic. The live COM end-to-end tests drive the real add-in in a private invisible Word and are off by default:
 
 ```
 ZN_WORD_E2E=1 ZN_TEST_DB=<copy of a library> bun test test/word-e2e.test.ts
+ZN_WORD_E2E=1 bun test test/word-track.test.ts    # Track Changes / revisions suite
 ```
 
-The harness refuses to start while any `WINWORD.EXE` is running. `mcp-e2e.test.ts` tests the add-in's MCP server in two parts: set `ZN_MCP_E2E=1` for the HTTP layer and library tools (no Word), add `ZN_WORD_E2E=1` for the full citation flow. Build into a scratch folder and set `ZN_WORD_DIST=<dir>` so the tests never use the installed add-in in `word/dist`; the header of the test file lists the steps.
+The harness refuses to start while any `WINWORD.EXE` is running (rebuild `word/harness/ZoteroNextWord.Harness.csproj` in Release if harness methods change). `mcp-e2e.test.ts` tests the add-in's MCP server in two parts: set `ZN_MCP_E2E=1` for the HTTP layer and library tools (no Word), add `ZN_WORD_E2E=1` for the full citation flow. Build into a scratch folder and set `ZN_WORD_DIST=<dir>` so the tests never use the installed add-in in `word/dist`; the header of the test file lists the steps.
 
 ### Connector host
 
@@ -157,21 +182,21 @@ The harness refuses to start while any `WINWORD.EXE` is running. `mcp-e2e.test.t
 
 ## Continuous integration
 
-`ci.yml` runs on every push and pull request, and on manual dispatch. A newer push to the same ref cancels the run in progress. Bun is pinned to 1.4.5.
+- **`gpui-rs.yml`** runs on pushes, pull requests, and releases: builds and tests the 15-crate pure-Rust GPUI workspace across `windows-latest`, `ubuntu-latest`, and `macos-15`, runs `cargo check -p zn-gpui-web --target wasm32-unknown-unknown`, and publishes attested desktop binaries on tags.
+- **`web.yml`** builds the pure-Rust `zn-gpui-web` WebAssembly app (`gpui-rs/scripts/build-wasm-app.sh`) and deploys the Astro documentation site and live web demo to GitHub Pages.
+- **`ci.yml`** runs on every push and pull request (Bun pinned to 1.4.5) for the TypeScript `core`, legacy `gpui-ui`, `word/sidebar`, and `word/addin` checks:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
 | `core` | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core` and `word/sidebar`; fetch the vendored Zotero code (cached on the hash of `fetch-zotero-vendor.ts`); create the empty fulltext placeholder; `bun check`; `bun test --timeout 30000` |
 | `windows-rest` ("gpui-ui, word") | `windows-latest`, 20 min timeout | install `gpui-ui`, `core`, `word/sidebar`; `gpui-ui` `bun check` and `bun test --timeout 30000`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
 
-`ci.yml` never builds the Rust library, the executable, the installer or the connector host, and it never runs the screenshot scripts. The `core` job runs on Linux as well as Windows, so path and platform code in `core` must work on both (`core/src/platform-dirs.ts` takes the platform and environment as arguments so tests can resolve Linux and macOS paths from Windows).
+`ci.yml` never runs the screenshot scripts. The `core` job runs on Linux as well as Windows, so path and platform code in `core` must work on both (`core/src/platform-dirs.ts` takes the platform and environment as arguments so tests can resolve Linux and macOS paths from Windows).
 
-`macos.yml` runs on `macos-15` (Apple Silicon), by hand and on pushes to `main` that touch code that differs per OS (`gpui-ui/native/`, `gpui-ui/src/webview/`, `gpui-ui/src/shell/`, the PDF binding, the two print modules, `platform-dirs.ts`, `library-location.ts`, `gpui-ui/package.json` and its lock file). It runs `bun check` and `bun test --timeout 30000` in `core` and `gpui-ui`, builds `native/pdf` as a dylib, fetches PDFium, and runs `gpui-ui/scripts/smoke-native.ts`. It keeps the screenshots as the artifact `macos-smoke`.
+`macos.yml` and `desktop-packages.yml` remain for legacy `gpui-ui` smoke checks and packaging; see [Releasing](releasing.md#linux-and-macos-packages).
 
-`desktop-packages.yml` builds the AppImage and the disk image; see [Releasing](releasing.md#linux-and-macos-packages).
+### Native smoke test (legacy `gpui-ui`)
 
-### Native smoke test
+`bun gpui-ui/scripts/smoke-native.ts [outDir]` starts the legacy app window on the machine it runs on against a throw-away library with its own `APPDATA`. It opens a demo PDF in a reader tab and saves `library.png`, `reader.png` and `summary.json`. On Linux and macOS it also shows a test page in the web view, clips it, and prints pages 2 and 3 of the PDF to a file without a dialog (the file must have two pages). It exits 1 if the list did not load, the PDF library could not be used, the reader tab did not open, the web view did not come up or the print is wrong. It opens a visible window; do not click in it.
 
-`bun gpui-ui/scripts/smoke-native.ts [outDir]` starts the real app window on the machine it runs on (macOS in CI; it also works on Linux and Windows) against a throw-away library with its own `APPDATA`. It opens a demo PDF in a reader tab and saves `library.png`, `reader.png` and `summary.json`. On Linux and macOS it also shows a test page in the web view, clips it, and prints pages 2 and 3 of the PDF to a file without a dialog (the file must have two pages). It exits 1 if the list did not load, the PDF library could not be used, the reader tab did not open, the web view did not come up or the print is wrong. It opens a visible window; do not click in it.
-
-`fuzz-nightly.yml` runs at 03:17 UTC every day and on manual dispatch (inputs: cases per property, default 5000, and an optional fixed seed). It runs on `ubuntu-latest` with a 120 minute timeout, installs `core` and `word/sidebar`, fetches the vendored code, creates the placeholder, and runs `bun test --timeout 3600000 test/fuzz` in `core/` with `ZN_FUZZ_RUNS` and `ZN_FUZZ_SEED` set. Whether or not it fails, it extracts the `[fuzz] FAILED` and `replay:` lines into `failure-seeds.txt` and uploads the log and that file as the artifact `fuzz-failures-<run id>` for 30 days. To reproduce a nightly failure, take the replay line from the artifact.
+`fuzz-nightly.yml` runs at 03:17 UTC every day and on manual dispatch (inputs: cases per property, default 5000, and an optional fixed seed). It runs both the pure-Rust fuzz suite (`fuzz-rust`: `cargo test --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust`) and the TypeScript fuzz suite (`fuzz`: `bun test --timeout 3600000 test/fuzz` in `core/`) with `ZN_FUZZ_RUNS` and `ZN_FUZZ_SEED` set. Whether or not it fails, it uploads any failure seeds and logs as artifacts for 30 days.

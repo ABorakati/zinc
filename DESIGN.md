@@ -1,6 +1,6 @@
 ---
 name: Zinc
-description: The project website for a fast, native Windows reference manager, laid out as a library's journal room in the app's own Quiet Paper palette.
+description: The project website for a fast, cross-platform native reference manager, laid out as a library's journal room in the app's own Quiet Paper palette.
 colors:
   ground: "#F7F6F3"
   ground-2: "#F1EFEA"

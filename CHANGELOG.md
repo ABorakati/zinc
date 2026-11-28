@@ -9,6 +9,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Pure-Rust GPUI desktop app (`gpui-rs/`):** Zinc's desktop app now runs as a single pure-Rust binary (`zinc-gpui`) built directly on Zed's GPUI (`gpui` 1.30), linking the shared Rust core crates in-process with zero Bun or Node runtime. On a 12,454-item library, it reaches a usable library in 0.65 s (vs 16.3 s for Zotero 10) at 261 MB working set (194 MB private RAM, 4.1× lower than the earlier Bun AOT build).
+- **Pure-Rust PDF reader and sub-millisecond Reading View:** PDF rasterization, text extraction, and structured Reading View reflow now run in pure Rust on `hayro 0.8` without a PDFium binary (~15.9 ms per 2× HiDPI page, 0.46 ms Reading View reflow).
+- **Pure-Rust GPUI browser edition (`zn-gpui-web`):** the same Rust GPUI interface compiles to single-threaded WebAssembly (`gpui_web` + `gpui_wgpu`) backed by `@sqlite.org/sqlite-wasm` with IndexedDB persistence, bundled fonts/icons, in-memory `hayro` PDF rendering, and both standalone web and Chrome/Edge MV3 extension targets.
+- **Plugin Install and Uninstall in the Rust app:** Settings > Plugins and the Plugin Manager modal now support installing `.znplugin`/`.zip` archives, `manifest.json` files, or folders and removing plugins with an inline two-step confirmation, powered by the embedded Wasmtime runtime (`zn-wasm-runtime`).
+- **Pure-Rust property fuzz suite (`fuzz_rust`):** added 8 deterministic, seed-replayable fuzz targets in `gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs` (BibTeX/RIS/NBIB/CSL/EndNote/MODS/RDF importers, SQLite FTS5 query parser, plugin ZIP/manifest installer, PDF/Reading View extractor, CSL formatter, BBT citekeys, and Word tracked-changes payloads), wired into the nightly fuzz workflow.
+
+### Changed
+
+- **Self-contained `gpui-rs/assets/`:** fonts, Lucide icons, demo PDF, app icons, and `sqlite-wasm` assets now live directly under `gpui-rs/assets/`, decoupling the pure-Rust workspace from the legacy `gpui-ui/` directory.
+- **Website & live web demo:** updated the project website and `/demo/` to showcase the pure-Rust GPUI benchmarks and mount the live `zn-gpui-web` WebAssembly build with URL query support (`?theme=dark|light&open=demo&view=reading`).
+
+### Fixed
+
+- **WebAssembly narrow layout and HiDPI hit-testing:** auto-collapses the dual-pane layout below 760 px, widens the Settings navigation column so `"Diagnostics & Maintenance"` fits cleanly, and fixes a `1.25×` HiDPI canvas pointer-offset bug after viewport resizes.
+- **Word sidebar and website asset bundling:** stubbed `core/src/native.ts` for browser bundles so `word/sidebar/build.ts` and `website/scripts/sync-assets.ts` bundle cleanly without pulling `node:url` into browser code.
+
 ## [0.2.7.1] - 2026-11-23
 
 Fixes the Windows window layout of 0.2.7.
