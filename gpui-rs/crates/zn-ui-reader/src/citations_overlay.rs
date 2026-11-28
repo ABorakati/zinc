@@ -1,0 +1,1928 @@
+use std::collections::BTreeMap;
+
+use gpui::{
+    App, ClickEvent, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use zn_ui_theme::{ThemeTokens, divider, icon, icon_button, with_alpha};
+
+use crate::pdf_engine::{NormalizedRect, PdfDocumentData, TextWord};
+
+/// Horizontal gap (normalized page width) that separates independent text columns on a line.
+const COLUMN_GAP_THRESHOLD: f32 = 0.08;
+/// Left-margin threshold for recognizing bibliography `[N]` entries and figure/table captions.
+const LEFT_MARGIN_MAX_X: f32 = 0.16;
+/// Maximum valid 1-based reference index for inline numeric citations.
+const MAX_REF_INDEX: usize = 500;
+/// Maximum number of reference indices expanded from a single numeric range (e.g. `[1–12]`).
+const MAX_RANGE_EXPAND: usize = 12;
+
+/// Detected inline numeric or author-year citation on a PDF page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineCitationHit {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub raw_text: String,
+    /// 1-based indices into the document's reference list.
+    pub ref_indices: Vec<usize>,
+}
+
+/// Detected in-text mention of a figure or table (e.g. `"Figure 1"`, `"Fig. 2"`, `"Table 1"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FigureMentionHit {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub label: String,
+    /// `"figure"` or `"table"`.
+    pub kind: String,
+    pub number: usize,
+}
+
+/// Detected clickable URL or DOI in extracted PDF text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfLinkHit {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub target_url: String,
+}
+
+/// Per-page document intelligence hits extracted from `PdfDocumentData::page_words`.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentIntelligence {
+    pub citations_by_page: Vec<Vec<InlineCitationHit>>,
+    pub mentions_by_page: Vec<Vec<FigureMentionHit>>,
+    pub links_by_page: Vec<Vec<PdfLinkHit>>,
+}
+
+/// Active floating reader popover anchored to a clicked citation or figure/table mention.
+#[derive(Debug, Clone)]
+pub enum ActiveReaderPopover {
+    Citation {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        raw_text: String,
+        ref_indices: Vec<usize>,
+    },
+    FigureMention {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        label: String,
+        caption: String,
+        target_page: usize,
+    },
+}
+
+/// Lightweight display projection of a resolved reference for floating popovers.
+#[derive(Debug, Clone)]
+pub struct PopoverRefView {
+    pub index: usize,
+    pub title: String,
+    pub meta: String,
+    pub doi: Option<String>,
+    pub in_library_key: Option<String>,
+    pub bib_page: Option<usize>,
+}
+
+/// User actions emitted by controls inside the floating citation / figure popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopoverAction {
+    Close,
+    ShowInReferences(usize),
+    JumpToPage(usize),
+    OpenLibraryItem(String),
+    AddRefIndexToLibrary(usize),
+    OpenExternalUrl(String),
+}
+
+impl DocumentIntelligence {
+    /// Create an empty intelligence structure sized for `page_count` pages.
+    pub fn empty(page_count: usize) -> Self {
+        Self {
+            citations_by_page: vec![Vec::new(); page_count],
+            mentions_by_page: vec![Vec::new(); page_count],
+            links_by_page: vec![Vec::new(); page_count],
+        }
+    }
+
+    pub fn citations_on_page(&self, page_index: usize) -> &[InlineCitationHit] {
+        self.citations_by_page
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn mentions_on_page(&self, page_index: usize) -> &[FigureMentionHit] {
+        self.mentions_by_page
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn links_on_page(&self, page_index: usize) -> &[PdfLinkHit] {
+        self.links_by_page
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Analyze extracted PDF word layers across all pages for inline citations,
+    /// figure/table mentions, and clickable URLs/DOIs.
+    ///
+    /// `author_year_index` entries are `(ref_index_1_based, first_author_surname_lower, optional_year)`.
+    pub fn analyze(
+        doc: &PdfDocumentData,
+        author_year_index: &[(usize, String, Option<String>)],
+    ) -> Self {
+        let page_count = doc.page_words.len().max(doc.page_dims.len());
+        let mut citations_by_page = Vec::with_capacity(page_count);
+        let mut mentions_by_page = Vec::with_capacity(page_count);
+        let mut links_by_page = Vec::with_capacity(page_count);
+
+        let normalized_ay: Vec<AuthorYearEntry> = author_year_index
+            .iter()
+            .filter_map(|(idx, surname, year)| {
+                let s = surname.trim().to_lowercase();
+                if s.chars().count() < 2 || *idx == 0 {
+                    return None;
+                }
+                let y = year.as_deref().and_then(extract_four_digit_year);
+                Some(AuthorYearEntry {
+                    ref_index: *idx,
+                    surname_lower: s,
+                    year: y,
+                })
+            })
+            .collect();
+
+        let mut in_references_pages = false;
+
+        for page_index in 0..page_count {
+            let words = doc
+                .page_words
+                .get(page_index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if words.is_empty() {
+                citations_by_page.push(Vec::new());
+                mentions_by_page.push(Vec::new());
+                links_by_page.push(Vec::new());
+                continue;
+            }
+
+            let lines = group_words_into_lines(words);
+
+            // Identify if this page contains a References / Bibliography heading.
+            let mut ref_heading_y: Option<f32> = None;
+            let mut appendix_heading_y: Option<f32> = None;
+            for line_words in &lines {
+                let text = join_words_plain(line_words);
+                let line_y = line_words.first().map_or(0.0, |w| w.y);
+                if ref_heading_y.is_none() && is_references_heading(&text) {
+                    ref_heading_y = Some(line_y);
+                } else if in_references_pages
+                    && appendix_heading_y.is_none()
+                    && is_appendix_heading(&text)
+                {
+                    appendix_heading_y = Some(line_y);
+                }
+            }
+            let page_has_ref_heading = ref_heading_y.is_some();
+
+            let mut page_citations = Vec::new();
+            let mut page_mentions = Vec::new();
+            let mut page_links = Vec::new();
+
+            for line_words in &lines {
+                let segments = split_line_into_segments(line_words);
+                for seg in segments {
+                    if seg.words.is_empty() {
+                        continue;
+                    }
+                    let first_x = seg.words[0].x;
+                    let line_y = seg.words[0].y;
+
+                    let in_bib_region = if let Some(hy) = ref_heading_y {
+                        line_y >= hy - 0.005
+                    } else if in_references_pages {
+                        appendix_heading_y.is_none_or(|ay| line_y < ay - 0.005)
+                    } else {
+                        false
+                    };
+
+                    let skip_bib_numbered = (page_has_ref_heading || in_bib_region)
+                        && in_bib_region
+                        && first_x < LEFT_MARGIN_MAX_X
+                        && line_starts_with_bracket_number(&seg.text);
+
+                    // 1. Numeric inline citations: [1], [1,2], [1, 2], [1-3], [1–3]
+                    if !skip_bib_numbered {
+                        detect_numeric_citations(page_index, &seg, &mut page_citations);
+                    }
+
+                    // 2. Author-year inline citations: (Smith et al., 2020), (Borakati & Vance, 2026)
+                    if !in_bib_region && !normalized_ay.is_empty() {
+                        detect_author_year_citations(
+                            page_index,
+                            &seg,
+                            &normalized_ay,
+                            &mut page_citations,
+                        );
+                    }
+
+                    // 3. Figure & Table mentions: Figure 1, Fig. 1, Table 1
+                    if !in_bib_region {
+                        detect_figure_mentions(page_index, &seg, &mut page_mentions);
+                    }
+
+                    // 4. Clickable URLs & DOIs (also scanned inside bibliography entries)
+                    detect_links(page_index, &seg, &mut page_links);
+                }
+            }
+
+            if page_has_ref_heading {
+                in_references_pages = true;
+            } else if appendix_heading_y.is_some() {
+                in_references_pages = false;
+            }
+
+            citations_by_page.push(page_citations);
+            mentions_by_page.push(page_mentions);
+            links_by_page.push(page_links);
+        }
+
+        Self {
+            citations_by_page,
+            mentions_by_page,
+            links_by_page,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Line & segment geometry helpers
+// ------------------------------------------------------------------------------------------------
+
+struct AuthorYearEntry {
+    ref_index: usize,
+    surname_lower: String,
+    year: Option<u16>,
+}
+
+struct WordSpan {
+    word_idx: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+struct LineSegment<'a> {
+    words: Vec<&'a TextWord>,
+    text: String,
+    spans: Vec<WordSpan>,
+}
+
+fn group_words_into_lines(words: &[TextWord]) -> Vec<Vec<&TextWord>> {
+    let mut by_line: BTreeMap<u32, Vec<&TextWord>> = BTreeMap::new();
+    for w in words {
+        if !w.text.trim().is_empty() {
+            by_line.entry(w.line).or_default().push(w);
+        }
+    }
+    let mut lines: Vec<Vec<&TextWord>> = by_line.into_values().collect();
+    for line in &mut lines {
+        line.sort_by(|a, b| a.x.total_cmp(&b.x));
+    }
+    lines
+}
+
+fn join_words_plain(words: &[&TextWord]) -> String {
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w.text.trim());
+    }
+    out
+}
+
+fn split_line_into_segments<'a>(line_words: &[&'a TextWord]) -> Vec<LineSegment<'a>> {
+    let mut segments = Vec::new();
+    if line_words.is_empty() {
+        return segments;
+    }
+
+    let mut start = 0usize;
+    for i in 1..line_words.len() {
+        let prev = line_words[i - 1];
+        let curr = line_words[i];
+        let gap = curr.x - (prev.x + prev.w);
+        if gap > COLUMN_GAP_THRESHOLD {
+            segments.push(build_segment(&line_words[start..i]));
+            start = i;
+        }
+    }
+    segments.push(build_segment(&line_words[start..]));
+    segments
+}
+
+fn build_segment<'a>(words: &[&'a TextWord]) -> LineSegment<'a> {
+    let mut text = String::new();
+    let mut spans = Vec::with_capacity(words.len());
+    for (idx, w) in words.iter().enumerate() {
+        if idx > 0 {
+            text.push(' ');
+        }
+        let trimmed = w.text.trim();
+        let byte_start = text.len();
+        text.push_str(trimmed);
+        let byte_end = text.len();
+        spans.push(WordSpan {
+            word_idx: idx,
+            byte_start,
+            byte_end,
+        });
+    }
+    LineSegment {
+        words: words.to_vec(),
+        text,
+        spans,
+    }
+}
+
+/// Compute a tight normalized bounding box for `[start_byte, end_byte)` within a `LineSegment`.
+fn rect_for_byte_span(seg: &LineSegment<'_>, start_byte: usize, end_byte: usize) -> NormalizedRect {
+    let mut x0 = f32::MAX;
+    let mut y0 = f32::MAX;
+    let mut x1 = f32::MIN;
+    let mut y1 = f32::MIN;
+    let mut any = false;
+
+    for sp in &seg.spans {
+        if sp.byte_end <= start_byte || sp.byte_start >= end_byte {
+            continue;
+        }
+        let w = seg.words[sp.word_idx];
+        let word_str = &seg.text[sp.byte_start..sp.byte_end];
+        let total_chars = word_str.chars().count().max(1) as f32;
+
+        let local_start = start_byte.saturating_sub(sp.byte_start).min(word_str.len());
+        let local_end = end_byte.saturating_sub(sp.byte_start).min(word_str.len());
+
+        let c_start = if word_str.is_char_boundary(local_start) {
+            word_str[..local_start].chars().count() as f32
+        } else {
+            0.0
+        };
+        let c_end = if word_str.is_char_boundary(local_end) {
+            word_str[..local_end].chars().count() as f32
+        } else {
+            total_chars
+        };
+
+        let frac0 = (c_start / total_chars).clamp(0.0, 1.0);
+        let frac1 = (c_end / total_chars).clamp(frac0, 1.0);
+
+        let wx0 = w.x + w.w * frac0;
+        let wx1 = w.x + w.w * frac1;
+        x0 = x0.min(wx0);
+        y0 = y0.min(w.y);
+        x1 = x1.max(wx1);
+        y1 = y1.max(w.y + w.h);
+        any = true;
+    }
+
+    if !any {
+        let fallback = seg.words[0];
+        return NormalizedRect {
+            x: fallback.x.clamp(0.0, 1.0),
+            y: fallback.y.clamp(0.0, 1.0),
+            w: fallback.w.max(0.004).clamp(0.0, 1.0),
+            h: fallback.h.max(0.008).clamp(0.0, 1.0),
+        };
+    }
+
+    let x = x0.clamp(0.0, 1.0);
+    let y = y0.clamp(0.0, 1.0);
+    NormalizedRect {
+        x,
+        y,
+        w: (x1 - x0).max(0.004).min(1.0 - x),
+        h: (y1 - y0).max(0.008).min(1.0 - y),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Section heading & bibliography entry heuristics
+// ------------------------------------------------------------------------------------------------
+
+fn is_references_heading(line_text: &str) -> bool {
+    let trimmed = line_text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() > 6 {
+        return false;
+    }
+    let mut s = trimmed.trim_end_matches(':').trim();
+    // Strip optional leading section index like "5." or "IV." or "7 "
+    if let Some((first, rest)) = s.split_once(char::is_whitespace) {
+        let first_clean = first.trim_end_matches('.');
+        let is_sec_num = !first_clean.is_empty()
+            && first_clean.len() <= 4
+            && (first_clean.chars().all(|c| c.is_ascii_digit())
+                || first_clean
+                    .chars()
+                    .all(|c| matches!(c, 'I' | 'V' | 'X' | 'i' | 'v' | 'x')));
+        if is_sec_num {
+            s = rest.trim();
+        }
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "references"
+            | "reference"
+            | "reference list"
+            | "bibliography"
+            | "literature cited"
+            | "works cited"
+            | "notes and references"
+            | "references and notes"
+    )
+}
+
+fn is_appendix_heading(line_text: &str) -> bool {
+    let trimmed = line_text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() > 6 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "appendix"
+        || lower.starts_with("appendix ")
+        || lower.starts_with("appendices")
+        || lower.starts_with("supplementary")
+}
+
+fn line_starts_with_bracket_number(line_text: &str) -> bool {
+    let trimmed = line_text.trim_start();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    let inner = rest[..close].trim();
+    !inner.is_empty()
+        && inner.len() <= 3
+        && inner.chars().all(|c| c.is_ascii_digit())
+        && inner
+            .parse::<usize>()
+            .is_ok_and(|n| (1..=MAX_REF_INDEX).contains(&n))
+}
+
+// ------------------------------------------------------------------------------------------------
+// 1. Numeric inline citation detection
+// ------------------------------------------------------------------------------------------------
+
+fn is_citation_dash(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}'
+    )
+}
+
+/// Parse the inner text of a bracketed numeric citation (e.g. `"1"`, `"1, 2"`, `"1–3"`, `"1, 3-5"`).
+/// Expands ranges up to `MAX_RANGE_EXPAND` (12) items and validates `1..=500`.
+pub(crate) fn parse_numeric_citation_inner(inner: &str) -> Vec<usize> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_digit() || c.is_whitespace() || c == ',' || c == ';' || is_citation_dash(c)
+    }) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for part in trimmed.split([',', ';']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let pieces: Vec<&str> = p
+            .split(is_citation_dash)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match pieces.as_slice() {
+            [single] => {
+                let Ok(n) = single.parse::<usize>() else {
+                    return Vec::new();
+                };
+                if !(1..=MAX_REF_INDEX).contains(&n) {
+                    return Vec::new();
+                }
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            [start_s, end_s] => {
+                let (Ok(a), Ok(b)) = (start_s.parse::<usize>(), end_s.parse::<usize>()) else {
+                    return Vec::new();
+                };
+                if !(1..=MAX_REF_INDEX).contains(&a)
+                    || !(1..=MAX_REF_INDEX).contains(&b)
+                    || b < a
+                    || (b - a + 1) > MAX_RANGE_EXPAND
+                {
+                    return Vec::new();
+                }
+                for n in a..=b {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
+fn detect_numeric_citations(
+    page_index: usize,
+    seg: &LineSegment<'_>,
+    out: &mut Vec<InlineCitationHit>,
+) {
+    let bytes = seg.text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let open = i;
+        let mut j = i + 1;
+        let mut found_close = None;
+        while j < bytes.len() && j - open <= 48 {
+            if bytes[j] == b'[' {
+                // Restart from inner bracket (e.g. "[see [1]]")
+                break;
+            }
+            if bytes[j] == b']' {
+                found_close = Some(j);
+                break;
+            }
+            j += 1;
+        }
+
+        if let Some(close) = found_close {
+            let inner = &seg.text[open + 1..close];
+            let ref_indices = parse_numeric_citation_inner(inner);
+            if !ref_indices.is_empty() {
+                let raw_text = seg.text[open..=close].to_owned();
+                let rect = rect_for_byte_span(seg, open, close + 1);
+                out.push(InlineCitationHit {
+                    page_index,
+                    rect,
+                    raw_text,
+                    ref_indices,
+                });
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 2. Author-year inline citation detection
+// ------------------------------------------------------------------------------------------------
+
+fn extract_four_digit_year(s: &str) -> Option<u16> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 4 {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(y) = s[i..i + 4].parse::<u16>() {
+                    if (1800..=2099).contains(&y) {
+                        return Some(y);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_all_years(s: &str) -> Vec<u16> {
+    let mut years = Vec::new();
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return years;
+    }
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(y) = s[i..i + 4].parse::<u16>() {
+                    if (1800..=2099).contains(&y) && !years.contains(&y) {
+                        years.push(y);
+                    }
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    years
+}
+
+fn contains_whole_phrase(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() || haystack_lower.len() < needle_lower.len() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack_lower[search_from..].find(needle_lower) {
+        let start = search_from + rel;
+        let end = start + needle_lower.len();
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        // Advance by one UTF-8 character.
+        if let Some(ch) = haystack_lower[start..].chars().next() {
+            search_from = start + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_pure_year_parenthetical(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let years = extract_all_years(trimmed);
+    if years.is_empty() {
+        return false;
+    }
+    // Allow digits, optional single lowercase suffix letters (2020a), commas, spaces, semicolons.
+    trimmed.chars().all(|c| {
+        c.is_ascii_digit() || c.is_ascii_lowercase() || c.is_whitespace() || c == ',' || c == ';'
+    })
+}
+
+fn detect_author_year_citations(
+    page_index: usize,
+    seg: &LineSegment<'_>,
+    index: &[AuthorYearEntry],
+    out: &mut Vec<InlineCitationHit>,
+) {
+    let text = &seg.text;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let open = i;
+        let mut close_opt = None;
+        let mut j = i + 1;
+        while j < bytes.len() && j - open <= 180 {
+            if bytes[j] == b'(' {
+                break;
+            }
+            if bytes[j] == b')' {
+                close_opt = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(close) = close_opt else {
+            i += 1;
+            continue;
+        };
+
+        let inner = &text[open + 1..close];
+        let inner_years = extract_all_years(inner);
+        if inner_years.is_empty() {
+            i = close + 1;
+            continue;
+        }
+
+        // Case A: Parenthetical citation like "(Smith et al., 2020)" or "(Smith, 2020; Vance, 2026)"
+        let mut matched_refs: Vec<usize> = Vec::new();
+        for clause in inner.split(';') {
+            let clause_years = extract_all_years(clause);
+            if clause_years.is_empty() {
+                continue;
+            }
+            let clause_lower = clause.to_lowercase();
+            for entry in index {
+                let year_ok = match entry.year {
+                    Some(y) => clause_years.contains(&y),
+                    None => true,
+                };
+                if year_ok
+                    && contains_whole_phrase(&clause_lower, &entry.surname_lower)
+                    && !matched_refs.contains(&entry.ref_index)
+                {
+                    matched_refs.push(entry.ref_index);
+                }
+            }
+        }
+
+        if !matched_refs.is_empty() {
+            let raw_text = text[open..=close].to_owned();
+            let rect = rect_for_byte_span(seg, open, close + 1);
+            out.push(InlineCitationHit {
+                page_index,
+                rect,
+                raw_text,
+                ref_indices: matched_refs,
+            });
+            i = close + 1;
+            continue;
+        }
+
+        // Case B: Narrative citation like "Smith et al. (2020)" or "Borakati & Vance (2026)"
+        if is_pure_year_parenthetical(inner) && open > 0 {
+            let prefix = &text[..open];
+            let tokens = tokenize_with_offsets(prefix);
+            let window_start = tokens.len().saturating_sub(6);
+            let recent = &tokens[window_start..];
+
+            let mut narrative_refs: Vec<usize> = Vec::new();
+            let mut match_start_byte: Option<usize> = None;
+
+            for &(tok_start, _tok_end, tok_str) in recent.iter().rev() {
+                // Stop scanning backward across sentence/clause boundaries (except "al." / "et").
+                let clean_tok = tok_str.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+                if tok_str.ends_with(';') || tok_str.ends_with(')') || tok_str.ends_with(']') {
+                    break;
+                }
+                if tok_str.ends_with('.')
+                    && !clean_tok.eq_ignore_ascii_case("al")
+                    && !clean_tok.eq_ignore_ascii_case("et")
+                {
+                    break;
+                }
+                let tok_lower = clean_tok.to_lowercase();
+                if tok_lower.len() < 2 {
+                    continue;
+                }
+                for entry in index {
+                    let year_ok = match entry.year {
+                        Some(y) => inner_years.contains(&y),
+                        None => true,
+                    };
+                    if year_ok && tok_lower == entry.surname_lower {
+                        if !narrative_refs.contains(&entry.ref_index) {
+                            narrative_refs.push(entry.ref_index);
+                        }
+                        match_start_byte = Some(
+                            match_start_byte.map_or(tok_start, |prev: usize| prev.min(tok_start)),
+                        );
+                    }
+                }
+            }
+
+            if let (false, Some(start_b)) = (narrative_refs.is_empty(), match_start_byte) {
+                let raw_text = text[start_b..=close].to_owned();
+                let rect = rect_for_byte_span(seg, start_b, close + 1);
+                out.push(InlineCitationHit {
+                    page_index,
+                    rect,
+                    raw_text,
+                    ref_indices: narrative_refs,
+                });
+            }
+        }
+
+        i = close + 1;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 3. Figure & Table mention detection
+// ------------------------------------------------------------------------------------------------
+
+fn tokenize_with_offsets(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut in_tok = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if in_tok {
+                out.push((start, idx, &s[start..idx]));
+                in_tok = false;
+            }
+        } else if !in_tok {
+            start = idx;
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        out.push((start, s.len(), &s[start..]));
+    }
+    out
+}
+
+fn strip_leading_punct(s: &str) -> (usize, &str) {
+    let mut offset = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, '(' | '[' | '{' | '"' | '\'' | '“' | '‘') {
+            offset = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (offset, &s[offset..])
+}
+
+/// Parse a leading figure/table number (`1..=200`), optional single panel letter (`a`/`A`),
+/// and return `(number, end_offset_within_tok, followed_by_dot_or_colon)`.
+fn parse_mention_number(tok: &str) -> Option<(usize, usize, bool)> {
+    let bytes = tok.as_bytes();
+    let mut digit_end = 0usize;
+    while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+        digit_end += 1;
+    }
+    if digit_end == 0 || digit_end > 3 {
+        return None;
+    }
+    let num: usize = tok[..digit_end].parse().ok()?;
+    if !(1..=200).contains(&num) {
+        return None;
+    }
+
+    let mut end = digit_end;
+    let rest = &tok[digit_end..];
+    // Optional single panel letter (e.g. "2a", "2B"), provided it is not followed by another letter.
+    let mut chars = rest.chars();
+    if let Some(c1) = chars.next() {
+        if c1.is_ascii_alphabetic() {
+            let next_is_alnum = chars.next().is_some_and(|c2| c2.is_ascii_alphanumeric());
+            if next_is_alnum {
+                return None;
+            }
+            end += c1.len_utf8();
+        }
+    }
+
+    let after = &tok[end..];
+    if let Some(first_after) = after.chars().next() {
+        if first_after.is_alphanumeric() {
+            return None;
+        }
+        let followed_by_dot_or_colon = first_after == '.' || first_after == ':';
+        Some((num, end, followed_by_dot_or_colon))
+    } else {
+        Some((num, end, false))
+    }
+}
+
+fn classify_mention_keyword(word: &str) -> Option<(&'static str, bool)> {
+    match word.to_ascii_lowercase().as_str() {
+        "figure" | "fig" | "fig." => Some(("figure", false)),
+        "figures" | "figs" | "figs." => Some(("figure", true)),
+        "table" | "tab" | "tab." => Some(("table", false)),
+        "tables" | "tabs" | "tabs." => Some(("table", true)),
+        _ => None,
+    }
+}
+
+fn detect_figure_mentions(
+    page_index: usize,
+    seg: &LineSegment<'_>,
+    out: &mut Vec<FigureMentionHit>,
+) {
+    let tokens = tokenize_with_offsets(&seg.text);
+    if tokens.is_empty() {
+        return;
+    }
+    let first_word_x = seg.words.first().map_or(1.0, |w| w.x);
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let (tok_start, _tok_end, raw_tok) = tokens[i];
+        let (lead_off, trimmed) = strip_leading_punct(raw_tok);
+        let kw_start = tok_start + lead_off;
+
+        // Support compact forms like "Fig.1" or "Tab.2" with no space.
+        let lower_trimmed = trimmed.to_ascii_lowercase();
+        let compact = if let Some(rest) = lower_trimmed
+            .strip_prefix("fig.")
+            .filter(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        {
+            Some(("figure", false, trimmed.len() - rest.len()))
+        } else if let Some(rest) = lower_trimmed
+            .strip_prefix("tab.")
+            .filter(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        {
+            Some(("table", false, trimmed.len() - rest.len()))
+        } else {
+            None
+        };
+
+        if let Some((kind, _plural, num_rel_off)) = compact {
+            let num_slice = &trimmed[num_rel_off..];
+            if let Some((number, num_end, dot_or_colon)) = parse_mention_number(num_slice) {
+                let is_caption_header =
+                    i == 0 && lead_off == 0 && first_word_x < LEFT_MARGIN_MAX_X && dot_or_colon;
+                if !is_caption_header {
+                    let end_byte = kw_start + num_rel_off + num_end;
+                    let label = format!(
+                        "{} {}",
+                        if kind == "table" { "Table" } else { "Figure" },
+                        number
+                    );
+                    out.push(FigureMentionHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, kw_start, end_byte),
+                        label,
+                        kind: kind.to_owned(),
+                        number,
+                    });
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        let Some((kind, is_plural)) = classify_mention_keyword(trimmed) else {
+            i += 1;
+            continue;
+        };
+
+        if i + 1 >= tokens.len() {
+            break;
+        }
+        let (next_start, _next_end, next_tok) = tokens[i + 1];
+        let Some((number, num_end, dot_or_colon)) = parse_mention_number(next_tok) else {
+            i += 1;
+            continue;
+        };
+
+        // Also check if a standalone ":" or "." follows as the next token (e.g. "Figure 1 : ...")
+        let next_tok_is_colon = tokens
+            .get(i + 2)
+            .is_some_and(|t| t.2.starts_with(':') || t.2 == ".");
+        let is_caption_header = i == 0
+            && lead_off == 0
+            && first_word_x < LEFT_MARGIN_MAX_X
+            && (dot_or_colon || next_tok_is_colon);
+
+        if !is_caption_header {
+            let end_byte = next_start + num_end;
+            let prefix_label = if kind == "table" { "Table" } else { "Figure" };
+            out.push(FigureMentionHit {
+                page_index,
+                rect: rect_for_byte_span(seg, kw_start, end_byte),
+                label: format!("{prefix_label} {number}"),
+                kind: kind.to_owned(),
+                number,
+            });
+
+            // Handle plural continuations like "Figures 1 and 2" or "Tables 1, 2"
+            if is_plural {
+                let mut k = i + 2;
+                while k < tokens.len() {
+                    let (t_start, _t_end, t_str) = tokens[k];
+                    let lower_t = t_str.to_ascii_lowercase();
+                    if lower_t == "and" || lower_t == "&" || lower_t == "to" || lower_t == "–" || lower_t == "-" {
+                        k += 1;
+                        continue;
+                    }
+                    if let Some((n2, n2_end, _)) = parse_mention_number(t_str) {
+                        out.push(FigureMentionHit {
+                            page_index,
+                            rect: rect_for_byte_span(seg, t_start, t_start + n2_end),
+                            label: format!("{prefix_label} {n2}"),
+                            kind: kind.to_owned(),
+                            number: n2,
+                        });
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        i += 2;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 4. URL & DOI link detection
+// ------------------------------------------------------------------------------------------------
+
+/// Trim trailing sentence punctuation while preserving balanced parentheses in URLs/DOIs.
+fn trim_trailing_link_punct(s: &str) -> &str {
+    let mut end = s.len();
+    loop {
+        let slice = &s[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        let should_strip = match last {
+            '.' | ',' | ';' | ':' | ']' | '>' | '"' | '\'' | '”' | '’' => true,
+            ')' => {
+                let opens = slice.chars().filter(|&c| c == '(').count();
+                let closes = slice.chars().filter(|&c| c == ')').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if should_strip {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &s[..end]
+}
+
+/// Extract a valid DOI (`10.<4..9 digits>/<suffix>`) from the beginning of `s`.
+fn extract_clean_doi(s: &str) -> Option<&str> {
+    let cleaned = trim_trailing_link_punct(s);
+    let rest = cleaned.strip_prefix("10.")?;
+    let slash_pos = rest.find('/')?;
+    if !(4..=9).contains(&slash_pos) {
+        return None;
+    }
+    if !rest[..slash_pos].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let suffix = &rest[slash_pos + 1..];
+    if suffix.is_empty() || suffix.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn normalize_doi_url(doi: &str) -> String {
+    let trimmed = doi.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        let bare = trimmed
+            .strip_prefix("doi:")
+            .or_else(|| trimmed.strip_prefix("DOI:"))
+            .unwrap_or(trimmed)
+            .trim();
+        format!("https://doi.org/{bare}")
+    }
+}
+
+fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkHit>) {
+    let tokens = tokenize_with_offsets(&seg.text);
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let (tok_start, _tok_end, raw_tok) = tokens[i];
+        let (lead_off, trimmed) = strip_leading_punct(raw_tok);
+        let start_b = tok_start + lead_off;
+        let lower = trimmed.to_ascii_lowercase();
+
+        // 1. Direct http:// or https:// URL
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            let clean = trim_trailing_link_punct(trimmed);
+            let after_scheme = clean
+                .find("://")
+                .map(|p| &clean[p + 3..])
+                .unwrap_or_default();
+            if after_scheme.len() >= 4
+                && (after_scheme.contains('.')
+                    || after_scheme.contains('/')
+                    || after_scheme.to_ascii_lowercase().starts_with("localhost"))
+            {
+                let end_b = start_b + clean.len();
+                out.push(PdfLinkHit {
+                    page_index,
+                    rect: rect_for_byte_span(seg, start_b, end_b),
+                    target_url: clean.to_owned(),
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        // 2. Prefixed DOI: "doi:10.xxxx/..." or two-token "doi:" + "10.xxxx/..."
+        if lower.starts_with("doi:") {
+            let after_prefix = &trimmed[4..];
+            if !after_prefix.is_empty() {
+                if let Some(doi) = extract_clean_doi(after_prefix) {
+                    let end_b = start_b + 4 + doi.len();
+                    out.push(PdfLinkHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, start_b, end_b),
+                        target_url: format!("https://doi.org/{doi}"),
+                    });
+                }
+                i += 1;
+                continue;
+            } else if i + 1 < tokens.len() {
+                let (next_start, _next_end, next_raw) = tokens[i + 1];
+                let (next_lead, next_trimmed) = strip_leading_punct(next_raw);
+                if let Some(doi) = extract_clean_doi(next_trimmed) {
+                    let end_b = next_start + next_lead + doi.len();
+                    out.push(PdfLinkHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, start_b, end_b),
+                        target_url: format!("https://doi.org/{doi}"),
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 3. Bare DOI: "10.xxxx/..."
+        if trimmed.starts_with("10.") {
+            if let Some(doi) = extract_clean_doi(trimmed) {
+                let end_b = start_b + doi.len();
+                out.push(PdfLinkHit {
+                    page_index,
+                    rect: rect_for_byte_span(seg, start_b, end_b),
+                    target_url: format!("https://doi.org/{doi}"),
+                });
+            }
+        }
+
+        i += 1;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Floating Quiet Paper Popover Renderer
+// ------------------------------------------------------------------------------------------------
+
+/// Render a crisp Quiet Paper floating popover card for an active citation or figure/table mention.
+/// Positioned at top-right of the reader viewport so it stays clear of the center selection bar
+/// and never clips off-screen.
+pub fn render_citation_popover(
+    popover: &ActiveReaderPopover,
+    resolved_refs: &[PopoverRefView],
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let card = match popover {
+        ActiveReaderPopover::Citation {
+            page_index,
+            anchor_rect: _,
+            raw_text,
+            ref_indices,
+        } => render_citation_card(*page_index, raw_text, ref_indices, resolved_refs, theme, on_action),
+        ActiveReaderPopover::FigureMention {
+            page_index: _,
+            anchor_rect: _,
+            label,
+            caption,
+            target_page,
+        } => render_figure_mention_card(label, caption, *target_page, theme, on_action),
+    };
+
+    div()
+        .absolute()
+        .top(px(14.))
+        .right(px(16.))
+        .child(card)
+}
+
+fn render_citation_card(
+    page_index: usize,
+    raw_text: &str,
+    ref_indices: &[usize],
+    resolved_refs: &[PopoverRefView],
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let close_cb = on_action.clone();
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(theme.primary_soft)
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .child(icon("quote", 11., theme.primary))
+                        .child(
+                            div()
+                                .max_w(px(210.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary_deep)
+                                .child(raw_text.to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format!("p. {}", page_index + 1)),
+                ),
+        )
+        .child(
+            icon_button("reader-popover-close", "x", 22., 12., false, false, theme).on_click(
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    close_cb(PopoverAction::Close, window, cx);
+                },
+            ),
+        );
+
+    let mut body = div()
+        .id("reader-citation-popover-body")
+        .flex()
+        .flex_col()
+        .max_h(px(420.))
+        .overflow_y_scroll();
+
+    if resolved_refs.is_empty() {
+        let fallback_label = if ref_indices.is_empty() {
+            "Reference details are not available for this citation.".to_owned()
+        } else {
+            let joined = ref_indices
+                .iter()
+                .map(|n| format!("[{n}]"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Reference {joined} could not be matched to an extracted bibliography entry.")
+        };
+
+        let mut empty_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(fallback_label),
+            );
+
+        if let Some(&first_idx) = ref_indices.first() {
+            let show_cb = on_action.clone();
+            empty_box = empty_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(popover_outline_btn(
+                        "reader-popover-fallback-refs",
+                        "Show in References",
+                        "list",
+                        theme,
+                        move |window, cx| show_cb(PopoverAction::ShowInReferences(first_idx), window, cx),
+                    )),
+            );
+        }
+
+        body = body.child(empty_box);
+    } else {
+        for (row_idx, r) in resolved_refs.iter().enumerate() {
+            if row_idx > 0 {
+                body = body.child(divider(theme));
+            }
+            body = body.child(render_ref_entry(row_idx, r, theme, on_action.clone()));
+        }
+    }
+
+    popover_shell(theme).child(header).child(body)
+}
+
+fn render_ref_entry(
+    row_idx: usize,
+    r: &PopoverRefView,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut top_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(theme.primary_line)
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.primary_deep)
+                .child(format!("[{}]", r.index)),
+        );
+
+    if r.in_library_key.is_some() {
+        top_row = top_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(theme.success)
+                .child(icon("check", 11., theme.success_foreground))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.success_foreground)
+                        .whitespace_nowrap()
+                        .child("In library"),
+                ),
+        );
+    }
+
+    let title_text = if r.title.trim().is_empty() {
+        format!("Reference [{}]", r.index)
+    } else {
+        r.title.clone()
+    };
+
+    let mut entry = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(12.))
+        .child(top_row)
+        .child(
+            div()
+                .font_family(theme.font_title.clone())
+                .text_size(px(13.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(18.5 * theme.scale))
+                .text_color(theme.foreground)
+                .child(title_text),
+        );
+
+    if !r.meta.trim().is_empty() {
+        entry = entry.child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .line_height(px(15.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(r.meta.clone()),
+        );
+    }
+
+    if let Some(doi) = r.doi.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        let url = normalize_doi_url(doi);
+        let url_cb = on_action.clone();
+        let hover_bg = with_alpha(theme.primary, 0.08);
+        entry = entry.child(
+            div()
+                .id(SharedString::from(format!("reader-popover-doi-{row_idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .px(px(5.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    url_cb(PopoverAction::OpenExternalUrl(url.clone()), window, cx);
+                })
+                .child(icon("external-link", 11., theme.primary))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.primary)
+                        .child(doi.to_owned()),
+                ),
+        );
+    }
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .pt(px(2.));
+
+    if let Some(item_key) = r.in_library_key.clone() {
+        let open_cb = on_action.clone();
+        actions = actions.child(popover_primary_btn(
+            SharedString::from(format!("reader-popover-open-{row_idx}")),
+            "Open",
+            "library",
+            theme,
+            move |window, cx| open_cb(PopoverAction::OpenLibraryItem(item_key.clone()), window, cx),
+        ));
+    } else {
+        let add_cb = on_action.clone();
+        let ref_index = r.index;
+        actions = actions.child(popover_primary_btn(
+            SharedString::from(format!("reader-popover-add-{row_idx}")),
+            "+ Add to library",
+            "plus",
+            theme,
+            move |window, cx| {
+                add_cb(PopoverAction::AddRefIndexToLibrary(ref_index), window, cx)
+            },
+        ));
+    }
+
+    let show_cb = on_action.clone();
+    let ref_index = r.index;
+    actions = actions.child(popover_outline_btn(
+        SharedString::from(format!("reader-popover-show-refs-{row_idx}")),
+        "Show in References",
+        "list",
+        theme,
+        move |window, cx| show_cb(PopoverAction::ShowInReferences(ref_index), window, cx),
+    ));
+
+    if let Some(bib_page) = r.bib_page {
+        let jump_cb = on_action;
+        actions = actions.child(popover_outline_btn(
+            SharedString::from(format!("reader-popover-jump-bib-{row_idx}")),
+            format!("Jump to p. {}", bib_page + 1),
+            "corner-down-right",
+            theme,
+            move |window, cx| jump_cb(PopoverAction::JumpToPage(bib_page), window, cx),
+        ));
+    }
+
+    entry.child(actions)
+}
+
+fn render_figure_mention_card(
+    label: &str,
+    caption: &str,
+    target_page: usize,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let is_table = label.to_ascii_lowercase().starts_with("table");
+    let badge_icon = if is_table { "table" } else { "image" };
+    let jump_label = if is_table {
+        "Jump to Table"
+    } else {
+        "Jump to Figure"
+    };
+
+    let close_cb = on_action.clone();
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(theme.primary_line)
+                .child(icon(badge_icon, 11., theme.primary))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(format!("{} · Page {}", label, target_page + 1)),
+                ),
+        )
+        .child(
+            icon_button("reader-fig-popover-close", "x", 22., 12., false, false, theme).on_click(
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    close_cb(PopoverAction::Close, window, cx);
+                },
+            ),
+        );
+
+    let caption_text = if caption.trim().is_empty() {
+        format!("{label} appears on page {}.", target_page + 1)
+    } else {
+        caption.trim().to_owned()
+    };
+
+    let jump_cb = on_action;
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(12.))
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .line_height(px(17. * theme.scale))
+                .text_color(if caption.trim().is_empty() {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                })
+                .child(caption_text),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(popover_primary_btn(
+                    "reader-fig-popover-jump",
+                    jump_label,
+                    "corner-down-right",
+                    theme,
+                    move |window, cx| jump_cb(PopoverAction::JumpToPage(target_page), window, cx),
+                )),
+        );
+
+    popover_shell(theme).child(header).child(body)
+}
+
+fn popover_shell(theme: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w(px(360.))
+        .bg(theme.card)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(px(10.))
+        .shadow(theme.raised_shadow())
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+fn popover_primary_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    icon_name: &str,
+    theme: &ThemeTokens,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover_bg = with_alpha(theme.primary, 0.90);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .flex_row()
+        .h(px(26.))
+        .items_center()
+        .gap(px(5.))
+        .px(px(9.))
+        .rounded(px(6.))
+        .bg(theme.primary)
+        .shadow(theme.primary_shadow())
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            on_press(window, cx);
+        })
+        .child(icon(icon_name, 12., theme.primary_foreground))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary_foreground)
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+}
+
+fn popover_outline_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    icon_name: &str,
+    theme: &ThemeTokens,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover_bg = theme.muted;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .flex_row()
+        .h(px(26.))
+        .items_center()
+        .gap(px(5.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            on_press(window, cx);
+        })
+        .child(icon(icon_name, 12., theme.muted_foreground))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit Tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn make_line_words(line: u32, start_x: f32, y: f32, tokens: &[&str]) -> Vec<TextWord> {
+        let mut x = start_x;
+        let mut out = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            let w = (tok.chars().count() as f32 * 0.008).max(0.012);
+            out.push(TextWord {
+                text: (*tok).to_owned(),
+                x,
+                y,
+                w,
+                h: 0.015,
+                line,
+            });
+            x += w + 0.008;
+        }
+        out
+    }
+
+    fn make_doc(pages: Vec<Vec<TextWord>>) -> PdfDocumentData {
+        let count = pages.len();
+        PdfDocumentData {
+            bytes: Arc::new(Vec::new()),
+            is_demo: true,
+            page_dims: vec![(612.0, 792.0); count],
+            page_words: pages,
+            page_texts: vec![String::new(); count],
+            outline: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn numeric_citation_parsing_and_merging() {
+        assert_eq!(parse_numeric_citation_inner("1"), vec![1]);
+        assert_eq!(parse_numeric_citation_inner("1, 3"), vec![1, 3]);
+        assert_eq!(parse_numeric_citation_inner("1,2"), vec![1, 2]);
+        assert_eq!(parse_numeric_citation_inner("2-4"), vec![2, 3, 4]);
+        assert_eq!(parse_numeric_citation_inner("1–3"), vec![1, 2, 3]);
+        assert_eq!(parse_numeric_citation_inner("1, 3–5"), vec![1, 3, 4, 5]);
+        // Validation bounds: 1..=500 and max 12 expanded items
+        assert!(parse_numeric_citation_inner("0").is_empty());
+        assert!(parse_numeric_citation_inner("501").is_empty());
+        assert!(parse_numeric_citation_inner("1-13").is_empty());
+        assert_eq!(parse_numeric_citation_inner("1-12").len(), 12);
+        assert!(parse_numeric_citation_inner("abc").is_empty());
+
+        let mut p0 = make_line_words(1, 0.12, 0.20, &["Prior", "work", "[1]", "and", "[1,", "3]"]);
+        p0.extend(make_line_words(
+            2,
+            0.12,
+            0.25,
+            &["extends", "[2-4]", "and", "[5–6]."],
+        ));
+        // References heading + bibliography entry at left margin should be skipped.
+        p0.extend(make_line_words(10, 0.10, 0.65, &["References"]));
+        p0.extend(make_line_words(
+            11,
+            0.10,
+            0.70,
+            &["[1]", "Smith,", "J.", "2020."],
+        ));
+
+        let doc = make_doc(vec![p0]);
+        let intel = DocumentIntelligence::analyze(&doc, &[]);
+        let hits = intel.citations_on_page(0);
+
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[0].raw_text, "[1]");
+        assert_eq!(hits[0].ref_indices, vec![1]);
+        assert_eq!(hits[1].raw_text, "[1, 3]");
+        assert_eq!(hits[1].ref_indices, vec![1, 3]);
+        assert_eq!(hits[2].raw_text, "[2-4]");
+        assert_eq!(hits[2].ref_indices, vec![2, 3, 4]);
+        assert_eq!(hits[3].raw_text, "[5–6]");
+        assert_eq!(hits[3].ref_indices, vec![5, 6]);
+    }
+
+    #[test]
+    fn author_year_citation_matching() {
+        let mut p0 = make_line_words(
+            1,
+            0.12,
+            0.20,
+            &["As", "shown", "(Smith", "et", "al.,", "2020)", "recently."],
+        );
+        p0.extend(make_line_words(
+            2,
+            0.12,
+            0.25,
+            &["Also", "(Borakati", "&", "Vance,", "2026)", "and", "(Smith,", "2019)."],
+        ));
+        p0.extend(make_line_words(
+            3,
+            0.12,
+            0.30,
+            &["Combined", "(Smith", "et", "al.,", "2020;", "Borakati", "&", "Vance,", "2026)."],
+        ));
+
+        let ay_index = vec![
+            (1, "smith".to_owned(), Some("2020".to_owned())),
+            (2, "borakati".to_owned(), Some("2026".to_owned())),
+        ];
+        let doc = make_doc(vec![p0]);
+        let intel = DocumentIntelligence::analyze(&doc, &ay_index);
+        let hits = intel.citations_on_page(0);
+
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].raw_text, "(Smith et al., 2020)");
+        assert_eq!(hits[0].ref_indices, vec![1]);
+        assert_eq!(hits[1].raw_text, "(Borakati & Vance, 2026)");
+        assert_eq!(hits[1].ref_indices, vec![2]);
+        assert_eq!(hits[2].ref_indices, vec![1, 2]);
+    }
+
+    #[test]
+    fn figure_and_table_mention_detection_skips_captions() {
+        let mut p0 = make_line_words(
+            1,
+            0.12,
+            0.20,
+            &["As", "shown", "in", "Figure", "1", "and", "Fig.", "2a."],
+        );
+        p0.extend(make_line_words(
+            2,
+            0.12,
+            0.25,
+            &["Summary", "in", "Table", "3", "confirms", "results."],
+        ));
+        // Left-margin caption headers followed by '.' or ':' must be skipped.
+        p0.extend(make_line_words(
+            3,
+            0.11,
+            0.50,
+            &["Figure", "1.", "Architecture", "overview."],
+        ));
+        p0.extend(make_line_words(
+            4,
+            0.11,
+            0.55,
+            &["Table", "3:", "Benchmark", "timings."],
+        ));
+
+        let doc = make_doc(vec![p0]);
+        let intel = DocumentIntelligence::analyze(&doc, &[]);
+        let mentions = intel.mentions_on_page(0);
+
+        assert_eq!(mentions.len(), 3);
+        assert_eq!(mentions[0].label, "Figure 1");
+        assert_eq!(mentions[0].kind, "figure");
+        assert_eq!(mentions[0].number, 1);
+
+        assert_eq!(mentions[1].label, "Figure 2");
+        assert_eq!(mentions[1].kind, "figure");
+        assert_eq!(mentions[1].number, 2);
+
+        assert_eq!(mentions[2].label, "Table 3");
+        assert_eq!(mentions[2].kind, "table");
+        assert_eq!(mentions[2].number, 3);
+    }
+
+    #[test]
+    fn url_and_doi_link_detection() {
+        let mut p0 = make_line_words(
+            1,
+            0.12,
+            0.20,
+            &[
+                "Code",
+                "at",
+                "https://github.com/zinc/reader.",
+                "Mirror",
+                "(http://example.org/paper)",
+            ],
+        );
+        p0.extend(make_line_words(
+            2,
+            0.12,
+            0.25,
+            &[
+                "See",
+                "doi:10.1038/s41586-020-2649-2,",
+                "and",
+                "10.1145/3544548.3581234.",
+            ],
+        ));
+        p0.extend(make_line_words(
+            3,
+            0.12,
+            0.30,
+            &["Split", "DOI:", "10.1000/xyz123;"],
+        ));
+
+        let doc = make_doc(vec![p0]);
+        let intel = DocumentIntelligence::analyze(&doc, &[]);
+        let links = intel.links_on_page(0);
+
+        assert_eq!(links.len(), 5);
+        assert_eq!(links[0].target_url, "https://github.com/zinc/reader");
+        assert_eq!(links[1].target_url, "http://example.org/paper");
+        assert_eq!(
+            links[2].target_url,
+            "https://doi.org/10.1038/s41586-020-2649-2"
+        );
+        assert_eq!(
+            links[3].target_url,
+            "https://doi.org/10.1145/3544548.3581234"
+        );
+        assert_eq!(links[4].target_url, "https://doi.org/10.1000/xyz123");
+    }
+}

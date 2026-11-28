@@ -17,12 +17,28 @@ use zn_ui_theme::{
     parse_hex_color, v_divider, with_alpha,
 };
 
+use crate::citations_overlay::{
+    ActiveReaderPopover, DocumentIntelligence, PopoverAction, PopoverRefView,
+    render_citation_popover,
+};
+use crate::ink_and_area::{
+    AreaDraft, InkDraft, append_ink_point, erase_ink_near, ink_bounding_rect, render_ink_canvas,
+    save_annotations_to_pdf,
+};
 use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch, TextWord,
     rasterize_page,
 };
-use crate::reading_view::render_reading_view;
-use crate::sidebar::{SidebarTab, render_sidebar};
+use crate::reading_view::{ReadingViewAction, ReadingViewOptions, render_reading_view};
+use crate::references_engine::{
+    CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
+    extract_figures_from_pdf, extract_references_from_pdf, fetch_online_references,
+    fetch_openalex_cited_by, match_cited_by_to_library, match_references_to_library,
+    reference_to_bibtex,
+};
+use crate::right_panel::{RightPanelAction, RightPanelProps, RightPanelTab, render_right_panel};
+use crate::session_and_ops::{ReaderSession, load_reader_session, save_reader_session};
+use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with_controls};
 
 const CSS_PER_PT: f32 = 96.0 / 72.0;
 const MIN_ZOOM: f32 = 0.4;
@@ -32,6 +48,7 @@ const SPREAD_GAP: f32 = 14.0;
 const CANVAS_PAD_Y: f32 = 16.0;
 const CANVAS_PAD_X: f32 = 24.0;
 const SIDEBAR_WIDTH: f32 = 236.0;
+const RIGHT_PANEL_WIDTH: f32 = 320.0;
 const MAX_CACHED_PAGES: usize = 24;
 
 const ZOTERO_COLORS: [(&str, &str); 5] = [
@@ -269,6 +286,9 @@ enum AnnotationTool {
     Highlight,
     Note,
     Underline,
+    Area,
+    Ink,
+    Eraser,
 }
 
 impl AnnotationTool {
@@ -277,6 +297,9 @@ impl AnnotationTool {
             Self::Highlight => "highlight",
             Self::Note => "note",
             Self::Underline => "underline",
+            Self::Area => "image",
+            Self::Ink => "ink",
+            Self::Eraser => "eraser",
         }
     }
 
@@ -285,6 +308,9 @@ impl AnnotationTool {
             Self::Highlight => "Highlight",
             Self::Note => "Note",
             Self::Underline => "Underline",
+            Self::Area => "Area",
+            Self::Ink => "Ink",
+            Self::Eraser => "Eraser",
         }
     }
 }
@@ -337,9 +363,28 @@ pub struct ReaderView {
     selection_comment_open: bool,
     selection_comment_input: Entity<ZnTextInput>,
 
-    // Sidebar inline annotation comment editor
+    // Sidebar inline annotation comment editor, color filter & tag editor
     pub(crate) editing_annotation_id: Option<String>,
     pub(crate) annot_comment_input: Entity<ZnTextInput>,
+    annot_filter_color: Option<String>,
+    tagging_annotation_id: Option<String>,
+    annot_tag_input: Entity<ZnTextInput>,
+
+    // Right-hand inspector panel (References, Cited-By, Figures, Info)
+    right_panel_open: bool,
+    right_panel_tab: RightPanelTab,
+    doc_analysis: ReaderDocumentAnalysis,
+    doc_intel: DocumentIntelligence,
+    ref_filter_input: Entity<ZnTextInput>,
+    ref_filter_query: String,
+    hide_in_library: bool,
+    expanded_ref_index: Option<usize>,
+    active_popover: Option<ActiveReaderPopover>,
+
+    // Ink drawing, area crop & Reading View typography options
+    ink_draft: Option<InkDraft>,
+    area_draft: Option<AreaDraft>,
+    reading_options: ReadingViewOptions,
 
     find_open: bool,
     find_input: Entity<ZnTextInput>,
@@ -369,20 +414,72 @@ impl ReaderView {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let saved_session = load_reader_session(&attachment_key);
         let (appearance, spread_mode, zoom_mode, reading_view) = {
             let st = state.read(cx);
-            let app = PageAppearance::from_pref(&st.reader_appearance);
-            let spread = match st.reader_spread_mode.as_str() {
-                "odd" | "even" | "spread" => SpreadMode::Spread,
-                _ => SpreadMode::Single,
-            };
-            let zm = match st.reader_default_zoom.as_str() {
-                "fit-page" => ZoomMode::FitPage,
-                "100" | "100%" => ZoomMode::Custom,
-                _ => ZoomMode::FitWidth,
-            };
-            (app, spread, zm, st.reader_open_reading_view)
+            let app = saved_session
+                .as_ref()
+                .map(|s| PageAppearance::from_pref(&s.appearance))
+                .unwrap_or_else(|| PageAppearance::from_pref(&st.reader_appearance));
+            let spread = saved_session
+                .as_ref()
+                .map(|s| {
+                    if s.spread_two_up {
+                        SpreadMode::Spread
+                    } else {
+                        SpreadMode::Single
+                    }
+                })
+                .unwrap_or_else(|| match st.reader_spread_mode.as_str() {
+                    "odd" | "even" | "spread" => SpreadMode::Spread,
+                    _ => SpreadMode::Single,
+                });
+            let zm = saved_session
+                .as_ref()
+                .map(|s| match s.zoom_mode.as_str() {
+                    "fit-page" => ZoomMode::FitPage,
+                    "fixed" => ZoomMode::Custom,
+                    _ => ZoomMode::FitWidth,
+                })
+                .unwrap_or_else(|| match st.reader_default_zoom.as_str() {
+                    "fit-page" => ZoomMode::FitPage,
+                    "100" | "100%" => ZoomMode::Custom,
+                    _ => ZoomMode::FitWidth,
+                });
+            let rv = saved_session
+                .as_ref()
+                .map(|s| s.reading_view)
+                .unwrap_or(st.reader_open_reading_view);
+            (app, spread, zm, rv)
         };
+        let initial_zoom = saved_session
+            .as_ref()
+            .map(|s| s.zoom_scale.clamp(MIN_ZOOM, MAX_ZOOM))
+            .unwrap_or(1.0);
+        let initial_rotation = saved_session.as_ref().map(|s| s.rotation).unwrap_or(0);
+        let initial_sidebar_open = saved_session.as_ref().map(|s| s.sidebar_open).unwrap_or(true);
+        let initial_right_open = saved_session
+            .as_ref()
+            .map(|s| s.right_panel_open)
+            .unwrap_or(true);
+        let initial_right_tab = saved_session
+            .as_ref()
+            .map(|s| match s.right_panel_tab.as_str() {
+                "cited-by" => RightPanelTab::CitedBy,
+                "figures" => RightPanelTab::Figures,
+                "info" => RightPanelTab::Info,
+                _ => RightPanelTab::References,
+            })
+            .unwrap_or(RightPanelTab::References);
+        let initial_reading_options = saved_session
+            .as_ref()
+            .map(|s| ReadingViewOptions {
+                font_family: s.reading_font.clone(),
+                font_size: s.reading_font_size,
+                max_width: s.reading_measure,
+            })
+            .unwrap_or_default();
+        let restore_page = saved_session.as_ref().map(|s| s.current_page).unwrap_or(0);
 
         let find_input = cx.new(|cx| {
             ZnTextInput::new("Find in document", cx)
@@ -399,6 +496,16 @@ impl ReaderView {
                 .with_bordered()
                 .with_font_size(11.5)
         });
+        let annot_tag_input = cx.new(|cx| {
+            ZnTextInput::new("Add tag…", cx)
+                .with_bordered()
+                .with_font_size(11.0)
+        });
+        let ref_filter_input = cx.new(|cx| {
+            ZnTextInput::new("Filter references…", cx)
+                .with_transparent_bg()
+                .with_font_size(11.5)
+        });
 
         let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed(q) => {
@@ -412,6 +519,35 @@ impl ReaderView {
                 cx.notify();
             }
         });
+
+        let sub_ref_filter =
+            cx.subscribe(&ref_filter_input, |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(q) => {
+                    this.ref_filter_query = q.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Cancel => {
+                    this.ref_filter_query.clear();
+                    this.ref_filter_input.update(cx, |i, cx| i.set_text("", cx));
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {}
+            });
+
+        let sub_annot_tag =
+            cx.subscribe(&annot_tag_input, |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(val) => {
+                    if let Some(ann_id) = this.tagging_annotation_id.clone() {
+                        this.add_annotation_tag(ann_id, val.clone(), cx);
+                        this.annot_tag_input.update(cx, |i, cx| i.set_text("", cx));
+                    }
+                }
+                TextInputEvent::Cancel => {
+                    this.tagging_annotation_id = None;
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
+            });
 
         let sub_sel_comment = cx.subscribe(
             &selection_comment_input,
@@ -441,21 +577,62 @@ impl ReaderView {
             },
         );
 
-        let sub_state = cx.observe(&state, |_, _, cx| cx.notify());
+        let sub_state = cx.observe(&state, |this, st, cx| {
+            let items = st.read(cx).items.clone();
+            match_references_to_library(&mut this.doc_analysis.references, &items);
+            match_cited_by_to_library(&mut this.doc_analysis.cited_by, &items);
+            cx.notify();
+        });
 
         let path_for_load = file_path.clone();
         let title_for_load = title.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { PdfDocumentData::load(path_for_load.as_deref(), &title_for_load) })
+                .spawn(async move {
+                    let doc = PdfDocumentData::load(path_for_load.as_deref(), &title_for_load);
+                    let refs = extract_references_from_pdf(&doc);
+                    let figures = extract_figures_from_pdf(&doc);
+                    let cited_by = if doc.is_demo {
+                        demo_cited_by_for_title(&title_for_load)
+                    } else {
+                        Vec::new()
+                    };
+                    let author_year_idx: Vec<(usize, String, Option<String>)> = refs
+                        .iter()
+                        .filter_map(|r| {
+                            let surname = r.authors.first()?.split([',', ' ']).next()?.trim().to_lowercase();
+                            if surname.len() >= 2 {
+                                Some((r.index, surname, r.year.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let intel = DocumentIntelligence::analyze(&doc, &author_year_idx);
+                    (doc, refs, figures, cited_by, intel)
+                })
                 .await;
-            let doc = Arc::new(loaded);
+            let (doc_raw, mut refs, figures, mut cited_by, intel) = loaded;
+            let doc = Arc::new(doc_raw);
             let _ = this.update(cx, |view, cx| {
+                let library_items = view.state.read(cx).items.clone();
+                match_references_to_library(&mut refs, &library_items);
+                match_cited_by_to_library(&mut cited_by, &library_items);
+                view.doc_analysis = ReaderDocumentAnalysis {
+                    references: refs,
+                    cited_by,
+                    figures,
+                };
+                view.doc_intel = intel;
                 view.annotations = doc.annotations.clone();
+                let max_p = doc.page_count().saturating_sub(1);
                 view.doc = Some(doc);
                 view.loading = false;
-                view.current_page = 0;
+                view.current_page = restore_page.min(max_p);
+                if view.current_page > 0 {
+                    view.pending_scroll_target = Some(view.current_page);
+                }
                 if !view.find_query.trim().is_empty() {
                     let q = view.find_query.clone();
                     view.run_find(q, cx);
@@ -474,16 +651,16 @@ impl ReaderView {
             loading: true,
             annotations: Vec::new(),
             next_user_ann_id: 1,
-            sidebar_open: true,
+            sidebar_open: initial_sidebar_open,
             sidebar_tab: SidebarTab::Thumbnails,
             current_page: 0,
             zoom_mode,
-            zoom: 1.0,
-            rotation: 0,
+            zoom: initial_zoom,
+            rotation: initial_rotation,
             appearance,
             spread_mode,
             reading_view,
-            reading_font_size: 16.0,
+            reading_font_size: initial_reading_options.font_size,
             active_tool: None,
             tool_color_idx: 0,
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -492,6 +669,21 @@ impl ReaderView {
             selection_comment_input,
             editing_annotation_id: None,
             annot_comment_input,
+            annot_filter_color: None,
+            tagging_annotation_id: None,
+            annot_tag_input,
+            right_panel_open: initial_right_open,
+            right_panel_tab: initial_right_tab,
+            doc_analysis: ReaderDocumentAnalysis::default(),
+            doc_intel: DocumentIntelligence::empty(0),
+            ref_filter_input,
+            ref_filter_query: String::new(),
+            hide_in_library: false,
+            expanded_ref_index: None,
+            active_popover: None,
+            ink_draft: None,
+            area_draft: None,
+            reading_options: initial_reading_options,
             find_open: false,
             find_input,
             find_query: String::new(),
@@ -506,7 +698,14 @@ impl ReaderView {
             reading_scroll: ScrollHandle::new(),
             last_scroll_y: 0.0,
             pending_scroll_target: None,
-            _subscriptions: vec![sub_find, sub_sel_comment, sub_ann_comment, sub_state],
+            _subscriptions: vec![
+                sub_find,
+                sub_ref_filter,
+                sub_annot_tag,
+                sub_sel_comment,
+                sub_ann_comment,
+                sub_state,
+            ],
         }
     }
 
@@ -636,6 +835,43 @@ impl ReaderView {
             return;
         };
 
+        if self.active_tool == Some(AnnotationTool::Eraser) {
+            if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.active_tool == Some(AnnotationTool::Ink) {
+            let (_, hex) = ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()];
+            let mut draft = InkDraft {
+                page_index,
+                points: Vec::new(),
+                color: hex.to_owned(),
+                width: 2.5,
+            };
+            append_ink_point(&mut draft, ux, uy);
+            self.ink_draft = Some(draft);
+            self.active_popover = None;
+            cx.notify();
+            return;
+        }
+
+        if self.active_tool == Some(AnnotationTool::Area) {
+            let (_, hex) = ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()];
+            self.area_draft = Some(AreaDraft {
+                page_index,
+                start_x: ux,
+                start_y: uy,
+                cur_x: ux,
+                cur_y: uy,
+                color: hex.to_owned(),
+            });
+            self.active_popover = None;
+            cx.notify();
+            return;
+        }
+
         if self.active_tool == Some(AnnotationTool::Note) {
             let note_rect = NormalizedRect {
                 x: ux.clamp(0.02, 0.94),
@@ -677,6 +913,35 @@ impl ReaderView {
     }
 
     fn update_drag_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(page_index) = self.ink_draft.as_ref().map(|d| d.page_index) {
+            if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
+                if let Some(draft) = self.ink_draft.as_mut() {
+                    append_ink_point(draft, ux, uy);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if let Some(page_index) = self.area_draft.as_ref().map(|d| d.page_index) {
+            if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
+                if let Some(draft) = self.area_draft.as_mut() {
+                    draft.cur_x = ux;
+                    draft.cur_y = uy;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.active_tool == Some(AnnotationTool::Eraser) {
+            let page_index = self.current_page;
+            if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
+                if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         let Some(page_index) = self
             .selection
             .as_ref()
@@ -705,6 +970,58 @@ impl ReaderView {
     }
 
     fn finish_drag_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(draft) = self.ink_draft.take() {
+            if draft.points.len() >= 2 {
+                let paths = vec![draft.points];
+                let bbox = ink_bounding_rect(&paths);
+                let id = format!("USER_INK_{}", self.next_user_ann_id);
+                self.next_user_ann_id += 1;
+                self.annotations.push(ReaderAnnotation {
+                    id,
+                    annotation_type: "ink".into(),
+                    text: None,
+                    comment: String::new(),
+                    color: draft.color,
+                    page_index: draft.page_index,
+                    rects: vec![bbox],
+                    author_name: "You".into(),
+                    tags: Vec::new(),
+                    ink_paths: paths,
+                });
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(draft) = self.area_draft.take() {
+            let rect = draft.normalized_rect();
+            if rect.w > 0.02 && rect.h > 0.02 {
+                let id = format!("USER_AREA_{}", self.next_user_ann_id);
+                self.next_user_ann_id += 1;
+                self.annotations.push(ReaderAnnotation {
+                    id,
+                    annotation_type: "image".into(),
+                    text: Some(format!("Area crop · p. {}", draft.page_index + 1)),
+                    comment: String::new(),
+                    color: draft.color,
+                    page_index: draft.page_index,
+                    rects: vec![rect],
+                    author_name: "You".into(),
+                    tags: Vec::new(),
+                    ink_paths: Vec::new(),
+                });
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Created area annotation",
+                        Some(format!("Page {}", draft.page_index + 1)),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            return;
+        }
+
         let Some((page_index, anchor, was_dragging)) = self
             .selection
             .as_ref()
@@ -798,6 +1115,8 @@ impl ReaderView {
             page_index: sel.page_index,
             rects: sel.rects.clone(),
             author_name: "You".into(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
         });
 
         let item_key = self.parent_item_key(cx);
@@ -916,6 +1235,393 @@ impl ReaderView {
         cx.notify();
     }
 
+    fn persist_session(&self) {
+        if self.doc.as_ref().is_some_and(|d| d.is_demo) {
+            return;
+        }
+        let session = ReaderSession {
+            current_page: self.current_page,
+            zoom_mode: match self.zoom_mode {
+                ZoomMode::FitWidth => "fit-width".into(),
+                ZoomMode::FitPage => "fit-page".into(),
+                ZoomMode::Custom => "fixed".into(),
+            },
+            zoom_scale: self.zoom,
+            rotation: self.rotation,
+            appearance: match self.appearance {
+                PageAppearance::Normal => "normal".into(),
+                PageAppearance::Dark => "dark".into(),
+                PageAppearance::Sepia => "sepia".into(),
+            },
+            spread_two_up: self.spread_mode == SpreadMode::Spread,
+            sidebar_open: self.sidebar_open,
+            right_panel_open: self.right_panel_open,
+            right_panel_tab: self.right_panel_tab.id().to_owned(),
+            reading_view: self.reading_view,
+            reading_font: self.reading_options.font_family.clone(),
+            reading_font_size: self.reading_options.font_size,
+            reading_measure: self.reading_options.max_width,
+        };
+        save_reader_session(&self.attachment_key, &session);
+    }
+
+    fn add_annotation_tag(&mut self, ann_id: String, raw_tag: String, cx: &mut Context<Self>) {
+        let tag = raw_tag.trim().trim_start_matches('#').to_owned();
+        if tag.is_empty() {
+            return;
+        }
+        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
+            if !ann.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                ann.tags.push(tag);
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_annotation_tag(&mut self, ann_id: String, tag: String, cx: &mut Context<Self>) {
+        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
+            ann.tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
+        }
+        cx.notify();
+    }
+
+    fn delete_annotation(&mut self, ann_id: String, cx: &mut Context<Self>) {
+        self.annotations.retain(|a| a.id != ann_id);
+        if self.editing_annotation_id.as_deref() == Some(ann_id.as_str()) {
+            self.editing_annotation_id = None;
+        }
+        if self.tagging_annotation_id.as_deref() == Some(ann_id.as_str()) {
+            self.tagging_annotation_id = None;
+        }
+        cx.notify();
+    }
+
+    fn save_all_annotations_to_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if doc.is_demo {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("{} annotation(s) active in demo", self.annotations.len()),
+                    Some("Attach a local PDF file to write back via zn-pdf-annot.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            return;
+        }
+        let Some(ref path) = self.file_path else {
+            return;
+        };
+        let page_sizes: Vec<(f32, f32)> = (0..doc.page_count())
+            .map(|p| doc.rotated_dims(p, 0))
+            .collect();
+        match save_annotations_to_pdf(std::path::Path::new(path), &self.annotations, &page_sizes) {
+            Ok(n) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        format!("Saved {n} annotation(s) into PDF"),
+                        Some("Incremental update preserved original PDF bytes.".into()),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+            }
+            Err(e) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast("Could not save PDF annotations", Some(e.to_string()), ToastKind::Error, cx);
+                });
+            }
+        }
+    }
+
+    fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        self.state.update(cx, |s, cx| {
+            s.toast("Opened link in browser", Some(trimmed.to_owned()), ToastKind::Info, cx);
+        });
+    }
+
+    fn add_reference_to_library(&mut self, r: ExtractedReference, cx: &mut Context<Self>) {
+        if let Some(ref doi) = r.doi {
+            self.state.update(cx, |s, cx| {
+                s.add_by_identifier_live(doi, cx);
+            });
+        } else {
+            let title = if r.title.trim().is_empty() {
+                r.raw.chars().take(120).collect::<String>()
+            } else {
+                r.title.clone()
+            };
+            self.state.update(cx, |s, cx| {
+                s.create_new_item("journalArticle", &title, cx);
+            });
+        }
+        let items = self.state.read(cx).items.clone();
+        match_references_to_library(&mut self.doc_analysis.references, &items);
+        cx.notify();
+    }
+
+    fn add_cited_by_to_library(&mut self, entry: CitedByEntry, cx: &mut Context<Self>) {
+        if let Some(ref doi) = entry.doi {
+            self.state.update(cx, |s, cx| {
+                s.add_by_identifier_live(doi, cx);
+            });
+        } else {
+            self.state.update(cx, |s, cx| {
+                s.create_new_item("journalArticle", &entry.title, cx);
+            });
+        }
+        let items = self.state.read(cx).items.clone();
+        match_cited_by_to_library(&mut self.doc_analysis.cited_by, &items);
+        cx.notify();
+    }
+
+    fn refresh_online_references(&mut self, cx: &mut Context<Self>) {
+        let item_key = self.parent_item_key(cx);
+        let doi = self
+            .state
+            .read(cx)
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.data.get("key").and_then(serde_json::Value::as_str) == Some(item_key.as_str()))
+            .and_then(|d| d.data.get("DOI").and_then(serde_json::Value::as_str))
+            .map(str::to_owned);
+        let Some(doi) = doi.filter(|d| !d.trim().is_empty()) else {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Using PDF-extracted references",
+                    Some("Add a DOI to this item to fetch Crossref/OpenAlex enrichment.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            return;
+        };
+        let doi_clone = doi.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let refs = fetch_online_references(&doi_clone).ok();
+                    let cited = fetch_openalex_cited_by(&doi_clone).ok();
+                    (refs, cited)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let items = view.state.read(cx).items.clone();
+                if let Some(mut new_refs) = fetched.0 {
+                    if !new_refs.is_empty() {
+                        match_references_to_library(&mut new_refs, &items);
+                        view.doc_analysis.references = new_refs;
+                    }
+                }
+                if let Some(mut new_cited) = fetched.1 {
+                    if !new_cited.is_empty() {
+                        match_cited_by_to_library(&mut new_cited, &items);
+                        view.doc_analysis.cited_by = new_cited;
+                    }
+                }
+                view.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Refreshed references online",
+                        Some(format!(
+                            "{} references · {} citing papers",
+                            view.doc_analysis.references.len(),
+                            view.doc_analysis.cited_by.len()
+                        )),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_right_panel_action(&mut self, action: RightPanelAction, cx: &mut Context<Self>) {
+        match action {
+            RightPanelAction::SwitchTab(tab) => {
+                self.right_panel_tab = tab;
+                self.persist_session();
+                cx.notify();
+            }
+            RightPanelAction::ToggleHideInLibrary => {
+                self.hide_in_library = !self.hide_in_library;
+                cx.notify();
+            }
+            RightPanelAction::ToggleExpandRef(idx) => {
+                if self.expanded_ref_index == Some(idx) {
+                    self.expanded_ref_index = None;
+                } else {
+                    self.expanded_ref_index = Some(idx);
+                }
+                cx.notify();
+            }
+            RightPanelAction::JumpToPage(page) => {
+                self.reading_view = false;
+                self.go_to_page(page, cx);
+                self.persist_session();
+            }
+            RightPanelAction::OpenLibraryItem(key) => {
+                self.state.update(cx, |s, cx| {
+                    s.active_tab = zn_ui_state::ActiveTab::Library;
+                    let idx = s.items.iter().position(|i| i.key == key).unwrap_or(0);
+                    s.select_item(key, idx, false, false, cx);
+                });
+            }
+            RightPanelAction::AddReferenceToLibrary(r) => {
+                self.add_reference_to_library(r, cx);
+            }
+            RightPanelAction::AddCitedByToLibrary(entry) => {
+                self.add_cited_by_to_library(entry, cx);
+            }
+            RightPanelAction::CopyRefBibtex(r) => {
+                let bib = reference_to_bibtex(&r);
+                cx.write_to_clipboard(ClipboardItem::new_string(bib));
+                self.state.update(cx, |s, cx| {
+                    s.toast("Copied reference BibTeX", Some(r.title.clone()), ToastKind::Success, cx);
+                });
+            }
+            RightPanelAction::RefreshOnline => {
+                self.refresh_online_references(cx);
+            }
+            RightPanelAction::OpenExternalUrl(url) => {
+                self.open_external_url(&url, cx);
+            }
+        }
+    }
+
+    fn handle_popover_action(&mut self, action: PopoverAction, cx: &mut Context<Self>) {
+        match action {
+            PopoverAction::Close => {
+                self.active_popover = None;
+                cx.notify();
+            }
+            PopoverAction::ShowInReferences(idx) => {
+                self.active_popover = None;
+                self.right_panel_open = true;
+                self.right_panel_tab = RightPanelTab::References;
+                self.expanded_ref_index = Some(idx);
+                self.ref_filter_query.clear();
+                self.ref_filter_input.update(cx, |i, cx| i.set_text("", cx));
+                self.persist_session();
+                cx.notify();
+            }
+            PopoverAction::JumpToPage(page) => {
+                self.active_popover = None;
+                self.reading_view = false;
+                self.go_to_page(page, cx);
+                self.persist_session();
+            }
+            PopoverAction::OpenLibraryItem(key) => {
+                self.active_popover = None;
+                self.handle_right_panel_action(RightPanelAction::OpenLibraryItem(key), cx);
+            }
+            PopoverAction::AddRefIndexToLibrary(idx) => {
+                if let Some(r) = self
+                    .doc_analysis
+                    .references
+                    .iter()
+                    .find(|r| r.index == idx)
+                    .cloned()
+                {
+                    self.add_reference_to_library(r, cx);
+                }
+            }
+            PopoverAction::OpenExternalUrl(url) => {
+                self.open_external_url(&url, cx);
+            }
+        }
+    }
+
+    fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
+        match action {
+            ReadingViewAction::SetFont(font) => {
+                self.reading_options.font_family = font;
+                self.persist_session();
+                cx.notify();
+            }
+            ReadingViewAction::SetFontSize(sz) => {
+                self.reading_options.font_size = sz.clamp(14.0, 22.0);
+                self.reading_font_size = self.reading_options.font_size;
+                self.persist_session();
+                cx.notify();
+            }
+            ReadingViewAction::SetMeasure(w) => {
+                self.reading_options.max_width = w.clamp(560.0, 920.0);
+                self.persist_session();
+                cx.notify();
+            }
+            ReadingViewAction::ClickCitation(idx) => {
+                self.right_panel_open = true;
+                self.right_panel_tab = RightPanelTab::References;
+                self.expanded_ref_index = Some(idx);
+                self.persist_session();
+                cx.notify();
+            }
+            ReadingViewAction::JumpToPdfPage(page) => {
+                self.reading_view = false;
+                self.go_to_page(page, cx);
+                self.persist_session();
+            }
+        }
+    }
+
+    fn resolve_popover_refs(&self, indices: &[usize]) -> Vec<PopoverRefView> {
+        indices
+            .iter()
+            .filter_map(|&idx| {
+                self.doc_analysis
+                    .references
+                    .iter()
+                    .find(|r| r.index == idx)
+                    .map(|r| {
+                        let author = r
+                            .authors
+                            .first()
+                            .map(|a| {
+                                if r.authors.len() > 1 {
+                                    format!("{a} et al.")
+                                } else {
+                                    a.clone()
+                                }
+                            })
+                            .unwrap_or_default();
+                        let parts: Vec<&str> = [
+                            (!author.is_empty()).then_some(author.as_str()),
+                            r.year.as_deref(),
+                            r.venue.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        PopoverRefView {
+                            index: r.index,
+                            title: r.title.clone(),
+                            meta: parts.join(" · "),
+                            doi: r.doi.clone(),
+                            in_library_key: r.in_library_key.clone(),
+                            bib_page: r.page_index,
+                        }
+                    })
+            })
+            .collect()
+    }
+
     fn print_document(&mut self, cx: &mut Context<Self>) {
         let is_demo = self.doc.as_ref().is_some_and(|d| d.is_demo);
         if !is_demo {
@@ -999,6 +1705,7 @@ impl ReaderView {
         let (pw, ph) = doc.rotated_dims(self.current_page, self.rotation);
         let avail_w = (viewport_w
             - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
+            - if self.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 }
             - CANVAS_PAD_X * 2.0)
             .max(240.0);
         let avail_h = (viewport_h - 110.0).max(240.0);
@@ -1479,6 +2186,44 @@ impl ReaderView {
                 ),
             )
             .child(
+                icon_button(
+                    "reader-tool-area",
+                    "square-dashed",
+                    28.,
+                    15.,
+                    self.active_tool == Some(AnnotationTool::Area),
+                    self.active_tool == Some(AnnotationTool::Area),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Area, cx))),
+            )
+            .child(
+                icon_button(
+                    "reader-tool-ink",
+                    "pen-tool",
+                    28.,
+                    15.,
+                    self.active_tool == Some(AnnotationTool::Ink),
+                    self.active_tool == Some(AnnotationTool::Ink),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ink, cx))),
+            )
+            .child(
+                icon_button(
+                    "reader-tool-eraser",
+                    "eraser",
+                    28.,
+                    15.,
+                    self.active_tool == Some(AnnotationTool::Eraser),
+                    self.active_tool == Some(AnnotationTool::Eraser),
+                    theme,
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Eraser, cx)),
+                ),
+            )
+            .child(
                 div()
                     .id("reader-tool-color")
                     .flex()
@@ -1704,7 +2449,62 @@ impl ReaderView {
                     .child("Reading view"),
             );
 
-        right_group = right_group.child(reading_btn);
+        let right_open = self.right_panel_open;
+        let refs_count = self.doc_analysis.references.len();
+        let right_panel_btn = div()
+            .id("reader-toggle-right-panel")
+            .flex()
+            .flex_none()
+            .h(px(32.))
+            .items_center()
+            .gap(px(5.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if right_open {
+                theme.primary
+            } else {
+                theme.input
+            })
+            .bg(if right_open {
+                theme.primary_soft
+            } else {
+                theme.background
+            })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.right_panel_open = !this.right_panel_open;
+                this.persist_session();
+                cx.notify();
+            }))
+            .child(icon(
+                "book-marked",
+                14.,
+                if right_open {
+                    theme.primary_deep
+                } else {
+                    theme.muted_foreground
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if right_open {
+                        theme.primary_deep
+                    } else {
+                        theme.foreground
+                    })
+                    .whitespace_nowrap()
+                    .child(if refs_count > 0 {
+                        format!("Refs ({refs_count})")
+                    } else {
+                        "Inspector".to_owned()
+                    }),
+            );
+
+        right_group = right_group.child(reading_btn).child(right_panel_btn);
 
         div()
             .flex()
@@ -2214,6 +3014,23 @@ impl ReaderView {
                                         .child(icon("sticky-note", 12., gpui::rgb(0xFFFFFF).into())),
                                 );
                             }
+                            "image" | "area" => {
+                                sheet = sheet.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(lx))
+                                        .top(px(ty))
+                                        .w(px(rw))
+                                        .h(px(rh))
+                                        .rounded(px(3.))
+                                        .border_2()
+                                        .border_color(base_col)
+                                        .bg(with_alpha(base_col, 0.14)),
+                                );
+                            }
+                            "ink" => {
+                                // Rendered below via hardware-accelerated vector PathBuilder canvas
+                            }
                             _ => {
                                 sheet = sheet.child(
                                     div()
@@ -2228,6 +3045,151 @@ impl ReaderView {
                             }
                         }
                     }
+                }
+
+                // Vector Ink strokes (saved annotations + live InkDraft) on this page
+                let mut page_ink_strokes: Vec<(Vec<(f32, f32)>, gpui::Hsla, f32)> = Vec::new();
+                for ann in self
+                    .annotations
+                    .iter()
+                    .filter(|a| a.page_index == page_idx && a.annotation_type == "ink")
+                {
+                    let col = parse_hex_color(&ann.color).unwrap_or(theme.primary);
+                    for path in &ann.ink_paths {
+                        page_ink_strokes.push((path.clone(), col, 2.5));
+                    }
+                }
+                if let Some(draft) = self.ink_draft.as_ref().filter(|d| d.page_index == page_idx) {
+                    let col = parse_hex_color(&draft.color).unwrap_or(theme.primary);
+                    page_ink_strokes.push((draft.points.clone(), col, draft.width));
+                }
+                if !page_ink_strokes.is_empty() {
+                    sheet = sheet.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(render_ink_canvas(page_ink_strokes, disp_w, disp_h, rot)),
+                    );
+                }
+
+                // Active Area crop drag draft
+                if let Some(draft) = self.area_draft.as_ref().filter(|d| d.page_index == page_idx) {
+                    let r = draft.normalized_rect().rotate(rot);
+                    let col = parse_hex_color(&draft.color).unwrap_or(theme.primary);
+                    sheet = sheet.child(
+                        div()
+                            .absolute()
+                            .left(px(r.x * disp_w))
+                            .top(px(r.y * disp_h))
+                            .w(px((r.w * disp_w).max(4.0)))
+                            .h(px((r.h * disp_h).max(4.0)))
+                            .rounded(px(3.))
+                            .border_2()
+                            .border_color(col)
+                            .bg(with_alpha(col, 0.16)),
+                    );
+                }
+
+                // Clickable inline citations ([1], [1, 2], (Smith et al., 2020))
+                let cite_hover_bg = with_alpha(theme.primary, 0.14);
+                let cite_border = with_alpha(theme.primary, 0.55);
+                for (c_idx, hit) in self.doc_intel.citations_on_page(page_idx).iter().enumerate() {
+                    let r = hit.rect.rotate(rot);
+                    let raw_text = hit.raw_text.clone();
+                    let ref_indices = hit.ref_indices.clone();
+                    let anchor_rect = hit.rect;
+                    sheet = sheet.child(
+                        div()
+                            .id(SharedString::from(format!("reader-cite-{page_idx}-{c_idx}")))
+                            .absolute()
+                            .left(px((r.x * disp_w - 1.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.0).max(0.0)))
+                            .w(px((r.w * disp_w + 2.0).max(12.0)))
+                            .h(px((r.h * disp_h + 2.0).max(12.0)))
+                            .rounded(px(2.))
+                            .border_b_1()
+                            .border_color(cite_border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cite_hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.active_popover = Some(ActiveReaderPopover::Citation {
+                                    page_index: page_idx,
+                                    anchor_rect,
+                                    raw_text: raw_text.clone(),
+                                    ref_indices: ref_indices.clone(),
+                                });
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                // Clickable Figure / Table mentions
+                let fig_hover_bg = with_alpha(theme.journal, 0.14);
+                let fig_border = with_alpha(theme.journal, 0.55);
+                for (m_idx, hit) in self.doc_intel.mentions_on_page(page_idx).iter().enumerate() {
+                    let r = hit.rect.rotate(rot);
+                    let label = hit.label.clone();
+                    let kind = hit.kind.clone();
+                    let number = hit.number;
+                    let anchor_rect = hit.rect;
+                    sheet = sheet.child(
+                        div()
+                            .id(SharedString::from(format!("reader-mention-{page_idx}-{m_idx}")))
+                            .absolute()
+                            .left(px((r.x * disp_w - 1.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.0).max(0.0)))
+                            .w(px((r.w * disp_w + 2.0).max(16.0)))
+                            .h(px((r.h * disp_h + 2.0).max(12.0)))
+                            .rounded(px(2.))
+                            .border_b_1()
+                            .border_color(fig_border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(fig_hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let matched = this
+                                    .doc_analysis
+                                    .figures
+                                    .iter()
+                                    .find(|f| f.kind == kind && f.number == number);
+                                let (caption, target_page) = matched
+                                    .map(|f| (f.caption.clone(), f.page_index))
+                                    .unwrap_or_else(|| (format!("{label} in document"), page_idx));
+                                this.active_popover = Some(ActiveReaderPopover::FigureMention {
+                                    page_index: page_idx,
+                                    anchor_rect,
+                                    label: label.clone(),
+                                    caption,
+                                    target_page,
+                                });
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                // Clickable URL / DOI links
+                for (l_idx, hit) in self.doc_intel.links_on_page(page_idx).iter().enumerate() {
+                    let r = hit.rect.rotate(rot);
+                    let url = hit.target_url.clone();
+                    sheet = sheet.child(
+                        div()
+                            .id(SharedString::from(format!("reader-link-{page_idx}-{l_idx}")))
+                            .absolute()
+                            .left(px(r.x * disp_w))
+                            .top(px(r.y * disp_h))
+                            .w(px((r.w * disp_w).max(16.0)))
+                            .h(px((r.h * disp_h).max(12.0)))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cite_hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_external_url(&url, cx);
+                            })),
+                    );
                 }
 
                 // Live translucent primary-blue text selection overlay on this page
@@ -2316,6 +3278,18 @@ impl ReaderView {
         }
 
         let floating_bar = self.render_floating_annotation_bar(theme, cx);
+        let citation_popover = self.active_popover.as_ref().map(|pop| {
+            let resolved = match pop {
+                ActiveReaderPopover::Citation { ref_indices, .. } => {
+                    self.resolve_popover_refs(ref_indices)
+                }
+                ActiveReaderPopover::FigureMention { .. } => Vec::new(),
+            };
+            let entity = cx.entity();
+            render_citation_popover(pop, &resolved, theme, move |act, _win, cx| {
+                entity.update(cx, |this, cx| this.handle_popover_action(act, cx));
+            })
+        });
 
         let mut wrapper = div()
             .relative()
@@ -2326,6 +3300,9 @@ impl ReaderView {
             .child(canvas);
         if let Some(bar) = floating_bar {
             wrapper = wrapper.child(bar);
+        }
+        if let Some(pop) = citation_popover {
+            wrapper = wrapper.child(pop);
         }
         wrapper
     }
@@ -2377,14 +3354,82 @@ impl ReaderView {
 
             if self.sidebar_open {
                 let sb_scroll = self.sidebar_scroll.clone();
-                row = row.child(render_sidebar(self, &theme, &sb_scroll, cx));
+                let controls = SidebarAnnotationsControls {
+                    filter_color: self.annot_filter_color.clone(),
+                    tagging_annotation_id: self.tagging_annotation_id.clone(),
+                    tag_input: Some(self.annot_tag_input.clone()),
+                    can_save_to_pdf: self.doc.is_some(),
+                    on_filter_color: Rc::new(|this, col, cx| {
+                        this.annot_filter_color = col;
+                        cx.notify();
+                    }),
+                    on_toggle_tag_editor: Rc::new(|this, ann_id, window, cx| {
+                        this.tagging_annotation_id = ann_id;
+                        if this.tagging_annotation_id.is_some() {
+                            this.annot_tag_input.update(cx, |i, cx| i.set_text("", cx));
+                            let fh = this.annot_tag_input.read(cx).focus_handle(cx);
+                            window.focus(&fh);
+                        }
+                        cx.notify();
+                    }),
+                    on_add_tag: Rc::new(|this, ann_id, tag, cx| {
+                        this.add_annotation_tag(ann_id, tag, cx);
+                    }),
+                    on_remove_tag: Rc::new(|this, ann_id, tag, cx| {
+                        this.remove_annotation_tag(ann_id, tag, cx);
+                    }),
+                    on_delete_annotation: Rc::new(|this, ann_id, cx| {
+                        this.delete_annotation(ann_id, cx);
+                    }),
+                    on_save_to_pdf: Rc::new(|this, cx| {
+                        this.save_all_annotations_to_pdf(cx);
+                    }),
+                };
+                row = row.child(render_sidebar_with_controls(
+                    self, &theme, &sb_scroll, &controls, cx,
+                ));
             }
 
             if self.reading_view {
                 let rd_scroll = self.reading_scroll.clone();
-                row = row.child(render_reading_view(self, &theme, &rd_scroll, cx));
+                let entity = cx.entity();
+                row = row.child(render_reading_view(
+                    &self.title,
+                    self.doc.as_deref(),
+                    &self.annotations,
+                    self.appearance,
+                    self.current_page,
+                    &self.reading_options,
+                    &theme,
+                    &rd_scroll,
+                    move |act, _win, cx| {
+                        entity.update(cx, |this, cx| this.handle_reading_view_action(act, cx));
+                    },
+                ));
             } else {
                 row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_h, cx));
+            }
+
+            if self.right_panel_open {
+                let item_detail = self.state.read(cx).selected_detail.clone();
+                let entity = cx.entity();
+                let panel = render_right_panel(
+                    RightPanelProps {
+                        active_tab: self.right_panel_tab,
+                        analysis: &self.doc_analysis,
+                        filter_query: &self.ref_filter_query,
+                        hide_in_library: self.hide_in_library,
+                        expanded_ref_index: self.expanded_ref_index,
+                        filter_input: self.ref_filter_input.clone(),
+                        item_detail: item_detail.as_ref(),
+                        item_title: &self.title,
+                    },
+                    &theme,
+                    move |act, _win, cx| {
+                        entity.update(cx, |this, cx| this.handle_right_panel_action(act, cx));
+                    },
+                );
+                row = row.child(panel);
             }
             row
         };

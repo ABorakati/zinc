@@ -11,7 +11,15 @@ image.workspace = true
 smallvec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+anyhow.workspace = true
+log.workspace = true
+ureq.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-services = { path = "../zn-services" }
+zn-base.workspace = true
+zn-db.workspace = true
+zn-notes.workspace = true
+zn-connector.workspace = true
 zn-pdf-annot.workspace = true
 zn-pdf.workspace = true

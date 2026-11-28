@@ -1,10 +1,28 @@
+pub mod citations_overlay;
+pub mod ink_and_area;
 pub mod pdf_engine;
 mod reader_view;
-mod reading_view;
+pub mod reading_view;
+pub mod references_engine;
+pub mod right_panel;
+pub mod session_and_ops;
 mod sidebar;
 
+pub use citations_overlay::{
+    ActiveReaderPopover, DocumentIntelligence, FigureMentionHit, InlineCitationHit, PdfLinkHit,
+};
+pub use ink_and_area::{
+    AreaDraft, InkDraft, append_ink_point, erase_ink_near, export_area_crop_png,
+    save_annotations_to_pdf,
+};
 pub use pdf_engine::{
     NormalizedRect, OutlineEntry, PageAppearance, PageSection, PdfDocumentData, ReaderAnnotation,
     SearchMatch, TextWord,
 };
 pub use reader_view::ReaderView;
+pub use reading_view::{ReadingViewAction, ReadingViewOptions, ReflowBlock};
+pub use references_engine::{
+    CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
+};
+pub use right_panel::{RightPanelAction, RightPanelTab};
+pub use session_and_ops::{AnnotationFilter, PageOpsSummary, ReaderSession};

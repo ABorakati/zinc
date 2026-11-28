@@ -1,12 +1,68 @@
+use std::rc::Rc;
+
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, MouseButton, ObjectFit, ParentElement,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, px,
+    Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px,
 };
-use zn_ui_theme::{ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
+use zn_ui_theme::{ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, with_alpha};
 
 use crate::pdf_engine::PageAppearance;
 use crate::reader_view::ReaderView;
+
+/// Standard Zotero 5-color highlight palette used in the Annotations color filter strip.
+pub const ANNOTATION_FILTER_COLORS: [(&str, &str); 5] = [
+    ("Yellow", "#ffd400"),
+    ("Red", "#ff6666"),
+    ("Green", "#5fb236"),
+    ("Blue", "#2ea8e5"),
+    ("Purple", "#a28ae5"),
+];
+
+/// Quick-pick annotation tags surfaced inside the inline `+ Tag` picker.
+pub const PRESET_ANNOTATION_TAGS: [&str; 3] = ["key-finding", "methods", "follow-up"];
+
+/// Decoupled state and callbacks for the enhanced Annotations sidebar tab.
+pub struct SidebarAnnotationsControls {
+    /// Active color filter hex (e.g. `Some("#ffd400".into())`), or `None` for All.
+    pub filter_color: Option<String>,
+    /// Annotation ID whose inline `+ Tag` picker is currently expanded.
+    pub tagging_annotation_id: Option<String>,
+    /// Optional inline text input shown in the expanded `+ Tag` picker.
+    pub tag_input: Option<Entity<ZnTextInput>>,
+    /// Whether the `"Save to PDF"` action is currently available/highlighted.
+    pub can_save_to_pdf: bool,
+    /// Invoked when the user picks `All` (`None`) or a color filter dot (`Some(hex)`).
+    pub on_filter_color: Rc<dyn Fn(&mut ReaderView, Option<String>, &mut Context<ReaderView>)>,
+    /// Invoked when the user toggles the inline `+ Tag` picker for an annotation.
+    pub on_toggle_tag_editor:
+        Rc<dyn Fn(&mut ReaderView, Option<String>, &mut Window, &mut Context<ReaderView>)>,
+    /// Invoked to add `(annotation_id, tag)` to an annotation.
+    pub on_add_tag: Rc<dyn Fn(&mut ReaderView, String, String, &mut Context<ReaderView>)>,
+    /// Invoked to remove `(annotation_id, tag)` from an annotation.
+    pub on_remove_tag: Rc<dyn Fn(&mut ReaderView, String, String, &mut Context<ReaderView>)>,
+    /// Invoked to delete an annotation by `annotation_id`.
+    pub on_delete_annotation: Rc<dyn Fn(&mut ReaderView, String, &mut Context<ReaderView>)>,
+    /// Invoked when the user clicks `"Save to PDF"` in the Annotations tab header.
+    pub on_save_to_pdf: Rc<dyn Fn(&mut ReaderView, &mut Context<ReaderView>)>,
+}
+
+impl Default for SidebarAnnotationsControls {
+    fn default() -> Self {
+        Self {
+            filter_color: None,
+            tagging_annotation_id: None,
+            tag_input: None,
+            can_save_to_pdf: true,
+            on_filter_color: Rc::new(|_, _, _| {}),
+            on_toggle_tag_editor: Rc::new(|_, _, _, _| {}),
+            on_add_tag: Rc::new(|_, _, _, _| {}),
+            on_remove_tag: Rc::new(|_, _, _, _| {}),
+            on_delete_annotation: Rc::new(|_, _, _| {}),
+            on_save_to_pdf: Rc::new(|_, _| {}),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -52,10 +108,22 @@ impl SidebarTab {
     }
 }
 
+#[allow(dead_code)]
 pub fn render_sidebar(
     view: &mut ReaderView,
     theme: &ThemeTokens,
     sidebar_scroll: &ScrollHandle,
+    cx: &mut Context<ReaderView>,
+) -> Div {
+    let defaults = SidebarAnnotationsControls::default();
+    render_sidebar_with_controls(view, theme, sidebar_scroll, &defaults, cx)
+}
+
+pub fn render_sidebar_with_controls(
+    view: &mut ReaderView,
+    theme: &ThemeTokens,
+    sidebar_scroll: &ScrollHandle,
+    controls: &SidebarAnnotationsControls,
     cx: &mut Context<ReaderView>,
 ) -> Div {
     let active_tab = view.sidebar_tab;
@@ -104,11 +172,75 @@ pub fn render_sidebar(
         );
     }
 
+    let header_right = if active_tab == SidebarTab::Annotations {
+        let on_save_to_pdf = Rc::clone(&controls.on_save_to_pdf);
+        let save_fg = if controls.can_save_to_pdf {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let save_bg = if controls.can_save_to_pdf {
+            theme.primary_soft
+        } else {
+            theme.muted
+        };
+        let save_border = if controls.can_save_to_pdf {
+            theme.primary_line
+        } else {
+            theme.border
+        };
+        let save_hover = with_alpha(theme.primary, 0.18);
+
+        div()
+            .id("reader-ann-save-to-pdf")
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .h(px(22.))
+            .px(px(7.))
+            .rounded(px(5.))
+            .bg(save_bg)
+            .border_1()
+            .border_color(save_border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(save_hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                (on_save_to_pdf)(this, cx);
+            }))
+            .child(icon("save", 11., save_fg))
+            .child(
+                div()
+                    .text_size(px(10.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(save_fg)
+                    .whitespace_nowrap()
+                    .child("Save to PDF"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .text_size(px(10.5 * theme.scale))
+            .text_color(theme.muted_foreground)
+            .child(match active_tab {
+                SidebarTab::Thumbnails => format!("{} pp.", view.page_count()),
+                SidebarTab::Outline => format!(
+                    "{}",
+                    view.doc.as_ref().map_or(0, |d| d.outline.len())
+                ),
+                SidebarTab::Annotations => format!("{}", view.annotations.len()),
+                SidebarTab::FindResults => format!("{}", view.find_matches.len()),
+            })
+            .into_any_element()
+    };
+
     let tab_title = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_between()
+        .gap(px(6.))
         .px(px(10.))
         .py(px(6.))
         .border_b_1()
@@ -120,26 +252,21 @@ pub fn render_sidebar(
                 .text_color(theme.muted_foreground)
                 .child(active_tab.label()),
         )
-        .child(
-            div()
-                .text_size(px(10.5 * theme.scale))
-                .text_color(theme.muted_foreground)
-                .child(match active_tab {
-                    SidebarTab::Thumbnails => format!("{} pp.", view.page_count()),
-                    SidebarTab::Outline => format!(
-                        "{}",
-                        view.doc.as_ref().map_or(0, |d| d.outline.len())
-                    ),
-                    SidebarTab::Annotations => format!("{}", view.annotations.len()),
-                    SidebarTab::FindResults => format!("{}", view.find_matches.len()),
-                }),
-        );
+        .child(header_right);
 
     let body = match active_tab {
-        SidebarTab::Thumbnails => render_thumbnails_body(view, theme, sidebar_scroll, cx),
-        SidebarTab::Outline => render_outline_body(view, theme, sidebar_scroll, cx),
-        SidebarTab::Annotations => render_annotations_body(view, theme, sidebar_scroll, cx),
-        SidebarTab::FindResults => render_find_results_body(view, theme, sidebar_scroll, cx),
+        SidebarTab::Thumbnails => {
+            render_thumbnails_body(view, theme, sidebar_scroll, cx).into_any_element()
+        }
+        SidebarTab::Outline => {
+            render_outline_body(view, theme, sidebar_scroll, cx).into_any_element()
+        }
+        SidebarTab::Annotations => {
+            render_annotations_body(view, theme, sidebar_scroll, controls, cx).into_any_element()
+        }
+        SidebarTab::FindResults => {
+            render_find_results_body(view, theme, sidebar_scroll, cx).into_any_element()
+        }
     };
 
     div()
@@ -372,8 +499,169 @@ fn render_annotations_body(
     view: &ReaderView,
     theme: &ThemeTokens,
     scroll_handle: &ScrollHandle,
+    controls: &SidebarAnnotationsControls,
     cx: &mut Context<ReaderView>,
-) -> Stateful<Div> {
+) -> Div {
+    let total_count = view.annotations.len();
+    let active_filter = controls
+        .filter_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let filtered: Vec<(usize, &crate::pdf_engine::ReaderAnnotation)> = view
+        .annotations
+        .iter()
+        .enumerate()
+        .filter(|(_, ann)| match active_filter {
+            Some(hex) => ann.color.trim().eq_ignore_ascii_case(hex),
+            None => true,
+        })
+        .collect();
+    let visible_count = filtered.len();
+
+    // Pinned Color Filter Strip: `All` pill + 5 Zotero highlight color dots + `"Showing M of N"`.
+    let on_filter_all = Rc::clone(&controls.on_filter_color);
+    let all_active = active_filter.is_none();
+    let pill_hover = theme.muted;
+
+    let mut swatch_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .gap(px(4.))
+        .child(
+            div()
+                .id("reader-ann-filter-all")
+                .flex()
+                .flex_none()
+                .h(px(20.))
+                .items_center()
+                .justify_center()
+                .px(px(8.))
+                .rounded_full()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if all_active {
+                    theme.primary
+                } else {
+                    theme.border
+                })
+                .bg(if all_active {
+                    theme.primary
+                } else {
+                    theme.background
+                })
+                .when(!all_active, |d| d.hover(move |s| s.bg(pill_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    (on_filter_all)(this, None, cx);
+                }))
+                .text_size(px(10. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if all_active {
+                    theme.primary_foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child("All"),
+        );
+
+    let mut dots = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.));
+
+    for (idx, (_name, hex)) in ANNOTATION_FILTER_COLORS.iter().enumerate() {
+        let dot_color = parse_hex_color(hex).unwrap_or(theme.amber);
+        let is_selected = active_filter.is_some_and(|c| c.eq_ignore_ascii_case(hex));
+        let on_filter = Rc::clone(&controls.on_filter_color);
+        let next_filter = if is_selected {
+            None
+        } else {
+            Some((*hex).to_owned())
+        };
+        let dot_ring_hover = with_alpha(dot_color, 0.20);
+
+        dots = dots.child(
+            div()
+                .id(SharedString::from(format!("reader-ann-filter-color-{idx}")))
+                .flex()
+                .flex_none()
+                .size(px(20.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if is_selected {
+                    theme.foreground
+                } else {
+                    gpui::Hsla::transparent_black()
+                })
+                .when(is_selected, |d| d.bg(with_alpha(dot_color, 0.22)))
+                .when(!is_selected, |d| d.hover(move |s| s.bg(dot_ring_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    (on_filter)(this, next_filter.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .size(px(12.))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .border_1()
+                        .border_color(with_alpha(theme.foreground, 0.16)),
+                ),
+        );
+    }
+
+    swatch_row = swatch_row.child(dots);
+
+    let mut status_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(10. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(format!("Showing {visible_count} of {total_count}")),
+        );
+
+    if active_filter.is_some() {
+        let on_clear = Rc::clone(&controls.on_filter_color);
+        status_row = status_row.child(
+            div()
+                .id("reader-ann-filter-clear")
+                .text_size(px(10. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    (on_clear)(this, None, cx);
+                }))
+                .child("Clear"),
+        );
+    }
+
+    let filter_strip = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .px(px(8.))
+        .py(px(6.))
+        .gap(px(5.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(with_alpha(theme.muted, 0.45))
+        .child(swatch_row)
+        .child(status_row);
+
     let hover_bg = with_alpha(theme.foreground, 0.04);
     let mut list = div()
         .id("reader-sb-annots")
@@ -388,202 +676,496 @@ fn render_annotations_body(
         .gap(px(8.));
 
     if view.annotations.is_empty() {
-        return list.child(empty_sidebar_state(
+        list = list.child(empty_sidebar_state(
             "No annotations yet. Drag over text to highlight, or pick Note in the toolbar.",
             theme,
         ));
-    }
+    } else if filtered.is_empty() {
+        list = list.child(empty_sidebar_state(
+            "No annotations match the selected color filter.",
+            theme,
+        ));
+    } else {
+        let editing_id = view.editing_annotation_id.clone();
+        let tagging_id = controls.tagging_annotation_id.clone();
 
-    let editing_id = view.editing_annotation_id.clone();
+        for (idx, ann) in filtered {
+            let target_page = ann.page_index;
+            let ann_id = ann.id.clone();
+            let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
+            let type_icon = match ann.annotation_type.as_str() {
+                "note" => "sticky-note",
+                "underline" => "underline",
+                "image" | "area" => "square",
+                "ink" => "pen-tool",
+                _ => "highlighter",
+            };
+            let quote = ann.text.clone().filter(|t| !t.trim().is_empty());
+            let comment = ann.comment.clone();
+            let is_editing = editing_id.as_deref() == Some(ann.id.as_str());
+            let is_tagging = tagging_id.as_deref() == Some(ann.id.as_str());
 
-    for (idx, ann) in view.annotations.iter().enumerate() {
-        let target_page = ann.page_index;
-        let ann_id = ann.id.clone();
-        let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
-        let type_icon = match ann.annotation_type.as_str() {
-            "note" => "sticky-note",
-            "underline" => "underline",
-            _ => "highlighter",
-        };
-        let quote = ann.text.clone().filter(|t| !t.trim().is_empty());
-        let comment = ann.comment.clone();
-        let is_editing = editing_id.as_deref() == Some(ann.id.as_str());
+            let on_delete = Rc::clone(&controls.on_delete_annotation);
+            let del_ann_id = ann_id.clone();
+            let del_hover_bg = with_alpha(theme.destructive, 0.14);
 
-        let mut content = div()
-            .flex()
-            .flex_1()
-            .flex_col()
-            .min_w_0()
-            .gap(px(4.))
-            .child(
+            let mut content = div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon(type_icon, 12., bar_color))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(annotation_type_label(&ann.annotation_type)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(theme.muted)
+                                        .text_size(px(10. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("p. {}", target_page + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("reader-ann-del-{idx}")))
+                                        .flex()
+                                        .flex_none()
+                                        .size(px(20.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(del_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            (on_delete)(this, del_ann_id.clone(), cx);
+                                        }))
+                                        .child(icon(
+                                            "trash-2",
+                                            11.,
+                                            with_alpha(theme.muted_foreground, 0.80),
+                                        )),
+                                ),
+                        ),
+                );
+
+            if let Some(q) = quote {
+                content = content.child(
+                    div()
+                        .font_family(theme.font_title.clone())
+                        .text_size(px(11.5 * theme.scale))
+                        .line_height(px(15.5 * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(format!("“{q}”")),
+                );
+            }
+
+            if is_editing {
+                let cancel_hover = theme.muted;
+                let save_hover = with_alpha(theme.primary, 0.90);
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(5.))
+                        .pt(px(2.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .child(view.annot_comment_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("reader-ann-cancel-{idx}")))
+                                        .flex()
+                                        .h(px(22.))
+                                        .items_center()
+                                        .px(px(7.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(cancel_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cancel_editing_annotation(cx);
+                                        }))
+                                        .text_size(px(10.5 * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("reader-ann-save-{idx}")))
+                                        .flex()
+                                        .h(px(22.))
+                                        .items_center()
+                                        .px(px(8.))
+                                        .rounded(px(4.))
+                                        .bg(theme.primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(save_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.save_editing_annotation_comment(cx);
+                                        }))
+                                        .text_size(px(10.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_foreground)
+                                        .child("Save"),
+                                ),
+                        ),
+                );
+            } else if !comment.trim().is_empty() {
+                content = content.child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .line_height(px(15.5 * theme.scale))
+                        .text_color(theme.secondary_foreground)
+                        .child(comment.clone()),
+                );
+            } else {
+                content = content.child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .italic()
+                        .text_color(with_alpha(theme.muted_foreground, 0.75))
+                        .child("Click to add comment…"),
+                );
+            }
+
+            // Annotation tags (`#tag` pills with remove action) + `+ Tag` toggle.
+            let mut tags_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .pt(px(2.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                );
+
+            let rm_hover = with_alpha(theme.foreground, 0.12);
+            for (tag_idx, tag) in ann.tags.iter().enumerate() {
+                let on_rm = Rc::clone(&controls.on_remove_tag);
+                let rm_ann_id = ann_id.clone();
+                let rm_tag = tag.clone();
+
+                tags_row = tags_row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .h(px(18.))
+                        .pl(px(5.))
+                        .pr(px(3.))
+                        .gap(px(3.))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .child(
+                            div()
+                                .text_size(px(9.5 * theme.scale))
+                                .text_color(theme.secondary_foreground)
+                                .child(format!("#{tag}")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-tag-rm-{idx}-{tag_idx}"
+                                )))
+                                .flex()
+                                .flex_none()
+                                .size(px(12.))
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rm_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    (on_rm)(this, rm_ann_id.clone(), rm_tag.clone(), cx);
+                                }))
+                                .child(icon("x", 8.5, theme.muted_foreground)),
+                        ),
+                );
+            }
+
+            let on_toggle_tag = Rc::clone(&controls.on_toggle_tag_editor);
+            let next_tag_target = if is_tagging {
+                None
+            } else {
+                Some(ann_id.clone())
+            };
+            let tag_toggle_hover = theme.muted;
+
+            tags_row = tags_row.child(
                 div()
+                    .id(SharedString::from(format!("reader-ann-tag-toggle-{idx}")))
                     .flex()
+                    .flex_none()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(icon(type_icon, 12., bar_color))
-                            .child(
-                                div()
-                                    .text_size(px(10.5 * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(annotation_type_label(&ann.annotation_type)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(theme.muted)
-                            .text_size(px(10. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child(format!("p. {}", target_page + 1)),
-                    ),
+                    .h(px(18.))
+                    .px(px(6.))
+                    .gap(px(2.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_tagging {
+                        theme.primary
+                    } else {
+                        theme.border
+                    })
+                    .bg(if is_tagging {
+                        theme.primary_soft
+                    } else {
+                        theme.background
+                    })
+                    .cursor_pointer()
+                    .when(!is_tagging, |d| d.hover(move |s| s.bg(tag_toggle_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        (on_toggle_tag)(this, next_tag_target.clone(), window, cx);
+                    }))
+                    .text_size(px(9.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_tagging {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child("+ Tag"),
             );
 
-        if let Some(q) = quote {
-            content = content.child(
-                div()
-                    .font_family(theme.font_title.clone())
-                    .text_size(px(11.5 * theme.scale))
-                    .line_height(px(15.5 * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(format!("“{q}”")),
-            );
-        }
+            content = content.child(tags_row);
 
-        if is_editing {
-            let cancel_hover = theme.muted;
-            let save_hover = with_alpha(theme.primary, 0.90);
-            content = content.child(
-                div()
+            if is_tagging {
+                let mut picker = div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .gap(px(5.))
-                    .pt(px(2.))
+                    .p(px(6.))
+                    .mt(px(2.))
+                    .rounded(px(6.))
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.border_soft)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(view.annot_comment_input.clone())
-                    .child(
+                    );
+
+                if let Some(tag_input) = &controls.tag_input {
+                    let input_handle = tag_input.clone();
+                    let on_add_custom = Rc::clone(&controls.on_add_tag);
+                    let custom_ann_id = ann_id.clone();
+                    let add_btn_hover = with_alpha(theme.primary, 0.90);
+
+                    picker = picker.child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_end()
+                            .w_full()
                             .gap(px(4.))
+                            .child(div().flex_1().min_w_0().child(tag_input.clone()))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("reader-ann-cancel-{idx}")))
+                                    .id(SharedString::from(format!(
+                                        "reader-ann-tag-add-btn-{idx}"
+                                    )))
                                     .flex()
+                                    .flex_none()
                                     .h(px(22.))
                                     .items_center()
                                     .px(px(7.))
                                     .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(cancel_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.cancel_editing_annotation(cx);
-                                    }))
-                                    .text_size(px(10.5 * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("reader-ann-save-{idx}")))
-                                    .flex()
-                                    .h(px(22.))
-                                    .items_center()
-                                    .px(px(8.))
-                                    .rounded(px(4.))
                                     .bg(theme.primary)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(save_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .hover(move |s| s.bg(add_btn_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.save_editing_annotation_comment(cx);
+                                        let raw = input_handle.read(cx).text().trim().to_owned();
+                                        let cleaned = raw.trim_start_matches('#').trim().to_owned();
+                                        if !cleaned.is_empty() {
+                                            input_handle.update(cx, |inp, cx| inp.set_text("", cx));
+                                            (on_add_custom)(
+                                                this,
+                                                custom_ann_id.clone(),
+                                                cleaned,
+                                                cx,
+                                            );
+                                        }
                                     }))
-                                    .text_size(px(10.5 * theme.scale))
+                                    .text_size(px(10. * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.primary_foreground)
-                                    .child("Save"),
+                                    .child("Add"),
                             ),
-                    ),
-            );
-        } else if !comment.trim().is_empty() {
-            content = content.child(
+                    );
+                }
+
+                let mut presets_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.));
+
+                let preset_hover = with_alpha(theme.primary, 0.14);
+                for (p_idx, preset) in PRESET_ANNOTATION_TAGS.iter().enumerate() {
+                    let has_preset = ann.tags.iter().any(|t| t.eq_ignore_ascii_case(preset));
+                    let on_add_p = Rc::clone(&controls.on_add_tag);
+                    let on_rm_p = Rc::clone(&controls.on_remove_tag);
+                    let p_ann_id = ann_id.clone();
+                    let p_val = (*preset).to_owned();
+
+                    presets_row = presets_row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "reader-ann-tag-preset-{idx}-{p_idx}"
+                            )))
+                            .flex()
+                            .flex_none()
+                            .h(px(18.))
+                            .items_center()
+                            .px(px(6.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if has_preset {
+                                theme.primary_line
+                            } else {
+                                theme.border
+                            })
+                            .bg(if has_preset {
+                                theme.primary_soft
+                            } else {
+                                theme.background
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(preset_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if has_preset {
+                                    (on_rm_p)(this, p_ann_id.clone(), p_val.clone(), cx);
+                                } else {
+                                    (on_add_p)(this, p_ann_id.clone(), p_val.clone(), cx);
+                                }
+                            }))
+                            .text_size(px(9.5 * theme.scale))
+                            .font_weight(if has_preset {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if has_preset {
+                                theme.primary
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .child(format!("#{preset}")),
+                    );
+                }
+
+                picker = picker.child(presets_row);
+                content = content.child(picker);
+            }
+
+            let card_border = if is_editing {
+                theme.primary_line
+            } else {
+                theme.border_soft
+            };
+            let card_bg = if is_editing {
+                theme.primary_soft
+            } else {
+                theme.background
+            };
+
+            list = list.child(
                 div()
-                    .text_size(px(11.5 * theme.scale))
-                    .line_height(px(15.5 * theme.scale))
-                    .text_color(theme.secondary_foreground)
-                    .child(comment.clone()),
-            );
-        } else {
-            content = content.child(
-                div()
-                    .text_size(px(10.5 * theme.scale))
-                    .italic()
-                    .text_color(with_alpha(theme.muted_foreground, 0.75))
-                    .child("Click to add comment…"),
+                    .id(SharedString::from(format!("reader-ann-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(card_bg)
+                    .cursor_pointer()
+                    .when(!is_editing, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_annotation_in_sidebar(
+                            ann_id.clone(),
+                            target_page,
+                            comment.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(div().w(px(3.)).flex_none().rounded_full().bg(bar_color))
+                    .child(content),
             );
         }
-
-        let card_border = if is_editing {
-            theme.primary_line
-        } else {
-            theme.border_soft
-        };
-        let card_bg = if is_editing {
-            theme.primary_soft
-        } else {
-            theme.background
-        };
-
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("reader-ann-{idx}")))
-                .flex()
-                .flex_row()
-                .w_full()
-                .min_w_0()
-                .gap(px(8.))
-                .p(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(card_border)
-                .bg(card_bg)
-                .cursor_pointer()
-                .when(!is_editing, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_annotation_in_sidebar(
-                        ann_id.clone(),
-                        target_page,
-                        comment.clone(),
-                        window,
-                        cx,
-                    );
-                }))
-                .child(div().w(px(3.)).flex_none().rounded_full().bg(bar_color))
-                .child(content),
-        );
     }
 
-    list
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(filter_strip)
+        .child(list)
 }
 
 fn render_find_results_body(

@@ -8617,14 +8617,22 @@ dependencies = [
 name = "zn-ui-reader"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "gpui",
  "hayro",
  "image",
+ "log",
  "serde",
  "serde_json",
  "smallvec",
+ "ureq",
+ "zn-base",
+ "zn-connector",
+ "zn-db",
+ "zn-notes",
  "zn-pdf",
  "zn-pdf-annot",
+ "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
 ]

@@ -1,0 +1,1626 @@
+//! Pure, stateless Quiet Paper right-hand Reader Inspector Panel (`320px` wide).
+//!
+//! Renders four tabs: `References`, `Cited by`, `Figures`, and `Info`, emitting
+//! typed [`RightPanelAction`] callbacks so the host `ReaderView` owns all mutable state.
+
+use gpui::{
+    App, Div, Entity, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use serde_json::Value;
+use zn_db::db::items::ItemDetail;
+use zn_ui_theme::{
+    ThemeTokens, WhenExt, ZnTextInput, divider, format_number, icon, item_type_icon,
+    item_type_label, with_alpha,
+};
+
+use crate::references_engine::{
+    CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
+};
+
+const PANEL_WIDTH: f32 = 320.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPanelTab {
+    References,
+    CitedBy,
+    Figures,
+    Info,
+}
+
+impl RightPanelTab {
+    pub const ALL: &'static [RightPanelTab] = &[
+        RightPanelTab::References,
+        RightPanelTab::CitedBy,
+        RightPanelTab::Figures,
+        RightPanelTab::Info,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::References => "references",
+            Self::CitedBy => "cited-by",
+            Self::Figures => "figures",
+            Self::Info => "info",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::References => "Refs",
+            Self::CitedBy => "Cited by",
+            Self::Figures => "Figures",
+            Self::Info => "Info",
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::References => "book-open",
+            Self::CitedBy => "quote",
+            Self::Figures => "image",
+            Self::Info => "info",
+        }
+    }
+}
+
+pub struct RightPanelProps<'a> {
+    pub active_tab: RightPanelTab,
+    pub analysis: &'a ReaderDocumentAnalysis,
+    pub filter_query: &'a str,
+    pub hide_in_library: bool,
+    pub expanded_ref_index: Option<usize>,
+    pub filter_input: Entity<ZnTextInput>,
+    pub item_detail: Option<&'a ItemDetail>,
+    pub item_title: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub enum RightPanelAction {
+    SwitchTab(RightPanelTab),
+    ToggleHideInLibrary,
+    ToggleExpandRef(usize),
+    JumpToPage(usize),
+    OpenLibraryItem(String),
+    AddReferenceToLibrary(ExtractedReference),
+    AddCitedByToLibrary(CitedByEntry),
+    CopyRefBibtex(ExtractedReference),
+    RefreshOnline,
+    OpenExternalUrl(String),
+}
+
+pub fn render_right_panel(
+    props: RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let tab_bar = render_tab_bar(&props, theme, on_action.clone());
+
+    let body = match props.active_tab {
+        RightPanelTab::References => render_references_tab(&props, theme, on_action),
+        RightPanelTab::CitedBy => render_cited_by_tab(&props, theme, on_action),
+        RightPanelTab::Figures => render_figures_tab(&props, theme, on_action),
+        RightPanelTab::Info => render_info_tab(&props, theme, on_action),
+    };
+
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w(px(PANEL_WIDTH))
+        .h_full()
+        .min_h_0()
+        .border_l_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .child(tab_bar)
+        .child(body)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Top tab strip (4 Quiet Paper icon+label buttons)
+// ------------------------------------------------------------------------------------------------
+
+fn render_tab_bar(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let hover_bg = with_alpha(theme.foreground, 0.05);
+    let mut bar = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_h(px(38.))
+        .border_b_1()
+        .border_color(theme.border)
+        .px(px(6.))
+        .py(px(4.))
+        .gap(px(2.));
+
+    for &tab in RightPanelTab::ALL {
+        let active = props.active_tab == tab;
+        let fg = if active {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let count_opt = match tab {
+            RightPanelTab::References => Some(props.analysis.references.len()),
+            RightPanelTab::CitedBy if !props.analysis.cited_by.is_empty() => {
+                Some(props.analysis.cited_by.len())
+            }
+            RightPanelTab::Figures if !props.analysis.figures.is_empty() => {
+                Some(props.analysis.figures.len())
+            }
+            _ => None,
+        };
+
+        let cb = on_action.clone();
+        let mut btn = div()
+            .id(SharedString::from(format!("rp-tab-{}", tab.id())))
+            .flex()
+            .flex_none()
+            .h(px(28.))
+            .items_center()
+            .justify_center()
+            .gap(px(3.5))
+            .px(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |d| {
+                d.bg(theme.primary_soft)
+                    .border_1()
+                    .border_color(theme.primary_line)
+            })
+            .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_click(move |_ev, window, cx| {
+                cb(RightPanelAction::SwitchTab(tab), window, cx);
+            })
+            .child(icon(tab.icon_name(), 12., fg))
+            .child(
+                div()
+                    .text_size(px(10.5 * theme.scale))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .child(tab.label()),
+            );
+
+        if let Some(count) = count_opt {
+            btn = btn.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(15.))
+                    .min_w(px(16.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .px(px(4.))
+                    .bg(if active {
+                        theme.primary_tint
+                    } else {
+                        theme.border_soft
+                    })
+                    .child(
+                        div()
+                            .text_size(px(9.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(count.to_string()),
+                    ),
+            );
+        }
+
+        bar = bar.child(btn);
+    }
+
+    bar
+}
+
+// ------------------------------------------------------------------------------------------------
+// References Tab
+// ------------------------------------------------------------------------------------------------
+
+fn reference_matches_query(r: &ExtractedReference, q: &str) -> bool {
+    let q_lower = q.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {} {} {} {} {}",
+        r.index,
+        r.title,
+        r.raw,
+        r.authors.join(" "),
+        r.year.as_deref().unwrap_or(""),
+        r.venue.as_deref().unwrap_or(""),
+        r.doi.as_deref().unwrap_or(""),
+    )
+    .to_ascii_lowercase();
+    q_lower.split_whitespace().all(|tok| hay.contains(tok))
+}
+
+fn format_ref_meta(authors: &[String], year: Option<&str>, venue: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(first) = authors.first() {
+        if authors.len() > 1 {
+            parts.push(format!("{first} et al."));
+        } else {
+            parts.push(first.clone());
+        }
+    }
+    if let Some(y) = year.filter(|s| !s.trim().is_empty()) {
+        parts.push(y.trim().to_owned());
+    }
+    if let Some(v) = venue.filter(|s| !s.trim().is_empty()) {
+        parts.push(v.trim().to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn render_references_tab(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let all = &props.analysis.references;
+    let in_lib_count = all.iter().filter(|r| r.in_library_key.is_some()).count();
+    let visible: Vec<&ExtractedReference> = all
+        .iter()
+        .filter(|r| {
+            (!props.hide_in_library || r.in_library_key.is_none())
+                && reference_matches_query(r, props.filter_query)
+        })
+        .collect();
+
+    let summary_text = if visible.len() == all.len() {
+        format!("{} refs · {} in library", all.len(), in_lib_count)
+    } else {
+        format!(
+            "{} / {} refs · {} in library",
+            visible.len(),
+            all.len(),
+            in_lib_count
+        )
+    };
+
+    let cb_toggle = on_action.clone();
+    let cb_refresh = on_action.clone();
+    let hover_bg = with_alpha(theme.foreground, 0.05);
+
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(7.))
+        // Filter input box
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .h(px(28.))
+                .rounded(px(7.))
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.input)
+                .px(px(8.))
+                .gap(px(6.))
+                .child(icon("search", 13., theme.muted_foreground))
+                .child(div().flex_1().min_w_0().child(props.filter_input.clone())),
+        )
+        // Hide in library checkbox pill + Refresh button
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("rp-hide-in-library")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if props.hide_in_library {
+                            theme.primary_line
+                        } else {
+                            theme.border
+                        })
+                        .bg(if props.hide_in_library {
+                            theme.primary_soft
+                        } else {
+                            theme.background
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_ev, window, cx| {
+                            cb_toggle(RightPanelAction::ToggleHideInLibrary, window, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .size(px(13.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(if props.hide_in_library {
+                                    theme.primary
+                                } else {
+                                    theme.input
+                                })
+                                .bg(if props.hide_in_library {
+                                    theme.primary
+                                } else {
+                                    theme.background
+                                })
+                                .when(props.hide_in_library, |d| {
+                                    d.child(icon("check", 9.5, theme.primary_foreground))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if props.hide_in_library {
+                                    theme.primary_deep
+                                } else {
+                                    theme.secondary_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child("Hide in library"),
+                        ),
+                )
+                .child(compact_action_pill(
+                    "rp-refs-refresh",
+                    "Refresh",
+                    Some("refresh-cw"),
+                    theme.background,
+                    theme.secondary_foreground,
+                    Some(theme.border),
+                    theme,
+                    move |_ev, window, cx| {
+                        cb_refresh(RightPanelAction::RefreshOnline, window, cx);
+                    },
+                )),
+        )
+        // Summary line
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(summary_text),
+                ),
+        );
+
+    let mut list = div()
+        .id("rp-refs-scroll")
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .p(px(8.))
+        .gap(px(7.));
+
+    if visible.is_empty() {
+        let msg = if all.is_empty() {
+            "No references extracted from this PDF yet. Click Refresh to query Crossref / OpenAlex."
+        } else {
+            "No references match the active filter."
+        };
+        list = list.child(empty_panel_state("book-open", msg, theme));
+    } else {
+        for r in visible {
+            let expanded = props.expanded_ref_index == Some(r.index);
+            list = list.child(render_reference_card(r, expanded, theme, on_action.clone()));
+        }
+    }
+
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(header)
+        .child(list)
+}
+
+fn render_reference_card(
+    r: &ExtractedReference,
+    expanded: bool,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let hover_bg = with_alpha(theme.foreground, 0.035);
+    let idx = r.index;
+    let meta = format_ref_meta(&r.authors, r.year.as_deref(), r.venue.as_deref());
+    let cb_expand = on_action.clone();
+
+    // Header row (clickable to expand/collapse)
+    let header_row = div()
+        .id(SharedString::from(format!("rp-ref-head-{idx}")))
+        .flex()
+        .flex_row()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .px(px(10.))
+        .pt(px(9.))
+        .pb(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_ev, window, cx| {
+            cb_expand(RightPanelAction::ToggleExpandRef(idx), window, cx);
+        })
+        // [N] index badge
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .min_w(px(24.))
+                .h(px(19.))
+                .mt(px(1.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .bg(if expanded {
+                    theme.primary_tint
+                } else {
+                    theme.muted
+                })
+                .child(
+                    div()
+                        .text_size(px(10. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if expanded {
+                            theme.primary_deep
+                        } else {
+                            theme.secondary_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(format!("[{idx}]")),
+                ),
+        )
+        // Title + metadata
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .min_w_0()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(r.title.clone()),
+                )
+                .when(!meta.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(meta),
+                    )
+                }),
+        );
+
+    // Compact action strip (sibling to header_row so clicks never collide)
+    let mut action_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .px(px(10.))
+        .pb(px(8.))
+        .gap(px(6.));
+
+    let mut left_pills = div().flex().flex_row().items_center().gap(px(5.));
+    if let Some(ref lib_key) = r.in_library_key {
+        left_pills = left_pills.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(3.))
+                .h(px(20.))
+                .px(px(7.))
+                .rounded_full()
+                .bg(theme.success)
+                .child(icon("check", 10.5, theme.success_foreground))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.success_foreground)
+                        .whitespace_nowrap()
+                        .child("In library"),
+                ),
+        );
+        let key_owned = lib_key.clone();
+        let cb_open = on_action.clone();
+        left_pills = left_pills.child(compact_action_pill(
+            SharedString::from(format!("rp-ref-open-{idx}")),
+            "Open",
+            Some("library"),
+            theme.background,
+            theme.foreground,
+            Some(theme.input),
+            theme,
+            move |_ev, window, cx| {
+                cb_open(RightPanelAction::OpenLibraryItem(key_owned.clone()), window, cx);
+            },
+        ));
+    } else {
+        let ref_owned = r.clone();
+        let cb_add = on_action.clone();
+        left_pills = left_pills.child(compact_action_pill(
+            SharedString::from(format!("rp-ref-add-{idx}")),
+            "+ Add",
+            None,
+            theme.primary_soft,
+            theme.primary,
+            Some(theme.primary_line),
+            theme,
+            move |_ev, window, cx| {
+                cb_add(
+                    RightPanelAction::AddReferenceToLibrary(ref_owned.clone()),
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    action_row = action_row.child(left_pills);
+
+    if let Some(pg) = r.page_index {
+        let cb_jump = on_action.clone();
+        action_row = action_row.child(compact_action_pill(
+            SharedString::from(format!("rp-ref-pg-{idx}")),
+            format!("p. {}", pg + 1),
+            None,
+            theme.muted,
+            theme.muted_foreground,
+            None,
+            theme,
+            move |_ev, window, cx| {
+                cb_jump(RightPanelAction::JumpToPage(pg), window, cx);
+            },
+        ));
+    }
+
+    let mut card = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(if expanded {
+            theme.primary_line
+        } else {
+            theme.border
+        })
+        .bg(theme.background)
+        .child(header_row)
+        .child(action_row);
+
+    if expanded {
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(theme.border_soft)
+            .bg(with_alpha(theme.muted, 0.6))
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(6.));
+
+        if r.authors.len() > 1 {
+            details = details.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.secondary_foreground)
+                    .child(r.authors.join(", ")),
+            );
+        }
+
+        if let Some(ref doi) = r.doi {
+            details = details.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .child(icon("hash", 11., theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(10.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(doi.clone()),
+                    ),
+            );
+        }
+
+        let mut btn_bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.))
+            .pt(px(2.));
+
+        // Copy BibTeX
+        let ref_for_bib = r.clone();
+        let cb_bib = on_action.clone();
+        btn_bar = btn_bar.child(compact_action_pill(
+            SharedString::from(format!("rp-ref-bib-{idx}")),
+            "Copy BibTeX",
+            Some("copy"),
+            theme.background,
+            theme.foreground,
+            Some(theme.input),
+            theme,
+            move |_ev, window, cx| {
+                cb_bib(
+                    RightPanelAction::CopyRefBibtex(ref_for_bib.clone()),
+                    window,
+                    cx,
+                );
+            },
+        ));
+
+        // Jump in PDF
+        if let Some(pg) = r.page_index {
+            let cb_jump = on_action.clone();
+            btn_bar = btn_bar.child(compact_action_pill(
+                SharedString::from(format!("rp-ref-jump-{idx}")),
+                "Jump in PDF",
+                Some("file-text"),
+                theme.background,
+                theme.foreground,
+                Some(theme.input),
+                theme,
+                move |_ev, window, cx| {
+                    cb_jump(RightPanelAction::JumpToPage(pg), window, cx);
+                },
+            ));
+        }
+
+        // Open DOI / URL
+        let external_url = r
+            .doi
+            .as_ref()
+            .map(|d| format!("https://doi.org/{d}"))
+            .or_else(|| r.url.clone());
+        if let Some(url) = external_url {
+            let label = if r.doi.is_some() {
+                "Open DOI"
+            } else {
+                "Open Link"
+            };
+            let cb_url = on_action.clone();
+            btn_bar = btn_bar.child(compact_action_pill(
+                SharedString::from(format!("rp-ref-url-{idx}")),
+                label,
+                Some("external-link"),
+                theme.background,
+                theme.primary,
+                Some(theme.primary_line),
+                theme,
+                move |_ev, window, cx| {
+                    cb_url(
+                        RightPanelAction::OpenExternalUrl(url.clone()),
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        details = details.child(btn_bar);
+        card = card.child(details);
+    }
+
+    card
+}
+
+// ------------------------------------------------------------------------------------------------
+// Cited-By Tab
+// ------------------------------------------------------------------------------------------------
+
+fn render_cited_by_tab(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let entries = &props.analysis.cited_by;
+    let cb_refresh = on_action.clone();
+
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .px(px(10.))
+        .py(px(8.))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(format!("{} citing works", entries.len())),
+        )
+        .child(compact_action_pill(
+            "rp-citedby-refresh",
+            "Refresh",
+            Some("refresh-cw"),
+            theme.background,
+            theme.secondary_foreground,
+            Some(theme.border),
+            theme,
+            move |_ev, window, cx| {
+                cb_refresh(RightPanelAction::RefreshOnline, window, cx);
+            },
+        ));
+
+    let mut list = div()
+        .id("rp-citedby-scroll")
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .p(px(8.))
+        .gap(px(8.));
+
+    if entries.is_empty() {
+        list = list.child(empty_panel_state(
+            "quote",
+            "No citing papers loaded yet. Click Refresh to query OpenAlex by DOI.",
+            theme,
+        ));
+    } else {
+        for (idx, entry) in entries.iter().enumerate() {
+            list = list.child(render_cited_by_card(idx, entry, theme, on_action.clone()));
+        }
+    }
+
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(header)
+        .child(list)
+}
+
+fn render_cited_by_card(
+    idx: usize,
+    entry: &CitedByEntry,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let meta = format_ref_meta(&entry.authors, entry.year.as_deref(), entry.venue.as_deref());
+
+    let mut footer = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .gap(px(6.))
+        .pt(px(2.));
+
+    let mut badges = div().flex().flex_row().items_center().gap(px(5.));
+    if let Some(count) = entry.citation_count {
+        badges = badges.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .h(px(20.))
+                .px(px(7.))
+                .rounded_full()
+                .bg(theme.warning)
+                .child(icon("quote", 10., theme.warning_foreground))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.warning_foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{} cited", format_number(count as i64))),
+                ),
+        );
+    }
+
+    if let Some(ref doi) = entry.doi {
+        let url = format!("https://doi.org/{doi}");
+        let cb_url = on_action.clone();
+        badges = badges.child(compact_action_pill(
+            SharedString::from(format!("rp-cb-doi-{idx}")),
+            "DOI",
+            Some("external-link"),
+            theme.muted,
+            theme.secondary_foreground,
+            None,
+            theme,
+            move |_ev, window, cx| {
+                cb_url(
+                    RightPanelAction::OpenExternalUrl(url.clone()),
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    footer = footer.child(badges);
+
+    if let Some(ref key) = entry.in_library_key {
+        let key_owned = key.clone();
+        let cb_open = on_action.clone();
+        footer = footer.child(compact_action_pill(
+            SharedString::from(format!("rp-cb-open-{idx}")),
+            "In library · Open",
+            Some("check"),
+            theme.success,
+            theme.success_foreground,
+            None,
+            theme,
+            move |_ev, window, cx| {
+                cb_open(RightPanelAction::OpenLibraryItem(key_owned.clone()), window, cx);
+            },
+        ));
+    } else {
+        let entry_owned = entry.clone();
+        let cb_add = on_action.clone();
+        footer = footer.child(compact_action_pill(
+            SharedString::from(format!("rp-cb-add-{idx}")),
+            "+ Add",
+            None,
+            theme.primary_soft,
+            theme.primary,
+            Some(theme.primary_line),
+            theme,
+            move |_ev, window, cx| {
+                cb_add(
+                    RightPanelAction::AddCitedByToLibrary(entry_owned.clone()),
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .p(px(10.))
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(entry.title.clone()),
+        )
+        .when(!meta.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(meta),
+            )
+        })
+        .child(footer)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Figures & Tables Tab
+// ------------------------------------------------------------------------------------------------
+
+fn render_figures_tab(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let figures = &props.analysis.figures;
+    let fig_count = figures.iter().filter(|f| f.kind == "figure").count();
+    let tbl_count = figures.iter().filter(|f| f.kind == "table").count();
+
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .px(px(10.))
+        .py(px(8.))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(format!("{fig_count} figures · {tbl_count} tables")),
+        );
+
+    let mut list = div()
+        .id("rp-figures-scroll")
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .p(px(8.))
+        .gap(px(8.));
+
+    if figures.is_empty() {
+        list = list.child(empty_panel_state(
+            "image",
+            "No Figure or Table captions were detected in this PDF.",
+            theme,
+        ));
+    } else {
+        for (idx, fig) in figures.iter().enumerate() {
+            list = list.child(render_figure_card(idx, fig, theme, on_action.clone()));
+        }
+    }
+
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(header)
+        .child(list)
+}
+
+fn render_figure_card(
+    idx: usize,
+    fig: &ExtractedFigure,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let is_table = fig.kind == "table";
+    let (pill_bg, pill_fg, pill_icon) = if is_table {
+        (theme.success, theme.success_foreground, "table")
+    } else {
+        (theme.primary_soft, theme.primary, "image")
+    };
+    let page = fig.page_index;
+    let hover_bg = with_alpha(theme.foreground, 0.035);
+
+    div()
+        .id(SharedString::from(format!("rp-fig-{idx}")))
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .p(px(10.))
+        .gap(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_ev, window, cx| {
+            on_action(RightPanelAction::JumpToPage(page), window, cx);
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .child(icon(pill_icon, 11., pill_fg))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pill_fg)
+                                .whitespace_nowrap()
+                                .child(format!("{} · p. {}", fig.id, page + 1)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Jump"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.foreground)
+                .child(fig.caption.clone()),
+        )
+}
+
+// ------------------------------------------------------------------------------------------------
+// Info Tab
+// ------------------------------------------------------------------------------------------------
+
+fn detail_str<'a>(detail: &'a ItemDetail, key: &str) -> &'a str {
+    detail
+        .data
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn detail_authors(detail: &ItemDetail) -> Vec<String> {
+    let Some(arr) = detail.data.get("creators").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|c| {
+            if let Some(name) = c.get("name").and_then(Value::as_str) {
+                let t = name.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+            let first = c.get("firstName").and_then(Value::as_str).unwrap_or("").trim();
+            let last = c.get("lastName").and_then(Value::as_str).unwrap_or("").trim();
+            match (first.is_empty(), last.is_empty()) {
+                (false, false) => Some(format!("{first} {last}")),
+                (false, true) => Some(first.to_owned()),
+                (true, false) => Some(last.to_owned()),
+                (true, true) => None,
+            }
+        })
+        .collect()
+}
+
+fn detail_venue(detail: &ItemDetail) -> &str {
+    for field in [
+        "publicationTitle",
+        "bookTitle",
+        "proceedingsTitle",
+        "websiteTitle",
+        "publisher",
+    ] {
+        let v = detail_str(detail, field);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    ""
+}
+
+fn render_info_tab(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut scroll = div()
+        .id("rp-info-scroll")
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .p(px(10.))
+        .gap(px(10.));
+
+    let Some(detail) = props.item_detail else {
+        scroll = scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .p(px(12.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(theme.font_title.clone())
+                        .text_size(px(14. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(if props.item_title.trim().is_empty() {
+                            "Untitled Document".to_owned()
+                        } else {
+                            props.item_title.to_owned()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("No library metadata record is linked to this document."),
+                ),
+        );
+        return div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_h_0()
+            .w_full()
+            .child(scroll);
+    };
+
+    let item_type = detail_str(detail, "itemType");
+    let title = {
+        let t = detail_str(detail, "title");
+        if t.is_empty() {
+            props.item_title
+        } else {
+            t
+        }
+    };
+    let authors = detail_authors(detail);
+    let venue = detail_venue(detail);
+    let date = detail_str(detail, "date");
+    let doi = detail_str(detail, "DOI");
+    let url = detail_str(detail, "url");
+    let abstract_note = detail_str(detail, "abstractNote");
+
+    let mut info_card = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .p(px(12.))
+        .gap(px(8.));
+
+    if !item_type.is_empty() {
+        info_card = info_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(icon(item_type_icon(item_type), 12.5, theme.primary))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child(item_type_label(item_type)),
+                ),
+        );
+    }
+
+    info_card = info_card.child(
+        div()
+            .font_family(theme.font_title.clone())
+            .text_size(px(14.5 * theme.scale))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.foreground)
+            .child(title.to_owned()),
+    );
+
+    if !authors.is_empty() {
+        info_card = info_card.child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.secondary_foreground)
+                .child(authors.join(", ")),
+        );
+    }
+
+    if !venue.is_empty() || !date.is_empty() {
+        let mut venue_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+        if !venue.is_empty() {
+            venue_row = venue_row.child(
+                div()
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.journal)
+                    .child(venue.to_owned()),
+            );
+        }
+        if !date.is_empty() {
+            venue_row = venue_row.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(date.to_owned()),
+            );
+        }
+        info_card = info_card.child(venue_row);
+    }
+
+    if !doi.is_empty() || !url.is_empty() {
+        info_card = info_card.child(divider(theme));
+    }
+
+    if !doi.is_empty() {
+        let doi_url = if doi.starts_with("http://") || doi.starts_with("https://") {
+            doi.to_owned()
+        } else {
+            format!("https://doi.org/{doi}")
+        };
+        let cb_doi = on_action.clone();
+        info_card = info_card.child(
+            div()
+                .id("rp-info-doi")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .min_w_0()
+                .cursor_pointer()
+                .on_click(move |_ev, window, cx| {
+                    cb_doi(
+                        RightPanelAction::OpenExternalUrl(doi_url.clone()),
+                        window,
+                        cx,
+                    );
+                })
+                .child(icon("external-link", 11.5, theme.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.primary)
+                        .child(doi.to_owned()),
+                ),
+        );
+    } else if !url.is_empty() {
+        let ext = url.to_owned();
+        let cb_url = on_action.clone();
+        info_card = info_card.child(
+            div()
+                .id("rp-info-url")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .min_w_0()
+                .cursor_pointer()
+                .on_click(move |_ev, window, cx| {
+                    cb_url(RightPanelAction::OpenExternalUrl(ext.clone()), window, cx);
+                })
+                .child(icon("external-link", 11.5, theme.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.primary)
+                        .child(url.to_owned()),
+                ),
+        );
+    }
+
+    if !abstract_note.is_empty() {
+        let snippet = truncate_chars(abstract_note, 340);
+        info_card = info_card.child(divider(theme)).child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.secondary_foreground)
+                .child(snippet),
+        );
+    }
+
+    scroll = scroll.child(info_card);
+
+    // Tags pills card
+    if !detail.tags.is_empty() {
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.));
+        for t in &detail.tags {
+            pills = pills.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .child(icon("tag", 10.5, theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.secondary_foreground)
+                            .whitespace_nowrap()
+                            .child(t.tag.clone()),
+                    ),
+            );
+        }
+
+        scroll = scroll.child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .w_full()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .p(px(10.))
+                .gap(px(7.))
+                .child(section_label("Tags", detail.tags.len(), theme))
+                .child(pills),
+        );
+    }
+
+    // Child notes preview card
+    let notes: Vec<_> = detail
+        .children
+        .iter()
+        .filter(|c| c.item_type == "note")
+        .collect();
+    if !notes.is_empty() {
+        let hover_bg = with_alpha(theme.foreground, 0.04);
+        let mut notes_card = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .w_full()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .p(px(10.))
+            .gap(px(6.))
+            .child(section_label("Notes", notes.len(), theme));
+
+        for (idx, note) in notes.iter().enumerate() {
+            let note_key = note.key.clone();
+            let cb_note = on_action.clone();
+            let preview = if note.title.trim().is_empty() {
+                "Untitled note".to_owned()
+            } else {
+                truncate_chars(note.title.trim(), 140)
+            };
+            notes_card = notes_card.child(
+                div()
+                    .id(SharedString::from(format!("rp-info-note-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(6.))
+                    .p(px(7.))
+                    .rounded(px(7.))
+                    .bg(theme.muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_ev, window, cx| {
+                        cb_note(
+                            RightPanelAction::OpenLibraryItem(note_key.clone()),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(icon("sticky-note", 12., theme.amber))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(preview),
+                    ),
+            );
+        }
+
+        scroll = scroll.child(notes_card);
+    }
+
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(scroll)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Shared small UI helpers
+// ------------------------------------------------------------------------------------------------
+
+fn section_label(title: &str, count: usize, theme: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(10.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(count.to_string()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_action_pill(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    icon_name: Option<&str>,
+    bg: Hsla,
+    fg: Hsla,
+    border: Option<Hsla>,
+    theme: &ThemeTokens,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hover_bg = with_alpha(theme.foreground, 0.06);
+    let mut el = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .h(px(22.))
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(on_click);
+
+    if let Some(bc) = border {
+        el = el.border_1().border_color(bc);
+    }
+    if let Some(ic) = icon_name {
+        el = el.child(icon(ic, 11., fg));
+    }
+    el.child(
+        div()
+            .text_size(px(10.5 * theme.scale))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .whitespace_nowrap()
+            .child(label.into()),
+    )
+}
+
+fn empty_panel_state(icon_name: &str, message: &str, theme: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .px(px(18.))
+        .py(px(32.))
+        .gap(px(8.))
+        .child(icon(icon_name, 22., theme.muted_foreground))
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(message.to_owned()),
+        )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{}…", collected.trim_end())
+    } else {
+        collected
+    }
+}

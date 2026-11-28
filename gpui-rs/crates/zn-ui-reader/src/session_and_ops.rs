@@ -1,0 +1,669 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::pdf_engine::{PdfDocumentData, ReaderAnnotation};
+use crate::reading_view::{ReflowBlock, build_structured_blocks_for_page};
+
+/// Maximum number of per-document reader sessions persisted in `reader_sessions.json`.
+pub const MAX_RECENT_SESSIONS: usize = 200;
+
+// ------------------------------------------------------------------------------------------------
+// 1. Per-Document Reader Session Persistence
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderSession {
+    pub current_page: usize,
+    /// `"fit-width"` | `"fit-page"` | `"fixed"`
+    pub zoom_mode: String,
+    pub zoom_scale: f32,
+    pub rotation: u16,
+    /// `"normal"` | `"dark"` | `"sepia"`
+    pub appearance: String,
+    pub spread_two_up: bool,
+    pub sidebar_open: bool,
+    pub right_panel_open: bool,
+    /// `"references"` | `"cited-by"` | `"figures"` | `"info"`
+    pub right_panel_tab: String,
+    pub reading_view: bool,
+    /// `"Source Serif 4"` | `"Literata"` | `"Inter"`
+    pub reading_font: String,
+    pub reading_font_size: f32,
+    pub reading_measure: f32,
+}
+
+impl Default for ReaderSession {
+    fn default() -> Self {
+        Self {
+            current_page: 0,
+            zoom_mode: "fit-width".to_owned(),
+            zoom_scale: 1.0,
+            rotation: 0,
+            appearance: "normal".to_owned(),
+            spread_two_up: false,
+            sidebar_open: true,
+            right_panel_open: false,
+            right_panel_tab: "references".to_owned(),
+            reading_view: false,
+            reading_font: "Literata".to_owned(),
+            reading_font_size: 17.0,
+            reading_measure: 720.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionEntry {
+    doc_id: String,
+    updated_ms: u64,
+    session: ReaderSession,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionStore {
+    entries: Vec<SessionEntry>,
+}
+
+fn sessions_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })?;
+        Some(base.join("zotero-next-gpui-rs").join("reader_sessions.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join(".config"))
+            })?;
+        Some(base.join("zotero-next-gpui-rs").join("reader_sessions.json"))
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_store_from_path(path: &Path) -> SessionStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return SessionStore::default();
+    };
+    serde_json::from_str::<SessionStore>(&raw).unwrap_or_default()
+}
+
+fn load_reader_session_from_path(path: &Path, doc_id: &str) -> Option<ReaderSession> {
+    let key = doc_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let store = read_store_from_path(path);
+    store
+        .entries
+        .into_iter()
+        .find(|e| e.doc_id == key)
+        .map(|e| e.session)
+}
+
+fn save_reader_session_to_path(path: &Path, doc_id: &str, session: &ReaderSession) {
+    let key = doc_id.trim();
+    if key.is_empty() {
+        return;
+    }
+
+    let mut store = read_store_from_path(path);
+    store.entries.retain(|e| e.doc_id != key);
+    store.entries.insert(
+        0,
+        SessionEntry {
+            doc_id: key.to_owned(),
+            updated_ms: now_epoch_ms(),
+            session: session.clone(),
+        },
+    );
+    if store.entries.len() > MAX_RECENT_SESSIONS {
+        store.entries.truncate(MAX_RECENT_SESSIONS);
+    }
+
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(json) = serde_json::to_string_pretty(&store) else {
+        return;
+    };
+
+    let tmp_path = path.with_extension("json.tmp");
+    if std::fs::write(&tmp_path, &json).is_ok() {
+        if std::fs::rename(&tmp_path, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let _ = std::fs::write(path, json);
+}
+
+/// Load a previously saved reader session for `doc_id` from the user config directory.
+pub fn load_reader_session(doc_id: &str) -> Option<ReaderSession> {
+    let path = sessions_file_path()?;
+    load_reader_session_from_path(&path, doc_id)
+}
+
+/// Persist the reader session for `doc_id`, keeping up to `MAX_RECENT_SESSIONS` (200) recent documents.
+pub fn save_reader_session(doc_id: &str, session: &ReaderSession) {
+    let Some(path) = sessions_file_path() else {
+        return;
+    };
+    save_reader_session_to_path(&path, doc_id, session);
+}
+
+// ------------------------------------------------------------------------------------------------
+// 2. Annotation Filter Model
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnnotationFilter {
+    pub color: Option<String>,
+    pub tag: Option<String>,
+    pub query: String,
+}
+
+impl AnnotationFilter {
+    /// Returns `true` if the annotation satisfies all active color, tag, and text-query predicates.
+    pub fn matches(&self, ann: &ReaderAnnotation) -> bool {
+        if let Some(filter_color) = self
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !colors_match(filter_color, &ann.color) {
+                return false;
+            }
+        }
+
+        if let Some(filter_tag) = self
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let has_tag = ann
+                .tags
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case(filter_tag));
+            if !has_tag {
+                return false;
+            }
+        }
+
+        let q = self.query.trim().to_lowercase();
+        if !q.is_empty() {
+            let in_text = ann
+                .text
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&q));
+            let in_comment = ann.comment.to_lowercase().contains(&q);
+            let in_author = ann.author_name.to_lowercase().contains(&q);
+            let in_tags = ann.tags.iter().any(|t| t.to_lowercase().contains(&q));
+            if !(in_text || in_comment || in_author || in_tags) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Returns `true` when at least one filter criterion is set.
+    pub fn is_active(&self) -> bool {
+        self.color
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.tag.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || !self.query.trim().is_empty()
+    }
+
+    /// Reset all filter criteria.
+    pub fn clear(&mut self) {
+        self.color = None;
+        self.tag = None;
+        self.query.clear();
+    }
+}
+
+fn canonical_hex_for_color(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "yellow" => "#ffd400".to_owned(),
+        "red" => "#ff6666".to_owned(),
+        "green" => "#5fb236".to_owned(),
+        "blue" => "#2ea8e5".to_owned(),
+        "purple" | "magenta" => "#a28ae5".to_owned(),
+        "orange" => "#f19837".to_owned(),
+        "gray" | "grey" => "#aaaaaa".to_owned(),
+        other => {
+            if other.starts_with('#') {
+                other.to_owned()
+            } else if other.len() == 6 && other.chars().all(|c| c.is_ascii_hexdigit()) {
+                format!("#{other}")
+            } else {
+                other.to_owned()
+            }
+        }
+    }
+}
+
+fn colors_match(filter_color: &str, ann_color: &str) -> bool {
+    canonical_hex_for_color(filter_color) == canonical_hex_for_color(ann_color)
+}
+
+// ------------------------------------------------------------------------------------------------
+// 3. PDF Page Info & Page Ops Summary
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageOpsSummary {
+    pub page_count: usize,
+    pub dimensions_label: String,
+    pub file_size_label: String,
+}
+
+/// Summarize page count, physical page dimensions, and raw PDF file size for the reader info panel.
+pub fn summarize_pdf_pages(doc: &PdfDocumentData) -> PageOpsSummary {
+    let page_count = doc.page_count();
+    let dimensions_label = format_page_dimensions_label(&doc.page_dims);
+    let file_size_label = format_file_size(doc.bytes.len());
+    PageOpsSummary {
+        page_count,
+        dimensions_label,
+        file_size_label,
+    }
+}
+
+fn format_page_dimensions_label(page_dims: &[(f32, f32)]) -> String {
+    let Some(&(w, h)) = page_dims.first() else {
+        return "Unknown".to_owned();
+    };
+    let varied = page_dims
+        .iter()
+        .skip(1)
+        .any(|&(pw, ph)| (pw - w).abs() > 4.0 || (ph - h).abs() > 4.0);
+
+    let (short, long) = if w <= h { (w, h) } else { (h, w) };
+    let orientation = if w > h + 4.0 { " landscape" } else { "" };
+
+    let base = if (short - 612.0).abs() <= 4.0 && (long - 792.0).abs() <= 4.0 {
+        format!("US Letter{orientation} (8.5 × 11 in)")
+    } else if (short - 595.28).abs() <= 4.5 && (long - 841.89).abs() <= 4.5 {
+        format!("A4{orientation} (210 × 297 mm)")
+    } else if (short - 612.0).abs() <= 4.0 && (long - 1008.0).abs() <= 4.0 {
+        format!("US Legal{orientation} (8.5 × 14 in)")
+    } else if (short - 419.53).abs() <= 4.5 && (long - 595.28).abs() <= 4.5 {
+        format!("A5{orientation} (148 × 210 mm)")
+    } else {
+        let w_in = w / 72.0;
+        let h_in = h / 72.0;
+        format!("{w_in:.1} × {h_in:.1} in ({:.0} × {:.0} pt)", w.round(), h.round())
+    };
+
+    if varied {
+        format!("{base} (varied)")
+    } else {
+        base
+    }
+}
+
+fn format_file_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Export a single PDF page's reflowed content as clean Markdown suitable for copying or notes.
+pub fn export_page_text_markdown(doc: &PdfDocumentData, page_index: usize) -> String {
+    if page_index >= doc.page_count() {
+        return String::new();
+    }
+
+    let blocks = build_structured_blocks_for_page(doc, page_index);
+    if blocks.is_empty() {
+        return doc
+            .page_texts
+            .get(page_index)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+    }
+
+    let mut sections: Vec<String> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            ReflowBlock::Heading { level, text, .. } => {
+                let hashes = "#".repeat(level.clamp(1, 4) as usize);
+                sections.push(format!("{hashes} {text}"));
+            }
+            ReflowBlock::Paragraph { text, .. } => {
+                sections.push(text);
+            }
+            ReflowBlock::FigureCallout { label, caption, .. } => {
+                if caption.trim().is_empty() {
+                    sections.push(format!("> **{label}**"));
+                } else {
+                    sections.push(format!("> **{label}.** {caption}"));
+                }
+            }
+            ReflowBlock::ReferenceListItem { index, text, .. } => {
+                sections.push(format!("{index}. {text}"));
+            }
+        }
+    }
+    sections.join("\n\n")
+}
+
+// ------------------------------------------------------------------------------------------------
+// 4. Unit Tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::pdf_engine::{NormalizedRect, TextWord};
+    use crate::reading_view::{build_structured_blocks, detect_two_column_layout};
+
+    fn sample_annotation(
+        id: &str,
+        color: &str,
+        text: Option<&str>,
+        comment: &str,
+        tags: &[&str],
+    ) -> ReaderAnnotation {
+        ReaderAnnotation {
+            id: id.to_owned(),
+            annotation_type: "highlight".to_owned(),
+            text: text.map(str::to_owned),
+            comment: comment.to_owned(),
+            color: color.to_owned(),
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.1,
+                y: 0.2,
+                w: 0.3,
+                h: 0.02,
+            }],
+            author_name: "Ada Lovelace".to_owned(),
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            ink_paths: Vec::new(),
+        }
+    }
+
+    fn word(text: &str, x: f32, y: f32, w: f32, h: f32, line: u32) -> TextWord {
+        TextWord {
+            text: text.to_owned(),
+            x,
+            y,
+            w,
+            h,
+            line,
+        }
+    }
+
+    #[test]
+    fn annotation_filter_matches_color_tag_and_query() {
+        let ann = sample_annotation(
+            "A1",
+            "#FFD400",
+            Some("Transformer attention scales quadratically"),
+            "Check memory footprint in Section 3",
+            &["methods", "Important"],
+        );
+
+        let empty = AnnotationFilter::default();
+        assert!(!empty.is_active());
+        assert!(empty.matches(&ann));
+
+        // Color match (case-insensitive hex & Zotero color name)
+        let f_hex = AnnotationFilter {
+            color: Some("#ffd400".to_owned()),
+            ..Default::default()
+        };
+        assert!(f_hex.is_active());
+        assert!(f_hex.matches(&ann));
+
+        let f_name = AnnotationFilter {
+            color: Some("yellow".to_owned()),
+            ..Default::default()
+        };
+        assert!(f_name.matches(&ann));
+
+        let f_wrong_color = AnnotationFilter {
+            color: Some("#2ea8e5".to_owned()),
+            ..Default::default()
+        };
+        assert!(!f_wrong_color.matches(&ann));
+
+        // Tag match (case-insensitive)
+        let f_tag = AnnotationFilter {
+            tag: Some("important".to_owned()),
+            ..Default::default()
+        };
+        assert!(f_tag.matches(&ann));
+
+        let f_missing_tag = AnnotationFilter {
+            tag: Some("results".to_owned()),
+            ..Default::default()
+        };
+        assert!(!f_missing_tag.matches(&ann));
+
+        // Query match across quote, comment, author, and tags
+        let f_quote = AnnotationFilter {
+            query: "QUADRATICALLY".to_owned(),
+            ..Default::default()
+        };
+        assert!(f_quote.matches(&ann));
+
+        let f_comment = AnnotationFilter {
+            query: "memory footprint".to_owned(),
+            ..Default::default()
+        };
+        assert!(f_comment.matches(&ann));
+
+        let f_author = AnnotationFilter {
+            query: "lovelace".to_owned(),
+            ..Default::default()
+        };
+        assert!(f_author.matches(&ann));
+
+        let f_no_hit = AnnotationFilter {
+            query: "nonexistent phrase".to_owned(),
+            ..Default::default()
+        };
+        assert!(!f_no_hit.matches(&ann));
+
+        // Combined predicates
+        let f_combo = AnnotationFilter {
+            color: Some("#ffd400".to_owned()),
+            tag: Some("methods".to_owned()),
+            query: "section 3".to_owned(),
+        };
+        assert!(f_combo.matches(&ann));
+    }
+
+    #[test]
+    fn reader_session_serde_round_trip() {
+        let original = ReaderSession {
+            current_page: 7,
+            zoom_mode: "fixed".to_owned(),
+            zoom_scale: 1.35,
+            rotation: 90,
+            appearance: "sepia".to_owned(),
+            spread_two_up: true,
+            sidebar_open: false,
+            right_panel_open: true,
+            right_panel_tab: "figures".to_owned(),
+            reading_view: true,
+            reading_font: "Source Serif 4".to_owned(),
+            reading_font_size: 19.0,
+            reading_measure: 860.0,
+        };
+
+        let json = serde_json::to_string_pretty(&original).expect("serialize ReaderSession");
+        let decoded: ReaderSession =
+            serde_json::from_str(&json).expect("deserialize ReaderSession");
+        assert_eq!(decoded, original);
+
+        // Partial JSON fills missing fields from Default cleanly
+        let partial: ReaderSession =
+            serde_json::from_str(r#"{"current_page": 3, "appearance": "dark"}"#)
+                .expect("partial deserialize");
+        assert_eq!(partial.current_page, 3);
+        assert_eq!(partial.appearance, "dark");
+        assert_eq!(partial.reading_font, "Literata");
+        assert_eq!(partial.reading_font_size, 17.0);
+        assert_eq!(partial.reading_measure, 720.0);
+    }
+
+    #[test]
+    fn reader_session_persistence_caps_at_200_recent_docs() {
+        let dir = std::env::temp_dir().join(format!(
+            "zn_reader_session_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let path = dir.join("reader_sessions.json");
+
+        for i in 0..210usize {
+            let mut s = ReaderSession::default();
+            s.current_page = i;
+            save_reader_session_to_path(&path, &format!("doc-{i}"), &s);
+        }
+
+        // Most recent doc should be present; oldest evicted beyond 200
+        let newest = load_reader_session_from_path(&path, "doc-209").expect("newest saved");
+        assert_eq!(newest.current_page, 209);
+        assert!(load_reader_session_from_path(&path, "doc-0").is_none());
+
+        let store = read_store_from_path(&path);
+        assert_eq!(store.entries.len(), MAX_RECENT_SESSIONS);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_column_reflow_orders_left_column_then_right_column() {
+        // Interleaved PDF extraction order (typical of 2-column academic PDFs where left and right
+        // column words appear on the same visual y-band).
+        let words = vec![
+            // Full-width title spanning across x = 0.48..0.52
+            word("Scholarly", 0.24, 0.08, 0.14, 0.032, 0),
+            word("Reflow", 0.40, 0.08, 0.12, 0.032, 0),
+            word("Analysis", 0.54, 0.08, 0.14, 0.032, 0),
+            // Row 1: left column + right column
+            word("Left", 0.08, 0.20, 0.08, 0.016, 1),
+            word("first", 0.17, 0.20, 0.08, 0.016, 1),
+            word("line", 0.26, 0.20, 0.08, 0.016, 1),
+            word("Right", 0.55, 0.20, 0.08, 0.016, 1),
+            word("first", 0.64, 0.20, 0.08, 0.016, 1),
+            word("line", 0.73, 0.20, 0.08, 0.016, 1),
+            // Row 2: left column + right column
+            word("Left", 0.08, 0.225, 0.08, 0.016, 2),
+            word("second", 0.17, 0.225, 0.10, 0.016, 2),
+            word("[1].", 0.28, 0.225, 0.06, 0.016, 2),
+            word("Right", 0.55, 0.225, 0.08, 0.016, 2),
+            word("second", 0.64, 0.225, 0.10, 0.016, 2),
+            word("[2].", 0.75, 0.225, 0.06, 0.016, 2),
+            // Row 3: Figure caption in right column
+            word("Figure", 0.55, 0.30, 0.09, 0.015, 3),
+            word("1.", 0.65, 0.30, 0.04, 0.015, 3),
+            word("Pipeline", 0.70, 0.30, 0.10, 0.015, 3),
+            word("overview.", 0.81, 0.30, 0.10, 0.015, 3),
+        ];
+
+        assert!(detect_two_column_layout(&words));
+
+        let doc = PdfDocumentData {
+            bytes: Arc::new(vec![0u8; 2048]),
+            is_demo: false,
+            page_dims: vec![(612.0, 792.0)],
+            page_words: vec![words],
+            page_texts: vec![String::new()],
+            outline: Vec::new(),
+            annotations: Vec::new(),
+        };
+
+        let blocks = build_structured_blocks(&doc);
+        assert!(
+            matches!(
+                blocks.first(),
+                Some(ReflowBlock::Heading { text, level: 1, .. }) if text == "Scholarly Reflow Analysis"
+            ),
+            "expected full-width title heading first, got: {blocks:?}"
+        );
+
+        let paragraphs: Vec<(&str, &[usize])> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ReflowBlock::Paragraph {
+                    text,
+                    inline_citations,
+                    ..
+                } => Some((text.as_str(), inline_citations.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paragraphs.len(), 2, "expected left & right column paragraphs: {blocks:?}");
+        assert!(paragraphs[0].0.contains("Left first line"));
+        assert!(paragraphs[0].0.contains("Left second [1]."));
+        assert_eq!(paragraphs[0].1, &[1]);
+        assert!(paragraphs[1].0.contains("Right first line"));
+        assert!(paragraphs[1].0.contains("Right second [2]."));
+        assert_eq!(paragraphs[1].1, &[2]);
+
+        assert!(
+            blocks.iter().any(|b| matches!(
+                b,
+                ReflowBlock::FigureCallout { label, caption, .. }
+                    if label == "Figure 1" && caption == "Pipeline overview."
+            )),
+            "expected FigureCallout block in: {blocks:?}"
+        );
+
+        let summary = summarize_pdf_pages(&doc);
+        assert_eq!(summary.page_count, 1);
+        assert_eq!(summary.dimensions_label, "US Letter (8.5 × 11 in)");
+        assert_eq!(summary.file_size_label, "2.0 KB");
+
+        let md = export_page_text_markdown(&doc, 0);
+        assert!(md.contains("# Scholarly Reflow Analysis"));
+        assert!(md.contains("Left first line Left second [1]."));
+        assert!(md.contains("> **Figure 1.** Pipeline overview."));
+    }
+}
