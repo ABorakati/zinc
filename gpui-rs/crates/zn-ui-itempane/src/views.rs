@@ -1,10 +1,31 @@
-use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px};
-use zn_ui_state::{ItemDetail, ToastKind};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon, item_type_icon};
+use std::collections::BTreeMap;
 
-use crate::ItemPaneView;
-use crate::sections::render_note_editor_box;
-use crate::util::{data_str, first_note_title};
+use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use zn_db::db::tags::remove_tags;
+use zn_ui_state::{ActiveDialog, ItemDetail, LibraryView, ToastKind};
+use zn_ui_theme::{
+    ButtonVariant, ThemeTokens, button, collection_folder_color, icon, item_type_icon,
+    item_type_label, parse_hex_color, with_alpha,
+};
+
+use crate::rich_note::{parse_note_source, parse_zotero_note_html, render_rich_note_blocks};
+use crate::util::{collection_path, data_str, first_note_title};
+use crate::{ItemPaneView, NoteColorPanel, NoteFormatAction, NoteViewMode};
+
+const HIGHLIGHT_SWATCHES: &[(&str, &str)] = &[
+    ("Yellow", "#ffd400"),
+    ("Green", "#5fb236"),
+    ("Blue", "#2ea8e5"),
+    ("Pink", "#e56eee"),
+];
+
+const TEXT_SWATCHES: &[(&str, &str)] = &[
+    ("Ink", "#23221F"),
+    ("Blue", "#2B5FA8"),
+    ("Teal", "#1F7A62"),
+    ("Crimson", "#C0532E"),
+    ("Violet", "#6A4FC8"),
+];
 
 pub fn render_empty_state(theme: &ThemeTokens) -> Div {
     div()
@@ -29,33 +50,1110 @@ pub fn render_empty_state(theme: &ThemeTokens) -> Div {
         )
 }
 
+// ---------------------------------------------------------------------------
+// Native Zotero-Schema Rich Note Editor Box (Rich / Split / Source + Toolbar)
+// ---------------------------------------------------------------------------
+
+pub fn render_note_editor_box(
+    view: &ItemPaneView,
+    note_key: &str,
+    note_html: &str,
+    parent_item_key: &str,
+    show_close: bool,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let view_mode = view.note_view_mode;
+    let is_editing = view.is_note_editing();
+    let is_split = view_mode == NoteViewMode::Split;
+    let color_panel = view.note_color_panel;
+
+    let key_for_rich = note_key.to_owned();
+    let key_for_split = note_key.to_owned();
+    let key_for_source = note_key.to_owned();
+    let html_for_split = note_html.to_owned();
+    let html_for_source = note_html.to_owned();
+
+    let cite_token = {
+        let st = view.state.read(cx);
+        st.selected_detail
+            .as_ref()
+            .map(|det| format!("[@{}]", st.compute_citekey(det)))
+    };
+
+    // Rich / Split / Source segmented switcher
+    let mode_toggle = div()
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .bg(theme.muted)
+        .p(px(2.))
+        .gap(px(2.))
+        .child(
+            div()
+                .id(SharedString::from(format!("ip-note-mode-rich-{key_for_rich}")))
+                .flex()
+                .h(px(20.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .px(px(7.))
+                .cursor_pointer()
+                .when(view_mode == NoteViewMode::Rich, |d| d.bg(theme.background))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    if this.is_note_editing() {
+                        this.save_active_note(cx);
+                    }
+                    this.note_view_mode = NoteViewMode::Rich;
+                    this.note_color_panel = NoteColorPanel::None;
+                    cx.notify();
+                }))
+                .child(icon(
+                    "eye",
+                    11.,
+                    if view_mode == NoteViewMode::Rich {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(if view_mode == NoteViewMode::Rich {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child("Rich"),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("ip-note-mode-split-{note_key}")))
+                .flex()
+                .h(px(20.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .px(px(7.))
+                .cursor_pointer()
+                .when(is_split, |d| d.bg(theme.background))
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.open_note_with_mode(
+                        &key_for_split,
+                        &html_for_split,
+                        NoteViewMode::Split,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(icon(
+                    "columns-2",
+                    11.,
+                    if is_split {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(if is_split {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child("Split"),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("ip-note-mode-source-{note_key}")))
+                .flex()
+                .h(px(20.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .px(px(7.))
+                .cursor_pointer()
+                .when(view_mode == NoteViewMode::Source, |d| {
+                    d.bg(theme.background)
+                })
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.open_note_with_mode(
+                        &key_for_source,
+                        &html_for_source,
+                        NoteViewMode::Source,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(icon(
+                    "code",
+                    11.,
+                    if view_mode == NoteViewMode::Source {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(if view_mode == NoteViewMode::Source {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child("Source"),
+                ),
+        );
+
+    let save_btn = if is_editing {
+        Some(
+            div()
+                .id(SharedString::from(format!("ip-note-save-{note_key}")))
+                .flex()
+                .h(px(22.))
+                .items_center()
+                .rounded(px(4.))
+                .bg(theme.primary)
+                .px(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.save_active_note(cx);
+                    this.note_view_mode = NoteViewMode::Rich;
+                    this.note_color_panel = NoteColorPanel::None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_foreground)
+                        .child("Save"),
+                ),
+        )
+    } else {
+        None
+    };
+
+    let close_btn = if show_close {
+        let hover_bg = theme.accent;
+        Some(
+            div()
+                .id(SharedString::from(format!("ip-note-close-{note_key}")))
+                .flex()
+                .h(px(22.))
+                .items_center()
+                .gap(px(3.))
+                .rounded(px(4.))
+                .px(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    if this.is_note_editing() {
+                        this.save_active_note(cx);
+                    }
+                    this.open_note_key = None;
+                    this.note_view_mode = NoteViewMode::Rich;
+                    this.note_color_panel = NoteColorPanel::None;
+                    this.state.update(cx, |s, cx| {
+                        s.editing_note_key = None;
+                        cx.notify();
+                    });
+                }))
+                .child(icon("x", 12., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("Close"),
+                ),
+        )
+    } else {
+        None
+    };
+
+    let toolbar = div()
+        .flex()
+        .h(px(32.))
+        .w_full()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .bg(with_alpha(theme.muted, 0.7))
+        .border_b_1()
+        .border_color(theme.border)
+        .child(mode_toggle)
+        .child(div().flex_1())
+        .when_some(save_btn, |bar, el| bar.child(el))
+        .when_some(close_btn, |bar, el| bar.child(el));
+
+    // Full Quiet Paper rich formatting toolbar (Split & Source modes)
+    let fmt_bar = if is_editing {
+        const FMT_BTNS: &[(&str, &str, &str, NoteFormatAction)] = &[
+            ("h1", "H1", "heading-1", NoteFormatAction::H1),
+            ("h2", "H2", "heading-2", NoteFormatAction::H2),
+            ("bold", "B", "bold", NoteFormatAction::Bold),
+            ("italic", "I", "italic", NoteFormatAction::Italic),
+            ("underline", "U", "underline", NoteFormatAction::Underline),
+            ("strike", "S", "strikethrough", NoteFormatAction::Strike),
+            ("ul", "Bullets", "list", NoteFormatAction::BulletList),
+            ("ol", "Numbered", "list-ordered", NoteFormatAction::OrderedList),
+            ("quote", "Quote", "quote", NoteFormatAction::Quote),
+            ("code", "Code", "code", NoteFormatAction::Code),
+            ("table", "Table", "table", NoteFormatAction::Table),
+            ("math", "Math", "sigma", NoteFormatAction::Math),
+            ("link", "Link", "link", NoteFormatAction::Link),
+            ("cite", "Citation", "book-open", NoteFormatAction::Citation),
+        ];
+
+        let fmt_hover = with_alpha(theme.foreground, 0.06);
+        let mut wrap = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .bg(theme.card)
+            .border_b_1()
+            .border_color(theme.border_soft);
+
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .gap(px(3.))
+            .px(px(8.))
+            .py(px(5.));
+
+        for &(slug, label, ic, action) in FMT_BTNS {
+            let cite = cite_token.clone();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("ip-note-fmt-{slug}-{note_key}")))
+                    .flex()
+                    .flex_none()
+                    .h(px(22.))
+                    .items_center()
+                    .gap(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .px(px(5.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(fmt_hover))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.apply_note_format(action, cite.clone(), window, cx);
+                    }))
+                    .child(icon(ic, 11., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        }
+
+        // Highlight Color toggle button
+        let hl_active = color_panel == NoteColorPanel::Highlight;
+        bar = bar.child(
+            div()
+                .id(SharedString::from(format!("ip-note-fmt-hl-{note_key}")))
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .gap(px(3.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if hl_active {
+                    theme.primary_line
+                } else {
+                    theme.border_soft
+                })
+                .bg(if hl_active {
+                    theme.primary_soft
+                } else {
+                    theme.background
+                })
+                .px(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(fmt_hover))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.note_color_panel = if this.note_color_panel == NoteColorPanel::Highlight {
+                        NoteColorPanel::None
+                    } else {
+                        NoteColorPanel::Highlight
+                    };
+                    cx.notify();
+                }))
+                .child(icon("highlighter", 11., theme.amber))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child("Highlight"),
+                ),
+        );
+
+        // Text Color toggle button
+        let tc_active = color_panel == NoteColorPanel::Text;
+        bar = bar.child(
+            div()
+                .id(SharedString::from(format!("ip-note-fmt-tc-{note_key}")))
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .gap(px(3.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if tc_active {
+                    theme.primary_line
+                } else {
+                    theme.border_soft
+                })
+                .bg(if tc_active {
+                    theme.primary_soft
+                } else {
+                    theme.background
+                })
+                .px(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(fmt_hover))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.note_color_panel = if this.note_color_panel == NoteColorPanel::Text {
+                        NoteColorPanel::None
+                    } else {
+                        NoteColorPanel::Text
+                    };
+                    cx.notify();
+                }))
+                .child(icon("palette", 11., theme.primary_deep))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child("Text Color"),
+                ),
+        );
+
+        wrap = wrap.child(bar);
+
+        // Expandable color swatch strip
+        if color_panel != NoteColorPanel::None {
+            let is_hl = color_panel == NoteColorPanel::Highlight;
+            let swatches = if is_hl {
+                HIGHLIGHT_SWATCHES
+            } else {
+                TEXT_SWATCHES
+            };
+            let mut swatch_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .pb(px(6.))
+                .pt(px(2.))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(if is_hl { "Highlight:" } else { "Text color:" }),
+                );
+
+            for &(name, hex) in swatches {
+                let swatch_color = parse_hex_color(hex).unwrap_or(theme.primary);
+                let action = if is_hl {
+                    NoteFormatAction::HighlightColor(hex)
+                } else {
+                    NoteFormatAction::TextColor(hex)
+                };
+                swatch_row = swatch_row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "ip-note-swatch-{}-{name}-{note_key}",
+                            if is_hl { "hl" } else { "tc" }
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(fmt_hover))
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.apply_note_format(action, None, window, cx);
+                            this.note_color_panel = NoteColorPanel::None;
+                        }))
+                        .child(
+                            div()
+                                .size(px(10.))
+                                .rounded_full()
+                                .bg(swatch_color)
+                                .border_1()
+                                .border_color(with_alpha(theme.foreground, 0.2)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(name),
+                        ),
+                );
+            }
+
+            wrap = wrap.child(swatch_row);
+        }
+
+        Some(wrap)
+    } else {
+        None
+    };
+
+    let content = if is_editing {
+        let live_src = view.note_input.read(cx).text().to_owned();
+        let mut edit_col = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .p(px(10.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(theme.ring)
+                    .bg(theme.background)
+                    .px(px(8.))
+                    .py(px(6.))
+                    .child(view.note_input.clone()),
+            );
+
+        if is_split {
+            let live_blocks = parse_note_source(&live_src);
+            edit_col = edit_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon("eye", 11., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .text_size(px(10. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("LIVE RICH PREVIEW (ZOTERO v9)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(5.))
+                            .bg(theme.card)
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .p(px(10.))
+                            .child(render_rich_note_blocks(
+                                &live_blocks,
+                                parent_item_key,
+                                theme,
+                                cx,
+                            )),
+                    ),
+            );
+        } else {
+            edit_col = edit_col.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "Supports Markdown & Zotero v9 HTML (<u>, <span style=...>, $math$, |tables|, [@cite]) · Enter to save",
+                    ),
+            );
+        }
+        edit_col
+    } else {
+        let blocks = parse_zotero_note_html(note_html);
+        div()
+            .w_full()
+            .p(px(12.))
+            .child(render_rich_note_blocks(
+                &blocks,
+                parent_item_key,
+                theme,
+                cx,
+            ))
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .overflow_hidden()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .child(toolbar)
+        .when_some(fmt_bar, |box_el, bar| box_el.child(bar))
+        .child(content)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Select Bulk Editing Dashboard
+// ---------------------------------------------------------------------------
+
 pub fn render_multi_select(
     view: &ItemPaneView,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let state = view.state.read(cx);
-    let selected_keys = state.selected_keys.clone();
-    let count = selected_keys.len();
+    let (
+        selected_keys,
+        selected_items,
+        type_counts,
+        year_range,
+        all_starred,
+        all_read,
+        in_trash,
+        collections,
+    ) = {
+        let state = view.state.read(cx);
+        let keys = state.selected_keys.clone();
+        let mut type_map: BTreeMap<String, usize> = BTreeMap::new();
+        let mut min_y: Option<i64> = None;
+        let mut max_y: Option<i64> = None;
+        let mut starred_cnt = 0usize;
+        let mut read_cnt = 0usize;
 
-    let selected_items: Vec<(String, String, String)> = selected_keys
-        .iter()
-        .map(|k| {
-            if let Some(item) = state.items.iter().find(|i| &i.key == k) {
-                let title = if item.title.trim().is_empty() {
-                    "Untitled".to_owned()
+        let items: Vec<(String, String, String)> = keys
+            .iter()
+            .map(|k| {
+                if state.read_keys.contains(k) {
+                    read_cnt += 1;
+                }
+                if let Some(item) = state.items.iter().find(|i| &i.key == k) {
+                    *type_map.entry(item.item_type.clone()).or_insert(0) += 1;
+                    if let Some(y) = item.year {
+                        min_y = Some(min_y.map_or(y, |m| m.min(y)));
+                        max_y = Some(max_y.map_or(y, |m| m.max(y)));
+                    }
+                    if item
+                        .tags
+                        .as_ref()
+                        .is_some_and(|ts| ts.iter().any(|t| t.tag == "Starred"))
+                    {
+                        starred_cnt += 1;
+                    }
+                    let title = if item.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        item.title.clone()
+                    };
+                    (k.clone(), item.item_type.clone(), title)
                 } else {
-                    item.title.clone()
-                };
-                (k.clone(), item.item_type.clone(), title)
-            } else {
-                (k.clone(), "document".to_owned(), k.clone())
-            }
-        })
-        .collect();
+                    *type_map.entry("document".into()).or_insert(0) += 1;
+                    (k.clone(), "document".to_owned(), k.clone())
+                }
+            })
+            .collect();
 
-    let keys_for_cite = selected_keys.clone();
-    let keys_for_trash = selected_keys.clone();
+        let yr = match (min_y, max_y) {
+            (Some(a), Some(b)) if a == b => Some(a.to_string()),
+            (Some(a), Some(b)) => Some(format!("{a}–{b}")),
+            _ => None,
+        };
+        let total = keys.len();
+        (
+            keys,
+            items,
+            type_map,
+            yr,
+            total > 0 && starred_cnt == total,
+            total > 0 && read_cnt == total,
+            state.view == LibraryView::Trash,
+            state.collections.clone(),
+        )
+    };
+
+    let count = selected_keys.len();
+    let col_picker_open = view.bulk_collection_picker_open;
+
+    // Type breakdown pills + year range pill
+    let mut summary_pills = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .w_full();
+
+    for (ty, n) in type_counts {
+        let lbl = item_type_label(&ty);
+        summary_pills = summary_pills.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(theme.primary_line)
+                .px(px(8.))
+                .py(px(2.))
+                .child(icon(item_type_icon(&ty), 11., theme.primary_deep))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(format!("{n} {lbl}")),
+                ),
+        );
+    }
+
+    if let Some(yr) = year_range {
+        summary_pills = summary_pills.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
+                .px(px(8.))
+                .py(px(2.))
+                .child(icon("calendar", 11., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.secondary_foreground)
+                        .whitespace_nowrap()
+                        .child(yr),
+                ),
+        );
+    }
+
+    // Bulk Add Tag row
+    let bulk_tag_section = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child("BULK ADD TAG"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                .child(div().flex_1().min_w_0().child(view.bulk_tag_input.clone()))
+                .child(
+                    button(
+                        "ip-multi-tag-submit",
+                        "Tag All",
+                        Some("tag"),
+                        ButtonVariant::Outline,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.submit_bulk_tag(cx);
+                    })),
+                ),
+        );
+
+    // Bulk Add to Collection quick picker
+    let hover_bg = theme.accent;
+    let bulk_collection_section = {
+        let mut wrap = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("ADD ALL TO COLLECTION"),
+                    )
+                    .child(
+                        div()
+                            .id("ip-multi-col-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.bulk_collection_picker_open =
+                                    !this.bulk_collection_picker_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.primary_deep)
+                                    .child(if col_picker_open { "Hide" } else { "Browse" }),
+                            )
+                            .child(icon(
+                                if col_picker_open {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                11.,
+                                theme.primary_deep,
+                            )),
+                    ),
+            );
+
+        if collections.is_empty() {
+            wrap = wrap.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("No collections in this library"),
+            );
+        } else {
+            let limit = if col_picker_open {
+                collections.len()
+            } else {
+                4.min(collections.len())
+            };
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.card)
+                .p(px(4.));
+
+            for col in collections.iter().take(limit) {
+                let col_key = col.key.clone();
+                let path = collection_path(&col.key, &collections).join(" › ");
+                let folder_color = collection_folder_color(&col.key, theme.dark);
+                let keys_for_col = selected_keys.clone();
+
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("ip-multi-col-{col_key}")))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .gap(px(6.))
+                        .rounded(px(5.))
+                        .px(px(7.))
+                        .py(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.add_items_to_collection(&keys_for_col, &col_key, cx);
+                            });
+                        }))
+                        .child(icon("folder-filled", 13., folder_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(path),
+                        )
+                        .child(icon("plus", 12., theme.muted_foreground)),
+                );
+            }
+            wrap = wrap.child(list);
+        }
+        wrap
+    };
+
+    // Bulk Actions 2-column grid
+    let keys_cite = selected_keys.clone();
+    let keys_bib = selected_keys.clone();
+    let keys_star = selected_keys.clone();
+    let keys_read = selected_keys.clone();
+    let keys_trash = selected_keys.clone();
+
+    let actions_grid = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(6.))
+        .pt(px(10.))
+        .border_t_1()
+        .border_color(theme.border_soft)
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child("BULK ACTIONS"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    button(
+                        "ip-multi-copy-citations",
+                        "Copy Citations",
+                        Some("quote"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        let (plain, _) = this
+                            .state
+                            .read(cx)
+                            .format_quick_copy_payload(&keys_cite, false);
+                        if !plain.trim().is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
+                            this.state.update(cx, |s, cx| {
+                                s.toast(
+                                    format!("Copied {} citations", keys_cite.len()),
+                                    Some(plain),
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        }
+                    })),
+                )
+                .child(
+                    button(
+                        "ip-multi-copy-bib",
+                        "Copy Bib",
+                        Some("list"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        let (plain, _) = this
+                            .state
+                            .read(cx)
+                            .format_quick_copy_payload(&keys_bib, true);
+                        if !plain.trim().is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
+                            this.state.update(cx, |s, cx| {
+                                s.toast(
+                                    format!("Copied bibliography ({} items)", keys_bib.len()),
+                                    None,
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        }
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    button(
+                        "ip-multi-star-toggle",
+                        if all_starred { "Unstar All" } else { "Star All" },
+                        Some("star"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            if all_starred {
+                                for k in &keys_star {
+                                    let _ = remove_tags(s.db(), k, &["Starred".into()]);
+                                }
+                                s.reload_all_sync();
+                                s.load_selected_detail_sync();
+                                s.toast(
+                                    format!("Unstarred {} item(s)", keys_star.len()),
+                                    None,
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            } else {
+                                s.add_tag_to_items(&keys_star, "Starred", cx);
+                            }
+                        });
+                    })),
+                )
+                .child(
+                    button(
+                        "ip-multi-read-toggle",
+                        if all_read { "Mark Unread" } else { "Mark Read" },
+                        Some(if all_read { "mail" } else { "check-circle-2" }),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            if all_read {
+                                for k in &keys_read {
+                                    s.read_keys.remove(k);
+                                }
+                                s.toast(
+                                    format!("Marked {} item(s) unread", keys_read.len()),
+                                    None,
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            } else {
+                                for k in &keys_read {
+                                    s.read_keys.insert(k.clone());
+                                }
+                                s.toast(
+                                    format!("Marked {} item(s) read", keys_read.len()),
+                                    None,
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            }
+                        });
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    button(
+                        "ip-multi-export",
+                        "Export Selected…",
+                        Some("download"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.open_dialog = Some(ActiveDialog::ExportLibrary {
+                                scope: format!("{count} selected items"),
+                            });
+                            cx.notify();
+                        });
+                    })),
+                )
+                .child(
+                    button(
+                        "ip-multi-trash",
+                        if in_trash {
+                            "Restore All"
+                        } else {
+                            "Move to Trash"
+                        },
+                        Some(if in_trash { "rotate-ccw" } else { "trash-2" }),
+                        if in_trash {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Danger
+                        },
+                        32.,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.set_items_deleted(&keys_trash, !in_trash, cx);
+                            s.selected_keys.clear();
+                            s.primary_selected = None;
+                            s.selected_detail = None;
+                            cx.notify();
+                        });
+                    })),
+                ),
+        )
+        .child(
+            button(
+                "ip-multi-clear",
+                "Clear Selection",
+                Some("x"),
+                ButtonVariant::Ghost,
+                28.,
+                theme,
+            )
+            .w_full()
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.selected_keys.clear();
+                    s.primary_selected = None;
+                    s.selected_detail = None;
+                    cx.notify();
+                });
+            })),
+        );
 
     div()
         .flex()
@@ -70,16 +1168,16 @@ pub fn render_multi_select(
                 .items_center()
                 .gap(px(8.))
                 .px(px(20.))
-                .pt(px(24.))
-                .pb(px(16.))
+                .pt(px(20.))
+                .pb(px(14.))
                 .bg(theme.header_tint)
                 .rounded_t(px(14.))
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(
                     div()
-                        .opacity(0.5)
-                        .child(icon("files", 36., theme.muted_foreground)),
+                        .opacity(0.6)
+                        .child(icon("files", 32., theme.primary_deep)),
                 )
                 .child(
                     div()
@@ -87,7 +1185,8 @@ pub fn render_multi_select(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(format!("{count} items selected")),
-                ),
+                )
+                .child(summary_pills),
         )
         .child(
             div()
@@ -98,15 +1197,21 @@ pub fn render_multi_select(
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .px(px(20.))
+                .px(px(18.))
                 .py(px(14.))
-                .gap(px(14.))
+                .gap(px(12.))
+                .child(bulk_tag_section)
+                .child(bulk_collection_section)
+                .child(actions_grid)
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .w_full()
                         .gap(px(4.))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(theme.border_soft)
                         .child(
                             div()
                                 .text_size(px(11. * theme.scale))
@@ -139,97 +1244,13 @@ pub fn render_multi_select(
                                         .child(title),
                                 )
                         })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .gap(px(8.))
-                        .pt(px(12.))
-                        .border_t_1()
-                        .border_color(theme.border_soft)
-                        .child(
-                            button(
-                                "ip-multi-copy-citations",
-                                "Copy Citations",
-                                Some("quote"),
-                                ButtonVariant::Outline,
-                                32.,
-                                theme,
-                            )
-                            .w_full()
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                let state_ref = this.state.read(cx);
-                                let mut cites = Vec::new();
-                                for key in &keys_for_cite {
-                                    if let Some(item) = state_ref.items.iter().find(|i| &i.key == key)
-                                    {
-                                        let lead = if !item.creators_summary.trim().is_empty() {
-                                            item.creators_summary.trim().to_owned()
-                                        } else {
-                                            item.title.chars().take(28).collect()
-                                        };
-                                        match item.year {
-                                            Some(y) => cites.push(format!("{lead}, {y}")),
-                                            None => cites.push(lead),
-                                        }
-                                    }
-                                }
-                                let joined = format!("({})", cites.join("; "));
-                                cx.write_to_clipboard(ClipboardItem::new_string(joined.clone()));
-                                this.state.update(cx, |s, cx| {
-                                    s.toast(
-                                        format!("Copied {} citations", cites.len()),
-                                        Some(joined),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            })),
-                        )
-                        .child(
-                            button(
-                                "ip-multi-trash",
-                                "Move to Trash",
-                                Some("trash-2"),
-                                ButtonVariant::Danger,
-                                32.,
-                                theme,
-                            )
-                            .w_full()
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.set_items_deleted(&keys_for_trash, true, cx);
-                                    s.selected_keys.clear();
-                                    s.primary_selected = None;
-                                    s.selected_detail = None;
-                                    cx.notify();
-                                });
-                            })),
-                        )
-                        .child(
-                            button(
-                                "ip-multi-clear",
-                                "Clear Selection",
-                                Some("x"),
-                                ButtonVariant::Ghost,
-                                30.,
-                                theme,
-                            )
-                            .w_full()
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.selected_keys.clear();
-                                    s.primary_selected = None;
-                                    s.selected_detail = None;
-                                    cx.notify();
-                                });
-                            })),
-                        ),
                 ),
         )
 }
+
+// ---------------------------------------------------------------------------
+// Standalone Note Pane
+// ---------------------------------------------------------------------------
 
 pub fn render_note_pane(
     view: &ItemPaneView,
@@ -238,9 +1259,9 @@ pub fn render_note_pane(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let note_key = data_str(detail, "key").to_owned();
+    let parent_key = data_str(detail, "parentItem").to_owned();
     let note_html = data_str(detail, "note");
     let title = first_note_title(note_html);
-    let markdown = zn_notes::html_to_markdown(note_html);
 
     div()
         .flex()
@@ -306,7 +1327,12 @@ pub fn render_note_pane(
                 .child(render_note_editor_box(
                     view,
                     &note_key,
-                    &markdown,
+                    note_html,
+                    if parent_key.is_empty() {
+                        &note_key
+                    } else {
+                        &parent_key
+                    },
                     false,
                     theme,
                     cx,

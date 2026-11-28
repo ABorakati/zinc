@@ -15,12 +15,16 @@
 //!    inspects component/module exports and contributions.
 
 pub mod io_bridge;
+pub mod plugin_ui;
 pub mod plugins;
 pub mod sandbox;
 pub mod translators;
 
 pub use io_bridge::{
     UreqHttpBackend, export_items, import_text_auto, resolve_identifier_online,
+};
+pub use plugin_ui::{
+    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree,
 };
 pub use plugins::{
     ContributionKind, PluginContribution, PluginHostRuntime, PluginSummary, WasmInspection,

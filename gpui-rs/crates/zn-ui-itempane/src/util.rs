@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 
-use gpui::{Hsla, rgb};
+use gpui::{Hsla, rgb, rgba};
 use serde_json::Value;
 use zn_ui_state::{ChildSummary, Collection, ItemDetail};
+use zn_ui_theme::parse_hex_color;
 
 pub const MAX_HEADER_AUTHORS: usize = 6;
 
@@ -285,6 +287,8 @@ pub fn attachment_icon_and_color(att: &ChildSummary, muted: Hsla) -> (&'static s
         ("file-text", rgb(0xEF4444).into())
     } else if ct.contains("epub") {
         ("book-open", rgb(0x10B981).into())
+    } else if ct.starts_with("image/") {
+        ("image", rgb(0x8B5CF6).into())
     } else if ct.contains("html") {
         ("globe", rgb(0x0EA5E9).into())
     } else {
@@ -363,4 +367,714 @@ pub fn collection_path(key: &str, collections: &[Collection]) -> Vec<String> {
     }
     path.reverse();
     path
+}
+
+// ---------------------------------------------------------------------------
+// CSS Color Parsing (for Rich Notes)
+// ---------------------------------------------------------------------------
+
+pub fn parse_css_color(raw: &str) -> Option<Hsla> {
+    let s = raw.trim();
+    if s.starts_with('#') {
+        return parse_hex_color(s);
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) as u32;
+            let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) as u32;
+            let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0) as u32;
+            let a = if let Some(a_str) = parts.get(3) {
+                let f = if let Some(pct) = a_str.strip_suffix('%') {
+                    pct.parse::<f32>().ok()? / 100.0
+                } else {
+                    a_str.parse::<f32>().ok()?
+                };
+                (f.clamp(0.0, 1.0) * 255.0).round() as u32
+            } else {
+                255
+            };
+            return Some(rgba((r << 24) | (g << 16) | (b << 8) | a).into());
+        }
+    }
+    match lower.as_str() {
+        "yellow" => Some(rgb(0xFFD400).into()),
+        "green" => Some(rgb(0x5FB236).into()),
+        "blue" => Some(rgb(0x2EA8E5).into()),
+        "pink" | "magenta" => Some(rgb(0xE56EEE).into()),
+        "red" => Some(rgb(0xFF6666).into()),
+        "purple" | "violet" => Some(rgb(0xA28AE5).into()),
+        "orange" => Some(rgb(0xF19837).into()),
+        "gray" | "grey" => Some(rgb(0xAAAAAA).into()),
+        "black" => Some(rgb(0x000000).into()),
+        "white" => Some(rgb(0xFFFFFF).into()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attachment Helpers: Canonical Naming, Types, File Size, Explorer Reveal
+// ---------------------------------------------------------------------------
+
+pub fn infer_content_type_from_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
+        "html" | "htm" => "text/html",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn is_image_attachment(att: &ChildSummary, path: Option<&str>) -> bool {
+    if att
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+    {
+        return true;
+    }
+    let check_ext = |s: &str| {
+        matches!(
+            Path::new(s)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+        )
+    };
+    path.is_some_and(check_ext) || check_ext(&att.title)
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn sanitize_filename_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let forbidden = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || ch.is_control();
+        if forbidden {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out.trim_matches(|c: char| c == ' ' || c == '.').to_owned()
+}
+
+fn first_author_lastname(detail: &ItemDetail) -> String {
+    let Some(arr) = detail.data.get("creators").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let pick = arr
+        .iter()
+        .find(|c| c.get("creatorType").and_then(Value::as_str) == Some("author"))
+        .or_else(|| arr.first());
+    let Some(creator) = pick else {
+        return String::new();
+    };
+    let raw = creator
+        .get("lastName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            creator
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            creator
+                .get("firstName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    sanitize_filename_segment(raw)
+}
+
+fn attachment_extension(att: &ChildSummary) -> String {
+    if let Some(ext) = Path::new(&att.title).extension().and_then(|e| e.to_str()) {
+        let clean: String = ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !clean.is_empty() && clean.len() <= 6 {
+            return clean;
+        }
+    }
+    let ct = att.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    if ct.contains("pdf") {
+        "pdf".into()
+    } else if ct.contains("epub") {
+        "epub".into()
+    } else if ct.contains("html") {
+        "html".into()
+    } else if ct.contains("png") {
+        "png".into()
+    } else if ct.contains("jpeg") || ct.contains("jpg") {
+        "jpg".into()
+    } else {
+        "pdf".into()
+    }
+}
+
+/// Generates a canonical Windows-safe Zotero attachment filename:
+/// `FirstAuthor - Year - ShortTitle.ext`.
+pub fn canonical_attachment_filename(detail: &ItemDetail, att: &ChildSummary) -> String {
+    let author = first_author_lastname(detail);
+    let year = parse_date(data_str(detail, "date"))
+        .map(|d| d.year)
+        .unwrap_or_default();
+    let title_clean = sanitize_filename_segment(data_str(detail, "title"));
+    let short_title: String = if title_clean.chars().count() > 64 {
+        let mut s: String = title_clean.chars().take(64).collect();
+        if let Some(pos) = s.rfind(' ') {
+            if pos >= 24 {
+                s.truncate(pos);
+            }
+        }
+        s.trim_end_matches(|c: char| c == ' ' || c == '-' || c == '.')
+            .to_owned()
+    } else {
+        title_clean
+    };
+
+    let mut parts = Vec::new();
+    if !author.is_empty() {
+        parts.push(author);
+    }
+    if !year.is_empty() {
+        parts.push(year);
+    }
+    if !short_title.is_empty() {
+        parts.push(short_title);
+    }
+    let stem = if parts.is_empty() {
+        let raw_stem = Path::new(&att.title)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&att.title);
+        let fallback = sanitize_filename_segment(raw_stem);
+        if fallback.is_empty() {
+            "Attachment".to_owned()
+        } else {
+            fallback
+        }
+    } else {
+        parts.join(" - ")
+    };
+
+    let ext = attachment_extension(att);
+    format!("{stem}.{ext}")
+}
+
+// ---------------------------------------------------------------------------
+// Locate / OpenURL Engine URL Builders & OS Launchers
+// ---------------------------------------------------------------------------
+
+pub fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(b >> 4));
+            out.push(hex_upper(b & 0x0F));
+        }
+    }
+    out
+}
+
+fn hex_upper(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        10..=15 => (b'A' + (n - 10)) as char,
+        _ => '0',
+    }
+}
+
+pub fn normalize_doi(raw: &str) -> String {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://doi.org/") {
+        return s["https://doi.org/".len()..].trim().to_owned();
+    }
+    if lower.starts_with("http://doi.org/") {
+        return s["http://doi.org/".len()..].trim().to_owned();
+    }
+    if lower.starts_with("https://dx.doi.org/") {
+        return s["https://dx.doi.org/".len()..].trim().to_owned();
+    }
+    if lower.starts_with("http://dx.doi.org/") {
+        return s["http://dx.doi.org/".len()..].trim().to_owned();
+    }
+    if lower.starts_with("doi:") {
+        return s[4..].trim().to_owned();
+    }
+    s.to_owned()
+}
+
+fn extract_extra_field(detail: &ItemDetail, prefix: &str) -> String {
+    let lower_prefix = prefix.to_ascii_lowercase();
+    for line in data_str(detail, "extra").lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with(&lower_prefix) {
+            let val = trimmed[prefix.len()..].trim();
+            if !val.is_empty() {
+                return val.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn build_doi_url(detail: &ItemDetail) -> Option<String> {
+    let raw = {
+        let d = data_str(detail, "DOI").trim();
+        if !d.is_empty() {
+            d.to_owned()
+        } else {
+            extract_extra_field(detail, "DOI:")
+        }
+    };
+    let doi = normalize_doi(&raw);
+    if doi.is_empty() {
+        None
+    } else {
+        Some(format!("https://doi.org/{doi}"))
+    }
+}
+
+pub fn build_item_url(detail: &ItemDetail) -> Option<String> {
+    let url = data_str(detail, "url").trim();
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(url.to_owned())
+    } else {
+        None
+    }
+}
+
+fn item_search_query(detail: &ItemDetail) -> Option<String> {
+    let title = data_str(detail, "title").trim();
+    if !title.is_empty() {
+        return Some(title.to_owned());
+    }
+    let doi = normalize_doi(data_str(detail, "DOI"));
+    if !doi.is_empty() {
+        return Some(doi);
+    }
+    None
+}
+
+pub fn build_google_scholar_url(detail: &ItemDetail) -> Option<String> {
+    let q = item_search_query(detail)?;
+    Some(format!(
+        "https://scholar.google.com/scholar?q={}",
+        percent_encode_component(&q)
+    ))
+}
+
+pub fn build_semantic_scholar_url(detail: &ItemDetail) -> Option<String> {
+    let q = item_search_query(detail)?;
+    Some(format!(
+        "https://www.semanticscholar.org/search?q={}",
+        percent_encode_component(&q)
+    ))
+}
+
+pub fn build_pubmed_url(detail: &ItemDetail) -> Option<String> {
+    let pmid = {
+        let direct = data_str(detail, "PMID").trim();
+        if !direct.is_empty() {
+            direct.to_owned()
+        } else {
+            extract_extra_field(detail, "PMID:")
+        }
+    };
+    if !pmid.is_empty() {
+        return Some(format!(
+            "https://pubmed.ncbi.nlm.nih.gov/?term={}",
+            percent_encode_component(&pmid)
+        ));
+    }
+    let q = item_search_query(detail)?;
+    Some(format!(
+        "https://pubmed.ncbi.nlm.nih.gov/?term={}",
+        percent_encode_component(&q)
+    ))
+}
+
+pub fn build_crossref_url(detail: &ItemDetail) -> Option<String> {
+    let doi = normalize_doi(data_str(detail, "DOI"));
+    let q = if !doi.is_empty() {
+        doi
+    } else {
+        item_search_query(detail)?
+    };
+    Some(format!(
+        "https://search.crossref.org/?q={}",
+        percent_encode_component(&q)
+    ))
+}
+
+/// Builds a Z39.88-2004 (OpenURL 1.0 KEV) resolver link matching `gpui-ui/src/locate/openurl.ts`.
+pub fn build_openurl(detail: &ItemDetail, resolver: &str) -> Option<String> {
+    let base = resolver.trim();
+    let lower = base.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+
+    let title = data_str(detail, "title").trim();
+    let doi = normalize_doi(data_str(detail, "DOI"));
+    let issn = data_str(detail, "ISSN").trim();
+    let isbn = data_str(detail, "ISBN").trim();
+    let jtitle = container_venue(detail).trim();
+    if title.is_empty() && doi.is_empty() && issn.is_empty() && isbn.is_empty() && jtitle.is_empty()
+    {
+        return None;
+    }
+
+    let item_type = data_str(detail, "itemType");
+    let is_book = matches!(
+        item_type,
+        "book" | "bookSection" | "encyclopediaArticle" | "dictionaryEntry" | "thesis" | "report"
+    );
+    let genre = match item_type {
+        "journalArticle" | "magazineArticle" | "newspaperArticle" => "article",
+        "conferencePaper" => "conference",
+        "preprint" => "preprint",
+        "book" => "book",
+        "bookSection" | "encyclopediaArticle" | "dictionaryEntry" => "bookitem",
+        "thesis" => "dissertation",
+        "report" => "report",
+        _ => "document",
+    };
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("url_ver", "Z39.88-2004".into()),
+        ("ctx_ver", "Z39.88-2004".into()),
+        (
+            "rft_val_fmt",
+            if is_book {
+                "info:ofi/fmt:kev:mtx:book".into()
+            } else {
+                "info:ofi/fmt:kev:mtx:journal".into()
+            },
+        ),
+        ("rft.genre", genre.into()),
+    ];
+
+    if !is_book {
+        if !title.is_empty() {
+            params.push(("rft.atitle", title.to_owned()));
+        }
+        if !jtitle.is_empty() {
+            params.push(("rft.jtitle", jtitle.to_owned()));
+        }
+    } else if matches!(
+        item_type,
+        "bookSection" | "encyclopediaArticle" | "dictionaryEntry"
+    ) {
+        if !title.is_empty() {
+            params.push(("rft.atitle", title.to_owned()));
+        }
+        let bt = data_str(detail, "bookTitle").trim();
+        if !bt.is_empty() {
+            params.push(("rft.btitle", bt.to_owned()));
+        }
+    } else if !title.is_empty() {
+        params.push(("rft.btitle", title.to_owned()));
+    }
+
+    for (k, f) in [
+        ("rft.volume", "volume"),
+        ("rft.issue", "issue"),
+        ("rft.date", "date"),
+        ("rft.issn", "ISSN"),
+        ("rft.isbn", "ISBN"),
+    ] {
+        let v = data_str(detail, f).trim();
+        if !v.is_empty() {
+            params.push((k, v.to_owned()));
+        }
+    }
+
+    let pages = data_str(detail, "pages").trim();
+    if !pages.is_empty() {
+        if let Some((s, e)) = pages
+            .split_once('-')
+            .or_else(|| pages.split_once('–'))
+            .or_else(|| pages.split_once('—'))
+        {
+            if !s.trim().is_empty() {
+                params.push(("rft.spage", s.trim().to_owned()));
+            }
+            if !e.trim().is_empty() {
+                params.push(("rft.epage", e.trim().to_owned()));
+            }
+        } else {
+            params.push(("rft.spage", pages.to_owned()));
+        }
+    }
+
+    let last = first_author_lastname(detail);
+    if !last.is_empty() {
+        params.push(("rft.aulast", last));
+    }
+    if !doi.is_empty() {
+        params.push(("rft_id", format!("info:doi/{doi}")));
+    }
+
+    let query = params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={}", percent_encode_component(&v)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let (head, frag) = match base.find('#') {
+        Some(pos) => (&base[..pos], &base[pos..]),
+        None => (base, ""),
+    };
+    let sep = if head.contains('?') {
+        if head.ends_with('?') || head.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
+    } else {
+        "?"
+    };
+    Some(format!("{head}{sep}{query}{frag}"))
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("No file path available".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let normalized = trimmed.replace('/', "\\");
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{normalized}"))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", trimmed])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = Path::new(trimmed)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or(trimmed);
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, json};
+
+    fn sample_detail() -> ItemDetail {
+        let mut data = Map::new();
+        data.insert("key".into(), json!("ABCD1234"));
+        data.insert("itemType".into(), json!("journalArticle"));
+        data.insert(
+            "title".into(),
+            json!("Liver Transplant: Outcomes <2025> / A*B?C|D"),
+        );
+        data.insert("date".into(), json!("2025-04-12"));
+        data.insert("DOI".into(), json!("https://doi.org/10.1056/NEJMoa2400123"));
+        data.insert("url".into(), json!("https://example.org/paper/123"));
+        data.insert(
+            "publicationTitle".into(),
+            json!("New England Journal of Medicine"),
+        );
+        data.insert("volume".into(), json!("392"));
+        data.insert("issue".into(), json!("14"));
+        data.insert("pages".into(), json!("1201-1215"));
+        data.insert(
+            "creators".into(),
+            json!([
+                { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
+                { "creatorType": "author", "firstName": "Alan", "lastName": "Jones" }
+            ]),
+        );
+        ItemDetail {
+            data,
+            children: Vec::new(),
+            collections: Vec::new(),
+            tags: Vec::new(),
+            related: None,
+        }
+    }
+
+    fn sample_att(title: &str, ct: &str) -> ChildSummary {
+        ChildSummary {
+            key: "ATT12345".into(),
+            item_type: "attachment".into(),
+            title: title.into(),
+            content_type: Some(ct.into()),
+            link_mode: Some("imported_file".into()),
+            has_file: true,
+            annotation_count: 0,
+        }
+    }
+
+    #[test]
+    fn canonical_filename_sanitizes_windows_chars() {
+        let det = sample_detail();
+        let att = sample_att("download.pdf", "application/pdf");
+        let name = canonical_attachment_filename(&det, &att);
+        assert_eq!(name, "Smith - 2025 - Liver Transplant Outcomes 2025 A B C D.pdf");
+        for bad in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
+            assert!(!name.contains(bad), "filename contained forbidden char {bad}");
+        }
+    }
+
+    #[test]
+    fn canonical_filename_handles_missing_metadata() {
+        let mut data = Map::new();
+        data.insert("key".into(), json!("EMPTY001"));
+        data.insert("itemType".into(), json!("document"));
+        let det = ItemDetail {
+            data,
+            children: Vec::new(),
+            collections: Vec::new(),
+            tags: Vec::new(),
+            related: None,
+        };
+        let att = sample_att("report:final?.epub", "application/epub+zip");
+        assert_eq!(canonical_attachment_filename(&det, &att), "report final.epub");
+    }
+
+    #[test]
+    fn locate_engine_url_builders() {
+        let det = sample_detail();
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.1056/NEJMoa2400123")
+        );
+        assert_eq!(
+            build_item_url(&det).as_deref(),
+            Some("https://example.org/paper/123")
+        );
+        let gs = build_google_scholar_url(&det).unwrap();
+        assert!(gs.starts_with("https://scholar.google.com/scholar?q="));
+        assert!(gs.contains("Liver%20Transplant"));
+
+        let s2 = build_semantic_scholar_url(&det).unwrap();
+        assert!(s2.starts_with("https://www.semanticscholar.org/search?q="));
+
+        let pm = build_pubmed_url(&det).unwrap();
+        assert!(pm.starts_with("https://pubmed.ncbi.nlm.nih.gov/?term="));
+
+        let cr = build_crossref_url(&det).unwrap();
+        assert_eq!(
+            cr,
+            "https://search.crossref.org/?q=10.1056%2FNEJMoa2400123"
+        );
+
+        let openurl = build_openurl(&det, "https://library.example.edu/openurl?sid=zinc#top")
+            .unwrap();
+        assert!(openurl.starts_with("https://library.example.edu/openurl?sid=zinc&url_ver=Z39.88-2004"));
+        assert!(openurl.contains("rft.genre=article"));
+        assert!(openurl.contains("rft.aulast=Smith"));
+        assert!(openurl.contains("rft.spage=1201&rft.epage=1215"));
+        assert!(openurl.contains("rft_id=info%3Adoi%2F10.1056%2FNEJMoa2400123"));
+        assert!(openurl.ends_with("#top"));
+
+        // Invalid or empty resolver returns None
+        assert!(build_openurl(&det, "").is_none());
+        assert!(build_openurl(&det, "ftp://invalid.example").is_none());
+    }
 }

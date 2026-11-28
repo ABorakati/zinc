@@ -15,11 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::Component;
-use wasmtime::Module;
+use wasmtime::{Linker, Module};
 use zn_plugin_sup::{
     DeclaredPermissions, PluginManifest, PromptGroup, declared_permissions, describe_permissions,
 };
 
+use crate::plugin_ui::{
+    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree,
+    build_manifest_fallback_tree, default_mcp_input_schema,
+};
 use crate::sandbox::{WasmArtifactKind, WasmSandboxEngine, default_cwasm_cache_dir};
 
 /// Kind of UI or service extension contributed by a plugin.
@@ -99,7 +103,11 @@ pub struct WasmInspection {
 struct LoadedPluginRecord {
     summary: PluginSummary,
     manifest: PluginManifest,
+    raw_manifest: Value,
     static_contributions: Vec<PluginContribution>,
+    prefs: BTreeMap<String, Value>,
+    ui_trees: BTreeMap<String, PluginUiTree>,
+    last_status_note: Option<String>,
 }
 
 /// Host runtime managing discovered Zinc WASM plugins, their permissions,
@@ -371,6 +379,315 @@ impl PluginHostRuntime {
         })
     }
 
+    /// Renders (or retrieves) a plugin's declarative [`PluginUiTree`] for the given `surface`
+    /// (e.g. `"item-pane-section"`, `"preferences-pane"`, `"card"`).
+    ///
+    /// If the plugin ships a `.wasm` binary exporting a linear-memory JSON UI entrypoint
+    /// (`render_ui_json` / `ui_render`), it is executed inside `WasmSandboxEngine` under strict
+    /// fuel and memory limits. Otherwise, falls back cleanly to manifest-declared `ui` schemas
+    /// or structured preference/card panels.
+    pub fn render_ui_tree(
+        &mut self,
+        plugin_id: &str,
+        surface: &str,
+        context: Option<Value>,
+    ) -> Result<PluginUiTree, String> {
+        let surface_key = if surface.trim().is_empty() {
+            "preferences-pane"
+        } else {
+            surface.trim()
+        };
+
+        let wasm_candidate = {
+            let rec = self
+                .plugins
+                .get(plugin_id)
+                .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
+            rec.summary.wasm_path.clone()
+        };
+
+        if let Some(wasm_path) = wasm_candidate {
+            let prefs_snapshot = self
+                .plugins
+                .get(plugin_id)
+                .map(|r| r.prefs.clone())
+                .unwrap_or_default();
+            let input = json!({
+                "pluginId": plugin_id,
+                "surface": surface_key,
+                "prefs": prefs_snapshot,
+                "context": context.unwrap_or(Value::Null),
+            })
+            .to_string();
+            let cwasm_path = cwasm_path_for(&self.cache_dir, plugin_id);
+            if let Some(output_json) = self.try_exec_wasm_json_export(
+                &wasm_path,
+                &cwasm_path,
+                &["render_ui_json", "ui_render"],
+                &input,
+            ) {
+                if let Some(tree) =
+                    parse_wasm_ui_tree_output(&output_json, plugin_id, surface_key)
+                {
+                    if let Some(rec) = self.plugins.get_mut(plugin_id) {
+                        rec.ui_trees.insert(surface_key.to_owned(), tree.clone());
+                    }
+                    return Ok(tree);
+                }
+            }
+        }
+
+        let rec = self
+            .plugins
+            .get_mut(plugin_id)
+            .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
+
+        let tree = build_manifest_fallback_tree(
+            &rec.summary.id,
+            &rec.summary.name,
+            &rec.summary.version,
+            &rec.summary.world,
+            rec.summary.description.as_deref(),
+            rec.summary.author.as_deref(),
+            &rec.summary.declared_permissions.capabilities,
+            surface_key,
+            &rec.prefs,
+            &rec.raw_manifest,
+            rec.last_status_note.as_deref(),
+        );
+        rec.ui_trees.insert(surface_key.to_owned(), tree.clone());
+        Ok(tree)
+    }
+
+    /// Dispatches an interactive [`PluginUiAction`] to the target plugin, executing its WASM
+    /// action export inside `WasmSandboxEngine` when available or updating its manifest-driven
+    /// preferences and UI tree otherwise.
+    pub fn invoke_ui_action(&mut self, action: PluginUiAction) -> Result<PluginUiTree, String> {
+        let plugin_id = action.plugin_id.clone();
+        let surface = action
+            .payload
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("preferences-pane")
+            .to_owned();
+
+        let wasm_candidate = {
+            let rec = self
+                .plugins
+                .get(&plugin_id)
+                .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
+            rec.summary.wasm_path.clone()
+        };
+
+        if let Some(wasm_path) = wasm_candidate {
+            let input = serde_json::to_string(&action).unwrap_or_else(|_| "{}".to_owned());
+            let cwasm_path = cwasm_path_for(&self.cache_dir, &plugin_id);
+            if let Some(output_json) = self.try_exec_wasm_json_export(
+                &wasm_path,
+                &cwasm_path,
+                &["handle_ui_action", "on_ui_action"],
+                &input,
+            ) {
+                if let Some(tree) = parse_wasm_ui_tree_output(&output_json, &plugin_id, &surface) {
+                    if let Some(rec) = self.plugins.get_mut(&plugin_id) {
+                        rec.ui_trees.insert(surface, tree.clone());
+                    }
+                    return Ok(tree);
+                }
+            }
+        }
+
+        // Manifest-backed interactive state update.
+        let rec = self
+            .plugins
+            .get_mut(&plugin_id)
+            .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
+
+        if action.control_id == "reset_prefs" {
+            rec.prefs = extract_default_prefs(&rec.raw_manifest);
+            rec.last_status_note = Some("Restored default plugin settings.".to_owned());
+        } else if action.control_id == "refresh" {
+            rec.last_status_note = Some("Refreshed plugin UI state.".to_owned());
+        } else if let Some(pref_key) = action.control_id.strip_prefix("pref:") {
+            let next_val = extract_control_value(&action.payload, rec.prefs.get(pref_key));
+            rec.prefs.insert(pref_key.to_owned(), next_val);
+            rec.last_status_note = Some(format!("Updated preference '{pref_key}'."));
+        } else {
+            if let Some(existing) = rec.prefs.get(&action.control_id).cloned() {
+                let next_val = extract_control_value(&action.payload, Some(&existing));
+                rec.prefs.insert(action.control_id.clone(), next_val);
+            }
+            rec.last_status_note = Some(format!("Handled action '{}'.", action.control_id));
+        }
+
+        let mut tree = build_manifest_fallback_tree(
+            &rec.summary.id,
+            &rec.summary.name,
+            &rec.summary.version,
+            &rec.summary.world,
+            rec.summary.description.as_deref(),
+            rec.summary.author.as_deref(),
+            &rec.summary.declared_permissions.capabilities,
+            &surface,
+            &rec.prefs,
+            &rec.raw_manifest,
+            rec.last_status_note.as_deref(),
+        );
+        let _ = tree.root.apply_control_update(&action.control_id, &action.payload);
+        rec.ui_trees.insert(surface, tree.clone());
+        Ok(tree)
+    }
+
+    /// Dispatches a [`PluginReaderHookEvent`] to all enabled plugins that subscribe to reader
+    /// events or declare reader capabilities, returning one response string per handling plugin.
+    pub fn dispatch_reader_event(&self, event: &PluginReaderHookEvent) -> Vec<String> {
+        let mut responses = Vec::new();
+        let event_json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+
+        for rec in self.plugins.values() {
+            if !rec.summary.enabled {
+                continue;
+            }
+            let subscribes_explicit = rec.static_contributions.iter().any(|c| {
+                c.kind == ContributionKind::ReaderEvent && (c.id == event.kind || c.id == "*")
+            }) || self.runtime_contributions.iter().any(|c| {
+                c.plugin_id == rec.summary.id
+                    && c.kind == ContributionKind::ReaderEvent
+                    && (c.id == event.kind || c.id == "*")
+            });
+            let has_reader_surface = rec
+                .static_contributions
+                .iter()
+                .any(|c| c.kind == ContributionKind::ReaderButton)
+                || rec
+                    .summary
+                    .declared_permissions
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "reader.ui" || cap == "annotations.read");
+
+            if !subscribes_explicit && !has_reader_surface {
+                continue;
+            }
+
+            if let Some(ref wasm_path) = rec.summary.wasm_path {
+                let cwasm_path = cwasm_path_for(&self.cache_dir, &rec.summary.id);
+                if let Some(wasm_reply) = self.try_exec_wasm_json_export(
+                    wasm_path,
+                    &cwasm_path,
+                    &["on_reader_event", "handle_reader_event"],
+                    &event_json,
+                ) {
+                    responses.push(wasm_reply);
+                    continue;
+                }
+            }
+
+            let snippet = event
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let truncated: String = s.chars().take(60).collect();
+                    format!(" \"{truncated}\"")
+                })
+                .unwrap_or_default();
+            responses.push(format!(
+                "{}: handled {} on {} p.{}{}",
+                rec.summary.id,
+                event.kind,
+                event.item_key,
+                event.page_index + 1,
+                snippet
+            ));
+        }
+
+        responses
+    }
+
+    /// Enumerates all [`PluginMcpToolDef`] tools exposed by currently enabled plugins.
+    pub fn list_mcp_tools(&self) -> Vec<PluginMcpToolDef> {
+        self.contributions()
+            .into_iter()
+            .filter(|c| c.kind == ContributionKind::McpTool)
+            .map(|c| {
+                let description = c
+                    .title
+                    .or_else(|| {
+                        c.metadata
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let input_schema = c
+                    .metadata
+                    .get("input_schema")
+                    .or_else(|| c.metadata.get("inputSchema"))
+                    .cloned()
+                    .unwrap_or_else(default_mcp_input_schema);
+                PluginMcpToolDef {
+                    plugin_id: c.plugin_id,
+                    name: c.id,
+                    description,
+                    input_schema,
+                }
+            })
+            .collect()
+    }
+
+    /// Attempts to execute a core Wasm linear-memory JSON entrypoint (`alloc(i32)->i32`,
+    /// `<export>(i32, i32)->i64` packed `(ptr << 32) | len`, and `memory`) inside the
+    /// fuel- and memory-limited [`WasmSandboxEngine`]. Returns `None` if the binary is a
+    /// component or does not expose the JSON ABI, allowing clean fallback to manifest UI.
+    fn try_exec_wasm_json_export(
+        &self,
+        wasm_path: &Path,
+        cache_path: &Path,
+        export_names: &[&str],
+        input_json: &str,
+    ) -> Option<String> {
+        let bytes = fs::read(wasm_path).ok()?;
+        if WasmSandboxEngine::detect_wasm_kind(&bytes).ok()? != WasmArtifactKind::Module {
+            return None;
+        }
+        let module = self.sandbox.load_module_cached(wasm_path, cache_path).ok()?;
+        let mut store = self.sandbox.new_store().ok()?;
+        let linker = Linker::new(self.sandbox.engine());
+        let instance = linker.instantiate(&mut store, &module).ok()?;
+        let memory = instance.get_memory(&mut store, "memory")?;
+        let alloc = instance
+            .get_typed_func::<i32, i32>(&mut store, "alloc")
+            .ok()?;
+
+        let mut entrypoint = None;
+        for name in export_names {
+            if let Ok(f) = instance.get_typed_func::<(i32, i32), i64>(&mut store, name) {
+                entrypoint = Some(f);
+                break;
+            }
+        }
+        let run = entrypoint?;
+
+        let input_bytes = input_json.as_bytes();
+        let len = i32::try_from(input_bytes.len()).ok()?;
+        let ptr = alloc.call(&mut store, len).ok()?;
+        if ptr < 0 {
+            return None;
+        }
+        memory.write(&mut store, ptr as usize, input_bytes).ok()?;
+        let packed = run.call(&mut store, (ptr, len)).ok()? as u64;
+        let out_ptr = (packed >> 32) as usize;
+        let out_len = (packed & 0xffff_ffff) as usize;
+        if out_len > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut out_buf = vec![0u8; out_len];
+        memory.read(&store, out_ptr, &mut out_buf).ok()?;
+        String::from_utf8(out_buf).ok()
+    }
+
     fn persist_enabled_state(&self) {
         let Some(state_path) = self.state_file.as_deref() else {
             return;
@@ -457,6 +774,7 @@ fn load_plugin_record(
         .unwrap_or(!is_sample);
 
     let static_contributions = extract_manifest_contributions(&manifest.id, &full_json);
+    let prefs = extract_default_prefs(&full_json);
 
     let summary = PluginSummary {
         id: manifest.id.clone(),
@@ -483,7 +801,62 @@ fn load_plugin_record(
     Ok(LoadedPluginRecord {
         summary,
         manifest,
+        raw_manifest: full_json,
         static_contributions,
+        prefs,
+        ui_trees: BTreeMap::new(),
+        last_status_note: None,
+    })
+}
+
+fn extract_default_prefs(full_json: &Value) -> BTreeMap<String, Value> {
+    let mut prefs = BTreeMap::new();
+    if let Some(obj) = full_json.get("default_prefs").and_then(Value::as_object) {
+        for (k, v) in obj {
+            prefs.insert(k.clone(), v.clone());
+        }
+    }
+    prefs
+}
+
+fn extract_control_value(payload: &Value, current: Option<&Value>) -> Value {
+    if let Some(b) = payload
+        .as_bool()
+        .or_else(|| payload.get("checked").and_then(Value::as_bool))
+    {
+        return Value::Bool(b);
+    }
+    if let Some(s) = payload
+        .as_str()
+        .or_else(|| payload.get("value").and_then(Value::as_str))
+        .or_else(|| payload.get("text").and_then(Value::as_str))
+    {
+        return Value::String(s.to_owned());
+    }
+    if let Some(v) = payload.get("value") {
+        return v.clone();
+    }
+    if let Some(Value::Bool(prev)) = current {
+        return Value::Bool(!*prev);
+    }
+    payload.clone()
+}
+
+fn parse_wasm_ui_tree_output(
+    raw: &str,
+    plugin_id: &str,
+    surface: &str,
+) -> Option<PluginUiTree> {
+    if let Ok(tree) = serde_json::from_str::<PluginUiTree>(raw) {
+        return Some(tree);
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let root = PluginUiNode::from_manifest_value(&val)?;
+    Some(PluginUiTree {
+        plugin_id: plugin_id.to_owned(),
+        surface: surface.to_owned(),
+        title: plugin_id.to_owned(),
+        root,
     })
 }
 

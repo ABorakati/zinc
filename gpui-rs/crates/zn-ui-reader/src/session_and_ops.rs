@@ -379,6 +379,39 @@ pub fn export_page_text_markdown(doc: &PdfDocumentData, page_index: usize) -> St
                     sections.push(format!("> **{label}.** {caption}"));
                 }
             }
+            ReflowBlock::Table {
+                label,
+                caption,
+                headers,
+                rows,
+                ..
+            } => {
+                let mut md = String::new();
+                if let Some(lbl) = label {
+                    md.push_str(&format!("**{lbl}**"));
+                    if let Some(cap) = caption {
+                        if !cap.trim().is_empty() {
+                            md.push_str(&format!(" — {}", cap.trim()));
+                        }
+                    }
+                    md.push_str("\n\n");
+                }
+                if !headers.is_empty() {
+                    md.push_str("| ");
+                    md.push_str(&headers.join(" | "));
+                    md.push_str(" |\n| ");
+                    md.push_str(&headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | "));
+                    md.push_str(" |\n");
+                }
+                for row in rows {
+                    md.push_str("| ");
+                    md.push_str(&row.join(" | "));
+                    md.push_str(" |\n");
+                }
+                if !md.trim().is_empty() {
+                    sections.push(md.trim_end().to_owned());
+                }
+            }
             ReflowBlock::ReferenceListItem { index, text, .. } => {
                 sections.push(format!("{index}. {text}"));
             }

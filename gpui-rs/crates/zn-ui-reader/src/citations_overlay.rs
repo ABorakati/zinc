@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use gpui::{
-    App, ClickEvent, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, ClickEvent, Div, FontWeight, InteractiveElement, MouseButton, ObjectFit, ParentElement,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    px, rgb,
 };
 use zn_ui_theme::{ThemeTokens, divider, icon, icon_button, with_alpha};
 
-use crate::pdf_engine::{NormalizedRect, PdfDocumentData, TextWord};
+use crate::pdf_engine::{NormalizedRect, PdfDocumentData, PdfLinkTarget, TextWord};
 
 /// Horizontal gap (normalized page width) that separates independent text columns on a line.
 const COLUMN_GAP_THRESHOLD: f32 = 0.08;
@@ -16,6 +18,60 @@ const LEFT_MARGIN_MAX_X: f32 = 0.16;
 const MAX_REF_INDEX: usize = 500;
 /// Maximum number of reference indices expanded from a single numeric range (e.g. `[1–12]`).
 const MAX_RANGE_EXPAND: usize = 12;
+/// Standard floating popover card width in CSS pixels.
+pub const POPOVER_CARD_WIDTH: f32 = 360.0;
+
+/// Placement computed for an anchored floating card in container CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatingCardPlacement {
+    pub left: f32,
+    pub top: f32,
+    /// `true` when placed above the anchor rect, `false` when flipped below.
+    pub placed_above: bool,
+}
+
+/// Compute `(left, top)` in container CSS pixels for a floating card of size `(card_w, card_est_h)`
+/// anchored to `anchor_rect` (normalized `[0, 1]` inside `(container_w, container_h)`).
+///
+/// Places the card directly above the anchor rect when there is room (`anchor_y >= card_est_h + 12.0`),
+/// otherwise flips below it. Horizontally centered on the anchor rect and clamped to
+/// `[8.0, (container_w - card_w - 8.0).max(8.0)]`.
+pub fn place_floating_card(
+    anchor_rect: NormalizedRect,
+    container_w: f32,
+    container_h: f32,
+    card_w: f32,
+    card_est_h: f32,
+) -> FloatingCardPlacement {
+    const GAP: f32 = 8.0;
+    const MARGIN: f32 = 8.0;
+
+    let anchor_x = anchor_rect.x * container_w;
+    let anchor_y = anchor_rect.y * container_h;
+    let anchor_w = anchor_rect.w * container_w;
+    let anchor_h = anchor_rect.h * container_h;
+
+    let max_left = (container_w - card_w - MARGIN).max(MARGIN);
+    let left = (anchor_x + anchor_w * 0.5 - card_w * 0.5).clamp(MARGIN, max_left);
+
+    if anchor_y >= card_est_h + 12.0 {
+        let top = (anchor_y - card_est_h - GAP).max(MARGIN);
+        FloatingCardPlacement {
+            left,
+            top,
+            placed_above: true,
+        }
+    } else {
+        let desired_top = anchor_y + anchor_h + GAP;
+        let max_top = (container_h - card_est_h - MARGIN).max(desired_top.min(container_h - MARGIN));
+        let top = desired_top.clamp(MARGIN, max_top.max(MARGIN));
+        FloatingCardPlacement {
+            left,
+            top,
+            placed_above: false,
+        }
+    }
+}
 
 /// Detected inline numeric or author-year citation on a PDF page.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,23 +94,47 @@ pub struct FigureMentionHit {
     pub number: usize,
 }
 
-/// Detected clickable URL or DOI in extracted PDF text.
+/// Detected in-text mention of supplementary material or an appendix
+/// (e.g. `"Supplementary Fig. S1"`, `"Table S1"`, `"Supplementary Information"`, `"Appendix A"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupplementaryMentionHit {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub label: String,
+    /// `"figure"`, `"table"`, `"appendix"`, or `"material"`.
+    pub kind: String,
+}
+
+/// Detected bibliography entry on a References page (`[N]` or `N.`) supporting reverse-jump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BibEntryHit {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub ref_index: usize,
+    pub raw_text: String,
+}
+
+/// Detected clickable URL, DOI, or native PDF `/Link` annotation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfLinkHit {
     pub page_index: usize,
     pub rect: NormalizedRect,
     pub target_url: String,
+    pub target_page: Option<usize>,
+    pub target_y: Option<f32>,
 }
 
-/// Per-page document intelligence hits extracted from `PdfDocumentData::page_words`.
+/// Per-page document intelligence hits extracted from `PdfDocumentData::page_words` and `/Annots`.
 #[derive(Debug, Clone, Default)]
 pub struct DocumentIntelligence {
     pub citations_by_page: Vec<Vec<InlineCitationHit>>,
     pub mentions_by_page: Vec<Vec<FigureMentionHit>>,
+    pub supplementary_by_page: Vec<Vec<SupplementaryMentionHit>>,
+    pub bib_entries_by_page: Vec<Vec<BibEntryHit>>,
     pub links_by_page: Vec<Vec<PdfLinkHit>>,
 }
 
-/// Active floating reader popover anchored to a clicked citation or figure/table mention.
+/// Active floating reader popover anchored to a hovered or clicked citation, figure, supp, or bib hit.
 #[derive(Debug, Clone)]
 pub enum ActiveReaderPopover {
     Citation {
@@ -70,6 +150,61 @@ pub enum ActiveReaderPopover {
         caption: String,
         target_page: usize,
     },
+    Supplementary {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        label: String,
+        kind: String,
+        target_page: Option<usize>,
+    },
+    BibReverseJump {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        ref_index: usize,
+        sites: Vec<(usize, NormalizedRect, String)>,
+    },
+}
+
+impl ActiveReaderPopover {
+    pub fn anchor_info(&self) -> (usize, NormalizedRect) {
+        match self {
+            Self::Citation {
+                page_index,
+                anchor_rect,
+                ..
+            }
+            | Self::FigureMention {
+                page_index,
+                anchor_rect,
+                ..
+            }
+            | Self::Supplementary {
+                page_index,
+                anchor_rect,
+                ..
+            }
+            | Self::BibReverseJump {
+                page_index,
+                anchor_rect,
+                ..
+            } => (*page_index, *anchor_rect),
+        }
+    }
+
+    pub fn estimated_height(&self) -> f32 {
+        match self {
+            Self::Citation { ref_indices, .. } => {
+                if ref_indices.len() > 1 {
+                    320.0
+                } else {
+                    210.0
+                }
+            }
+            Self::FigureMention { .. } => 330.0,
+            Self::Supplementary { .. } => 140.0,
+            Self::BibReverseJump { sites, .. } => (130.0 + (sites.len().min(4) as f32) * 34.0).min(290.0),
+        }
+    }
 }
 
 /// Lightweight display projection of a resolved reference for floating popovers.
@@ -83,12 +218,14 @@ pub struct PopoverRefView {
     pub bib_page: Option<usize>,
 }
 
-/// User actions emitted by controls inside the floating citation / figure popover.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// User actions emitted by controls inside the floating citation / figure / bib popover.
+#[derive(Debug, Clone, PartialEq)]
 pub enum PopoverAction {
     Close,
     ShowInReferences(usize),
     JumpToPage(usize),
+    JumpToPageAt { page: usize, y_frac: f32 },
+    JumpToFirstCitation(usize),
     OpenLibraryItem(String),
     AddRefIndexToLibrary(usize),
     OpenExternalUrl(String),
@@ -100,6 +237,8 @@ impl DocumentIntelligence {
         Self {
             citations_by_page: vec![Vec::new(); page_count],
             mentions_by_page: vec![Vec::new(); page_count],
+            supplementary_by_page: vec![Vec::new(); page_count],
+            bib_entries_by_page: vec![Vec::new(); page_count],
             links_by_page: vec![Vec::new(); page_count],
         }
     }
@@ -118,6 +257,20 @@ impl DocumentIntelligence {
             .unwrap_or(&[])
     }
 
+    pub fn supplementary_on_page(&self, page_index: usize) -> &[SupplementaryMentionHit] {
+        self.supplementary_by_page
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn bib_entries_on_page(&self, page_index: usize) -> &[BibEntryHit] {
+        self.bib_entries_by_page
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn links_on_page(&self, page_index: usize) -> &[PdfLinkHit] {
         self.links_by_page
             .get(page_index)
@@ -125,8 +278,26 @@ impl DocumentIntelligence {
             .unwrap_or(&[])
     }
 
-    /// Analyze extracted PDF word layers across all pages for inline citations,
-    /// figure/table mentions, and clickable URLs/DOIs.
+    /// Find the first in-text citation hit referencing `ref_index` (1-based).
+    pub fn first_citation_for_ref(&self, ref_index: usize) -> Option<&InlineCitationHit> {
+        self.citations_by_page
+            .iter()
+            .flat_map(|hits| hits.iter())
+            .find(|hit| hit.ref_indices.contains(&ref_index))
+    }
+
+    /// Find all in-text citation hits referencing `ref_index` (1-based).
+    pub fn all_citations_for_ref(&self, ref_index: usize) -> Vec<&InlineCitationHit> {
+        self.citations_by_page
+            .iter()
+            .flat_map(|hits| hits.iter())
+            .filter(|hit| hit.ref_indices.contains(&ref_index))
+            .collect()
+    }
+
+    /// Analyze extracted PDF word layers and native `/Link` annotations across all pages for
+    /// inline citations, figure/table mentions, supplementary mentions, bibliography reverse-jump
+    /// entries, and clickable links.
     ///
     /// `author_year_index` entries are `(ref_index_1_based, first_author_surname_lower, optional_year)`.
     pub fn analyze(
@@ -136,7 +307,11 @@ impl DocumentIntelligence {
         let page_count = doc.page_words.len().max(doc.page_dims.len());
         let mut citations_by_page = Vec::with_capacity(page_count);
         let mut mentions_by_page = Vec::with_capacity(page_count);
+        let mut supplementary_by_page = Vec::with_capacity(page_count);
+        let mut bib_entries_by_page = Vec::with_capacity(page_count);
         let mut links_by_page = Vec::with_capacity(page_count);
+
+        let native_links_by_page = doc.extract_pdf_links();
 
         let normalized_ay: Vec<AuthorYearEntry> = author_year_index
             .iter()
@@ -162,100 +337,177 @@ impl DocumentIntelligence {
                 .get(page_index)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if words.is_empty() {
-                citations_by_page.push(Vec::new());
-                mentions_by_page.push(Vec::new());
-                links_by_page.push(Vec::new());
-                continue;
-            }
-
-            let lines = group_words_into_lines(words);
-
-            // Identify if this page contains a References / Bibliography heading.
-            let mut ref_heading_y: Option<f32> = None;
-            let mut appendix_heading_y: Option<f32> = None;
-            for line_words in &lines {
-                let text = join_words_plain(line_words);
-                let line_y = line_words.first().map_or(0.0, |w| w.y);
-                if ref_heading_y.is_none() && is_references_heading(&text) {
-                    ref_heading_y = Some(line_y);
-                } else if in_references_pages
-                    && appendix_heading_y.is_none()
-                    && is_appendix_heading(&text)
-                {
-                    appendix_heading_y = Some(line_y);
-                }
-            }
-            let page_has_ref_heading = ref_heading_y.is_some();
 
             let mut page_citations = Vec::new();
             let mut page_mentions = Vec::new();
+            let mut page_supp = Vec::new();
+            let mut page_bibs = Vec::new();
             let mut page_links = Vec::new();
 
-            for line_words in &lines {
-                let segments = split_line_into_segments(line_words);
-                for seg in segments {
-                    if seg.words.is_empty() {
-                        continue;
+            if !words.is_empty() {
+                let lines = group_words_into_lines(words);
+
+                // Identify if this page contains a References / Bibliography heading.
+                let mut ref_heading_y: Option<f32> = None;
+                let mut appendix_heading_y: Option<f32> = None;
+                for line_words in &lines {
+                    let text = join_words_plain(line_words);
+                    let line_y = line_words.first().map_or(0.0, |w| w.y);
+                    if ref_heading_y.is_none() && is_references_heading(&text) {
+                        ref_heading_y = Some(line_y);
+                    } else if in_references_pages
+                        && appendix_heading_y.is_none()
+                        && is_appendix_heading(&text)
+                    {
+                        appendix_heading_y = Some(line_y);
                     }
-                    let first_x = seg.words[0].x;
-                    let line_y = seg.words[0].y;
+                }
+                let page_has_ref_heading = ref_heading_y.is_some();
 
-                    let in_bib_region = if let Some(hy) = ref_heading_y {
-                        line_y >= hy - 0.005
-                    } else if in_references_pages {
-                        appendix_heading_y.is_none_or(|ay| line_y < ay - 0.005)
-                    } else {
-                        false
-                    };
+                for line_words in &lines {
+                    let segments = split_line_into_segments(line_words);
+                    for seg in segments {
+                        if seg.words.is_empty() {
+                            continue;
+                        }
+                        let first_x = seg.words[0].x;
+                        let line_y = seg.words[0].y;
 
-                    let skip_bib_numbered = (page_has_ref_heading || in_bib_region)
-                        && in_bib_region
-                        && first_x < LEFT_MARGIN_MAX_X
-                        && line_starts_with_bracket_number(&seg.text);
+                        let in_bib_region = if let Some(hy) = ref_heading_y {
+                            line_y >= hy - 0.005
+                        } else if in_references_pages {
+                            appendix_heading_y.is_none_or(|ay| line_y < ay - 0.005)
+                        } else {
+                            false
+                        };
 
-                    // 1. Numeric inline citations: [1], [1,2], [1, 2], [1-3], [1–3]
-                    if !skip_bib_numbered {
-                        detect_numeric_citations(page_index, &seg, &mut page_citations);
+                        let leading_bib_num = if in_bib_region && first_x < LEFT_MARGIN_MAX_X {
+                            parse_leading_bib_number(&seg.text)
+                        } else {
+                            None
+                        };
+
+                        if let Some((ref_idx, marker_end)) = leading_bib_num {
+                            // Highlight the bibliography marker + opening text as a reverse-jump hit.
+                            let span_end = seg.text.len().min(marker_end.max(1));
+                            let rect = rect_for_byte_span(&seg, 0, span_end);
+                            page_bibs.push(BibEntryHit {
+                                page_index,
+                                rect,
+                                ref_index: ref_idx,
+                                raw_text: seg.text.clone(),
+                            });
+                        }
+
+                        let skip_bib_numbered = (page_has_ref_heading || in_bib_region)
+                            && in_bib_region
+                            && first_x < LEFT_MARGIN_MAX_X
+                            && line_starts_with_bracket_number(&seg.text);
+
+                        // 1. Numeric inline citations: [1], [1,2], [1, 2], [1-3], [1–3]
+                        if !skip_bib_numbered {
+                            detect_numeric_citations(page_index, &seg, &mut page_citations);
+                        }
+
+                        // 2. Author-year inline citations: (Smith et al., 2020), (Borakati & Vance, 2026)
+                        if !in_bib_region && !normalized_ay.is_empty() {
+                            detect_author_year_citations(
+                                page_index,
+                                &seg,
+                                &normalized_ay,
+                                &mut page_citations,
+                            );
+                        }
+
+                        // 3. Supplementary material & appendix mentions (detected first so
+                        //    "Supplementary Figure 1" is not duplicated as a main Figure 1 hit)
+                        let supp_spans = if !in_bib_region {
+                            detect_supplementary_mentions(page_index, &seg, &mut page_supp)
+                        } else {
+                            Vec::new()
+                        };
+
+                        // 4. Figure & Table mentions: Figure 1, Fig. 1, Table 1
+                        if !in_bib_region {
+                            detect_figure_mentions(
+                                page_index,
+                                &seg,
+                                &supp_spans,
+                                &mut page_mentions,
+                            );
+                        }
+
+                        // 5. Clickable URLs & DOIs (also scanned inside bibliography entries)
+                        detect_links(page_index, &seg, &mut page_links);
                     }
+                }
 
-                    // 2. Author-year inline citations: (Smith et al., 2020), (Borakati & Vance, 2026)
-                    if !in_bib_region && !normalized_ay.is_empty() {
-                        detect_author_year_citations(
-                            page_index,
-                            &seg,
-                            &normalized_ay,
-                            &mut page_citations,
-                        );
-                    }
-
-                    // 3. Figure & Table mentions: Figure 1, Fig. 1, Table 1
-                    if !in_bib_region {
-                        detect_figure_mentions(page_index, &seg, &mut page_mentions);
-                    }
-
-                    // 4. Clickable URLs & DOIs (also scanned inside bibliography entries)
-                    detect_links(page_index, &seg, &mut page_links);
+                if page_has_ref_heading {
+                    in_references_pages = true;
+                } else if appendix_heading_y.is_some() {
+                    in_references_pages = false;
                 }
             }
 
-            if page_has_ref_heading {
-                in_references_pages = true;
-            } else if appendix_heading_y.is_some() {
-                in_references_pages = false;
+            // 6. Merge native PDF `/Link` annotations (URI links & internal GoTo page links).
+            if let Some(native_links) = native_links_by_page.get(page_index) {
+                for nl in native_links {
+                    let overlaps_existing = page_links
+                        .iter()
+                        .any(|existing| rects_overlap(existing.rect, nl.rect));
+                    match &nl.target {
+                        PdfLinkTarget::Uri(url) => {
+                            if !overlaps_existing {
+                                page_links.push(PdfLinkHit {
+                                    page_index,
+                                    rect: nl.rect,
+                                    target_url: url.clone(),
+                                    target_page: None,
+                                    target_y: None,
+                                });
+                            }
+                        }
+                        PdfLinkTarget::Page { page, y_frac } => {
+                            // Avoid duplicating over an already-detected inline citation or mention.
+                            let overlaps_cite = page_citations
+                                .iter()
+                                .any(|c| rects_overlap(c.rect, nl.rect));
+                            let overlaps_fig = page_mentions
+                                .iter()
+                                .any(|m| rects_overlap(m.rect, nl.rect));
+                            if !overlaps_existing && !overlaps_cite && !overlaps_fig {
+                                page_links.push(PdfLinkHit {
+                                    page_index,
+                                    rect: nl.rect,
+                                    target_url: format!("page:{}", page + 1),
+                                    target_page: Some(*page),
+                                    target_y: *y_frac,
+                                });
+                            }
+                        }
+                    }
+                }
             }
 
             citations_by_page.push(page_citations);
             mentions_by_page.push(page_mentions);
+            supplementary_by_page.push(page_supp);
+            bib_entries_by_page.push(page_bibs);
             links_by_page.push(page_links);
         }
 
         Self {
             citations_by_page,
             mentions_by_page,
+            supplementary_by_page,
+            bib_entries_by_page,
             links_by_page,
         }
     }
+}
+
+fn rects_overlap(a: NormalizedRect, b: NormalizedRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -474,6 +726,49 @@ fn line_starts_with_bracket_number(line_text: &str) -> bool {
         && inner
             .parse::<usize>()
             .is_ok_and(|n| (1..=MAX_REF_INDEX).contains(&n))
+}
+
+/// Parse a leading bibliography entry marker (`[N]` or `N.` or `N)`) followed by entry text.
+/// Returns `(ref_index, byte_end_of_marker_in_line)`.
+fn parse_leading_bib_number(line_text: &str) -> Option<(usize, usize)> {
+    let trimmed_offset = line_text.len() - line_text.trim_start().len();
+    let s = &line_text[trimmed_offset..];
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let (num_str, marker_len) = if bytes[0] == b'[' {
+        let close = s.find(']')?;
+        if close < 2 || close > 4 {
+            return None;
+        }
+        (&s[1..close], close + 1)
+    } else if bytes[0].is_ascii_digit() {
+        let mut d = 0usize;
+        while d < bytes.len() && d < 3 && bytes[d].is_ascii_digit() {
+            d += 1;
+        }
+        if d == 0 || d >= bytes.len() || !matches!(bytes[d], b'.' | b')') {
+            return None;
+        }
+        (&s[..d], d + 1)
+    } else {
+        return None;
+    };
+
+    if !num_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = num_str.parse::<usize>().ok()?;
+    if !(1..=MAX_REF_INDEX).contains(&n) {
+        return None;
+    }
+    let rest = s[marker_len..].trim();
+    if rest.len() < 4 {
+        return None;
+    }
+    Some((n, trimmed_offset + marker_len))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -910,9 +1205,194 @@ fn classify_mention_keyword(word: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// 3a. Supplementary material & appendix mention detection
+// ------------------------------------------------------------------------------------------------
+
+fn parse_supp_id_token(tok: &str) -> Option<usize> {
+    let clean = tok.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if clean.is_empty() || clean.len() > 6 {
+        return None;
+    }
+    let bytes = clean.as_bytes();
+    // Matches "S1", "S12", "S2a", "1", "2B", "A", "B1"
+    if (bytes[0] == b'S' || bytes[0] == b's') && bytes.len() >= 2 && bytes[1].is_ascii_digit() {
+        let mut end = 2;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end].is_ascii_alphabetic() && end + 1 == bytes.len() {
+            end += 1;
+        }
+        if end == bytes.len() {
+            return Some(clean.len());
+        }
+    }
+    if bytes[0].is_ascii_digit() {
+        let mut end = 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end].is_ascii_alphabetic() && end + 1 == bytes.len() {
+            end += 1;
+        }
+        if end == bytes.len() {
+            return Some(clean.len());
+        }
+    }
+    if bytes.len() == 1 && bytes[0].is_ascii_uppercase() {
+        return Some(1);
+    }
+    None
+}
+
+fn is_s_prefixed_number(tok: &str) -> Option<usize> {
+    let clean = tok.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let bytes = clean.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes[0], b'S' | b's') || !bytes[1].is_ascii_digit() {
+        return None;
+    }
+    let mut end = 2;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end].is_ascii_alphabetic() && end + 1 == bytes.len() {
+        end += 1;
+    }
+    if end == bytes.len() {
+        Some(clean.len())
+    } else {
+        None
+    }
+}
+
+fn detect_supplementary_mentions(
+    page_index: usize,
+    seg: &LineSegment<'_>,
+    out: &mut Vec<SupplementaryMentionHit>,
+) -> Vec<(usize, usize)> {
+    let tokens = tokenize_with_offsets(&seg.text);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if tokens.is_empty() {
+        return spans;
+    }
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let (tok_start, _tok_end, raw_tok) = tokens[i];
+        let (lead_off, trimmed) = strip_leading_punct(raw_tok);
+        let start_b = tok_start + lead_off;
+        let low = trimmed
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | ':'))
+            .to_ascii_lowercase();
+
+        // Pattern 1: "Supplementary|Supplemental|Supp.|Supporting|Extended Data" + noun + optional id
+        let is_supp_prefix = matches!(
+            low.as_str(),
+            "supplementary" | "supplemental" | "supp." | "supp" | "supporting"
+        );
+        let is_extended_data = low == "extended"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.2.trim_end_matches(['.', ',']).eq_ignore_ascii_case("data"));
+
+        if is_supp_prefix || is_extended_data {
+            let noun_idx = if is_extended_data { i + 2 } else { i + 1 };
+            if let Some(&(n_start, _n_end, n_raw)) = tokens.get(noun_idx) {
+                let n_clean = n_raw
+                    .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | ':' | '.'))
+                    .to_ascii_lowercase();
+                let kind_opt = match n_clean.as_str() {
+                    "figure" | "figures" | "fig" | "figs" => Some("figure"),
+                    "table" | "tables" | "tab" | "tabs" => Some("table"),
+                    "appendix" | "appendices" => Some("appendix"),
+                    "information" | "material" | "materials" | "data" | "file" | "files"
+                    | "method" | "methods" | "movie" | "video" | "dataset" => Some("material"),
+                    _ => None,
+                };
+                if let Some(kind) = kind_opt {
+                    let mut end_b = n_start
+                        + n_raw
+                            .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | ':'))
+                            .len();
+                    let mut next_i = noun_idx + 1;
+                    if let Some(&(id_start, _id_end, id_raw)) = tokens.get(noun_idx + 1) {
+                        if let Some(id_len) = parse_supp_id_token(id_raw) {
+                            end_b = id_start + id_len;
+                            next_i = noun_idx + 2;
+                        }
+                    }
+                    let label = seg.text[start_b..end_b].trim().to_owned();
+                    spans.push((start_b, end_b));
+                    out.push(SupplementaryMentionHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, start_b, end_b),
+                        label,
+                        kind: kind.to_owned(),
+                    });
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        // Pattern 2: "Fig. S1", "Figure S2", "Table S1", "Tab. S3"
+        let s_kind_opt = match low.as_str() {
+            "figure" | "figures" | "fig" | "fig." | "figs" | "figs." => Some("figure"),
+            "table" | "tables" | "tab" | "tab." | "tabs" | "tabs." => Some("table"),
+            _ => None,
+        };
+        if let Some(kind) = s_kind_opt {
+            if let Some(&(id_start, _id_end, id_raw)) = tokens.get(i + 1) {
+                if let Some(id_len) = is_s_prefixed_number(id_raw) {
+                    let end_b = id_start + id_len;
+                    let label = seg.text[start_b..end_b].trim().to_owned();
+                    spans.push((start_b, end_b));
+                    out.push(SupplementaryMentionHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, start_b, end_b),
+                        label,
+                        kind: kind.to_owned(),
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        // Pattern 3: "Appendix A", "Appendix 1", "Appendix B1" (skip standalone heading lines)
+        if matches!(low.as_str(), "appendix" | "appendices") && tokens.len() > 2 {
+            if let Some(&(id_start, _id_end, id_raw)) = tokens.get(i + 1) {
+                if let Some(id_len) = parse_supp_id_token(id_raw) {
+                    let end_b = id_start + id_len;
+                    let label = seg.text[start_b..end_b].trim().to_owned();
+                    spans.push((start_b, end_b));
+                    out.push(SupplementaryMentionHit {
+                        page_index,
+                        rect: rect_for_byte_span(seg, start_b, end_b),
+                        label,
+                        kind: "appendix".to_owned(),
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    spans
+}
+
+fn span_overlaps_any(a: usize, b: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(sa, sb)| a < sb && b > sa)
+}
+
 fn detect_figure_mentions(
     page_index: usize,
     seg: &LineSegment<'_>,
+    excluded_spans: &[(usize, usize)],
     out: &mut Vec<FigureMentionHit>,
 ) {
     let tokens = tokenize_with_offsets(&seg.text);
@@ -948,8 +1428,8 @@ fn detect_figure_mentions(
             if let Some((number, num_end, dot_or_colon)) = parse_mention_number(num_slice) {
                 let is_caption_header =
                     i == 0 && lead_off == 0 && first_word_x < LEFT_MARGIN_MAX_X && dot_or_colon;
-                if !is_caption_header {
-                    let end_byte = kw_start + num_rel_off + num_end;
+                let end_byte = kw_start + num_rel_off + num_end;
+                if !is_caption_header && !span_overlaps_any(kw_start, end_byte, excluded_spans) {
                     let label = format!(
                         "{} {}",
                         if kind == "table" { "Table" } else { "Figure" },
@@ -991,8 +1471,8 @@ fn detect_figure_mentions(
             && first_word_x < LEFT_MARGIN_MAX_X
             && (dot_or_colon || next_tok_is_colon);
 
-        if !is_caption_header {
-            let end_byte = next_start + num_end;
+        let end_byte = next_start + num_end;
+        if !is_caption_header && !span_overlaps_any(kw_start, end_byte, excluded_spans) {
             let prefix_label = if kind == "table" { "Table" } else { "Figure" };
             out.push(FigureMentionHit {
                 page_index,
@@ -1123,6 +1603,8 @@ fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkH
                     page_index,
                     rect: rect_for_byte_span(seg, start_b, end_b),
                     target_url: clean.to_owned(),
+                    target_page: None,
+                    target_y: None,
                 });
             }
             i += 1;
@@ -1139,6 +1621,8 @@ fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkH
                         page_index,
                         rect: rect_for_byte_span(seg, start_b, end_b),
                         target_url: format!("https://doi.org/{doi}"),
+                        target_page: None,
+                        target_y: None,
                     });
                 }
                 i += 1;
@@ -1152,6 +1636,8 @@ fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkH
                         page_index,
                         rect: rect_for_byte_span(seg, start_b, end_b),
                         target_url: format!("https://doi.org/{doi}"),
+                        target_page: None,
+                        target_y: None,
                     });
                     i += 2;
                     continue;
@@ -1169,6 +1655,8 @@ fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkH
                     page_index,
                     rect: rect_for_byte_span(seg, start_b, end_b),
                     target_url: format!("https://doi.org/{doi}"),
+                    target_page: None,
+                    target_y: None,
                 });
             }
         }
@@ -1181,36 +1669,62 @@ fn detect_links(page_index: usize, seg: &LineSegment<'_>, out: &mut Vec<PdfLinkH
 // Floating Quiet Paper Popover Renderer
 // ------------------------------------------------------------------------------------------------
 
-/// Render a crisp Quiet Paper floating popover card for an active citation or figure/table mention.
-/// Positioned at top-right of the reader viewport so it stays clear of the center selection bar
-/// and never clips off-screen.
+/// Render a crisp Quiet Paper floating popover card for an active citation, figure/table mention,
+/// supplementary mention, or bibliography reverse-jump hit.
+///
+/// The caller positions the returned card directly over the target hit using `place_floating_card`.
 pub fn render_citation_popover(
     popover: &ActiveReaderPopover,
     resolved_refs: &[PopoverRefView],
+    figure_thumb: Option<Arc<RenderImage>>,
+    pinned: bool,
     theme: &ThemeTokens,
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let card = match popover {
+    match popover {
         ActiveReaderPopover::Citation {
             page_index,
             anchor_rect: _,
             raw_text,
             ref_indices,
-        } => render_citation_card(*page_index, raw_text, ref_indices, resolved_refs, theme, on_action),
+        } => render_citation_card(
+            *page_index,
+            raw_text,
+            ref_indices,
+            resolved_refs,
+            pinned,
+            theme,
+            on_action,
+        ),
         ActiveReaderPopover::FigureMention {
             page_index: _,
             anchor_rect: _,
             label,
             caption,
             target_page,
-        } => render_figure_mention_card(label, caption, *target_page, theme, on_action),
-    };
-
-    div()
-        .absolute()
-        .top(px(14.))
-        .right(px(16.))
-        .child(card)
+        } => render_figure_mention_card(
+            label,
+            caption,
+            *target_page,
+            figure_thumb,
+            pinned,
+            theme,
+            on_action,
+        ),
+        ActiveReaderPopover::Supplementary {
+            page_index,
+            anchor_rect: _,
+            label,
+            kind,
+            target_page,
+        } => render_supplementary_card(*page_index, label, kind, *target_page, pinned, theme, on_action),
+        ActiveReaderPopover::BibReverseJump {
+            page_index: _,
+            anchor_rect: _,
+            ref_index,
+            sites,
+        } => render_bib_reverse_jump_card(*ref_index, sites, pinned, theme, on_action),
+    }
 }
 
 fn render_citation_card(
@@ -1218,6 +1732,7 @@ fn render_citation_card(
     raw_text: &str,
     ref_indices: &[usize],
     resolved_refs: &[PopoverRefView],
+    pinned: bool,
     theme: &ThemeTokens,
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
@@ -1340,7 +1855,7 @@ fn render_citation_card(
         }
     }
 
-    popover_shell(theme).child(header).child(body)
+    popover_shell(pinned, theme).child(header).child(body)
 }
 
 fn render_ref_entry(
@@ -1521,6 +2036,8 @@ fn render_figure_mention_card(
     label: &str,
     caption: &str,
     target_page: usize,
+    figure_thumb: Option<Arc<RenderImage>>,
+    pinned: bool,
     theme: &ThemeTokens,
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
@@ -1531,6 +2048,7 @@ fn render_figure_mention_card(
     } else {
         "Jump to Figure"
     };
+    let teal: gpui::Hsla = rgb(0x0D9488).into();
 
     let close_cb = on_action.clone();
     let header = div()
@@ -1554,15 +2072,15 @@ fn render_figure_mention_card(
                 .px(px(8.))
                 .py(px(2.))
                 .rounded_full()
-                .bg(theme.primary_soft)
+                .bg(with_alpha(teal, 0.14))
                 .border_1()
-                .border_color(theme.primary_line)
-                .child(icon(badge_icon, 11., theme.primary))
+                .border_color(with_alpha(teal, 0.35))
+                .child(icon(badge_icon, 11., teal))
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.primary_deep)
+                        .text_color(teal)
                         .whitespace_nowrap()
                         .child(format!("{} · Page {}", label, target_page + 1)),
                 ),
@@ -1583,11 +2101,36 @@ fn render_figure_mention_card(
     };
 
     let jump_cb = on_action;
-    let body = div()
+    let mut body = div()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .p(px(12.))
+        .gap(px(9.))
+        .p(px(12.));
+
+    if let Some(thumb) = figure_thumb {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .max_h(px(220.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(rgb(0xFFFFFF))
+                .overflow_hidden()
+                .p(px(4.))
+                .child(
+                    img(thumb)
+                        .w_full()
+                        .max_h(px(212.))
+                        .object_fit(ObjectFit::Contain),
+                ),
+        );
+    }
+
+    body = body
         .child(
             div()
                 .text_size(px(12. * theme.scale))
@@ -1614,17 +2157,271 @@ fn render_figure_mention_card(
                 )),
         );
 
-    popover_shell(theme).child(header).child(body)
+    popover_shell(pinned, theme).child(header).child(body)
 }
 
-fn popover_shell(theme: &ThemeTokens) -> Div {
+fn render_supplementary_card(
+    page_index: usize,
+    label: &str,
+    kind: &str,
+    target_page: Option<usize>,
+    pinned: bool,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let amber: gpui::Hsla = rgb(0xD97706).into();
+    let close_cb = on_action.clone();
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(with_alpha(amber, 0.14))
+                .border_1()
+                .border_color(with_alpha(amber, 0.35))
+                .child(icon("paperclip", 11., amber))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(amber)
+                        .whitespace_nowrap()
+                        .child(label.to_owned()),
+                ),
+        )
+        .child(
+            icon_button("reader-supp-popover-close", "x", 22., 12., false, false, theme).on_click(
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    close_cb(PopoverAction::Close, window, cx);
+                },
+            ),
+        );
+
+    let desc = match target_page {
+        Some(pg) => format!(
+            "Referenced on page {}. Matching {} section found on page {}.",
+            page_index + 1,
+            kind,
+            pg + 1
+        ),
+        None => format!(
+            "Supplementary {} referenced on page {}. Attach supplementary files to this library item to open directly.",
+            kind,
+            page_index + 1
+        ),
+    };
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .p(px(12.))
+        .child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .line_height(px(17. * theme.scale))
+                .text_color(theme.secondary_foreground)
+                .child(desc),
+        );
+
+    if let Some(pg) = target_page {
+        let jump_cb = on_action;
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(popover_primary_btn(
+                    "reader-supp-popover-jump",
+                    format!("Jump to p. {}", pg + 1),
+                    "corner-down-right",
+                    theme,
+                    move |window, cx| jump_cb(PopoverAction::JumpToPage(pg), window, cx),
+                )),
+        );
+    }
+
+    popover_shell(pinned, theme).child(header).child(body)
+}
+
+fn render_bib_reverse_jump_card(
+    ref_index: usize,
+    sites: &[(usize, NormalizedRect, String)],
+    pinned: bool,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let close_cb = on_action.clone();
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(theme.primary_soft)
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .child(icon("quote", 11., theme.primary))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary_deep)
+                                .child(format!("Reference [{ref_index}]")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(if sites.is_empty() {
+                            "Not cited in text".to_owned()
+                        } else if sites.len() == 1 {
+                            "Cited 1 time".to_owned()
+                        } else {
+                            format!("Cited {} times", sites.len())
+                        }),
+                ),
+        )
+        .child(
+            icon_button("reader-bib-popover-close", "x", 22., 12., false, false, theme).on_click(
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    close_cb(PopoverAction::Close, window, cx);
+                },
+            ),
+        );
+
+    let mut body = div().flex().flex_col().gap(px(6.)).p(px(12.));
+    if sites.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("No matching in-text citations were detected for this entry."),
+        );
+    } else {
+        let hover_bg = with_alpha(theme.foreground, 0.05);
+        for (idx, (site_page, site_rect, raw)) in sites.iter().take(5).enumerate() {
+            let pg = *site_page;
+            let y_frac = (site_rect.y - 0.16).clamp(0.0, 0.85);
+            let jump_cb = on_action.clone();
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("reader-bib-site-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        jump_cb(
+                            PopoverAction::JumpToPageAt { page: pg, y_frac },
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(format!("Citation {raw}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary)
+                            .whitespace_nowrap()
+                            .child(format!("p. {}", pg + 1)),
+                    ),
+            );
+        }
+
+        let jump_first_cb = on_action;
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .pt(px(2.))
+                .child(popover_primary_btn(
+                    "reader-bib-jump-first",
+                    "Jump to first citation",
+                    "corner-down-right",
+                    theme,
+                    move |window, cx| {
+                        jump_first_cb(PopoverAction::JumpToFirstCitation(ref_index), window, cx)
+                    },
+                )),
+        );
+    }
+
+    popover_shell(pinned, theme).child(header).child(body)
+}
+
+fn popover_shell(pinned: bool, theme: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_col()
-        .w(px(360.))
+        .w(px(POPOVER_CARD_WIDTH))
         .bg(theme.card)
         .border_1()
-        .border_color(theme.border)
+        .border_color(if pinned {
+            theme.primary_line
+        } else {
+            theme.border
+        })
         .rounded(px(10.))
         .shadow(theme.raised_shadow())
         .overflow_hidden()
@@ -1924,5 +2721,135 @@ mod tests {
             "https://doi.org/10.1145/3544548.3581234"
         );
         assert_eq!(links[4].target_url, "https://doi.org/10.1000/xyz123");
+    }
+
+    #[test]
+    fn place_floating_card_above_below_and_horizontal_clamping() {
+        // 1. Mid-page anchor -> places above when space exists (anchor_y = 500 >= 220 + 12)
+        let mid = NormalizedRect {
+            x: 0.45,
+            y: 0.50,
+            w: 0.10,
+            h: 0.02,
+        };
+        let p_mid = place_floating_card(mid, 800.0, 1000.0, 360.0, 220.0);
+        assert!(p_mid.placed_above, "should place above when room exists");
+        assert!((p_mid.top - (500.0 - 220.0 - 8.0)).abs() < 1e-3);
+        assert!((p_mid.left - (400.0 - 180.0)).abs() < 1e-3);
+
+        // 2. Near top edge -> flips below (anchor_y = 40 < 220 + 12)
+        let top = NormalizedRect {
+            x: 0.45,
+            y: 0.04,
+            w: 0.10,
+            h: 0.02,
+        };
+        let p_top = place_floating_card(top, 800.0, 1000.0, 360.0, 220.0);
+        assert!(!p_top.placed_above, "should flip below near top edge");
+        assert!(p_top.top >= 40.0 + 20.0 + 8.0 - 1e-3);
+
+        // 3. Near left edge -> clamps left to 8.0
+        let left_edge = NormalizedRect {
+            x: 0.01,
+            y: 0.50,
+            w: 0.04,
+            h: 0.02,
+        };
+        let p_left = place_floating_card(left_edge, 800.0, 1000.0, 360.0, 220.0);
+        assert!((p_left.left - 8.0).abs() < 1e-3);
+
+        // 4. Near right edge -> clamps left to container_w - card_w - 8.0
+        let right_edge = NormalizedRect {
+            x: 0.94,
+            y: 0.50,
+            w: 0.05,
+            h: 0.02,
+        };
+        let p_right = place_floating_card(right_edge, 800.0, 1000.0, 360.0, 220.0);
+        assert!((p_right.left - (800.0 - 360.0 - 8.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn supplementary_mentions_and_bib_reverse_jump_detection() {
+        let mut p0 = make_line_words(
+            1,
+            0.12,
+            0.20,
+            &[
+                "See",
+                "Supplementary",
+                "Fig.",
+                "S1",
+                "and",
+                "Table",
+                "S1",
+                "for",
+                "details",
+                "[1].",
+            ],
+        );
+        p0.extend(make_line_words(
+            2,
+            0.12,
+            0.25,
+            &[
+                "Additional",
+                "proofs",
+                "are",
+                "in",
+                "Appendix",
+                "A",
+                "and",
+                "Supplementary",
+                "Information",
+                "[2].",
+            ],
+        ));
+        let mut p1 = make_line_words(1, 0.10, 0.15, &["References"]);
+        p1.extend(make_line_words(
+            2,
+            0.10,
+            0.20,
+            &["[1]", "Tashman,", "C.", "Active", "reading."],
+        ));
+        p1.extend(make_line_words(
+            3,
+            0.10,
+            0.25,
+            &["2.", "Sobo,", "N.", "GPU", "layout."],
+        ));
+
+        let doc = make_doc(vec![p0, p1]);
+        let intel = DocumentIntelligence::analyze(&doc, &[]);
+
+        let supp = intel.supplementary_on_page(0);
+        assert_eq!(supp.len(), 4, "expected 4 supplementary hits, got {supp:?}");
+        assert_eq!(supp[0].label, "Supplementary Fig. S1");
+        assert_eq!(supp[0].kind, "figure");
+        assert_eq!(supp[1].label, "Table S1");
+        assert_eq!(supp[1].kind, "table");
+        assert_eq!(supp[2].label, "Appendix A");
+        assert_eq!(supp[2].kind, "appendix");
+        assert_eq!(supp[3].label, "Supplementary Information");
+        assert_eq!(supp[3].kind, "material");
+
+        // Regular figure mentions must NOT duplicate Supplementary Fig. S1 / Table S1
+        assert!(intel.mentions_on_page(0).is_empty());
+
+        // Bibliography entries detected on page 1 for reverse-jump
+        let bibs = intel.bib_entries_on_page(1);
+        assert_eq!(bibs.len(), 2, "expected 2 bib entries, got {bibs:?}");
+        assert_eq!(bibs[0].ref_index, 1);
+        assert_eq!(bibs[1].ref_index, 2);
+
+        // Reverse-jump resolves back to page 0 inline citations
+        let first_1 = intel
+            .first_citation_for_ref(1)
+            .expect("ref [1] should resolve back to page 0");
+        assert_eq!(first_1.page_index, 0);
+        let first_2 = intel
+            .first_citation_for_ref(2)
+            .expect("ref [2] should resolve back to page 0");
+        assert_eq!(first_2.page_index, 0);
     }
 }

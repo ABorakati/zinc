@@ -1,15 +1,17 @@
 use gpui::{
-    AppContext, Context, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px, rgba,
+    AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, rgb, rgba,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, CardDensity, MenuAction, OpenMenu, PopupMenuItem,
-    SavedSearchInfo, SyncState, ToastKind, ToastMessage, ViewMode,
+    ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
+    MenuAction, OpenMenu, PopupMenuItem, SavedSearchCondition, SyncState, ToastKind, ToastMessage,
+    ViewMode, palette_hex,
 };
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, divider, hot_call,
-    icon, item_type_icon, parse_hex_color, toggle_switch, with_alpha,
+    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
+    collection_folder_color, divider, hot_call, icon, item_type_icon, mix_hsla, parse_hex_color,
+    toggle_switch, with_alpha,
 };
 
 use crate::RemoveTagColorTarget;
@@ -44,6 +46,33 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
     ("ris", "RIS"),
     ("csljson", "CSL-JSON"),
     ("sqlite", "Zotero SQLite"),
+    ("mendeley", "Mendeley SQLite"),
+];
+
+const ZOTERO_OAUTH_KEY_URL: &str =
+    "https://www.zotero.org/settings/keys/new?name=Zinc&library_access=1&notes_access=1&write_access=1&all_groups=write";
+
+const SYNC_CONFLICT_POLICIES: &[(&str, &str, &str)] = &[
+    (
+        "ask",
+        "Ask",
+        "Prompt before overwriting when both local and cloud items changed.",
+    ),
+    (
+        "local",
+        "Keep Local",
+        "Prefer your local Zinc edits whenever a sync conflict occurs.",
+    ),
+    (
+        "remote",
+        "Keep Remote",
+        "Prefer the Zotero cloud version whenever a sync conflict occurs.",
+    ),
+    (
+        "both",
+        "Keep Both",
+        "Preserve both conflicting revisions as separate library copies.",
+    ),
 ];
 
 const EXPORT_FORMATS: &[(&str, &str, &str)] = &[
@@ -60,14 +89,27 @@ const SEARCH_FIELDS: &[(&str, &str)] = &[
     ("tag", "Tag"),
     ("year", "Year"),
     ("publicationTitle", "Publication"),
+    ("itemType", "Item Type"),
+    ("DOI", "DOI"),
+    ("abstractNote", "Abstract"),
+    ("extra", "Extra"),
 ];
 
 const SEARCH_OPERATORS: &[(&str, &str)] = &[
     ("contains", "contains"),
-    ("is", "is"),
     ("doesNotContain", "does not contain"),
+    ("is", "is"),
+    ("isNot", "is not"),
     ("startsWith", "starts with"),
+    ("greaterThan", "greater than"),
+    ("lessThan", "less than"),
 ];
+
+struct SearchConditionRow {
+    field: String,
+    operator: String,
+    input: Entity<ZnTextInput>,
+}
 
 pub struct OverlayHostView {
     state: Entity<AppState>,
@@ -78,12 +120,18 @@ pub struct OverlayHostView {
     needs_input_focus: bool,
     new_item_type: String,
     import_format: String,
+    pending_import_format: Option<String>,
     export_format: String,
     search_match_all: bool,
-    search_field: String,
-    search_operator: String,
+    search_edit_key: Option<String>,
+    search_rows: Vec<SearchConditionRow>,
+    search_expanded_picker: Option<(usize, bool)>,
+    col_style_tab: String,
     selected_dup_group: usize,
     selected_dup_master: Option<String>,
+    zotero_oauth_started: bool,
+    sync_conflict_policy: String,
+    sync_last_time: Option<String>,
 }
 
 impl OverlayHostView {
@@ -143,9 +191,14 @@ impl OverlayHostView {
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::ImportFile) => {
-                        this.import_format = "auto".into();
+                        let fmt = this
+                            .pending_import_format
+                            .take()
+                            .unwrap_or_else(|| "auto".into());
+                        let placeholder = import_placeholder_for_format(&fmt);
+                        this.import_format = fmt;
                         this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Path to .bib, .ris, .json, or zotero.sqlite", cx);
+                            inp.set_placeholder(placeholder, cx);
                             inp.set_text("", cx);
                         });
                         this.needs_input_focus = true;
@@ -159,16 +212,80 @@ impl OverlayHostView {
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::SavedSearchBuilder) => {
+                        this.search_edit_key = None;
                         this.search_match_all = true;
-                        this.search_field = "title".into();
-                        this.search_operator = "contains".into();
+                        this.search_expanded_picker = None;
+                        this.search_rows = vec![this.make_search_row("title", "contains", "", cx)];
                         this.dialog_input.update(cx, |inp, cx| {
                             inp.set_placeholder("Saved search name", cx);
                             inp.set_text("", cx);
                         });
-                        this.secondary_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Match value…", cx);
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::EditSavedSearch { key }) => {
+                        let def_opt = state_entity.read(cx).saved_search_def(&key).cloned();
+                        this.search_edit_key = Some(key);
+                        this.search_expanded_picker = None;
+                        if let Some(def) = def_opt {
+                            this.search_match_all = def.match_all;
+                            this.search_rows = if def.conditions.is_empty() {
+                                vec![this.make_search_row("title", "contains", "", cx)]
+                            } else {
+                                def.conditions
+                                    .iter()
+                                    .map(|c| this.make_search_row(&c.field, &c.operator, &c.value, cx))
+                                    .collect()
+                            };
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_text(def.name, cx);
+                            });
+                        } else {
+                            this.search_match_all = true;
+                            this.search_rows = vec![this.make_search_row("title", "contains", "", cx)];
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_text("", cx);
+                            });
+                        }
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::RenameSavedSearch { current, .. }) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Saved search name", cx);
+                            inp.set_text(current, cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::RenameTag { tag }) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("New tag name", cx);
+                            inp.set_text(tag, cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::MergeTag { .. }) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Target tag name", cx);
                             inp.set_text("", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::CollectionStylePicker { tab, .. }) => {
+                        this.col_style_tab = if tab.is_empty() { "color".into() } else { tab };
+                        this.needs_input_focus = false;
+                    }
+                    Some(ActiveDialog::NewCollectionSection { .. }) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Section name", cx);
+                            inp.set_text("", cx);
+                        });
+                        this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::RenameCollectionSection { name }) => {
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Section name", cx);
+                            inp.set_text(name, cx);
                         });
                         this.needs_input_focus = true;
                     }
@@ -181,6 +298,7 @@ impl OverlayHostView {
                         this.needs_input_focus = false;
                     }
                     Some(ActiveDialog::ZoteroSignIn) => {
+                        this.zotero_oauth_started = false;
                         this.dialog_input.update(cx, |inp, cx| {
                             inp.set_placeholder("Zotero API key (from zotero.org/settings/keys)", cx);
                             inp.set_text("", cx);
@@ -243,13 +361,63 @@ impl OverlayHostView {
             needs_input_focus: false,
             new_item_type: "journalArticle".into(),
             import_format: "auto".into(),
+            pending_import_format: None,
             export_format: "bibtex".into(),
             search_match_all: true,
-            search_field: "title".into(),
-            search_operator: "contains".into(),
+            search_edit_key: None,
+            search_rows: Vec::new(),
+            search_expanded_picker: None,
+            col_style_tab: "color".into(),
             selected_dup_group: 0,
             selected_dup_master: None,
+            zotero_oauth_started: false,
+            sync_conflict_policy: "ask".into(),
+            sync_last_time: None,
         }
+    }
+
+    fn make_search_row(
+        &self,
+        field: &str,
+        operator: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> SearchConditionRow {
+        let val = value.to_owned();
+        let input = cx.new(move |cx| {
+            let mut inp = ZnTextInput::new("Match value…", cx)
+                .with_bordered()
+                .with_font_size(12.5);
+            if !val.is_empty() {
+                inp.set_text(val, cx);
+            }
+            inp
+        });
+        cx.subscribe(
+            &input,
+            |this, _inp, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Changed(_) => cx.notify(),
+            },
+        )
+        .detach();
+        SearchConditionRow {
+            field: field.to_owned(),
+            operator: operator.to_owned(),
+            input,
+        }
+    }
+
+    fn current_search_conditions(&self, cx: &Context<Self>) -> Vec<SavedSearchCondition> {
+        self.search_rows
+            .iter()
+            .map(|r| SavedSearchCondition {
+                field: r.field.clone(),
+                operator: r.operator.clone(),
+                value: r.input.read(cx).text().trim().to_owned(),
+            })
+            .collect()
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -304,17 +472,38 @@ impl OverlayHostView {
                     self.state.update(cx, |st, cx| {
                         st.toast(
                             "Enter a file path to import",
-                            Some("Supports BibTeX, RIS, CSL-JSON, and Zotero SQLite.".into()),
+                            Some(
+                                "Supports BibTeX, RIS, CSL-JSON, Zotero SQLite, and Mendeley SQLite."
+                                    .into(),
+                            ),
                             ToastKind::Error,
                             cx,
                         );
                     });
                     return;
                 }
-                let fmt = self.import_format.clone();
+                let raw_fmt = self.import_format.clone();
+                let resolved_path = resolve_import_path(&text, &raw_fmt);
+                let backend_fmt = match raw_fmt.as_str() {
+                    "sqlite" => "zotero_sqlite",
+                    other => other,
+                };
+                if raw_fmt == "mendeley" && !std::path::Path::new(&resolved_path).is_file() {
+                    self.state.update(cx, |st, cx| {
+                        st.toast(
+                            "Mendeley SQLite database not found",
+                            Some(format!(
+                                "Checked {resolved_path}. Select your <email>@www.mendeley.com.sqlite file."
+                            )),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    st.import_from_path(&text, &fmt, cx);
+                    st.import_from_path(&resolved_path, backend_fmt, cx);
                 });
             }
             Some(ActiveDialog::ExportLibrary { .. }) => {
@@ -334,29 +523,75 @@ impl OverlayHostView {
                     st.export_to_path(&dest, &fmt, cx);
                 });
             }
-            Some(ActiveDialog::SavedSearchBuilder) => {
+            Some(ActiveDialog::SavedSearchBuilder) | Some(ActiveDialog::EditSavedSearch { .. }) => {
+                let conds = self.current_search_conditions(cx);
+                let edit_key = self.search_edit_key.clone();
+                let match_all = self.search_match_all;
                 let name = if text.is_empty() {
-                    "Untitled Saved Search".to_owned()
+                    conds
+                        .iter()
+                        .find(|c| !c.value.is_empty())
+                        .map(|c| format!("{} {} {}", search_field_label(&c.field), search_op_label(&c.operator), c.value))
+                        .unwrap_or_else(|| "Untitled Saved Search".to_owned())
                 } else {
                     text
                 };
-                let val = self.secondary_input.read(cx).text().trim().to_owned();
-                let mode = if self.search_match_all { "all" } else { "any" };
-                let field = self.search_field.clone();
-                let op = self.search_operator.clone();
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    let key = format!("SS{:04}", st.saved_searches.len() + 1);
-                    st.saved_searches.push(SavedSearchInfo {
-                        key,
-                        name: name.clone(),
+                    st.save_saved_search(edit_key.as_deref(), &name, match_all, conds, cx);
+                });
+            }
+            Some(ActiveDialog::RenameSavedSearch { key, current }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if !text.is_empty() && text != current {
+                        st.rename_saved_search(&key, &text, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            }
+            Some(ActiveDialog::RenameTag { tag }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if !text.is_empty() && text != tag {
+                        st.rename_tag(&tag, &text, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            }
+            Some(ActiveDialog::MergeTag { tag }) => {
+                if text.is_empty() || text == tag {
+                    self.state.update(cx, |st, cx| {
+                        st.toast("Enter a different target tag name", None, ToastKind::Error, cx);
                     });
-                    st.toast(
-                        format!("Created saved search \"{name}\""),
-                        Some(format!("Match {mode}: {field} {op} \"{val}\"")),
-                        ToastKind::Success,
-                        cx,
-                    );
+                    return;
+                }
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.merge_tag(&tag, &text, cx);
+                });
+            }
+            Some(ActiveDialog::NewCollectionSection {
+                assign_collection_key,
+            }) => {
+                if text.is_empty() {
+                    return;
+                }
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.create_collection_section(&text, assign_collection_key.as_deref(), cx);
+                });
+            }
+            Some(ActiveDialog::RenameCollectionSection { name }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if !text.is_empty() && text != name {
+                        st.rename_collection_section(&name, &text, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
             }
             Some(ActiveDialog::ZoteroSignIn) => {
@@ -441,6 +676,14 @@ impl OverlayHostView {
                     self.state.update(cx, |st, cx| {
                         st.open_menu = None;
                         st.set_view_mode(ViewMode::Table, cx);
+                    });
+                    return;
+                }
+                "Customize Cards…" => {
+                    self.state.update(cx, |st, cx| {
+                        st.open_menu = None;
+                        st.open_dialog = Some(ActiveDialog::CustomizeCards);
+                        cx.notify();
                     });
                     return;
                 }
@@ -692,14 +935,19 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card_w = match dialog {
-            ActiveDialog::TagColorPicker { .. } => 340.,
-            ActiveDialog::CustomizeCards => 380.,
-            ActiveDialog::NewItem { .. }
-            | ActiveDialog::AddByIdentifier
-            | ActiveDialog::ZoteroSignIn => 440.,
-            ActiveDialog::ImportFile | ActiveDialog::ExportLibrary { .. } => 460.,
-            ActiveDialog::SavedSearchBuilder => 500.,
+            ActiveDialog::TagColorPicker { .. } => 360.,
+            ActiveDialog::CustomizeCards => 400.,
+            ActiveDialog::MergeTag { .. } => 430.,
+            ActiveDialog::NewItem { .. } | ActiveDialog::AddByIdentifier => 440.,
+            ActiveDialog::ImportFile
+            | ActiveDialog::ExportLibrary { .. }
+            | ActiveDialog::CollectionStylePicker { .. } => 480.,
+            ActiveDialog::ZoteroSignIn | ActiveDialog::SyncStatus => 490.,
+            ActiveDialog::ShortcutHelp
+            | ActiveDialog::DiagnosticReport
+            | ActiveDialog::FirstRun => 520.,
             ActiveDialog::DuplicateMerge | ActiveDialog::PluginManager => 540.,
+            ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
             _ => 400.,
         };
 
@@ -782,28 +1030,26 @@ impl OverlayHostView {
                         let t = tag_name.clone();
                         this.state.update(cx, |st, cx| {
                             st.open_dialog = None;
-                            let matching_keys: Vec<String> = st
-                                .items
-                                .iter()
-                                .filter(|it| {
-                                    it.tags
-                                        .as_ref()
-                                        .is_some_and(|ts| ts.iter().any(|x| x.tag == t))
-                                })
-                                .map(|it| it.key.clone())
-                                .collect();
-                            for k in matching_keys {
-                                st.remove_tag_from_item(&k, &t, cx);
-                            }
-                            st.tag_filter.retain(|x| x != &t);
-                            st.set_tag_color(&t, None, cx);
-                            st.reload_all_sync();
-                            st.toast(
-                                format!("Deleted tag \"{t}\""),
-                                None,
-                                ToastKind::Success,
-                                cx,
-                            );
+                            st.delete_tag(&t, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmDeleteCollectionAndItems { key, name } => {
+                let key = key.clone();
+                self.render_confirm_dialog(
+                    &format!("Delete collection \"{name}\" and items?"),
+                    "The collection, its subcollections, and all items inside will be moved to Trash."
+                        .into(),
+                    "Delete Collection & Items",
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let k = key.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.delete_collection_and_items(&k, cx);
                         });
                     }),
                     cx,
@@ -818,7 +1064,56 @@ impl OverlayHostView {
                 .render_export_dialog(scope, theme, cx)
                 .into_any_element(),
             ActiveDialog::SavedSearchBuilder => self
-                .render_saved_search_builder_dialog(theme, cx)
+                .render_saved_search_builder_dialog(None, theme, cx)
+                .into_any_element(),
+            ActiveDialog::EditSavedSearch { key } => self
+                .render_saved_search_builder_dialog(Some(key), theme, cx)
+                .into_any_element(),
+            ActiveDialog::RenameSavedSearch { .. } => self
+                .render_input_dialog("Rename Saved Search", None, "Rename", theme, cx)
+                .into_any_element(),
+            ActiveDialog::RenameTag { tag } => self
+                .render_input_dialog(
+                    &format!("Rename tag \"{tag}\""),
+                    Some("Updates all items carrying this tag in the current library."),
+                    "Rename Tag",
+                    theme,
+                    cx,
+                )
+                .into_any_element(),
+            ActiveDialog::MergeTag { tag } => self
+                .render_merge_tag_dialog(tag, theme, cx)
+                .into_any_element(),
+            ActiveDialog::CollectionStylePicker { key, .. } => self
+                .render_collection_style_picker_dialog(key, theme, cx)
+                .into_any_element(),
+            ActiveDialog::NewCollectionSection { .. } => self
+                .render_input_dialog(
+                    "New Collection Section",
+                    Some("Organise top-level collections into collapsible sidebar sections."),
+                    "Create Section",
+                    theme,
+                    cx,
+                )
+                .into_any_element(),
+            ActiveDialog::RenameCollectionSection { name } => self
+                .render_input_dialog(
+                    &format!("Rename section \"{name}\""),
+                    None,
+                    "Rename",
+                    theme,
+                    cx,
+                )
+                .into_any_element(),
+            ActiveDialog::ShortcutHelp => self
+                .render_shortcut_help_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::DiagnosticReport => self
+                .render_diagnostic_report_dialog(theme, cx)
+                .into_any_element(),
+            ActiveDialog::FirstRun => self.render_first_run_dialog(theme, cx).into_any_element(),
+            ActiveDialog::SyncStatus => self
+                .render_sync_status_dialog(theme, cx)
                 .into_any_element(),
             ActiveDialog::DuplicateMerge => self
                 .render_duplicate_merge_dialog(theme, cx)
@@ -860,7 +1155,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .w(px(card_w))
-                    .max_w(px(580.))
+                    .max_w(px(640.))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)
@@ -1084,15 +1379,28 @@ impl OverlayHostView {
                         let t = tag_clone.clone();
                         this.state.update(cx, |st, cx| {
                             st.open_dialog = None;
-                            st.set_tag_color(&t, Some(hex), cx);
+                            st.set_tag_color_at_slot(&t, Some(hex), Some(idx + 1), cx);
                         });
                     }))
                     .child(div().size(px(22.)).rounded_full().bg(swatch_color))
                     .child(
                         div()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.secondary_foreground)
-                            .child(name),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.secondary_foreground)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * theme.scale))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{}", idx + 1)),
+                            ),
                     ),
             );
         }
@@ -1200,13 +1508,29 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (density, show_tags, show_star, show_icons, show_unread) = {
+        let (
+            density,
+            show_star,
+            show_tags,
+            show_venue,
+            show_abstract,
+            show_doi,
+            show_citekey,
+            show_icons,
+            show_actions,
+            show_unread,
+        ) = {
             let st = self.state.read(cx);
             (
                 st.card_density,
-                st.show_card_tags,
                 st.show_card_star,
+                st.show_card_tags,
+                st.show_card_venue,
+                st.show_card_abstract,
+                st.show_card_doi,
+                st.show_card_citekey,
                 st.show_card_icons,
+                st.show_card_actions,
                 st.show_unread_dots,
             )
         };
@@ -1306,43 +1630,111 @@ impl OverlayHostView {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .w_full()
-            .child(dialog_title("Customize Cards", theme))
+            .child(dialog_title("Customise Cards", theme))
             .child(density_row)
             .child(divider(theme))
             .child(customize_toggle_row(
-                "card-opt-tags",
-                "Show tags",
-                show_tags,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_tags = !st.show_card_tags;
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
                 "card-opt-star",
-                "Show star button",
+                "Show star toggle",
                 show_star,
                 theme,
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.show_card_star = !st.show_card_star;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-tags",
+                "Show tag badges",
+                show_tags,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_tags = !st.show_card_tags;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-venue",
+                "Show venue / publication",
+                show_venue,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_venue = !st.show_card_venue;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-abstract",
+                "Show abstract snippet",
+                show_abstract,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_abstract = !st.show_card_abstract;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-doi",
+                "Show DOI",
+                show_doi,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_doi = !st.show_card_doi;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-citekey",
+                "Show citation key",
+                show_citekey,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_citekey = !st.show_card_citekey;
+                        st.save_prefs_now();
                         cx.notify();
                     });
                 }),
             ))
             .child(customize_toggle_row(
                 "card-opt-icons",
-                "Show item type icons",
+                "Show item type & attachment icons",
                 show_icons,
                 theme,
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.show_card_icons = !st.show_card_icons;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-actions",
+                "Show hover quick actions",
+                show_actions,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_card_actions = !st.show_card_actions;
+                        st.save_prefs_now();
                         cx.notify();
                     });
                 }),
@@ -1360,11 +1752,29 @@ impl OverlayHostView {
                     });
                 }),
             ))
+            .child(divider(theme))
             .child(
                 div()
-                    .mt(px(4.))
+                    .mt(px(2.))
                     .flex()
-                    .justify_end()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-customize-reset",
+                            "Reset Defaults",
+                            None,
+                            ButtonVariant::Ghost,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.reset_card_defaults(cx);
+                            });
+                        })),
+                    )
                     .child(
                         button(
                             "dialog-customize-done",
@@ -1525,6 +1935,10 @@ impl OverlayHostView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.import_format = fmt_id.to_owned();
+                        let ph = import_placeholder_for_format(fmt_id);
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder(ph, cx);
+                        });
                         cx.notify();
                     }))
                     .child(
@@ -1542,6 +1956,8 @@ impl OverlayHostView {
             );
         }
 
+        let is_mendeley = self.import_format == "mendeley";
+
         div()
             .flex()
             .flex_col()
@@ -1549,10 +1965,47 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Import References", theme))
             .child(dialog_description(
-                "Import items from BibTeX, RIS, CSL-JSON, or an existing Zotero SQLite library.",
+                "Import items from BibTeX, RIS, CSL-JSON, Zotero SQLite, or Mendeley Desktop SQLite.",
                 theme,
             ))
             .child(dialog_field_label("Source file path", theme, self.dialog_input.clone()))
+            .when(is_mendeley, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .bg(theme.primary_soft)
+                        .px(px(10.))
+                        .py(px(7.))
+                        .child(icon("info", 13., theme.primary_deep))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_deep)
+                                        .child("Mendeley Desktop SQLite location"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_family(theme.font_mono.clone())
+                                        .text_color(theme.secondary_foreground)
+                                        .child(r"%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop\*.sqlite"),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1719,210 +2172,1008 @@ impl OverlayHostView {
 
     fn render_saved_search_builder_dialog(
         &self,
+        edit_key: Option<&str>,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let hover_border = with_alpha(theme.primary, 0.5);
+        let is_edit = edit_key.is_some();
+
+        let current_conds = self.current_search_conditions(cx);
+        let active_count = current_conds
+            .iter()
+            .filter(|c| !c.value.trim().is_empty())
+            .count();
+        let preview_matches = self
+            .state
+            .read(cx)
+            .preview_saved_search_count(self.search_match_all, &current_conds);
 
         let match_row = div()
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(12.5 * theme.scale))
-                    .text_color(theme.popover_foreground)
-                    .child("Match"),
-            )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .rounded(px(7.))
-                    .bg(theme.muted)
-                    .p(px(2.))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .id("ss-match-all")
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.popover_foreground)
+                            .child("Match"),
+                    )
+                    .child(
+                        div()
                             .flex()
-                            .h(px(24.))
                             .items_center()
-                            .rounded(px(5.))
-                            .px(px(10.))
-                            .cursor_pointer()
-                            .when(self.search_match_all, |d| {
-                                d.bg(theme.background).shadow(theme.sm_shadow())
-                            })
-                            .when(!self.search_match_all, |d| {
-                                d.hover(move |s| s.bg(hover_bg))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_match_all = true;
-                                cx.notify();
-                            }))
+                            .gap(px(2.))
+                            .rounded(px(7.))
+                            .bg(theme.muted)
+                            .p(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(if self.search_match_all {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
+                                    .id("ss-match-all")
+                                    .flex()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .px(px(10.))
+                                    .cursor_pointer()
+                                    .when(self.search_match_all, |d| {
+                                        d.bg(theme.background).shadow(theme.sm_shadow())
                                     })
-                                    .text_color(theme.foreground)
-                                    .child("All"),
+                                    .when(!self.search_match_all, |d| {
+                                        d.hover(move |s| s.bg(hover_bg))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_match_all = true;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .font_weight(if self.search_match_all {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.foreground)
+                                            .child("ALL"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("ss-match-any")
+                                    .flex()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .px(px(10.))
+                                    .cursor_pointer()
+                                    .when(!self.search_match_all, |d| {
+                                        d.bg(theme.background).shadow(theme.sm_shadow())
+                                    })
+                                    .when(self.search_match_all, |d| {
+                                        d.hover(move |s| s.bg(hover_bg))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_match_all = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .font_weight(if !self.search_match_all {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.foreground)
+                                            .child("ANY"),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .id("ss-match-any")
-                            .flex()
-                            .h(px(24.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .px(px(10.))
-                            .cursor_pointer()
-                            .when(!self.search_match_all, |d| {
-                                d.bg(theme.background).shadow(theme.sm_shadow())
-                            })
-                            .when(self.search_match_all, |d| {
-                                d.hover(move |s| s.bg(hover_bg))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_match_all = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(if !self.search_match_all {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(theme.foreground)
-                                    .child("Any"),
-                            ),
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("of the following conditions:"),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(12.5 * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child("of the following rules:"),
-            );
-
-        let mut field_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
-        for (idx, &(fid, label)) in SEARCH_FIELDS.iter().enumerate() {
-            let active = self.search_field == fid;
-            field_pills = field_pills.child(
-                div()
-                    .id(("ss-field", idx))
                     .flex()
-                    .h(px(26.))
-                    .flex_none()
                     .items_center()
-                    .rounded(px(6.))
+                    .gap(px(5.))
+                    .rounded_full()
                     .border_1()
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    .border_color(if active_count > 0 {
+                        theme.primary_line
+                    } else {
+                        theme.border_soft
                     })
-                    .when(!active, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.border)
-                            .hover(move |s| s.border_color(hover_border))
+                    .bg(if active_count > 0 {
+                        theme.primary_tint
+                    } else {
+                        theme.muted
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search_field = fid.to_owned();
-                        cx.notify();
-                    }))
+                    .px(px(9.))
+                    .py(px(2.))
+                    .child(icon(
+                        "search",
+                        11.,
+                        if active_count > 0 {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        },
+                    ))
                     .child(
                         div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if active_count > 0 {
                                 theme.primary_deep
                             } else {
-                                theme.secondary_foreground
+                                theme.muted_foreground
                             })
-                            .child(label),
+                            .whitespace_nowrap()
+                            .child(if active_count == 0 {
+                                "Enter a value to preview".to_owned()
+                            } else if preview_matches == 1 {
+                                "1 matching item".to_owned()
+                            } else {
+                                format!("{preview_matches} matching items")
+                            }),
                     ),
             );
-        }
 
-        let mut op_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
-        for (idx, &(oid, label)) in SEARCH_OPERATORS.iter().enumerate() {
-            let active = self.search_operator == oid;
-            op_pills = op_pills.child(
-                div()
-                    .id(("ss-op", idx))
-                    .flex()
-                    .h(px(26.))
-                    .flex_none()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.border)
-                            .hover(move |s| s.border_color(hover_border))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search_operator = oid.to_owned();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.primary_deep
-                            } else {
-                                theme.secondary_foreground
-                            })
-                            .child(label),
-                    ),
-            );
-        }
-
-        let rule_card = div()
+        let mut rows_list = div()
+            .id("ss-rows-scroll")
             .flex()
             .flex_col()
+            .gap(px(6.))
+            .max_h(px(260.))
+            .overflow_y_scroll();
+
+        let row_count = self.search_rows.len();
+        for (idx, row) in self.search_rows.iter().enumerate() {
+            let field_open = self.search_expanded_picker == Some((idx, true));
+            let op_open = self.search_expanded_picker == Some((idx, false));
+            let mut row_block = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .p(px(8.));
+
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                // Field selector pill
+                .child(
+                    div()
+                        .id(("ss-row-field-btn", idx))
+                        .flex()
+                        .h(px(30.))
+                        .w(px(116.))
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .px(px(8.))
+                        .cursor_pointer()
+                        .when(field_open, |d| {
+                            d.bg(theme.primary_tint).border_color(theme.primary_line)
+                        })
+                        .when(!field_open, |d| {
+                            d.bg(theme.background)
+                                .border_color(theme.input)
+                                .hover(move |s| s.border_color(hover_border))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_expanded_picker = if this.search_expanded_picker == Some((idx, true)) {
+                                None
+                            } else {
+                                Some((idx, true))
+                            };
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(search_field_label(&row.field)),
+                        )
+                        .child(icon("chevron-down", 12., theme.muted_foreground)),
+                )
+                // Operator selector pill
+                .child(
+                    div()
+                        .id(("ss-row-op-btn", idx))
+                        .flex()
+                        .h(px(30.))
+                        .w(px(126.))
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .px(px(8.))
+                        .cursor_pointer()
+                        .when(op_open, |d| {
+                            d.bg(theme.primary_tint).border_color(theme.primary_line)
+                        })
+                        .when(!op_open, |d| {
+                            d.bg(theme.background)
+                                .border_color(theme.input)
+                                .hover(move |s| s.border_color(hover_border))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_expanded_picker = if this.search_expanded_picker == Some((idx, false)) {
+                                None
+                            } else {
+                                Some((idx, false))
+                            };
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(search_op_label(&row.operator)),
+                        )
+                        .child(icon("chevron-down", 12., theme.muted_foreground)),
+                )
+                // Value text input
+                .child(div().flex_1().min_w_0().child(row.input.clone()))
+                // Remove row button
+                .child(
+                    div()
+                        .id(("ss-row-rm", idx))
+                        .flex()
+                        .size(px(28.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.input)
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_expanded_picker = None;
+                            if this.search_rows.len() > 1 {
+                                this.search_rows.remove(idx);
+                            } else if let Some(first) = this.search_rows.first_mut() {
+                                first.field = "title".into();
+                                first.operator = "contains".into();
+                                first.input.update(cx, |inp, cx| inp.set_text("", cx));
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            "minus",
+                            13.,
+                            if row_count > 1 {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            },
+                        )),
+                );
+
+            row_block = row_block.child(controls);
+
+            // Inline field picker chips when expanded
+            if field_open {
+                let mut fchips = div().flex().flex_wrap().gap(px(4.)).w_full();
+                for (fidx, &(fid, flabel)) in SEARCH_FIELDS.iter().enumerate() {
+                    let active = row.field == fid;
+                    fchips = fchips.child(
+                        div()
+                            .id(("ss-fpick", idx * 32 + fidx))
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(theme.primary_tint).border_color(theme.primary_line)
+                            })
+                            .when(!active, |d| {
+                                d.bg(theme.background)
+                                    .border_color(theme.border)
+                                    .hover(move |s| s.border_color(hover_border))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) = this.search_rows.get_mut(idx) {
+                                    r.field = fid.to_owned();
+                                }
+                                this.search_expanded_picker = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.secondary_foreground
+                                    })
+                                    .child(flabel),
+                            ),
+                    );
+                }
+                row_block = row_block.child(fchips);
+            }
+
+            // Inline operator picker chips when expanded
+            if op_open {
+                let mut ochips = div().flex().flex_wrap().gap(px(4.)).w_full();
+                for (oidx, &(oid, olabel)) in SEARCH_OPERATORS.iter().enumerate() {
+                    let active = row.operator == oid;
+                    ochips = ochips.child(
+                        div()
+                            .id(("ss-opick", idx * 32 + oidx))
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(theme.primary_tint).border_color(theme.primary_line)
+                            })
+                            .when(!active, |d| {
+                                d.bg(theme.background)
+                                    .border_color(theme.border)
+                                    .hover(move |s| s.border_color(hover_border))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) = this.search_rows.get_mut(idx) {
+                                    r.operator = oid.to_owned();
+                                }
+                                this.search_expanded_picker = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.secondary_foreground
+                                    })
+                                    .child(olabel),
+                            ),
+                    );
+                }
+                row_block = row_block.child(ochips);
+            }
+
+            rows_list = rows_list.child(row_block);
+        }
+
+        let mut footer = div()
+            .mt(px(4.))
+            .flex()
+            .items_center()
+            .justify_between()
             .gap(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .p(px(10.))
-            .child(field_pills)
-            .child(op_pills)
-            .child(self.secondary_input.clone());
+            .child(
+                button(
+                    "dialog-ss-add-cond",
+                    "Add condition",
+                    Some("plus"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = this.make_search_row("title", "contains", "", cx);
+                    this.search_rows.push(next);
+                    this.search_expanded_picker = None;
+                    cx.notify();
+                })),
+            );
+
+        let mut right_btns = div().flex().items_center().gap(px(8.)).child(
+            button(
+                "dialog-ss-cancel",
+                "Cancel",
+                None,
+                ButtonVariant::Outline,
+                30.,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+        );
+
+        if is_edit {
+            right_btns = right_btns.child(
+                button(
+                    "dialog-ss-save-new",
+                    "Save as New",
+                    None,
+                    ButtonVariant::Outline,
+                    30.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let conds = this.current_search_conditions(cx);
+                    let match_all = this.search_match_all;
+                    let text = this.dialog_input.read(cx).text().trim().to_owned();
+                    let name = if text.is_empty() {
+                        "Untitled Saved Search".to_owned()
+                    } else {
+                        text
+                    };
+                    this.state.update(cx, |st, cx| {
+                        st.open_dialog = None;
+                        st.save_saved_search(None, &name, match_all, conds, cx);
+                    });
+                })),
+            );
+        }
+
+        right_btns = right_btns.child(
+            button(
+                "dialog-ss-create",
+                if is_edit {
+                    "Save Changes"
+                } else {
+                    "Create Saved Search"
+                },
+                Some("search"),
+                ButtonVariant::Primary,
+                30.,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+        );
+
+        footer = footer.child(right_btns);
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("New Saved Search", theme))
+            .child(dialog_title(
+                if is_edit {
+                    "Edit Saved Search"
+                } else {
+                    "New Saved Search"
+                },
+                theme,
+            ))
             .child(dialog_field_label("Name", theme, self.dialog_input.clone()))
             .child(match_row)
-            .child(rule_card)
+            .child(rows_list)
+            .child(footer)
+    }
+
+    fn render_collection_style_picker_dialog(
+        &self,
+        key: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (col_name, style, sections, is_nested) = {
+            let st = self.state.read(cx);
+            let col = st.collections.iter().find(|c| c.key == key);
+            (
+                col.map(|c| c.name.clone())
+                    .unwrap_or_else(|| "Collection".into()),
+                st.collection_styles.style_of(key),
+                st.collection_styles.sections.clone(),
+                col.is_some_and(|c| c.parent_key.is_some()),
+            )
+        };
+
+        let preview_icon = style.icon.as_deref().unwrap_or("folder-filled");
+        let preview_tint = if let Some(hex) = style.color.as_deref().and_then(palette_hex) {
+            let base = parse_hex_color(hex)
+                .unwrap_or_else(|| collection_folder_color(key, theme.dark));
+            if theme.dark {
+                mix_hsla(base, 0.25, rgb(0xFFFFFF).into())
+            } else {
+                base
+            }
+        } else {
+            collection_folder_color(key, theme.dark)
+        };
+
+        let hover_bg = with_alpha(theme.foreground, 0.05);
+        let accent = theme.accent;
+        let tabs: &[(&str, &str)] = if is_nested {
+            &[("color", "Colour"), ("icon", "Icon")]
+        } else {
+            &[("color", "Colour"), ("icon", "Icon"), ("section", "Section")]
+        };
+
+        let mut tab_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(theme.muted)
+            .p(px(2.))
+            .w_full();
+        for (tidx, &(tid, tlabel)) in tabs.iter().enumerate() {
+            let active = self.col_style_tab == tid;
+            tab_bar = tab_bar.child(
+                div()
+                    .id(("col-style-tab", tidx))
+                    .flex()
+                    .flex_1()
+                    .h(px(26.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
+                    .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.col_style_tab = tid.to_owned();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(theme.foreground)
+                            .child(tlabel),
+                    ),
+            );
+        }
+
+        let body = match self.col_style_tab.as_str() {
+            "icon" => {
+                let mut grid = div()
+                    .id("col-icon-grid")
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .max_h(px(240.))
+                    .overflow_y_scroll();
+
+                // Default folder option
+                let default_sel = style.icon.is_none();
+                let k_def = key.to_owned();
+                grid = grid.child(
+                    div()
+                        .id("col-icon-default")
+                        .flex()
+                        .size(px(40.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(default_sel, |d| {
+                            d.bg(theme.primary_tint).border_color(theme.primary)
+                        })
+                        .when(!default_sel, |d| {
+                            d.border_color(theme.border_soft)
+                                .bg(theme.background)
+                                .hover(move |s| s.bg(accent))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let k = k_def.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.set_collection_icon(&k, None, cx);
+                            });
+                        }))
+                        .child(icon("folder-filled", 18., preview_tint)),
+                );
+
+                for (idx, &ic_name) in COLLECTION_ICONS.iter().enumerate() {
+                    let selected = style.icon.as_deref() == Some(ic_name);
+                    let k_ic = key.to_owned();
+                    grid = grid.child(
+                        div()
+                            .id(("col-icon-opt", idx))
+                            .flex()
+                            .size(px(40.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .cursor_pointer()
+                            .when(selected, |d| {
+                                d.bg(theme.primary_tint).border_color(theme.primary)
+                            })
+                            .when(!selected, |d| {
+                                d.border_color(theme.border_soft)
+                                    .bg(theme.background)
+                                    .hover(move |s| s.bg(accent))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let k = k_ic.clone();
+                                this.state.update(cx, |st, cx| {
+                                    st.set_collection_icon(&k, Some(ic_name), cx);
+                                });
+                            }))
+                            .child(icon(ic_name, 17., preview_tint)),
+                    );
+                }
+                grid.into_any_element()
+            }
+            "section" if !is_nested => {
+                let mut list = div().flex().flex_col().gap(px(5.)).w_full();
+                let none_sel = style.section.is_none();
+                let k_none = key.to_owned();
+                list = list.child(
+                    div()
+                        .id("col-sec-none")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(7.))
+                        .border_1()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .cursor_pointer()
+                        .when(none_sel, |d| {
+                            d.bg(theme.primary_tint).border_color(theme.primary_line)
+                        })
+                        .when(!none_sel, |d| {
+                            d.bg(theme.background)
+                                .border_color(theme.border_soft)
+                                .hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let k = k_none.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.set_collection_section(&k, None, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.5 * theme.scale))
+                                .text_color(theme.foreground)
+                                .child("None (Default Collections)"),
+                        )
+                        .when(none_sel, |d| d.child(icon("check", 14., theme.primary))),
+                );
+
+                for (idx, sec) in sections.iter().enumerate() {
+                    let selected = style.section.as_deref() == Some(sec.as_str());
+                    let k_sec = key.to_owned();
+                    let s_name = sec.clone();
+                    list = list.child(
+                        div()
+                            .id(("col-sec-opt", idx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(7.))
+                            .border_1()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .cursor_pointer()
+                            .when(selected, |d| {
+                                d.bg(theme.primary_tint).border_color(theme.primary_line)
+                            })
+                            .when(!selected, |d| {
+                                d.bg(theme.background)
+                                    .border_color(theme.border_soft)
+                                    .hover(move |s| s.bg(hover_bg))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let k = k_sec.clone();
+                                let s = s_name.clone();
+                                this.state.update(cx, |st, cx| {
+                                    st.set_collection_section(&k, Some(&s), cx);
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon("folder-tree", 13., theme.muted_foreground))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5 * theme.scale))
+                                            .text_color(theme.foreground)
+                                            .child(sec.clone()),
+                                    ),
+                            )
+                            .when(selected, |d| d.child(icon("check", 14., theme.primary))),
+                    );
+                }
+
+                let k_new_sec = key.to_owned();
+                list = list.child(
+                    div().mt(px(4.)).child(
+                        button(
+                            "col-sec-new-btn",
+                            "New Section…",
+                            Some("folder-plus"),
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let k = k_new_sec.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.open_dialog = Some(ActiveDialog::NewCollectionSection {
+                                    assign_collection_key: Some(k),
+                                });
+                                cx.notify();
+                            });
+                        })),
+                    ),
+                );
+                list.into_any_element()
+            }
+            _ => {
+                // Colour tab: 8 exact Quiet Paper palette colors + Default
+                let mut grid = div().flex().flex_wrap().gap(px(8.)).w_full();
+                for (idx, &(cid, cname, hex)) in COLLECTION_PALETTE.iter().enumerate() {
+                    let selected = style.color.as_deref() == Some(cid);
+                    let sw = parse_hex_color(hex).unwrap_or(theme.primary);
+                    let k_col = key.to_owned();
+                    grid = grid.child(
+                        div()
+                            .id(("col-pal-swatch", idx))
+                            .flex()
+                            .w(px(98.))
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .py(px(8.))
+                            .cursor_pointer()
+                            .when(selected, |d| {
+                                d.border_color(theme.primary).bg(theme.primary_soft)
+                            })
+                            .when(!selected, |d| {
+                                d.border_color(theme.border_soft)
+                                    .bg(theme.background)
+                                    .hover(move |s| s.bg(accent))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let k = k_col.clone();
+                                this.state.update(cx, |st, cx| {
+                                    st.set_collection_color(&k, Some(cid), cx);
+                                });
+                            }))
+                            .child(div().size(px(22.)).rounded_full().bg(sw))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.secondary_foreground)
+                                    .child(cname),
+                            ),
+                    );
+                }
+
+                // Default swatch
+                let def_sel = style.color.is_none();
+                let k_def = key.to_owned();
+                let auto_tint = collection_folder_color(key, theme.dark);
+                grid = grid.child(
+                    div()
+                        .id("col-pal-default")
+                        .flex()
+                        .w(px(98.))
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .py(px(8.))
+                        .cursor_pointer()
+                        .when(def_sel, |d| {
+                            d.border_color(theme.primary).bg(theme.primary_soft)
+                        })
+                        .when(!def_sel, |d| {
+                            d.border_color(theme.border_soft)
+                                .bg(theme.background)
+                                .hover(move |s| s.bg(accent))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let k = k_def.clone();
+                            this.state.update(cx, |st, cx| {
+                                st.set_collection_color(&k, None, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .size(px(22.))
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(icon("folder-filled", 13., auto_tint)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.secondary_foreground)
+                                .child("Default"),
+                        ),
+                );
+                grid.into_any_element()
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Collection Appearance", theme))
+            // Live preview chip
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.canvas)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(icon(preview_icon, 16., preview_tint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(col_name),
+                    ),
+            )
+            .child(tab_bar)
+            .child(body)
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .justify_end()
+                    .child(
+                        button(
+                            "dialog-col-style-done",
+                            "Done",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_merge_tag_dialog(
+        &self,
+        tag: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let candidates: Vec<String> = {
+            let st = self.state.read(cx);
+            let q = self.dialog_input.read(cx).text().trim().to_ascii_lowercase();
+            st.tags
+                .iter()
+                .map(|t| t.tag.clone())
+                .filter(|t| t != tag && (q.is_empty() || t.to_ascii_lowercase().contains(&q)))
+                .take(16)
+                .collect()
+        };
+
+        let hover_border = with_alpha(theme.primary, 0.5);
+        let mut chips = div().flex().flex_wrap().gap(px(5.)).w_full();
+        for (idx, cand) in candidates.iter().enumerate() {
+            let target_val = cand.clone();
+            chips = chips.child(
+                div()
+                    .id(("merge-tag-cand", idx))
+                    .flex()
+                    .h(px(24.))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .px(px(9.))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(hover_border))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let v = target_val.clone();
+                        this.dialog_input.update(cx, |inp, cx| inp.set_text(v, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.secondary_foreground)
+                            .child(cand.clone()),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title(&format!("Merge tag \"{tag}\""), theme))
+            .child(dialog_description(
+                "All items with this tag will receive the target tag, and the original tag will be removed.",
+                theme,
+            ))
+            .child(dialog_field_label("Target tag", theme, self.dialog_input.clone()))
+            .when(!candidates.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Existing tags"),
+                        )
+                        .child(chips),
+                )
+            })
             .child(
                 div()
                     .mt(px(4.))
@@ -1932,7 +3183,7 @@ impl OverlayHostView {
                     .gap(px(8.))
                     .child(
                         button(
-                            "dialog-ss-cancel",
+                            "dialog-merge-tag-cancel",
                             "Cancel",
                             None,
                             ButtonVariant::Outline,
@@ -1943,14 +3194,932 @@ impl OverlayHostView {
                     )
                     .child(
                         button(
-                            "dialog-ss-create",
-                            "Create Saved Search",
-                            Some("search"),
+                            "dialog-merge-tag-confirm",
+                            "Merge Tags",
+                            Some("git-merge"),
                             ButtonVariant::Primary,
                             30.,
                             theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_shortcut_help_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const GROUPS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "Library & Search",
+                &[
+                    ("Ctrl+F", "Focus quick search"),
+                    ("Ctrl+Shift+F", "Advanced / Saved search"),
+                    ("Ctrl+N", "New item"),
+                    ("Ctrl+Shift+N", "Add by identifier (DOI/ISBN)"),
+                    ("1 – 9", "Toggle coloured tag slots 1–9"),
+                    ("Delete", "Move selected items to Trash"),
+                ],
+            ),
+            (
+                "Citations & View",
+                &[
+                    ("Ctrl+Shift+C", "Copy citation"),
+                    ("Ctrl+Shift+B", "Copy bibliography"),
+                    ("Ctrl+,", "Open Settings"),
+                    ("Ctrl+B", "Toggle left sidebar"),
+                    ("Ctrl+I", "Toggle item pane"),
+                    ("Esc", "Close menus & dialogs"),
+                ],
+            ),
+        ];
+
+        let mut cols = div().flex().gap(px(16.)).w_full();
+        for &(group_title, rows) in GROUPS {
+            let mut col = div().flex().flex_col().flex_1().min_w_0().gap(px(6.)).child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(group_title.to_uppercase()),
+            );
+            for &(keys, desc) in rows {
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .bg(theme.muted)
+                        .px(px(8.))
+                        .py(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(desc),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .px(px(6.))
+                                .py(px(1.))
+                                .text_size(px(10.5 * theme.scale))
+                                .font_family(theme.font_mono.clone())
+                                .text_color(theme.secondary_foreground)
+                                .child(keys),
+                        ),
+                );
+            }
+            cols = cols.child(col);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Keyboard Shortcuts", theme))
+            .child(cols)
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .justify_end()
+                    .child(
+                        button(
+                            "dialog-shortcuts-done",
+                            "Close",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_diagnostic_report_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows: Vec<(&'static str, String)> = {
+            let st = self.state.read(cx);
+            vec![
+                ("Database", st.db_path.clone()),
+                ("Mode", if st.is_demo { "Demo (in-memory)".into() } else { "Local SQLite".into() }),
+                ("Items loaded", st.total_items.to_string()),
+                ("Collections", st.collections.len().to_string()),
+                ("Saved searches", st.saved_searches.len().to_string()),
+                ("Tags", st.tags.len().to_string()),
+                (
+                    "Connector / MCP",
+                    if st.service_status.connector_running {
+                        format!("Running on port {}", st.service_status.connector_port)
+                    } else {
+                        "Stopped".into()
+                    },
+                ),
+                (
+                    "Citation engine",
+                    format!(
+                        "{} (citeproc ready: {})",
+                        st.cite_engine.label(),
+                        if st.service_status.citeproc_ready { "yes" } else { "no" }
+                    ),
+                ),
+                (
+                    "Plugins",
+                    format!(
+                        "{} installed · {} translators",
+                        st.plugins.plugins.len(),
+                        st.service_status.translator_count
+                    ),
+                ),
+            ]
+        };
+
+        let plain_report = rows
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .p(px(10.));
+
+        for (k, v) in &rows {
+            table = table.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(*k),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12. * theme.scale))
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.foreground)
+                            .child(v.clone()),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Diagnostic Report", theme))
+            .child(dialog_description(
+                "Runtime configuration and storage summary for troubleshooting.",
+                theme,
+            ))
+            .child(table)
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-diag-copy",
+                            "Copy Report",
+                            Some("copy"),
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(plain_report.clone()));
+                            this.state.update(cx, |st, cx| {
+                                st.toast("Copied diagnostic report", None, ToastKind::Success, cx);
+                            });
+                        })),
+                    )
+                    .child(
+                        button(
+                            "dialog-diag-close",
+                            "Close",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_first_run_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = with_alpha(theme.foreground, 0.035);
+        let hover_border = theme.primary_line;
+        let is_demo = self.state.read(cx).is_demo;
+
+        let card_base = |id: &'static str,
+                         ic: &'static str,
+                         title: &'static str,
+                         desc: &'static str,
+                         badge: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .p(px(13.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                .child(
+                    div()
+                        .flex()
+                        .size(px(36.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(theme.primary_soft)
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .child(icon(ic, 17., theme.primary_deep)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(13. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .text_size(px(10. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .line_height(px(16. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(desc),
+                        ),
+                )
+                .child(icon("chevron-right", 15., theme.muted_foreground))
+        };
+
+        let open_existing_card = card_base(
+            "first-run-open-existing",
+            "folder-open",
+            "Open Existing Library",
+            "Point Zinc to an existing local Zinc or Zotero SQLite library database.",
+            "Local SQLite",
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.pending_import_format = Some("sqlite".into());
+            this.state.update(cx, |st, cx| {
+                st.open_dialog = Some(ActiveDialog::ImportFile);
+                cx.notify();
+            });
+        }));
+
+        let import_card = card_base(
+            "first-run-import",
+            "upload",
+            "Import from Zotero / Mendeley",
+            "Bring in papers, folders, tags, and notes from Zotero SQLite, Mendeley Desktop, BibTeX, or RIS.",
+            "Migration",
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.pending_import_format = Some("mendeley".into());
+            this.state.update(cx, |st, cx| {
+                st.open_dialog = Some(ActiveDialog::ImportFile);
+                cx.notify();
+            });
+        }));
+
+        let explore_demo_card = card_base(
+            "first-run-demo",
+            "sparkles",
+            "Explore Demo Library",
+            "Try the Quiet Paper reading room with sample papers, rich notes, PDF annotations, and citations.",
+            if is_demo { "Active" } else { "Quick Start" },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |st, cx| {
+                st.open_dialog = None;
+                st.active_tab = ActiveTab::Library;
+                st.toast(
+                    "Ready to explore",
+                    Some("Browse sample papers, rich notes, and PDF annotations.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .rounded_full()
+                                    .bg(theme.primary_soft)
+                                    .border_1()
+                                    .border_color(theme.primary_line)
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .text_size(px(10. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.primary_deep)
+                                    .child("QUIET PAPER · FIRST-RUN SETUP"),
+                            ),
+                    )
+                    .child(dialog_title("Welcome to Zinc", theme))
+                    .child(dialog_description(
+                        "A fast, native Zotero-compatible reference manager. Choose how you would like to begin:",
+                        theme,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(open_existing_card)
+                    .child(import_card)
+                    .child(explore_demo_card),
+            )
+            .child(
+                div()
+                    .mt(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        button(
+                            "dialog-first-run-oauth",
+                            "Sign in to Zotero…",
+                            Some("cloud"),
+                            ButtonVariant::Ghost,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.open_dialog = Some(ActiveDialog::ZoteroSignIn);
+                                cx.notify();
+                            });
+                        })),
+                    )
+                    .child(
+                        button(
+                            "dialog-first-run-continue",
+                            "Continue to Library",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+    }
+
+    fn render_sync_status_dialog(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (sync_state, username, webdav) = {
+            let st = self.state.read(cx);
+            (
+                st.sync_status.clone(),
+                st.service_status.zotero_username.clone(),
+                st.service_status.webdav_url.clone(),
+            )
+        };
+
+        let (state_icon, state_color, badge_bg, badge_label, state_text, has_conflict) =
+            match &sync_state {
+                SyncState::Idle => (
+                    "cloud",
+                    theme.muted_foreground,
+                    theme.muted,
+                    "Idle",
+                    "Ready to sync with Zotero cloud".to_owned(),
+                    false,
+                ),
+                SyncState::Syncing => (
+                    "refresh-cw",
+                    theme.primary_deep,
+                    theme.primary_soft,
+                    "Syncing",
+                    "Synchronizing library changes…".to_owned(),
+                    false,
+                ),
+                SyncState::Synced(msg) => (
+                    "circle-check",
+                    theme.success_foreground,
+                    theme.success,
+                    "Synced",
+                    if msg.is_empty() {
+                        "Library is up to date".to_owned()
+                    } else {
+                        msg.clone()
+                    },
+                    false,
+                ),
+                SyncState::Error(err) => (
+                    "circle-alert",
+                    theme.destructive,
+                    theme.error,
+                    "Error",
+                    format!("Sync error: {err}"),
+                    err.to_ascii_lowercase().contains("conflict"),
+                ),
+            };
+
+        let last_sync_display = self.sync_last_time.clone().unwrap_or_else(|| match &sync_state {
+            SyncState::Synced(msg) if !msg.trim().is_empty() => msg.clone(),
+            SyncState::Synced(_) => "Just now".into(),
+            SyncState::Syncing => "In progress…".into(),
+            SyncState::Error(_) => "Failed on last attempt".into(),
+            SyncState::Idle => "Not yet synced this session".into(),
+        });
+
+        let active_policy = self.sync_conflict_policy.as_str();
+        let active_policy_desc = SYNC_CONFLICT_POLICIES
+            .iter()
+            .find(|(id, _, _)| *id == active_policy)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("Choose how Zinc resolves conflicting local and remote edits.");
+
+        let hover_border = with_alpha(theme.primary, 0.5);
+        let mut policy_pills = div().flex().flex_wrap().gap(px(6.)).w_full();
+        for (idx, &(pol_id, pol_label, _)) in SYNC_CONFLICT_POLICIES.iter().enumerate() {
+            let selected = active_policy == pol_id;
+            let fg = if selected {
+                theme.primary_deep
+            } else {
+                theme.secondary_foreground
+            };
+            policy_pills = policy_pills.child(
+                div()
+                    .id(("sync-conflict-policy", idx))
+                    .flex()
+                    .h(px(27.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .px(px(10.))
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.border_color(hover_border))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_conflict_policy = pol_id.to_owned();
+                        this.state.update(cx, |st, cx| {
+                            st.toast(
+                                format!("Conflict policy: {pol_label}"),
+                                None,
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(fg)
+                            .whitespace_nowrap()
+                            .child(pol_label),
+                    ),
+            );
+        }
+
+        let conflict_body = if has_conflict {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(with_alpha(theme.destructive, 0.4))
+                .bg(theme.error)
+                .p(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon("circle-alert", 14., theme.destructive))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.destructive)
+                                .child("Unresolved sync conflict detected"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            button(
+                                "dialog-sync-resolve-local",
+                                "Keep Local",
+                                None,
+                                ButtonVariant::Outline,
+                                26.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_conflict_policy = "local".into();
+                                this.sync_last_time = Some("Just now".into());
+                                this.state.update(cx, |st, cx| {
+                                    st.sync_status = SyncState::Synced("Resolved (Keep Local)".into());
+                                    st.toast(
+                                        "Conflict resolved",
+                                        Some("Kept local version and queued sync.".into()),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            })),
+                        )
+                        .child(
+                            button(
+                                "dialog-sync-resolve-remote",
+                                "Keep Remote",
+                                None,
+                                ButtonVariant::Outline,
+                                26.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_conflict_policy = "remote".into();
+                                this.sync_last_time = Some("Just now".into());
+                                this.state.update(cx, |st, cx| {
+                                    st.sync_status = SyncState::Synced("Resolved (Keep Remote)".into());
+                                    st.toast(
+                                        "Conflict resolved",
+                                        Some("Applied remote cloud version.".into()),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            })),
+                        )
+                        .child(
+                            button(
+                                "dialog-sync-resolve-both",
+                                "Keep Both",
+                                None,
+                                ButtonVariant::Outline,
+                                26.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_conflict_policy = "both".into();
+                                this.sync_last_time = Some("Just now".into());
+                                this.state.update(cx, |st, cx| {
+                                    st.sync_status = SyncState::Synced("Resolved (Keep Both)".into());
+                                    st.toast(
+                                        "Conflict resolved",
+                                        Some("Preserved both local and remote revisions.".into()),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.background)
+                .px(px(10.))
+                .py(px(8.))
+                .child(icon("circle-check", 14., theme.success_foreground))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("No active conflicts. Selected policy applies automatically on next sync."),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(dialog_title("Sync Status & Conflicts", theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded_full()
+                            .bg(badge_bg)
+                            .px(px(9.))
+                            .py(px(2.))
+                            .child(icon(state_icon, 12., state_color))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(state_color)
+                                    .child(badge_label),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(state_icon, 15., state_color))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(state_text),
+                            ),
+                    )
+                    .child(divider(theme))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Last synced"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(last_sync_display),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Zotero account"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(username.unwrap_or_else(|| "Not connected".into())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("WebDAV storage"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(webdav.unwrap_or_else(|| "Not configured".into())),
+                            ),
+                    ),
+            )
+            // Conflict Resolution policy & status
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card)
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("CONFLICT RESOLUTION"),
+                            )
+                            .child(
+                                div()
+                                    .rounded_full()
+                                    .bg(if has_conflict {
+                                        theme.error
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .px(px(7.))
+                                    .py(px(1.))
+                                    .text_size(px(10.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if has_conflict {
+                                        theme.destructive
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(if has_conflict {
+                                        "1 conflict"
+                                    } else {
+                                        "0 conflicts"
+                                    }),
+                            ),
+                    )
+                    .child(policy_pills)
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(active_policy_desc),
+                    )
+                    .child(conflict_body),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-sync-account",
+                            "Account Settings…",
+                            Some("key-round"),
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.open_dialog = Some(ActiveDialog::ZoteroSignIn);
+                                cx.notify();
+                            });
+                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "dialog-sync-close",
+                                    "Close",
+                                    None,
+                                    ButtonVariant::Ghost,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                            )
+                            .child(
+                                button(
+                                    "dialog-sync-now",
+                                    "Sync Now",
+                                    Some("refresh-cw"),
+                                    ButtonVariant::Primary,
+                                    30.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_last_time = Some("Just now".into());
+                                    this.state.update(cx, |st, cx| {
+                                        st.run_menu_action(MenuAction::SyncNow, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                            ),
                     ),
             )
     }
@@ -2513,6 +4682,38 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let oauth_started = self.zotero_oauth_started;
+
+        let oauth_step = |num: &'static str, text: &'static str| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .size(px(16.))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.primary_tint)
+                        .text_size(px(10. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary_deep)
+                        .child(num),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5 * theme.scale))
+                        .line_height(px(16. * theme.scale))
+                        .text_color(theme.secondary_foreground)
+                        .child(text),
+                )
+        };
+
         div()
             .flex()
             .flex_col()
@@ -2520,9 +4721,125 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Sign in to Zotero", theme))
             .child(dialog_description(
-                "Connect your Zotero account using an API key and optional WebDAV file storage server.",
+                "Authorize Zinc in your browser to create a scoped Zotero sync key, or enter credentials manually.",
                 theme,
             ))
+            // Primary Browser OAuth Helper Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_soft)
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "dialog-zotero-oauth-btn",
+                                    "Sign in via Browser (OAuth)",
+                                    Some("external-link"),
+                                    ButtonVariant::Primary,
+                                    32.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    match open_browser_url(ZOTERO_OAUTH_KEY_URL) {
+                                        Ok(()) => {
+                                            this.zotero_oauth_started = true;
+                                            let fh = this.dialog_input.read(cx).focus_handle(cx);
+                                            window.focus(&fh);
+                                            this.state.update(cx, |st, cx| {
+                                                st.toast(
+                                                    "Opened Zotero authorization in browser",
+                                                    Some(
+                                                        "Approve permissions, copy the key, and paste it below."
+                                                            .into(),
+                                                    ),
+                                                    ToastKind::Info,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                        Err(e) => {
+                                            this.state.update(cx, |st, cx| {
+                                                st.toast(
+                                                    "Could not open system browser",
+                                                    Some(e),
+                                                    ToastKind::Error,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .when(oauth_started, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .rounded_full()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.primary_line)
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .child(icon("circle-check", 11., theme.primary_deep))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5 * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary_deep)
+                                                .child("Browser opened"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(oauth_step(
+                                "1",
+                                "Sign in on zotero.org and review the pre-filled Zinc library & notes permissions.",
+                            ))
+                            .child(oauth_step(
+                                "2",
+                                "Click Save Key on Zotero to generate your private API key.",
+                            ))
+                            .child(oauth_step(
+                                "3",
+                                "Paste the key and your User ID below, then click Connect & Sync.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().h(px(1.)).bg(theme.border_soft))
+                    .child(
+                        div()
+                            .text_size(px(10. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("API KEY & WEBDAV CREDENTIALS"),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(theme.border_soft)),
+            )
             .child(dialog_field_label(
                 "Zotero API Key",
                 theme,
@@ -2712,6 +5029,22 @@ fn customize_toggle_row(
         .child(toggle_switch(id, checked, theme).on_click(on_toggle))
 }
 
+fn search_field_label(field: &str) -> &'static str {
+    SEARCH_FIELDS
+        .iter()
+        .find(|(id, _)| *id == field)
+        .map(|(_, label)| *label)
+        .unwrap_or("Field")
+}
+
+fn search_op_label(op: &str) -> &'static str {
+    SEARCH_OPERATORS
+        .iter()
+        .find(|(id, _)| *id == op)
+        .map(|(_, label)| *label)
+        .unwrap_or("contains")
+}
+
 fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
     match dialog {
         ActiveDialog::NewCollection { parent_key, .. } => format!("new-col:{parent_key:?}"),
@@ -2721,11 +5054,27 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::TagColorPicker { tag } => format!("tag-color:{tag}"),
         ActiveDialog::ConfirmEmptyTrash { count } => format!("empty-trash:{count}"),
         ActiveDialog::ConfirmDeleteCollection { key, .. } => format!("del-col:{key}"),
+        ActiveDialog::ConfirmDeleteCollectionAndItems { key, .. } => {
+            format!("del-col-items:{key}")
+        }
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
         ActiveDialog::ImportFile => "import-file".into(),
         ActiveDialog::ExportLibrary { scope } => format!("export-lib:{scope}"),
         ActiveDialog::SavedSearchBuilder => "saved-search-builder".into(),
+        ActiveDialog::EditSavedSearch { key } => format!("edit-saved-search:{key}"),
+        ActiveDialog::RenameSavedSearch { key, .. } => format!("rename-saved-search:{key}"),
+        ActiveDialog::RenameTag { tag } => format!("rename-tag:{tag}"),
+        ActiveDialog::MergeTag { tag } => format!("merge-tag:{tag}"),
+        ActiveDialog::CollectionStylePicker { key, tab } => format!("col-style:{key}:{tab}"),
+        ActiveDialog::NewCollectionSection {
+            assign_collection_key,
+        } => format!("new-col-sec:{assign_collection_key:?}"),
+        ActiveDialog::RenameCollectionSection { name } => format!("rename-col-sec:{name}"),
+        ActiveDialog::ShortcutHelp => "shortcut-help".into(),
+        ActiveDialog::DiagnosticReport => "diagnostic-report".into(),
+        ActiveDialog::FirstRun => "first-run".into(),
+        ActiveDialog::SyncStatus => "sync-status".into(),
         ActiveDialog::DuplicateMerge => "duplicate-merge".into(),
         ActiveDialog::PluginManager => "plugin-manager".into(),
         ActiveDialog::ZoteroSignIn => "zotero-sign-in".into(),
@@ -2814,5 +5163,89 @@ fn parse_identifier_seed(raw: &str) -> (&'static str, String) {
         ("preprint", trimmed.to_owned())
     } else {
         ("journalArticle", trimmed.to_owned())
+    }
+}
+
+fn import_placeholder_for_format(fmt: &str) -> &'static str {
+    match fmt {
+        "mendeley" => r"%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop\*.sqlite",
+        "sqlite" => "Path to zotero.sqlite",
+        "bibtex" => "Path to references.bib",
+        "ris" => "Path to references.ris",
+        "csljson" => "Path to library.json (CSL-JSON)",
+        _ => "Path to .bib, .ris, .json, zotero.sqlite, or Mendeley .sqlite",
+    }
+}
+
+fn resolve_import_path(raw: &str, format: &str) -> String {
+    let mut expanded = raw.trim().trim_matches('"').to_owned();
+    if expanded.contains("%LOCALAPPDATA%") {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            expanded = expanded.replace("%LOCALAPPDATA%", &local);
+        }
+    }
+    if expanded.contains("%APPDATA%") {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            expanded = expanded.replace("%APPDATA%", &appdata);
+        }
+    }
+    if format == "mendeley" && (expanded.contains('*') || std::path::Path::new(&expanded).is_dir()) {
+        let dir = if expanded.contains('*') {
+            std::path::Path::new(&expanded)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        } else {
+            Some(std::path::PathBuf::from(&expanded))
+        };
+        if let Some(dir_path) = dir {
+            if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                let mut candidates: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+                    })
+                    .collect();
+                candidates.sort();
+                if let Some(first) = candidates.into_iter().next() {
+                    return first.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    expanded
+}
+
+fn open_browser_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }

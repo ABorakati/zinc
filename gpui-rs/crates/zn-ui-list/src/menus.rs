@@ -21,32 +21,43 @@ pub const SORT_OPTION_KEYS: &[&str] = &[
     "DOI",
 ];
 
+/// Complete 15-column Zotero set for the Classic Table column picker.
 pub const TABLE_PICKER_COLUMNS: &[(&str, &str)] = &[
     ("title", "Title"),
     ("creator", "Creator"),
-    ("itemType", "Item Type"),
     ("year", "Year"),
-    ("publicationTitle", "Publication"),
-    ("publisher", "Publisher"),
-    ("language", "Language"),
-    ("dateAdded", "Date Added"),
-    ("dateModified", "Date Modified"),
-    ("volume", "Volume"),
-    ("issue", "Issue"),
-    ("pages", "Pages"),
+    ("publication", "Publication"),
+    ("itemType", "Item Type"),
     ("citationKey", "Citation Key"),
     ("DOI", "DOI"),
-    ("attachments", "Attachments"),
-    ("notes", "Notes"),
+    ("tags", "Tags"),
+    ("publisher", "Publisher"),
+    ("language", "Language"),
+    ("extra", "Extra"),
+    ("dateAdded", "Date Added"),
+    ("dateModified", "Date Modified"),
+    ("attachmentCount", "Attachments"),
+    ("noteCount", "Notes"),
 ];
 
+/// Normalize legacy column aliases stored in `AppState::visible_columns` to canonical column IDs.
+pub fn canonical_column_id(id: &str) -> &str {
+    match id {
+        "publicationTitle" => "publication",
+        "attachments" => "attachmentCount",
+        "notes" => "noteCount",
+        other => other,
+    }
+}
+
 pub fn column_label(id: &str) -> &'static str {
+    let canon = canonical_column_id(id);
     for &(k, lbl) in TABLE_PICKER_COLUMNS {
-        if k == id {
+        if k == canon {
             return lbl;
         }
     }
-    SortLevel::key_label(id)
+    SortLevel::key_label(canon)
 }
 
 fn action_item(
@@ -365,7 +376,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
     out.push(action_item(
         "Copy Citation",
         Some("copy"),
-        Some("Ctrl+Shift+A"),
+        Some("Ctrl+Shift+C"),
         false,
         false,
         false,
@@ -374,7 +385,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
     out.push(action_item(
         "Copy Bibliography",
         Some("quote"),
-        Some("Ctrl+Shift+C"),
+        Some("Ctrl+Shift+A"),
         false,
         false,
         false,
@@ -468,7 +479,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
                 "Restore from Trash".into()
             },
             Some("rotate-ccw"),
-            None,
+            Some("Del"),
             false,
             false,
             false,
@@ -496,7 +507,11 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
 pub fn column_picker_menu(visible_columns: &[String]) -> Vec<PopupMenuItem> {
     let mut out = vec![PopupMenuItem::Heading("Visible Columns".into())];
     for &(id, label) in TABLE_PICKER_COLUMNS {
-        let checked = visible_columns.iter().any(|c| c == id);
+        let matched = visible_columns
+            .iter()
+            .find(|c| canonical_column_id(c) == id);
+        let checked = matched.is_some();
+        let toggle_id = matched.cloned().unwrap_or_else(|| id.to_owned());
         out.push(action_item(
             label,
             None,
@@ -504,12 +519,12 @@ pub fn column_picker_menu(visible_columns: &[String]) -> Vec<PopupMenuItem> {
             checked,
             false,
             id == "title",
-            MenuAction::ToggleColumn(id.to_owned()),
+            MenuAction::ToggleColumn(toggle_id),
         ));
     }
     out.push(PopupMenuItem::Separator);
     out.push(action_item(
-        "Restore Column Order",
+        "Restore Default Columns",
         Some("rotate-ccw"),
         None,
         false,

@@ -22,6 +22,10 @@ use serde_json::Value;
 
 pub use csl_convert::zotero_item_to_csl_json;
 pub use quickjs_worker::compile_bytecode_cache;
+pub use styles::{
+    StyleCatalogEntry, StyleInfo, install_csl_from_file, install_csl_from_file_to_dir,
+    search_styles, user_styles_dir,
+};
 
 use csl_convert::normalize_item_for_bbt;
 use quickjs_worker::CiteprocWorker;
@@ -174,6 +178,17 @@ impl CiteRuntime {
     /// List available CSL styles as `(id, title)` pairs.
     pub fn available_styles(&self) -> Vec<(String, String)> {
         self.styles.available_styles()
+    }
+
+    /// Return the full catalogue of available CSL styles with category metadata.
+    pub fn style_catalog(&self) -> Vec<StyleCatalogEntry> {
+        self.styles.catalog_entries()
+    }
+
+    /// Search available CSL styles by text query and optional category (`"author-date"`,
+    /// `"numeric"`, `"note"`, or `"all"`).
+    pub fn search_styles(&self, query: &str, category: Option<&str>) -> Vec<StyleCatalogEntry> {
+        self.styles.search_styles(query, category)
     }
 
     /// Compile the discovered `citeproc_commonjs.js` bundle into QuickJS-NG bytecode.
@@ -770,5 +785,212 @@ mod tests {
         let bytes = compile_bytecode_cache("module.exports = { version: '1.0' };")
             .expect("bytecode compilation should succeed");
         assert!(!bytes.is_empty(), "expected non-empty QuickJS bytecode");
+    }
+
+    #[test]
+    fn style_catalogue_has_35_plus_styles_and_supports_search_and_category_filter() {
+        let all = search_styles("", None);
+        assert!(
+            all.len() >= 36,
+            "expected at least 36 catalogue styles, found {}",
+            all.len()
+        );
+
+        // Verify key academic styles exist
+        for expected_id in [
+            "apa",
+            "vancouver",
+            "ieee",
+            "chicago-author-date",
+            "chicago-note-bibliography",
+            "nature",
+            "science",
+            "the-lancet",
+            "bmj",
+            "new-england-journal-of-medicine",
+            "jama",
+            "cell",
+            "plos-one",
+            "mla",
+            "harvard-cite-them-right",
+            "springer-basic-author-date",
+            "elsevier-vancouver",
+            "elsevier-harvard",
+            "american-chemical-society",
+            "american-institute-of-physics",
+            "american-mathematical-society",
+            "royal-society-of-chemistry",
+            "oscola",
+            "bluebook-law-review",
+            "modern-humanities-research-association",
+            "turabian-fullnote-bibliography",
+            "pnas",
+            "frontiers",
+            "mdpi",
+            "american-sociological-association",
+            "american-political-science-association",
+            "american-anthropological-association",
+            "din-1505-2",
+            "associacao-brasileira-de-normas-tecnicas",
+            "china-national-standard-gb-t-7714-2015-numeric",
+            "american-medical-association",
+        ] {
+            assert!(
+                all.iter().any(|s| s.id == expected_id),
+                "missing expected catalogue style '{expected_id}'"
+            );
+        }
+
+        // Category filtering (case-insensitive)
+        let author_date = search_styles("", Some("Author-Date"));
+        let numeric = search_styles("", Some("numeric"));
+        let notes = search_styles("", Some("Note"));
+        assert!(!author_date.is_empty());
+        assert!(!numeric.is_empty());
+        assert!(!notes.is_empty());
+        assert!(author_date.iter().all(|s| s.category == "author-date"));
+        assert!(numeric.iter().all(|s| s.category == "numeric"));
+        assert!(notes.iter().all(|s| s.category == "note"));
+        assert_eq!(search_styles("", Some("all")).len(), all.len());
+
+        // Keyword & abbreviation search
+        let nejm = search_styles("NEJM", None);
+        assert!(
+            nejm.iter()
+                .any(|s| s.id == "new-england-journal-of-medicine"),
+            "NEJM search failed: {nejm:?}"
+        );
+        let legal_notes = search_styles("oscola", Some("note"));
+        assert_eq!(legal_notes.len(), 1);
+        assert_eq!(legal_notes[0].id, "oscola");
+        assert_eq!(legal_notes[0].category_label(), "Note");
+
+        // Runtime instance search matches free function
+        let runtime = CiteRuntime::new();
+        assert!(runtime.style_catalog().len() >= 36);
+        assert!(!runtime.search_styles("lancet", Some("numeric")).is_empty());
+    }
+
+    #[test]
+    fn all_catalogue_styles_format_cleanly_in_both_engines() {
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+        let sample_styles = [
+            "apa",
+            "vancouver",
+            "ieee",
+            "chicago-author-date",
+            "chicago-note-bibliography",
+            "nature",
+            "science",
+            "the-lancet",
+            "bmj",
+            "new-england-journal-of-medicine",
+            "jama",
+            "cell",
+            "plos-one",
+            "mla",
+            "harvard-cite-them-right",
+            "springer-basic-author-date",
+            "elsevier-vancouver",
+            "elsevier-harvard",
+            "american-chemical-society",
+            "american-institute-of-physics",
+            "american-mathematical-society",
+            "royal-society-of-chemistry",
+            "oscola",
+            "bluebook-law-review",
+            "modern-humanities-research-association",
+            "turabian-fullnote-bibliography",
+            "pnas",
+            "frontiers",
+            "mdpi",
+            "american-sociological-association",
+            "american-political-science-association",
+            "american-anthropological-association",
+            "din-1505-2",
+            "associacao-brasileira-de-normas-tecnicas",
+            "china-national-standard-gb-t-7714-2015-numeric",
+            "american-medical-association",
+        ];
+
+        for style_id in sample_styles {
+            for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+                let res = runtime
+                    .format_items(engine, style_id, &items, CiteOutputFormat::Text)
+                    .unwrap_or_else(|e| {
+                        panic!("style '{style_id}' with engine {engine:?} failed: {e}")
+                    });
+                assert!(
+                    !res.citation.trim().is_empty(),
+                    "empty citation for '{style_id}' ({engine:?})"
+                );
+                assert!(
+                    res.bibliography.contains("Smith"),
+                    "missing author in bibliography for '{style_id}' ({engine:?}): {}",
+                    res.bibliography
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn install_csl_from_file_validates_and_copies_to_temp_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "zn_cite_runtime_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dest_dir = base.join("styles");
+        fs::create_dir_all(&src_dir).expect("create src dir");
+
+        let custom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-GB">
+  <info>
+    <title>Custom Surgical Journal Style</title>
+    <id>http://www.zotero.org/styles/custom-surgical-journal</id>
+    <category citation-format="numeric"/>
+    <updated>2025-01-01T00:00:00+00:00</updated>
+  </info>
+  <citation>
+    <layout prefix="[" suffix="]">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <text variable="citation-number" suffix=". "/>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+        let valid_path = src_dir.join("my_upload.csl");
+        fs::write(&valid_path, custom_xml).expect("write valid csl");
+
+        let installed = install_csl_from_file_to_dir(&valid_path, &dest_dir)
+            .expect("valid custom csl should install");
+        assert_eq!(installed.id, "custom-surgical-journal");
+        assert_eq!(installed.title, "Custom Surgical Journal Style");
+        assert_eq!(installed.category, "numeric");
+        assert_eq!(installed.default_locale, "en-GB");
+        assert!(installed.is_custom);
+        let copied = dest_dir.join("custom-surgical-journal.csl");
+        assert!(copied.is_file(), "expected copied file at {}", copied.display());
+
+        // Malformed file should return an Err
+        let invalid_path = src_dir.join("broken.csl");
+        fs::write(&invalid_path, "<html>not a csl style</html>").expect("write invalid csl");
+        let err = install_csl_from_file_to_dir(&invalid_path, &dest_dir)
+            .expect_err("invalid csl should fail validation");
+        assert!(err.contains("<style>"), "unexpected error: {err}");
+
+        // Missing file should return an Err
+        let missing_err = install_csl_from_file_to_dir(&src_dir.join("missing.csl"), &dest_dir)
+            .expect_err("missing csl should fail");
+        assert!(missing_err.contains("not found"), "unexpected error: {missing_err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

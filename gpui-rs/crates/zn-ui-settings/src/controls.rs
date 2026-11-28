@@ -139,22 +139,159 @@ pub fn kbd_cap(keys: &str, theme: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(24.))
+        .h(px(22.))
+        .min_w(px(22.))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(5.))
         .border_1()
+        .border_b_2()
         .border_color(theme.border)
         .bg(theme.muted)
-        .px(px(8.))
+        .px(px(6.))
         .child(
             div()
-                .text_size(px(11. * theme.scale))
+                .font_family(theme.font_mono.clone())
+                .text_size(px(10.5 * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
                 .child(keys.to_owned()),
         )
+}
+
+/// Renders a full shortcut chord (e.g. `"Ctrl+Shift+K"` or `"Ctrl++ / Ctrl+-"`) as crisp `<kbd>`
+/// keycap pills separated by subtle `+` / `/` delimiters.
+pub fn kbd_chord(chord: &str, theme: &ThemeTokens) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(4.));
+
+    let alternatives: Vec<&str> = chord.split(" / ").collect();
+    for (alt_idx, alt) in alternatives.iter().enumerate() {
+        if alt_idx > 0 {
+            row = row.child(
+                div()
+                    .px(px(2.))
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("/"),
+            );
+        }
+        let parts = split_shortcut_keys(alt.trim());
+        for (p_idx, part) in parts.iter().enumerate() {
+            if p_idx > 0 {
+                row = row.child(
+                    div()
+                        .text_size(px(10. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("+"),
+                );
+            }
+            row = row.child(kbd_cap(part, theme));
+        }
+    }
+    row
+}
+
+fn split_shortcut_keys(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if raw == "+" || raw == "-" || raw == "?" {
+        return vec![raw.to_owned()];
+    }
+    if let Some(prefix) = raw.strip_suffix("++") {
+        let mut out: Vec<String> = prefix
+            .split('+')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        out.push("+".to_owned());
+        return out;
+    }
+    if let Some(prefix) = raw.strip_suffix("+-") {
+        let mut out: Vec<String> = prefix
+            .split('+')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        out.push("-".to_owned());
+        return out;
+    }
+    raw.split('+')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Interactive category/filter pill chip (`All | Author-Date | Numeric | Note`).
+pub fn filter_chip(
+    id: impl Into<SharedString>,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+    theme: &ThemeTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = with_alpha(theme.accent, 0.7);
+    let mut chip = div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h(px(24.))
+        .items_center()
+        .gap(px(5.))
+        .rounded_full()
+        .border_1()
+        .px(px(10.))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(theme.primary_tint)
+                .border_color(theme.primary_line)
+        })
+        .when(!active, |d| {
+            d.bg(theme.background)
+                .border_color(theme.border)
+                .hover(move |s| s.bg(hover_bg))
+        })
+        .on_click(move |_ev, window, cx| on_click(window, cx))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.primary_deep
+                } else {
+                    theme.muted_foreground
+                })
+                .whitespace_nowrap()
+                .child(label.to_owned()),
+        );
+
+    if let Some(n) = count {
+        chip = chip.child(
+            div()
+                .text_size(px(10. * theme.scale))
+                .text_color(if active {
+                    theme.primary
+                } else {
+                    with_alpha(theme.muted_foreground, 0.8)
+                })
+                .whitespace_nowrap()
+                .child(n.to_string()),
+        );
+    }
+
+    chip
 }
 
 /// Small pill status badge used across Sync, Integrations, Updates, and Experimental.

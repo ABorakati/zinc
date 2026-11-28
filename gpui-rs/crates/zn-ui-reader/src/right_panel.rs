@@ -3,9 +3,12 @@
 //! Renders four tabs: `References`, `Cited by`, `Figures`, and `Info`, emitting
 //! typed [`RightPanelAction`] callbacks so the host `ReaderView` owns all mutable state.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use gpui::{
-    App, Div, Entity, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, Div, Entity, FontWeight, Hsla, InteractiveElement, ObjectFit, ParentElement, RenderImage,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use serde_json::Value;
 use zn_db::db::items::ItemDetail;
@@ -17,6 +20,7 @@ use zn_ui_theme::{
 use crate::references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
 };
+use crate::session_and_ops::PageOpsSummary;
 
 const PANEL_WIDTH: f32 = 320.0;
 
@@ -67,12 +71,15 @@ impl RightPanelTab {
 pub struct RightPanelProps<'a> {
     pub active_tab: RightPanelTab,
     pub analysis: &'a ReaderDocumentAnalysis,
+    pub figure_thumbs: &'a HashMap<String, Arc<RenderImage>>,
     pub filter_query: &'a str,
     pub hide_in_library: bool,
     pub expanded_ref_index: Option<usize>,
     pub filter_input: Entity<ZnTextInput>,
     pub item_detail: Option<&'a ItemDetail>,
     pub item_title: &'a str,
+    pub page_ops_summary: Option<PageOpsSummary>,
+    pub current_page: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +94,9 @@ pub enum RightPanelAction {
     CopyRefBibtex(ExtractedReference),
     RefreshOnline,
     OpenExternalUrl(String),
+    RotateCurrentPage(i16),
+    ExtractCurrentPage,
+    DeleteCurrentPage,
 }
 
 pub fn render_right_panel(
@@ -1035,7 +1045,8 @@ fn render_figures_tab(
         ));
     } else {
         for (idx, fig) in figures.iter().enumerate() {
-            list = list.child(render_figure_card(idx, fig, theme, on_action.clone()));
+            let thumb = props.figure_thumbs.get(&fig.id).cloned();
+            list = list.child(render_figure_card(idx, fig, thumb, theme, on_action.clone()));
         }
     }
 
@@ -1052,6 +1063,7 @@ fn render_figures_tab(
 fn render_figure_card(
     idx: usize,
     fig: &ExtractedFigure,
+    thumb: Option<Arc<RenderImage>>,
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
@@ -1064,7 +1076,7 @@ fn render_figure_card(
     let page = fig.page_index;
     let hover_bg = with_alpha(theme.foreground, 0.035);
 
-    div()
+    let mut card = div()
         .id(SharedString::from(format!("rp-fig-{idx}")))
         .flex()
         .flex_none()
@@ -1076,7 +1088,7 @@ fn render_figure_card(
         .border_color(theme.border)
         .bg(theme.background)
         .p(px(10.))
-        .gap(px(6.))
+        .gap(px(7.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |_ev, window, cx| {
@@ -1117,13 +1129,37 @@ fn render_figure_card(
                         .whitespace_nowrap()
                         .child("Jump"),
                 ),
-        )
-        .child(
+        );
+
+    if let Some(img_arc) = thumb {
+        card = card.child(
             div()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.foreground)
-                .child(fig.caption.clone()),
-        )
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h(px(136.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(gpui::rgb(0xFFFFFF))
+                .overflow_hidden()
+                .p(px(4.))
+                .child(
+                    img(img_arc)
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        );
+    }
+
+    card.child(
+        div()
+            .text_size(px(12. * theme.scale))
+            .text_color(theme.foreground)
+            .child(fig.caption.clone()),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1195,37 +1231,41 @@ fn render_info_tab(
         .p(px(10.))
         .gap(px(10.));
 
+    let page_ops_card = render_page_ops_card(props, theme, on_action.clone());
+
     let Some(detail) = props.item_detail else {
-        scroll = scroll.child(
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .p(px(12.))
-                .gap(px(6.))
-                .child(
-                    div()
-                        .font_family(theme.font_title.clone())
-                        .text_size(px(14. * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(if props.item_title.trim().is_empty() {
-                            "Untitled Document".to_owned()
-                        } else {
-                            props.item_title.to_owned()
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child("No library metadata record is linked to this document."),
-                ),
-        );
+        scroll = scroll
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_family(theme.font_title.clone())
+                            .text_size(px(14. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(if props.item_title.trim().is_empty() {
+                                "Untitled Document".to_owned()
+                            } else {
+                                props.item_title.to_owned()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No library metadata record is linked to this document."),
+                    ),
+            )
+            .child(page_ops_card);
         return div()
             .flex()
             .flex_1()
@@ -1518,6 +1558,8 @@ fn render_info_tab(
         scroll = scroll.child(notes_card);
     }
 
+    scroll = scroll.child(page_ops_card);
+
     div()
         .flex()
         .flex_1()
@@ -1525,6 +1567,111 @@ fn render_info_tab(
         .min_h_0()
         .w_full()
         .child(scroll)
+}
+
+fn render_page_ops_card(
+    props: &RightPanelProps<'_>,
+    theme: &ThemeTokens,
+    on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let cb_ccw = on_action.clone();
+    let cb_cw = on_action.clone();
+    let cb_extract = on_action.clone();
+    let cb_delete = on_action;
+
+    let mut card = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .p(px(10.))
+        .gap(px(7.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("Page Operations"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Page {}", props.current_page + 1)),
+                ),
+        );
+
+    if let Some(ref summary) = props.page_ops_summary {
+        card = card.child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.secondary_foreground)
+                .child(format!(
+                    "{} pp. · {} · {}",
+                    summary.page_count, summary.dimensions_label, summary.file_size_label
+                )),
+        );
+    }
+
+    let btns = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.))
+        .child(compact_action_pill(
+            "rp-page-rot-ccw",
+            "Rotate CCW",
+            Some("rotate-ccw"),
+            theme.muted,
+            theme.foreground,
+            Some(theme.border),
+            theme,
+            move |_ev, window, cx| cb_ccw(RightPanelAction::RotateCurrentPage(-90), window, cx),
+        ))
+        .child(compact_action_pill(
+            "rp-page-rot-cw",
+            "Rotate CW",
+            Some("rotate-cw"),
+            theme.muted,
+            theme.foreground,
+            Some(theme.border),
+            theme,
+            move |_ev, window, cx| cb_cw(RightPanelAction::RotateCurrentPage(90), window, cx),
+        ))
+        .child(compact_action_pill(
+            "rp-page-extract",
+            "Extract Page",
+            Some("download"),
+            theme.primary_soft,
+            theme.primary_deep,
+            Some(theme.primary_line),
+            theme,
+            move |_ev, window, cx| cb_extract(RightPanelAction::ExtractCurrentPage, window, cx),
+        ))
+        .child(compact_action_pill(
+            "rp-page-delete",
+            "Delete Page",
+            Some("trash-2"),
+            theme.background,
+            theme.destructive,
+            Some(with_alpha(theme.destructive, 0.35)),
+            theme,
+            move |_ev, window, cx| cb_delete(RightPanelAction::DeleteCurrentPage, window, cx),
+        ));
+
+    card.child(btns)
 }
 
 // ------------------------------------------------------------------------------------------------

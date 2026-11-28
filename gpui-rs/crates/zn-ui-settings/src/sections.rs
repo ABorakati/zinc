@@ -12,6 +12,7 @@ pub enum SectionId {
     Integrations,
     Shortcuts,
     Updates,
+    Advanced,
     Experimental,
 }
 
@@ -30,6 +31,7 @@ impl SectionId {
             Self::Integrations => "integrations",
             Self::Shortcuts => "shortcuts",
             Self::Updates => "updates",
+            Self::Advanced => "advanced",
             Self::Experimental => "experimental",
         }
     }
@@ -41,13 +43,14 @@ impl SectionId {
             "sidebars" => Self::Sidebars,
             "layout" => Self::Layout,
             "reader" => Self::Reader,
-            "cite" => Self::Cite,
+            "cite" | "citations" => Self::Cite,
             "sync" => Self::Sync,
             "files" => Self::Files,
             "plugins" => Self::Plugins,
             "integrations" => Self::Integrations,
             "shortcuts" => Self::Shortcuts,
             "updates" => Self::Updates,
+            "advanced" | "maintenance" | "system" => Self::Advanced,
             "experimental" => Self::Experimental,
             _ => Self::Appearance,
         }
@@ -102,15 +105,19 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Cite,
         label: "Cite",
         icon: "quote",
-        description: "Citation engine, default CSL style, and live preview.",
-        keywords: &["cite", "citation", "csl", "hayagriva", "citeproc", "apa", "vancouver", "bibliography"],
+        description: "Citation engine, searchable CSL style catalogue, custom .csl installer, and live preview.",
+        keywords: &[
+            "cite", "citation", "csl", "hayagriva", "citeproc", "apa", "vancouver", "ieee",
+            "chicago", "nature", "lancet", "nejm", "jama", "mla", "harvard", "oscola",
+            "bibliography", "custom",
+        ],
     },
     SectionMeta {
         id: SectionId::Sync,
         label: "Sync",
         icon: "refresh-cw",
-        description: "Keeping this library and Zotero's in step.",
-        keywords: &["sync", "zotero", "cloud", "refresh", "backup"],
+        description: "Zotero OAuth account, conflict policy, WebDAV storage, and sync diagnostics.",
+        keywords: &["sync", "zotero", "oauth", "cloud", "webdav", "conflict", "refresh", "backup"],
     },
     SectionMeta {
         id: SectionId::Files,
@@ -137,15 +144,25 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Shortcuts,
         label: "Shortcuts",
         icon: "keyboard",
-        description: "Keyboard shortcuts for finding, citing, and navigating the library.",
-        keywords: &["keyboard", "shortcuts", "keys", "hotkeys", "bindings", "ctrl"],
+        description: "Searchable keyboard shortcuts across Library, Navigation, Tags, Reader, Notes, and Window.",
+        keywords: &["keyboard", "shortcuts", "keys", "hotkeys", "bindings", "ctrl", "overlay"],
     },
     SectionMeta {
         id: SectionId::Updates,
         label: "Updates",
         icon: "download",
-        description: "Application version, runtime build, and update checks.",
-        keywords: &["updates", "version", "release", "upgrade", "about"],
+        description: "Zinc Native version, release channel, automatic checks, and manual update verification.",
+        keywords: &["updates", "version", "channel", "stable", "beta", "release", "upgrade", "about"],
+    },
+    SectionMeta {
+        id: SectionId::Advanced,
+        label: "Advanced",
+        icon: "wrench",
+        description: "Diagnostic reports, data directory, first-run library setup, and database verification.",
+        keywords: &[
+            "advanced", "maintenance", "diagnostic", "report", "data directory", "explorer",
+            "first run", "setup", "verify", "database", "sqlite", "integrity", "system",
+        ],
     },
     SectionMeta {
         id: SectionId::Experimental,
@@ -434,43 +451,64 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "cite.style",
         section: SectionId::Cite,
-        group: Some("Citation engine"),
-        label: "Default CSL style",
-        description: Some("Style used for Quick Copy, bibliography formatting, and Word citations."),
-        keywords: &["apa", "vancouver", "chicago", "ieee", "harvard", "csl", "style"],
+        group: Some("CSL Style Catalogue"),
+        label: "Searchable CSL style picker",
+        description: Some("Choose from 36+ built-in academic styles or user-installed .csl files for Quick Copy, bibliography formatting, and Word citations."),
+        keywords: &[
+            "apa", "vancouver", "chicago", "ieee", "harvard", "nature", "science", "lancet",
+            "bmj", "nejm", "jama", "cell", "plos", "mla", "springer", "elsevier", "acs", "aip",
+            "ams", "oscola", "bluebook", "mhra", "turabian", "pnas", "frontiers", "mdpi",
+            "asa", "apsa", "aaa", "din", "abnt", "gb/t 7714", "ama", "csl", "style",
+        ],
+    },
+    SettingMeta {
+        id: "cite.install",
+        section: SectionId::Cite,
+        group: Some("CSL Style Catalogue"),
+        label: "Install local .csl…",
+        description: Some("Validate a local CSL 1.0.2 XML file and copy it into %APPDATA%\\zotero-next-gpui\\styles."),
+        keywords: &["install", "custom", "local", "csl", "xml", "import", "style"],
     },
     SettingMeta {
         id: "cite.preview",
         section: SectionId::Cite,
-        group: Some("Preview"),
+        group: Some("Live Preview"),
         label: "Live citation preview",
-        description: Some("In-text citation and bibliography output formatted with your current style and engine."),
-        keywords: &["preview", "bibliography", "in-text", "format", "sample"],
+        description: Some("In-text citation and bibliography output formatted live with your selected style and engine."),
+        keywords: &["preview", "bibliography", "in-text", "format", "sample", "citeproc"],
     },
     // ---- Sync
     SettingMeta {
         id: "sync.account",
         section: SectionId::Sync,
-        group: Some("Zotero account"),
-        label: "Zotero account",
-        description: Some("Sign in with your Zotero API key to synchronize libraries, collections, and notes."),
-        keywords: &["zotero", "account", "sign in", "login", "api key", "sync"],
+        group: Some("Zotero Account"),
+        label: "Zotero account (OAuth)",
+        description: Some("Sign in with Zotero OAuth or an API key to synchronize libraries, collections, and notes."),
+        keywords: &["zotero", "account", "sign in", "oauth", "login", "api key", "sync"],
     },
     SettingMeta {
         id: "sync.status",
         section: SectionId::Sync,
         group: Some("Synchronisation"),
-        label: "Zotero library sync",
-        description: Some("Keep this library in step with your Zotero data folder and reload changes."),
-        keywords: &["sync", "sync now", "status", "zotero", "refresh"],
+        label: "Library sync status & conflicts",
+        description: Some("Synchronise with Zotero now or inspect pending changes and conflict resolution history."),
+        keywords: &["sync", "sync now", "status", "conflicts", "zotero", "refresh"],
+    },
+    SettingMeta {
+        id: "sync.conflict_policy",
+        section: SectionId::Sync,
+        group: Some("Synchronisation"),
+        label: "Sync conflict policy",
+        description: Some("Choose how Zinc resolves an item modified both locally and remotely since the previous sync."),
+        keywords: &["conflict", "policy", "ask", "local", "remote", "both", "merge", "resolution"],
     },
     SettingMeta {
         id: "sync.webdav",
         section: SectionId::Sync,
-        group: Some("File storage"),
+        group: Some("File Storage"),
         label: "WebDAV attachment sync",
         description: Some("Optional WebDAV server for storing synced PDF attachments outside Zotero storage."),
-        keywords: &["webdav", "storage", "attachments", "pdf", "cloud", "sync"],
+        keywords: &["webdav", "storage", "attachments", "pdf", "cloud", "sync", "test"],
     },
     SettingMeta {
         id: "sync.engine",
@@ -549,117 +587,82 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     },
     // ---- Shortcuts
     SettingMeta {
-        id: "shortcuts.find",
+        id: "shortcuts.reference",
         section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Focus quick search",
-        description: None,
-        keywords: &["ctrl+f", "search", "find", "filter"],
-    },
-    SettingMeta {
-        id: "shortcuts.palette",
-        section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Open command palette",
-        description: None,
-        keywords: &["ctrl+shift+k", "command", "palette", "quick jump"],
-    },
-    SettingMeta {
-        id: "shortcuts.sidebar",
-        section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Toggle left sidebar",
-        description: None,
-        keywords: &["ctrl+shift+l", "sidebar", "collections", "panel"],
-    },
-    SettingMeta {
-        id: "shortcuts.theme",
-        section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Toggle light / dark theme",
-        description: None,
-        keywords: &["ctrl+shift+t", "theme", "dark", "light"],
-    },
-    SettingMeta {
-        id: "shortcuts.panes",
-        section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Cycle focus across panes",
-        description: None,
-        keywords: &["f6", "focus", "panes", "navigate"],
-    },
-    SettingMeta {
-        id: "shortcuts.settings",
-        section: SectionId::Shortcuts,
-        group: Some("Finding & Navigation"),
-        label: "Open Settings",
-        description: None,
-        keywords: &["ctrl+,", "settings", "preferences"],
-    },
-    SettingMeta {
-        id: "shortcuts.copy_cite",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Quick Copy citation",
-        description: None,
-        keywords: &["ctrl+shift+a", "copy", "citation"],
-    },
-    SettingMeta {
-        id: "shortcuts.copy_bib",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Quick Copy bibliography",
-        description: None,
-        keywords: &["ctrl+shift+c", "copy", "bibliography"],
-    },
-    SettingMeta {
-        id: "shortcuts.open_pdf",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Open item PDF or primary attachment",
-        description: None,
-        keywords: &["enter", "open", "pdf", "reader"],
-    },
-    SettingMeta {
-        id: "shortcuts.select_all",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Select all items",
-        description: None,
-        keywords: &["ctrl+a", "select all"],
-    },
-    SettingMeta {
-        id: "shortcuts.trash",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Move selected items to Trash",
-        description: None,
-        keywords: &["delete", "trash", "remove"],
-    },
-    SettingMeta {
-        id: "shortcuts.color_tags",
-        section: SectionId::Shortcuts,
-        group: Some("Citing & Items"),
-        label: "Toggle coloured tag at position 1–9",
-        description: None,
-        keywords: &["1-9", "tags", "colour", "color"],
+        group: None,
+        label: "Keyboard shortcuts reference",
+        description: Some("Filter shortcuts by action or keycap across Library, Navigation, Tags 1–9, Reader, Notes, and Window/Layout."),
+        keywords: &[
+            "keyboard", "shortcuts", "overlay", "help", "library", "navigation", "tags", "1-9",
+            "reader", "notes", "window", "layout", "ctrl+f", "ctrl+shift+k", "ctrl+shift+a",
+            "ctrl+shift+c", "ctrl+n", "ctrl+a", "delete", "enter", "f6", "ctrl+,",
+        ],
     },
     // ---- Updates
     SettingMeta {
         id: "updates.version",
         section: SectionId::Updates,
-        group: None,
-        label: "Version",
+        group: Some("Release"),
+        label: "Current version",
         description: Some("The version and native runtime architecture of this Zinc build."),
-        keywords: &["version", "0.1.0", "gpui", "subsecond", "rust", "about"],
+        keywords: &["version", "0.1.0", "zinc native", "gpui", "subsecond", "rust", "about"],
+    },
+    SettingMeta {
+        id: "updates.channel",
+        section: SectionId::Updates,
+        group: Some("Release"),
+        label: "Update channel",
+        description: Some("Stable receives verified releases; Beta receives early GPUI parity updates."),
+        keywords: &["channel", "stable", "beta", "release", "track"],
+    },
+    SettingMeta {
+        id: "updates.auto_check",
+        section: SectionId::Updates,
+        group: Some("Checks"),
+        label: "Automatic update check",
+        description: Some("Check for signed Zinc Native updates on startup and once daily."),
+        keywords: &["automatic", "auto", "check", "daily", "startup", "updates"],
     },
     SettingMeta {
         id: "updates.check",
         section: SectionId::Updates,
-        group: None,
+        group: Some("Checks"),
         label: "Check for updates",
         description: Some("Updates are cryptographically signed and verified before installation."),
         keywords: &["check", "update", "upgrade", "latest", "release"],
+    },
+    // ---- Advanced & Maintenance
+    SettingMeta {
+        id: "advanced.diagnostics",
+        section: SectionId::Advanced,
+        group: Some("Diagnostics & Setup"),
+        label: "Diagnostic report",
+        description: Some("Generate a structured snapshot of database health, runtime engines, translators, and active services."),
+        keywords: &["diagnostic", "report", "health", "troubleshoot", "logs", "debug"],
+    },
+    SettingMeta {
+        id: "advanced.first_run",
+        section: SectionId::Advanced,
+        group: Some("Diagnostics & Setup"),
+        label: "First-run library setup",
+        description: Some("Open the onboarding wizard to link an existing Zotero library or initialize a new library folder."),
+        keywords: &["first run", "setup", "wizard", "onboarding", "zotero", "migrate"],
+    },
+    SettingMeta {
+        id: "advanced.data_dir",
+        section: SectionId::Advanced,
+        group: Some("Data & Maintenance"),
+        label: "Data directory",
+        description: Some("Reveal the local folder storing your SQLite library, attachments, preferences, and custom CSL styles."),
+        keywords: &["data directory", "folder", "explorer", "appdata", "open", "storage", "path"],
+    },
+    SettingMeta {
+        id: "advanced.verify_db",
+        section: SectionId::Advanced,
+        group: Some("Data & Maintenance"),
+        label: "Verify library database",
+        description: Some("Verify SQLite file integrity, reload library indices, and confirm item, collection, and tag counts."),
+        keywords: &["verify", "database", "sqlite", "integrity", "check", "maintenance", "repair"],
     },
     // ---- Experimental
     SettingMeta {
@@ -677,6 +680,226 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "In-process Rust engines",
         description: Some("Zero-copy native crates compiled directly into the GPUI desktop binary."),
         keywords: &["zn-db", "zn-search", "zn-cite", "zn-notes", "zn-pdf", "zn-pdf-annot", "rust", "native"],
+    },
+];
+
+pub struct ShortcutEntry {
+    pub group: &'static str,
+    pub label: &'static str,
+    pub keys: &'static str,
+    pub keywords: &'static str,
+}
+
+pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
+    // ---- Library
+    ShortcutEntry {
+        group: "Library",
+        label: "New item",
+        keys: "Ctrl+N",
+        keywords: "create add item reference",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Add item by identifier (DOI / ISBN / PMID)",
+        keys: "Ctrl+Shift+I",
+        keywords: "doi isbn pmid arxiv magic wand identifier",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Quick Copy citation",
+        keys: "Ctrl+Shift+A",
+        keywords: "copy cite in-text citation",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Quick Copy bibliography",
+        keys: "Ctrl+Shift+C",
+        keywords: "copy bibliography reference",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Import library file (BibTeX / RIS / CSL-JSON)",
+        keys: "Ctrl+Shift+M",
+        keywords: "import bibtex ris csl json",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Export library or collection",
+        keys: "Ctrl+Shift+E",
+        keywords: "export bibtex ris csl",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Open item PDF or primary attachment",
+        keys: "Enter",
+        keywords: "open pdf epub attachment reader",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Select all items",
+        keys: "Ctrl+A",
+        keywords: "select all items",
+    },
+    ShortcutEntry {
+        group: "Library",
+        label: "Move selected items to Trash",
+        keys: "Delete",
+        keywords: "trash delete remove",
+    },
+    // ---- Navigation
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Focus quick search",
+        keys: "Ctrl+F",
+        keywords: "search find filter",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Open command palette",
+        keys: "Ctrl+Shift+K",
+        keywords: "command palette quick jump",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Move through items or sidebar rows",
+        keys: "Up / Down",
+        keywords: "arrow move next previous",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Extend item selection",
+        keys: "Shift+Up / Shift+Down",
+        keywords: "select range multi-select",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Collapse / expand attachments or collection",
+        keys: "Left / Right",
+        keywords: "tree expand collapse children",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Jump to first / last row",
+        keys: "Home / End",
+        keywords: "top bottom first last",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Cycle focus across panes",
+        keys: "F6",
+        keywords: "focus pane sidebar list inspector",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Open Settings",
+        keys: "Ctrl+,",
+        keywords: "settings preferences options",
+    },
+    // ---- Tags 1-9
+    ShortcutEntry {
+        group: "Tags 1–9",
+        label: "Toggle coloured tag at position 1–9",
+        keys: "1–9",
+        keywords: "tags colour color slot quick tag",
+    },
+    ShortcutEntry {
+        group: "Tags 1–9",
+        label: "Focus tag filter box",
+        keys: "Ctrl+Shift+G",
+        keywords: "tag selector filter",
+    },
+    ShortcutEntry {
+        group: "Tags 1–9",
+        label: "Clear active search or tag filter",
+        keys: "Esc",
+        keywords: "clear reset filter escape",
+    },
+    // ---- Reader
+    ShortcutEntry {
+        group: "Reader",
+        label: "Zoom PDF in / out",
+        keys: "Ctrl++ / Ctrl+-",
+        keywords: "zoom scale pdf magnify",
+    },
+    ShortcutEntry {
+        group: "Reader",
+        label: "Fit PDF to page width",
+        keys: "Ctrl+0",
+        keywords: "fit width zoom reset pdf",
+    },
+    ShortcutEntry {
+        group: "Reader",
+        label: "Previous / next PDF page",
+        keys: "PageUp / PageDown",
+        keywords: "page scroll navigate pdf",
+    },
+    ShortcutEntry {
+        group: "Reader",
+        label: "Toggle highlight annotation tool",
+        keys: "H",
+        keywords: "highlight annotate pdf",
+    },
+    ShortcutEntry {
+        group: "Reader",
+        label: "Toggle reflowed Reading view",
+        keys: "Ctrl+Shift+R",
+        keywords: "reading view reflow article pdf",
+    },
+    ShortcutEntry {
+        group: "Reader",
+        label: "Close active reader tab",
+        keys: "Ctrl+W",
+        keywords: "close tab pdf reader",
+    },
+    // ---- Notes
+    ShortcutEntry {
+        group: "Notes",
+        label: "Create child note for selected item",
+        keys: "Ctrl+Shift+N",
+        keywords: "note markdown child add",
+    },
+    ShortcutEntry {
+        group: "Notes",
+        label: "Bold / italic in note editor",
+        keys: "Ctrl+B / Ctrl+I",
+        keywords: "bold italic formatting markdown",
+    },
+    ShortcutEntry {
+        group: "Notes",
+        label: "Save note edits",
+        keys: "Ctrl+S",
+        keywords: "save note persist",
+    },
+    // ---- Window / Layout
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Toggle left sidebar",
+        keys: "Ctrl+Shift+L",
+        keywords: "sidebar collections left panel",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Toggle right item pane",
+        keys: "Ctrl+Shift+P",
+        keywords: "item pane inspector details right",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Toggle light / dark theme",
+        keys: "Ctrl+Shift+T",
+        keywords: "theme light dark appearance",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Synchronise library now",
+        keys: "Ctrl+Shift+Y",
+        keywords: "sync zotero refresh",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Open Keyboard Shortcuts overlay",
+        keys: "?",
+        keywords: "shortcuts help overlay cheat sheet",
     },
 ];
 
@@ -745,20 +968,24 @@ pub fn total_match_count(tokens: &[String]) -> usize {
         .count()
 }
 
-pub fn shortcut_keys_for_setting(setting_id: &str) -> &'static str {
-    match setting_id {
-        "shortcuts.find" => "Ctrl+F",
-        "shortcuts.palette" => "Ctrl+Shift+K",
-        "shortcuts.sidebar" => "Ctrl+Shift+L",
-        "shortcuts.theme" => "Ctrl+Shift+T",
-        "shortcuts.panes" => "F6",
-        "shortcuts.settings" => "Ctrl+,",
-        "shortcuts.copy_cite" => "Ctrl+Shift+A",
-        "shortcuts.copy_bib" => "Ctrl+Shift+C",
-        "shortcuts.open_pdf" => "Enter",
-        "shortcuts.select_all" => "Ctrl+A",
-        "shortcuts.trash" => "Delete",
-        "shortcuts.color_tags" => "1–9",
-        _ => "",
+pub fn matching_shortcuts(query: &str) -> Vec<&'static ShortcutEntry> {
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return ALL_SHORTCUTS.iter().collect();
     }
+    ALL_SHORTCUTS
+        .iter()
+        .filter(|sc| {
+            let group = sc.group.to_ascii_lowercase();
+            let label = sc.label.to_ascii_lowercase();
+            let keys = sc.keys.to_ascii_lowercase();
+            let kw = sc.keywords.to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                group.contains(tok)
+                    || label.contains(tok)
+                    || keys.contains(tok)
+                    || kw.contains(tok)
+            })
+        })
+        .collect()
 }

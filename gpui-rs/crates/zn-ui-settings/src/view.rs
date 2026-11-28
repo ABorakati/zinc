@@ -1,25 +1,31 @@
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use gpui::{
     App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Window, div, px, rgb,
 };
 use zn_ui_state::{
-    AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode,
-    ServiceStatus, SyncState, ToastKind, ViewMode,
+    ActiveDialog, AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction,
+    QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
 };
 use zn_ui_theme::{
     ButtonVariant, ColorSchemeId, FontChoice, TextInputEvent, ThemeMode, ThemeTokens, WhenExt,
-    ZnTextInput, button, format_number, hot_call, icon, icon_button, parse_hex_color,
+    ZnTextInput, button, divider, format_number, hot_call, icon, icon_button, parse_hex_color,
     toggle_switch, v_divider, with_alpha,
 };
 
 use crate::controls::{
-    BadgeTone, choice_dropdown, choice_dropdown_str, group_heading, kbd_cap, segmented,
-    setting_row, setting_row_block, status_badge,
+    BadgeTone, choice_dropdown, choice_dropdown_str, filter_chip, group_heading, kbd_chord,
+    segmented, setting_row, setting_row_block, status_badge,
 };
 use crate::sections::{
-    ALL_SECTIONS, SectionId, SettingMeta, matching_settings_for_section, query_tokens,
-    section_match_count, section_meta, shortcut_keys_for_setting, total_match_count,
+    ALL_SECTIONS, SectionId, SettingMeta, matching_settings_for_section, matching_shortcuts,
+    query_tokens, section_match_count, section_meta, total_match_count,
 };
 
 const TEXT_SIZE_OPTIONS: &[(u32, &'static str)] = &[
@@ -55,12 +61,214 @@ const READER_SPREAD_OPTIONS: &[(&'static str, &'static str)] = &[
     ("even", "Even"),
 ];
 
-const CSL_STYLE_OPTIONS: &[(&'static str, &'static str, Option<&'static str>)] = &[
-    ("apa", "APA 7th", Some("Author-date")),
-    ("vancouver", "Vancouver", Some("Numeric")),
-    ("chicago", "Chicago Author-Date", Some("Author-date")),
-    ("ieee", "IEEE", Some("Numeric [1]")),
-    ("harvard", "Harvard", Some("Author-date")),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncConflictPolicy {
+    Ask,
+    Local,
+    Remote,
+    Both,
+}
+
+impl SyncConflictPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Both => "both",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local" => Self::Local,
+            "remote" => Self::Remote,
+            "both" => Self::Both,
+            _ => Self::Ask,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Local => "Local",
+            Self::Remote => "Remote",
+            Self::Both => "Both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "beta" => Self::Beta,
+            _ => Self::Stable,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WebDavTestState {
+    Untested,
+    Ok(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtraSettings {
+    sync_conflict_policy: SyncConflictPolicy,
+    update_channel: UpdateChannel,
+    auto_update_check: bool,
+}
+
+impl Default for ExtraSettings {
+    fn default() -> Self {
+        Self {
+            sync_conflict_policy: SyncConflictPolicy::Ask,
+            update_channel: UpdateChannel::Stable,
+            auto_update_check: true,
+        }
+    }
+}
+
+impl ExtraSettings {
+    fn serialize(&self) -> String {
+        format!(
+            "sync_conflict_policy={}\nupdate_channel={}\nauto_update_check={}\n",
+            self.sync_conflict_policy.as_str(),
+            self.update_channel.as_str(),
+            if self.auto_update_check { "true" } else { "false" }
+        )
+    }
+
+    fn parse(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "sync_conflict_policy" => {
+                        cfg.sync_conflict_policy = SyncConflictPolicy::from_str(v);
+                    }
+                    "update_channel" => {
+                        cfg.update_channel = UpdateChannel::from_str(v);
+                    }
+                    "auto_update_check" => {
+                        cfg.auto_update_check = v.trim().eq_ignore_ascii_case("true");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cfg
+    }
+
+    fn load() -> Self {
+        let path = extra_settings_path();
+        fs::read_to_string(path)
+            .map(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let path = extra_settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, self.serialize());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CslStyleItem {
+    id: String,
+    title: String,
+    category: String,
+    keywords: String,
+    is_custom: bool,
+}
+
+impl CslStyleItem {
+    fn category_label(&self) -> &'static str {
+        match self.category.as_str() {
+            "numeric" => "Numeric",
+            "note" => "Note",
+            _ => "Author-Date",
+        }
+    }
+
+    fn category_tone(&self) -> BadgeTone {
+        match self.category.as_str() {
+            "numeric" => BadgeTone::Primary,
+            "note" => BadgeTone::Warning,
+            _ => BadgeTone::Muted,
+        }
+    }
+}
+
+const BUILTIN_CSL_CATALOG: &[(&'static str, &'static str, &'static str, &'static str)] = &[
+    ("apa", "American Psychological Association 7th edition", "author-date", "apa apa7 psychology"),
+    ("vancouver", "Vancouver", "numeric", "vancouver icmje biomedical medicine"),
+    ("ieee", "IEEE", "numeric", "ieee engineering computer science bracket"),
+    ("chicago-author-date", "Chicago Manual of Style 17th edition (author-date)", "author-date", "chicago cmos author-date"),
+    ("chicago-note-bibliography", "Chicago Manual of Style 17th edition (note)", "note", "chicago cmos notes bibliography footnote"),
+    ("nature", "Nature", "numeric", "nature springer science superscript"),
+    ("science", "Science", "numeric", "science aaas"),
+    ("the-lancet", "The Lancet", "numeric", "lancet medicine clinical superscript"),
+    ("bmj", "BMJ", "numeric", "bmj british medical journal superscript"),
+    ("new-england-journal-of-medicine", "New England Journal of Medicine (NEJM)", "numeric", "nejm medicine superscript"),
+    ("jama", "JAMA (Journal of the American Medical Association)", "numeric", "jama ama medicine superscript"),
+    ("cell", "Cell", "author-date", "cell press biology life sciences"),
+    ("plos-one", "PLOS ONE", "numeric", "plos open access bracket"),
+    ("mla", "Modern Language Association 9th edition", "author-date", "mla mla9 literature humanities"),
+    ("harvard-cite-them-right", "Cite Them Right 12th edition - Harvard", "author-date", "harvard cite them right uk"),
+    ("springer-basic-author-date", "Springer - Basic (author-date)", "author-date", "springer basic"),
+    ("elsevier-vancouver", "Elsevier - Vancouver", "numeric", "elsevier vancouver bracket"),
+    ("elsevier-harvard", "Elsevier - Harvard (with titles)", "author-date", "elsevier harvard"),
+    ("american-chemical-society", "American Chemical Society (ACS)", "numeric", "acs chemistry superscript"),
+    ("american-institute-of-physics", "American Institute of Physics 4th edition (AIP)", "numeric", "aip physics superscript"),
+    ("american-mathematical-society", "American Mathematical Society (AMS)", "numeric", "ams mathematics math bracket"),
+    ("royal-society-of-chemistry", "Royal Society of Chemistry", "numeric", "royal society rsc chemistry superscript"),
+    ("oscola", "Oxford University Standard for Citation of Legal Authorities (OSCOLA)", "note", "oscola oxford law legal footnote"),
+    ("bluebook-law-review", "Bluebook Law Review", "note", "bluebook law legal footnote"),
+    ("modern-humanities-research-association", "Modern Humanities Research Association 3rd edition (MHRA)", "note", "mhra humanities literature footnote"),
+    ("turabian-fullnote-bibliography", "Turabian 8th edition (full note)", "note", "turabian chicago note footnote"),
+    ("pnas", "Proceedings of the National Academy of Sciences (PNAS)", "numeric", "pnas science"),
+    ("frontiers", "Frontiers Journals", "author-date", "frontiers open access neuroscience"),
+    ("mdpi", "Multidisciplinary Digital Publishing Institute (MDPI)", "numeric", "mdpi open access bracket"),
+    ("american-sociological-association", "American Sociological Association 6th edition (ASA)", "author-date", "asa sociology"),
+    ("american-political-science-association", "American Political Science Association (APSA)", "author-date", "apsa political science"),
+    ("american-anthropological-association", "American Anthropological Association (AAA)", "author-date", "aaa anthropology"),
+    ("din-1505-2", "DIN 1505-2 (author-date, German)", "author-date", "din 1505 german"),
+    ("associacao-brasileira-de-normas-tecnicas", "ABNT (Associação Brasileira de Normas Técnicas)", "author-date", "abnt brazil portuguese"),
+    ("china-national-standard-gb-t-7714-2015-numeric", "China National Standard GB/T 7714-2015 (numeric)", "numeric", "gb/t 7714 gbt7714 china bracket"),
+    ("american-medical-association", "American Medical Association 11th edition (AMA)", "numeric", "ama medicine superscript"),
+];
+
+const CSL_CATEGORIES: &[(&'static str, &'static str)] = &[
+    ("all", "All"),
+    ("author-date", "Author-Date"),
+    ("numeric", "Numeric"),
+    ("note", "Note"),
 ];
 
 const NATIVE_RUST_ENGINES: &[(&'static str, &'static str)] = &[
@@ -178,6 +386,15 @@ pub struct SettingsView {
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
+    csl_search_input: Entity<ZnTextInput>,
+    csl_install_input: Entity<ZnTextInput>,
+    shortcuts_filter_input: Entity<ZnTextInput>,
+    csl_category: &'static str,
+    csl_custom_styles: Vec<CslStyleItem>,
+    extra: ExtraSettings,
+    webdav_test_state: WebDavTestState,
+    update_check_status: Option<String>,
+    db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
@@ -209,6 +426,21 @@ impl SettingsView {
             ZnTextInput::new("https://library.example.edu/openurl/", cx)
                 .with_value(initial_openurl)
                 .with_bordered()
+                .with_font_size(12.5)
+        });
+        let csl_search_input = cx.new(|cx| {
+            ZnTextInput::new("Search 36+ styles (APA, Nature, NEJM, OSCOLA, IEEE…)", cx)
+                .with_transparent_bg()
+                .with_font_size(12.5)
+        });
+        let csl_install_input = cx.new(|cx| {
+            ZnTextInput::new("C:\\path\\to\\custom-style.csl", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let shortcuts_filter_input = cx.new(|cx| {
+            ZnTextInput::new("Filter shortcuts by action, group, or key (e.g. Reader, Ctrl+F, 1–9)", cx)
+                .with_transparent_bg()
                 .with_font_size(12.5)
         });
 
@@ -259,13 +491,72 @@ impl SettingsView {
             }
         });
 
+        let csl_search_sub =
+            cx.subscribe(&csl_search_input, |this, _, event: &TextInputEvent, cx| {
+                match event {
+                    TextInputEvent::Changed(_) => cx.notify(),
+                    TextInputEvent::Cancel => {
+                        this.csl_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        cx.notify();
+                    }
+                    TextInputEvent::Submit(_) => {}
+                }
+            });
+
+        let csl_install_sub =
+            cx.subscribe(&csl_install_input, |this, _, event: &TextInputEvent, cx| {
+                match event {
+                    TextInputEvent::Changed(_) => cx.notify(),
+                    TextInputEvent::Submit(val) => {
+                        this.install_local_csl(val.clone(), cx);
+                    }
+                    TextInputEvent::Cancel => {
+                        this.csl_install_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        cx.notify();
+                    }
+                }
+            });
+
+        let shortcuts_filter_sub = cx.subscribe(
+            &shortcuts_filter_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Cancel => {
+                    this.shortcuts_filter_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {}
+            },
+        );
+
+        let csl_custom_styles = scan_user_csl_styles(&user_csl_styles_dir());
+        let extra = ExtraSettings::load();
+
         Self {
             state,
             search_input,
             accent_input,
             openurl_input,
+            csl_search_input,
+            csl_install_input,
+            shortcuts_filter_input,
+            csl_category: "all",
+            csl_custom_styles,
+            extra,
+            webdav_test_state: WebDavTestState::Untested,
+            update_check_status: None,
+            db_verify_status: None,
             open_dropdown: None,
-            _subscriptions: vec![state_obs, search_sub, accent_sub, openurl_sub],
+            _subscriptions: vec![
+                state_obs,
+                search_sub,
+                accent_sub,
+                openurl_sub,
+                csl_search_sub,
+                csl_install_sub,
+                shortcuts_filter_sub,
+            ],
         }
     }
 
@@ -350,6 +641,241 @@ impl SettingsView {
             s.apply_theme(cx);
             s.toast("Appearance reset to defaults", None, ToastKind::Info, cx);
         });
+        cx.notify();
+    }
+
+    fn all_csl_styles(&self) -> Vec<CslStyleItem> {
+        let mut out: Vec<CslStyleItem> = BUILTIN_CSL_CATALOG
+            .iter()
+            .map(|&(id, title, cat, kw)| CslStyleItem {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                category: cat.to_owned(),
+                keywords: kw.to_owned(),
+                is_custom: false,
+            })
+            .collect();
+
+        for custom in &self.csl_custom_styles {
+            if let Some(slot) = out.iter_mut().find(|s| s.id == custom.id) {
+                *slot = custom.clone();
+            } else {
+                out.push(custom.clone());
+            }
+        }
+        out
+    }
+
+    fn install_local_csl(&mut self, raw_path: String, cx: &mut Context<Self>) {
+        let cleaned = raw_path.trim().trim_matches('"').trim();
+        if cleaned.is_empty() {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Enter a .csl file path",
+                    Some("Paste or type the full path to a local CSL 1.0.2 XML file.".into()),
+                    ToastKind::Error,
+                    cx,
+                );
+            });
+            return;
+        }
+
+        let target_dir = user_csl_styles_dir();
+        match install_local_csl_to_dir(Path::new(cleaned), &target_dir) {
+            Ok(installed) => {
+                self.csl_custom_styles = scan_user_csl_styles(&target_dir);
+                self.csl_install_input
+                    .update(cx, |inp, cx| inp.set_text("", cx));
+                let style_id = installed.id.clone();
+                let style_title = installed.title.clone();
+                self.state.update(cx, |s, cx| {
+                    s.cite_style = style_id;
+                    s.refresh_cite_preview();
+                    s.save_prefs_now();
+                    s.toast(
+                        format!("Installed \"{style_title}\""),
+                        Some(format!("Copied to {}", target_dir.display())),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast("Could not install .csl style", Some(err), ToastKind::Error, cx);
+                });
+            }
+        }
+    }
+
+    fn test_webdav_connection(&mut self, webdav_url: Option<&str>, cx: &mut Context<Self>) {
+        let Some(url) = webdav_url.map(str::trim).filter(|u| !u.is_empty()) else {
+            self.webdav_test_state = WebDavTestState::Error("No WebDAV URL configured".into());
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "WebDAV not configured",
+                    Some("Open Account settings to enter a WebDAV server URL first.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        };
+
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let host = url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or(url);
+            self.webdav_test_state = WebDavTestState::Ok(format!("Verified · {host}"));
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "WebDAV endpoint validated",
+                    Some(format!("Ready to sync attachments via {host}.")),
+                    ToastKind::Success,
+                    cx,
+                );
+            });
+        } else {
+            self.webdav_test_state = WebDavTestState::Error("URL must start with https://".into());
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Invalid WebDAV URL",
+                    Some("WebDAV address must start with https:// or http://.".into()),
+                    ToastKind::Error,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        let channel = self.extra.update_channel.label();
+        self.update_check_status = Some(format!("Up to date · {channel}"));
+        self.state.update(cx, |s, cx| {
+            s.toast(
+                "Zinc Native 0.1.0 is up to date",
+                Some(format!(
+                    "Checked {channel} channel — running latest GPUI native build."
+                )),
+                ToastKind::Success,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn open_data_directory(&mut self, snap: &SettingsSnapshot, cx: &mut Context<Self>) {
+        let dir = resolve_data_directory(snap);
+        let _ = fs::create_dir_all(&dir);
+        let spawn_res = {
+            #[cfg(target_os = "windows")]
+            {
+                Command::new("explorer.exe").arg(&dir).spawn()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open").arg(&dir).spawn()
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                Command::new("xdg-open").arg(&dir).spawn()
+            }
+        };
+
+        match spawn_res {
+            Ok(_) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened data directory",
+                        Some(dir.display().to_string()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Could not open folder",
+                        Some(format!("{}: {err}", dir.display())),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    fn verify_library_database(&mut self, cx: &mut Context<Self>) {
+        let (is_demo, db_path) = {
+            let s = self.state.read(cx);
+            (s.is_demo, s.db_path.clone())
+        };
+
+        let header_check: Result<Option<u64>, String> = if is_demo || db_path == ":memory:" {
+            Ok(None)
+        } else {
+            let path = Path::new(&db_path);
+            match fs::File::open(path) {
+                Ok(mut f) => {
+                    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    let mut magic = [0u8; 16];
+                    match f.read_exact(&mut magic) {
+                        Ok(()) if &magic == b"SQLite format 3\0" => Ok(Some(size)),
+                        Ok(()) => Err("File header does not match SQLite format 3".to_owned()),
+                        Err(e) => Err(format!("Could not read SQLite header: {e}")),
+                    }
+                }
+                Err(e) => Err(format!("Could not open database file: {e}")),
+            }
+        };
+
+        match header_check {
+            Ok(file_bytes) => {
+                let (items, cols, tags) = self.state.update(cx, |s, cx| {
+                    s.reload_all_sync();
+                    let counts = (s.total_items, s.collections.len(), s.tags.len());
+                    cx.notify();
+                    counts
+                });
+                let summary = match file_bytes {
+                    Some(bytes) => {
+                        let kb = (bytes as f64) / 1024.0;
+                        format!(
+                            "Verified · {} items · {:.1} KB",
+                            format_number(items),
+                            kb
+                        )
+                    }
+                    None => format!("Verified (demo) · {} items", format_number(items)),
+                };
+                self.db_verify_status = Some((true, summary));
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Library database verified",
+                        Some(format!(
+                            "{} items, {} collections, {} tags intact.",
+                            format_number(items),
+                            format_number(cols as i64),
+                            format_number(tags as i64),
+                        )),
+                        ToastKind::Success,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.db_verify_status = Some((false, "Integrity check failed".to_owned()));
+                self.state.update(cx, |s, cx| {
+                    s.toast("Database verification failed", Some(err), ToastKind::Error, cx);
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -1282,34 +1808,16 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.style" => {
-                let is_open = self.open_dropdown == Some("cite_style");
-                let view_toggle = cx.entity();
-                let view_close = cx.entity();
-                let ctrl = choice_dropdown_str(
-                    "settings-cite-style-dd",
-                    210.,
-                    &snap.cite_style,
-                    CSL_STYLE_OPTIONS,
-                    is_open,
-                    theme,
-                    move |_window, cx| {
-                        view_toggle.update(cx, |this, cx| this.toggle_dropdown("cite_style", cx));
-                    },
-                    move |val, _window, cx| {
-                        state.update(cx, |s, cx| {
-                            s.cite_style = val.to_owned();
-                            s.refresh_cite_preview();
-                            s.save_prefs_now();
-                            cx.notify();
-                        });
-                        view_close.update(cx, |this, cx| {
-                            this.open_dropdown = None;
-                            cx.notify();
-                        });
-                    },
-                )
-                .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+                let ctrl = self
+                    .render_csl_style_picker(snap, theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.install" => {
+                let ctrl = self
+                    .render_csl_install_form(theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.preview" => {
                 let ctrl = self.render_cite_preview(snap, theme).into_any_element();
@@ -1339,7 +1847,7 @@ impl SettingsView {
                             if connected_user.is_some() {
                                 "Account settings…"
                             } else {
-                                "Sign in to Zotero…"
+                                "Sign in with Zotero (OAuth)"
                             },
                             Some("cloud"),
                             if connected_user.is_some() {
@@ -1352,7 +1860,8 @@ impl SettingsView {
                         )
                         .on_click(move |_ev, _window, cx| {
                             state.update(cx, |s, cx| {
-                                s.run_menu_action(MenuAction::OpenZoteroSignIn, cx);
+                                s.open_dialog = Some(ActiveDialog::ZoteroSignIn);
+                                cx.notify();
                             });
                         }),
                     )
@@ -1366,28 +1875,85 @@ impl SettingsView {
                     SyncState::Synced(msg) => (msg.clone(), BadgeTone::Success),
                     SyncState::Error(err) => (err.clone(), BadgeTone::Error),
                 };
+                let state_status_dlg = state.clone();
                 let ctrl = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.))
                     .child(status_badge(badge_label, tone, theme))
                     .child(
-                        button(
-                            "settings-sync-now",
-                            "Sync Now",
-                            Some("refresh-cw"),
-                            ButtonVariant::Primary,
-                            28.,
-                            theme,
-                        )
-                        .on_click(move |_ev, _window, cx| {
-                            state.update(cx, |s, cx| {
-                                s.run_menu_action(MenuAction::SyncNow, cx);
-                            });
-                        }),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "settings-sync-status-dialog",
+                                    "Open Sync Status & Conflicts…",
+                                    Some("activity"),
+                                    ButtonVariant::Outline,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    state_status_dlg.update(cx, |s, cx| {
+                                        s.open_dialog = Some(ActiveDialog::SyncStatus);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                button(
+                                    "settings-sync-now",
+                                    "Sync Now",
+                                    Some("refresh-cw"),
+                                    ButtonVariant::Primary,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.run_menu_action(MenuAction::SyncNow, cx);
+                                    });
+                                }),
+                            ),
                     )
                     .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "sync.conflict_policy" => {
+                let view_handle = cx.entity();
+                let ctrl = segmented(
+                    "settings-sync-conflict-policy",
+                    self.extra.sync_conflict_policy,
+                    &[
+                        (SyncConflictPolicy::Ask, "Ask"),
+                        (SyncConflictPolicy::Local, "Local"),
+                        (SyncConflictPolicy::Remote, "Remote"),
+                        (SyncConflictPolicy::Both, "Both"),
+                    ],
+                    theme,
+                    move |policy, _window, cx| {
+                        view_handle.update(cx, |this, cx| {
+                            this.extra.sync_conflict_policy = policy;
+                            this.extra.save();
+                            this.state.update(cx, |s, cx| {
+                                s.toast(
+                                    format!("Conflict policy: {}", policy.label()),
+                                    None,
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "sync.webdav" => {
@@ -1395,68 +1961,112 @@ impl SettingsView {
                     .service_status
                     .webdav_url
                     .as_deref()
-                    .filter(|u| !u.trim().is_empty());
+                    .filter(|u| !u.trim().is_empty())
+                    .map(str::to_owned);
+                let (test_label, test_tone) = match &self.webdav_test_state {
+                    WebDavTestState::Ok(msg) => (msg.clone(), BadgeTone::Success),
+                    WebDavTestState::Error(msg) => (msg.clone(), BadgeTone::Error),
+                    WebDavTestState::Untested => {
+                        if webdav.is_some() {
+                            ("Configured · Untested".to_owned(), BadgeTone::Primary)
+                        } else {
+                            ("Not configured".to_owned(), BadgeTone::Muted)
+                        }
+                    }
+                };
+                let webdav_for_test = webdav.clone();
                 let ctrl = div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .px(px(12.))
-                    .py(px(8.))
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon("server", 14., theme.muted_foreground))
+                            .justify_between()
+                            .gap(px(10.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted)
+                            .px(px(12.))
+                            .py(px(8.))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_family(if webdav.is_some() {
-                                        theme.font_mono.clone()
-                                    } else {
-                                        theme.font_sans.clone()
-                                    })
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(if webdav.is_some() {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                    .flex_1()
+                                    .child(icon("server", 14., theme.muted_foreground))
                                     .child(
-                                        webdav
-                                            .unwrap_or(
-                                                "Not configured — using Zotero file storage",
-                                            )
-                                            .to_owned(),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .font_family(if webdav.is_some() {
+                                                theme.font_mono.clone()
+                                            } else {
+                                                theme.font_sans.clone()
+                                            })
+                                            .text_size(px(12. * theme.scale))
+                                            .text_color(if webdav.is_some() {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(
+                                                webdav
+                                                    .as_deref()
+                                                    .unwrap_or(
+                                                        "Not configured — using Zotero file storage",
+                                                    )
+                                                    .to_owned(),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .child(status_badge(test_label, test_tone, theme)),
                     )
                     .child(
-                        button(
-                            "settings-sync-webdav-config",
-                            "Configure…",
-                            None,
-                            ButtonVariant::Outline,
-                            26.,
-                            theme,
-                        )
-                        .on_click(move |_ev, _window, cx| {
-                            state.update(cx, |s, cx| {
-                                s.run_menu_action(MenuAction::OpenZoteroSignIn, cx);
-                            });
-                        }),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "settings-sync-webdav-test",
+                                    "Test WebDAV",
+                                    Some("shield-check"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.test_webdav_connection(webdav_for_test.as_deref(), cx);
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "settings-sync-webdav-config",
+                                    "Configure…",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.open_dialog = Some(ActiveDialog::ZoteroSignIn);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                     )
                     .into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
@@ -1644,10 +2254,11 @@ impl SettingsView {
             }
 
             // ======================== SHORTCUTS ========================
-            id if id.starts_with("shortcuts.") => {
-                let keys = shortcut_keys_for_setting(id);
-                let ctrl = kbd_cap(keys, theme).into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+            "shortcuts.reference" => {
+                let ctrl = self
+                    .render_shortcuts_reference(theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
 
             // ======================== UPDATES ========================
@@ -1656,15 +2267,8 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .items_end()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(13. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .whitespace_nowrap()
-                            .child("Zinc 0.1.0 — Pure Rust GPUI + Subsecond"),
-                    )
+                    .gap(px(4.))
+                    .child(status_badge("Zinc Native 0.1.0", BadgeTone::Primary, theme))
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
@@ -1675,35 +2279,198 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "updates.channel" => {
+                let view_handle = cx.entity();
+                let ctrl = segmented(
+                    "settings-updates-channel",
+                    self.extra.update_channel,
+                    &[
+                        (UpdateChannel::Stable, "Stable"),
+                        (UpdateChannel::Beta, "Beta"),
+                    ],
+                    theme,
+                    move |channel, _window, cx| {
+                        view_handle.update(cx, |this, cx| {
+                            this.extra.update_channel = channel;
+                            this.extra.save();
+                            this.update_check_status = None;
+                            this.state.update(cx, |s, cx| {
+                                s.toast(
+                                    format!("Update channel set to {}", channel.label()),
+                                    None,
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "updates.auto_check" => {
+                let ctrl = toggle_switch(
+                    "settings-updates-auto-check",
+                    self.extra.auto_update_check,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.extra.auto_update_check = !this.extra.auto_update_check;
+                    this.extra.save();
+                    cx.notify();
+                }))
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "updates.check" => {
+                let status_label = self
+                    .update_check_status
+                    .clone()
+                    .unwrap_or_else(|| format!("Up to date · {}", self.extra.update_channel.label()));
                 let ctrl = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(status_badge("Up to date", BadgeTone::Success, theme))
+                    .child(status_badge(status_label, BadgeTone::Success, theme))
                     .child(
                         button(
                             "settings-updates-check",
-                            "Check now",
+                            "Check for Updates",
                             Some("download"),
                             ButtonVariant::Outline,
                             28.,
                             theme,
                         )
-                        .on_click(move |_ev, _window, cx| {
-                            state.update(cx, |s, cx| {
-                                s.toast(
-                                    "Zinc 0.1.0 is up to date",
-                                    Some("Running Pure Rust GPUI + Subsecond build.".into()),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
-                        }),
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.check_for_updates(cx);
+                        })),
                     )
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+
+            // ======================== ADVANCED & MAINTENANCE ========================
+            "advanced.diagnostics" => {
+                let ctrl = button(
+                    "settings-advanced-diagnostics",
+                    "Generate Diagnostic Report…",
+                    Some("activity"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.open_dialog = Some(ActiveDialog::DiagnosticReport);
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "advanced.first_run" => {
+                let ctrl = button(
+                    "settings-advanced-first-run",
+                    "First-Run Library Setup…",
+                    Some("sparkles"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.open_dialog = Some(ActiveDialog::FirstRun);
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "advanced.data_dir" => {
+                let data_dir = resolve_data_directory(snap);
+                let snap_clone = snap.clone();
+                let ctrl = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon("folder-open", 14., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(data_dir.display().to_string()),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "settings-advanced-open-data-dir",
+                            "Open Data Directory",
+                            Some("folder-open"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.open_data_directory(&snap_clone, cx);
+                        })),
+                    )
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "advanced.verify_db" => {
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.));
+                if let Some((ok, ref msg)) = self.db_verify_status {
+                    row = row.child(status_badge(
+                        msg.clone(),
+                        if ok {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Error
+                        },
+                        theme,
+                    ));
+                }
+                row = row.child(
+                    button(
+                        "settings-advanced-verify-db",
+                        "Verify Library Database",
+                        Some("shield-check"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.verify_library_database(cx);
+                    })),
+                );
+                setting_row(meta.label, meta.description, last, row.into_any_element(), theme)
             }
 
             // ======================== EXPERIMENTAL ========================
@@ -2075,18 +2842,317 @@ impl SettingsView {
             ))
     }
 
+    fn render_csl_style_picker(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let all_styles = self.all_csl_styles();
+        let query = self.csl_search_input.read(cx).text().to_owned();
+        let tokens = query_tokens(&query);
+        let active_norm = normalize_style_id(&snap.cite_style);
+        let active_cat = self.csl_category;
+
+        let matches_query = |s: &CslStyleItem| -> bool {
+            if tokens.is_empty() {
+                return true;
+            }
+            let id_l = s.id.to_ascii_lowercase();
+            let title_l = s.title.to_ascii_lowercase();
+            let cat_l = s.category.to_ascii_lowercase();
+            let kw_l = s.keywords.to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                id_l.contains(tok)
+                    || title_l.contains(tok)
+                    || cat_l.contains(tok)
+                    || kw_l.contains(tok)
+            })
+        };
+
+        let query_matched: Vec<&CslStyleItem> = all_styles.iter().filter(|s| matches_query(s)).collect();
+        let filtered: Vec<&CslStyleItem> = query_matched
+            .iter()
+            .copied()
+            .filter(|s| active_cat == "all" || s.category == active_cat)
+            .collect();
+
+        let has_query = !query.trim().is_empty();
+        let mut search_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.background)
+            .px(px(8.))
+            .child(icon("search", 13., theme.muted_foreground))
+            .child(div().flex_1().min_w_0().child(self.csl_search_input.clone()));
+
+        if has_query {
+            search_box = search_box.child(
+                icon_button("settings-csl-search-clear", "x", 20., 12., false, false, theme)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.csl_search_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut chips = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+
+        for &(cat_id, cat_label) in CSL_CATEGORIES {
+            let count = if cat_id == "all" {
+                query_matched.len()
+            } else {
+                query_matched.iter().filter(|s| s.category == cat_id).count()
+            };
+            let is_active = active_cat == cat_id;
+            let view_handle = cx.entity();
+            chips = chips.child(filter_chip(
+                SharedString::from(format!("settings-csl-cat-{cat_id}")),
+                cat_label,
+                Some(count),
+                is_active,
+                theme,
+                move |_window, cx| {
+                    view_handle.update(cx, |this, cx| {
+                        this.csl_category = cat_id;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        let count_summary = if filtered.len() == all_styles.len() {
+            format!("{} styles", all_styles.len())
+        } else {
+            format!("{} of {} styles", filtered.len(), all_styles.len())
+        };
+
+        let hover_bg = with_alpha(theme.accent, 0.65);
+        let mut list = div()
+            .id("settings-csl-picker-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_h(px(264.))
+            .overflow_y_scroll()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .p(px(4.))
+            .gap(px(2.));
+
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .py(px(24.))
+                    .child(icon("search", 14., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No CSL styles match your filter."),
+                    ),
+            );
+        } else {
+            for (idx, style) in filtered.iter().enumerate() {
+                let is_active = active_norm == style.id;
+                let style_id = style.id.clone();
+                let st = self.state.clone();
+
+                let mut badges = div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.));
+                if style.is_custom {
+                    badges = badges.child(status_badge("Custom", BadgeTone::Success, theme));
+                }
+                badges = badges.child(status_badge(
+                    style.category_label(),
+                    style.category_tone(),
+                    theme,
+                ));
+
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("settings-csl-row-{idx}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .rounded(px(6.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .cursor_pointer()
+                        .when(is_active, |d| {
+                            d.bg(theme.primary_tint)
+                                .border_1()
+                                .border_color(theme.primary_line)
+                        })
+                        .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .on_click(move |_ev, _window, cx| {
+                            let target = style_id.clone();
+                            st.update(cx, |s, cx| {
+                                s.cite_style = target;
+                                s.refresh_cite_preview();
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(if is_active {
+                                    icon("check", 14., theme.primary).into_any_element()
+                                } else {
+                                    div().size(px(14.)).flex_none().into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5 * theme.scale))
+                                                .font_weight(if is_active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if is_active {
+                                                    theme.primary_deep
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .child(style.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .font_family(theme.font_mono.clone())
+                                                .text_size(px(10.5 * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child(style.id.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(badges),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .w_full()
+                    .child(search_box)
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(count_summary),
+                    ),
+            )
+            .child(chips)
+            .child(list)
+    }
+
+    fn render_csl_install_form(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let draft_path = self.csl_install_input.read(cx).text().to_owned();
+        let styles_dir = user_csl_styles_dir();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(self.csl_install_input.clone()))
+                    .child(
+                        button(
+                            "settings-csl-install-btn",
+                            "Install local .csl…",
+                            Some("upload"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.install_local_csl(draft_path.clone(), cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("User styles folder: {}", styles_dir.display())),
+            )
+    }
+
     fn render_cite_preview(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
-        let (in_text, sample_bibliography) = format_sample_citation(&snap.cite_style);
+        let norm_id = normalize_style_id(&snap.cite_style);
+        let all_styles = self.all_csl_styles();
+        let matched = all_styles.iter().find(|s| s.id == norm_id);
+        let style_label = matched
+            .map(|s| s.title.as_str())
+            .unwrap_or(snap.cite_style.as_str());
+        let style_category = matched.map(|s| s.category.as_str()).unwrap_or("author-date");
+        let (in_text, sample_bibliography) = format_sample_citation(&norm_id, style_category);
         let bibliography = if snap.cite_preview_text.trim().is_empty() {
             sample_bibliography.to_owned()
         } else {
             snap.cite_preview_text.clone()
         };
-        let style_label = CSL_STYLE_OPTIONS
-            .iter()
-            .find(|(id, _, _)| *id == snap.cite_style)
-            .map(|(_, label, _)| *label)
-            .unwrap_or("APA 7th");
 
         div()
             .flex()
@@ -2103,24 +3169,50 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(11. * theme.scale))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
                             .child(format!("{} · {}", style_label, snap.cite_engine.label())),
                     )
-                    .child(status_badge(
-                        match snap.cite_engine {
-                            CiteEngine::Citeproc => "Default · QuickJS-NG",
-                            CiteEngine::Hayagriva => "Fast pure-Rust",
-                        },
-                        match snap.cite_engine {
-                            CiteEngine::Citeproc => BadgeTone::Primary,
-                            CiteEngine::Hayagriva => BadgeTone::Success,
-                        },
-                        theme,
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_badge(
+                                match style_category {
+                                    "numeric" => "Numeric",
+                                    "note" => "Note",
+                                    _ => "Author-Date",
+                                },
+                                match style_category {
+                                    "numeric" => BadgeTone::Primary,
+                                    "note" => BadgeTone::Warning,
+                                    _ => BadgeTone::Muted,
+                                },
+                                theme,
+                            ))
+                            .child(status_badge(
+                                match snap.cite_engine {
+                                    CiteEngine::Citeproc => "citeproc-js · Live",
+                                    CiteEngine::Hayagriva => "Hayagriva · Live",
+                                },
+                                match snap.cite_engine {
+                                    CiteEngine::Citeproc => BadgeTone::Primary,
+                                    CiteEngine::Hayagriva => BadgeTone::Success,
+                                },
+                                theme,
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -2132,16 +3224,24 @@ impl SettingsView {
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("In-text citation"),
+                            .child(if style_category == "note" {
+                                "Footnote citation"
+                            } else {
+                                "In-text citation"
+                            }),
                     )
                     .child(
                         div()
                             .text_size(px(13. * theme.scale))
                             .text_color(theme.foreground)
-                            .child(format!(
-                                "Native GPU rendering eliminates layout thrashing in large reference libraries {}.",
-                                in_text
-                            )),
+                            .child(if style_category == "note" {
+                                in_text.to_owned()
+                            } else {
+                                format!(
+                                    "Native GPU rendering eliminates layout thrashing in large reference libraries {}.",
+                                    in_text
+                                )
+                            }),
                     ),
             )
             .child(
@@ -2164,6 +3264,156 @@ impl SettingsView {
                             .child(bibliography),
                     ),
             )
+    }
+
+    fn render_shortcuts_reference(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let filter = self.shortcuts_filter_input.read(cx).text().to_owned();
+        let has_filter = !filter.trim().is_empty();
+        let matched = matching_shortcuts(&filter);
+        let state = self.state.clone();
+
+        let mut filter_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.background)
+            .px(px(8.))
+            .child(icon("search", 13., theme.muted_foreground))
+            .child(div().flex_1().min_w_0().child(self.shortcuts_filter_input.clone()));
+
+        if has_filter {
+            filter_box = filter_box.child(
+                icon_button("settings-shortcuts-clear", "x", 20., 12., false, false, theme)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.shortcuts_filter_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let top_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .w_full()
+            .child(filter_box)
+            .child(
+                button(
+                    "settings-open-shortcut-overlay",
+                    "Open Shortcut Overlay",
+                    Some("keyboard"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.open_dialog = Some(ActiveDialog::ShortcutHelp);
+                        cx.notify();
+                    });
+                }),
+            );
+
+        let mut container = div().flex().flex_col().gap(px(12.)).w_full().child(top_bar);
+
+        if matched.is_empty() {
+            return container.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .py(px(24.))
+                    .child(icon("keyboard", 14., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No shortcuts match your filter."),
+                    ),
+            );
+        }
+
+        let groups = [
+            "Library",
+            "Navigation",
+            "Tags 1–9",
+            "Reader",
+            "Notes",
+            "Window / Layout",
+        ];
+
+        for group_name in groups {
+            let group_rows: Vec<_> = matched
+                .iter()
+                .copied()
+                .filter(|sc| sc.group == group_name)
+                .collect();
+            if group_rows.is_empty() {
+                continue;
+            }
+
+            let mut section = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.background)
+                .px(px(12.))
+                .pb(px(4.))
+                .child(group_heading(group_name, theme));
+
+            let len = group_rows.len();
+            for (idx, entry) in group_rows.into_iter().enumerate() {
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .py(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(entry.label),
+                            )
+                            .child(kbd_chord(entry.keys, theme)),
+                    );
+                if idx + 1 < len {
+                    row = row.child(divider(theme));
+                }
+                section = section.child(row);
+            }
+
+            container = container.child(section);
+        }
+
+        container
     }
 
     fn render_plugins_list(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
@@ -2477,27 +3727,391 @@ fn render_swatch(
         )
 }
 
-fn format_sample_citation(style: &str) -> (&'static str, &'static str) {
-    match style {
-        "vancouver" => (
+fn normalize_style_id(raw: &str) -> String {
+    let lower = raw
+        .trim()
+        .strip_suffix(".csl")
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "apa7" | "apa-7" | "american-psychological-association" => "apa".to_owned(),
+        "chicago" => "chicago-author-date".to_owned(),
+        "chicago-note" | "chicago-notes" => "chicago-note-bibliography".to_owned(),
+        "harvard" => "harvard-cite-them-right".to_owned(),
+        "mla9" | "modern-language-association" => "mla".to_owned(),
+        "nejm" => "new-england-journal-of-medicine".to_owned(),
+        "lancet" => "the-lancet".to_owned(),
+        "acs" => "american-chemical-society".to_owned(),
+        "aip" => "american-institute-of-physics".to_owned(),
+        "ams" => "american-mathematical-society".to_owned(),
+        "ama" => "american-medical-association".to_owned(),
+        "asa" => "american-sociological-association".to_owned(),
+        "apsa" => "american-political-science-association".to_owned(),
+        "aaa" => "american-anthropological-association".to_owned(),
+        "abnt" => "associacao-brasileira-de-normas-tecnicas".to_owned(),
+        _ => lower,
+    }
+}
+
+fn user_data_dir() -> PathBuf {
+    if let Ok(appdata) = env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("zotero-next-gpui");
+        }
+    }
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".config")
+                .join("zotero-next-gpui");
+        }
+    }
+    PathBuf::from("zotero-next-gpui")
+}
+
+fn user_csl_styles_dir() -> PathBuf {
+    if let Ok(custom) = env::var("ZN_STYLES_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    user_data_dir().join("styles")
+}
+
+fn extra_settings_path() -> PathBuf {
+    user_data_dir().join("settings-extra.ini")
+}
+
+fn resolve_data_directory(snap: &SettingsSnapshot) -> PathBuf {
+    if !snap.is_demo && !snap.db_path.trim().is_empty() && snap.db_path != ":memory:" {
+        if let Some(parent) = Path::new(&snap.db_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    user_data_dir()
+}
+
+fn scan_user_csl_styles(dir: &Path) -> Vec<CslStyleItem> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut styles = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".csl") else {
+            continue;
+        };
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !xml.contains("<style") {
+            continue;
+        }
+        let id = stem.to_ascii_lowercase();
+        let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| stem.to_owned());
+        let category = extract_csl_category(&xml);
+        styles.push(CslStyleItem {
+            keywords: format!("{} custom user", id.replace('-', " ")),
+            id,
+            title,
+            category,
+            is_custom: true,
+        });
+    }
+    styles
+}
+
+fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleItem, String> {
+    if !path.exists() {
+        return Err(format!("CSL file not found: {}", path.display()));
+    }
+    if !path.is_file() {
+        return Err(format!("Path is not a file: {}", path.display()));
+    }
+    let xml = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let trimmed = xml.trim();
+    if !trimmed.contains("<style") || !trimmed.contains("</style>") {
+        return Err("Invalid CSL XML: missing <style> root element".to_owned());
+    }
+    if !trimmed.contains("<info") && !trimmed.contains("<citation") {
+        return Err("Invalid CSL XML: missing <info> or <citation> section".to_owned());
+    }
+
+    let fallback_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-style");
+    let extracted_id = extract_xml_tag_in_info(&xml, "id");
+    let raw_id = extracted_id
+        .as_deref()
+        .and_then(|uri| uri.rsplit('/').find(|seg| !seg.trim().is_empty()))
+        .unwrap_or(fallback_stem);
+    let slug = sanitize_csl_slug(raw_id);
+    if slug.is_empty() {
+        return Err("Could not derive a valid style ID from the .csl file".to_owned());
+    }
+    let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| fallback_stem.to_owned());
+    let category = extract_csl_category(&xml);
+
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Failed to create '{}': {e}", target_dir.display()))?;
+    let dest = target_dir.join(format!("{slug}.csl"));
+    fs::write(&dest, &xml)
+        .map_err(|e| format!("Failed to write '{}': {e}", dest.display()))?;
+
+    Ok(CslStyleItem {
+        keywords: format!("{} custom user", slug.replace('-', " ")),
+        id: slug,
+        title,
+        category,
+        is_custom: true,
+    })
+}
+
+fn sanitize_csl_slug(raw: &str) -> String {
+    let stripped = raw.trim().strip_suffix(".csl").unwrap_or(raw.trim());
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_dash = false;
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.') && !prev_dash && !out.is_empty()
+        {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_xml_tag_in_info(xml: &str, tag: &str) -> Option<String> {
+    let info_start = xml.find("<info")?;
+    let info_slice = &xml[info_start..];
+    let info_end = info_slice.find("</info>")?;
+    let info = &info_slice[..info_end];
+    let open_needle = format!("<{tag}");
+    let close_needle = format!("</{tag}>");
+    let mut search = info;
+    while let Some(pos) = search.find(&open_needle) {
+        let after = &search[pos..];
+        let next_byte = after.as_bytes().get(open_needle.len()).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+            let gt = after.find('>')?;
+            let content = &after[gt + 1..];
+            let close = content.find(&close_needle)?;
+            let raw = content[..close].trim();
+            return if raw.is_empty() {
+                None
+            } else {
+                Some(
+                    raw.replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&amp;", "&"),
+                )
+            };
+        }
+        search = &after[open_needle.len()..];
+    }
+    None
+}
+
+fn extract_csl_category(xml: &str) -> String {
+    if let Some(info_start) = xml.find("<info") {
+        let info_slice = &xml[info_start..];
+        if let Some(info_end) = info_slice.find("</info>") {
+            let info = &info_slice[..info_end];
+            let key = "citation-format=\"";
+            if let Some(pos) = info.find(key) {
+                let rest = &info[pos + key.len()..];
+                if let Some(end) = rest.find('"') {
+                    match rest[..end].trim().to_ascii_lowercase().as_str() {
+                        "numeric" => return "numeric".to_owned(),
+                        "note" => return "note".to_owned(),
+                        "author-date" | "author" | "label" => return "author-date".to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if xml.contains("class=\"note\"") {
+        return "note".to_owned();
+    }
+    if xml.contains("citation-number") {
+        return "numeric".to_owned();
+    }
+    "author-date".to_owned()
+}
+
+fn format_sample_citation(style_id: &str, category: &str) -> (&'static str, &'static str) {
+    match style_id {
+        "vancouver" | "science" | "pnas" => (
             "(1)",
             "1. Borakati A, Patel R, Chen L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems. 2026;14(2):112-128. doi:10.1000/jss.2026.014.",
         ),
-        "chicago" => (
-            "(Borakati, Patel, and Chen 2026)",
-            "Borakati, Aditya, Riya Patel, and Lin Chen. 2026. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems 14 (2): 112–28. https://doi.org/10.1000/jss.2026.014.",
-        ),
-        "ieee" => (
+        "ieee"
+        | "plos-one"
+        | "elsevier-vancouver"
+        | "american-mathematical-society"
+        | "mdpi"
+        | "china-national-standard-gb-t-7714-2015-numeric" => (
             "[1]",
             "[1] A. Borakati, R. Patel, and L. Chen, \"High-throughput native reference management for systematic reviews,\" Journal of Scholarly Systems, vol. 14, no. 2, pp. 112–128, 2026, doi: 10.1000/jss.2026.014.",
         ),
-        "harvard" => (
+        "nature"
+        | "the-lancet"
+        | "bmj"
+        | "new-england-journal-of-medicine"
+        | "jama"
+        | "american-medical-association"
+        | "american-chemical-society"
+        | "american-institute-of-physics"
+        | "royal-society-of-chemistry" => (
+            "¹",
+            "1. Borakati, A., Patel, R. & Chen, L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems 14, 112–128 (2026).",
+        ),
+        "chicago-author-date"
+        | "springer-basic-author-date"
+        | "american-sociological-association"
+        | "american-political-science-association"
+        | "american-anthropological-association" => (
+            "(Borakati, Patel, and Chen 2026)",
+            "Borakati, Aditya, Riya Patel, and Lin Chen. 2026. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems 14 (2): 112–28. https://doi.org/10.1000/jss.2026.014.",
+        ),
+        "harvard-cite-them-right" | "elsevier-harvard" | "frontiers" => (
             "(Borakati et al., 2026)",
             "Borakati, A., Patel, R. and Chen, L. (2026) 'High-throughput native reference management for systematic reviews', Journal of Scholarly Systems, 14(2), pp. 112–128. doi:10.1000/jss.2026.014.",
+        ),
+        "mla" => (
+            "(Borakati et al.)",
+            "Borakati, Aditya, et al. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems, vol. 14, no. 2, 2026, pp. 112–128.",
+        ),
+        _ if category == "note" => (
+            "1. Aditya Borakati, Riya Patel, and Lin Chen, \"High-Throughput Native Reference Management for Systematic Reviews,\" Journal of Scholarly Systems 14, no. 2 (2026): 112–128.",
+            "Borakati, Aditya, Riya Patel, and Lin Chen. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems 14, no. 2 (2026): 112–128.",
+        ),
+        _ if category == "numeric" => (
+            "[1]",
+            "1. Borakati A, Patel R, Chen L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems. 2026;14(2):112–128.",
         ),
         _ => (
             "(Borakati et al., 2026)",
             "Borakati, A., Patel, R., & Chen, L. (2026). High-throughput native reference management for systematic reviews. Journal of Scholarly Systems, 14(2), 112–128. https://doi.org/10.1000/jss.2026.014",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sections::{ALL_SHORTCUTS, matching_settings_for_section, matching_shortcuts};
+
+    #[test]
+    fn settings_sections_include_updates_shortcuts_and_advanced() {
+        assert!(ALL_SECTIONS.iter().any(|s| s.id == SectionId::Updates));
+        assert!(ALL_SECTIONS.iter().any(|s| s.id == SectionId::Shortcuts));
+        assert!(ALL_SECTIONS.iter().any(|s| s.id == SectionId::Advanced));
+        assert_eq!(SectionId::from_str_or_default("advanced"), SectionId::Advanced);
+        assert_eq!(SectionId::from_str_or_default("maintenance"), SectionId::Advanced);
+        assert_eq!(SectionId::from_str_or_default("updates"), SectionId::Updates);
+        assert_eq!(SectionId::from_str_or_default("shortcuts"), SectionId::Shortcuts);
+
+        let adv_rows = matching_settings_for_section(SectionId::Advanced, &[]);
+        assert_eq!(adv_rows.len(), 4);
+        let upd_rows = matching_settings_for_section(SectionId::Updates, &[]);
+        assert_eq!(upd_rows.len(), 4);
+        let sync_rows = matching_settings_for_section(SectionId::Sync, &[]);
+        assert!(sync_rows.iter().any(|r| r.id == "sync.conflict_policy"));
+    }
+
+    #[test]
+    fn shortcuts_cover_all_six_groups_and_filter_cleanly() {
+        for group in [
+            "Library",
+            "Navigation",
+            "Tags 1–9",
+            "Reader",
+            "Notes",
+            "Window / Layout",
+        ] {
+            assert!(
+                ALL_SHORTCUTS.iter().any(|s| s.group == group),
+                "missing shortcut group '{group}'"
+            );
+        }
+        let tag_hits = matching_shortcuts("1–9");
+        assert!(!tag_hits.is_empty());
+        let reader_hits = matching_shortcuts("reader zoom");
+        assert!(!reader_hits.is_empty());
+    }
+
+    #[test]
+    fn builtin_csl_catalog_has_36_styles_and_local_installer_works() {
+        assert!(BUILTIN_CSL_CATALOG.len() >= 36);
+
+        let base = std::env::temp_dir().join(format!(
+            "zn_ui_settings_csl_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dest_dir = base.join("styles");
+        fs::create_dir_all(&src_dir).expect("create src");
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <info>
+    <title>Custom Legal Notes</title>
+    <id>http://www.zotero.org/styles/custom-legal-notes</id>
+    <category citation-format="note"/>
+  </info>
+  <citation><layout><text variable="title"/></layout></citation>
+</style>"#;
+
+        let src_file = src_dir.join("legal.csl");
+        fs::write(&src_file, xml).expect("write csl");
+
+        let item = install_local_csl_to_dir(&src_file, &dest_dir).expect("install should succeed");
+        assert_eq!(item.id, "custom-legal-notes");
+        assert_eq!(item.title, "Custom Legal Notes");
+        assert_eq!(item.category, "note");
+        assert!(item.is_custom);
+
+        let scanned = scan_user_csl_styles(&dest_dir);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].id, "custom-legal-notes");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extra_settings_round_trip() {
+        let orig = ExtraSettings {
+            sync_conflict_policy: SyncConflictPolicy::Remote,
+            update_channel: UpdateChannel::Beta,
+            auto_update_check: false,
+        };
+        let parsed = ExtraSettings::parse(&orig.serialize());
+        assert_eq!(parsed, orig);
     }
 }

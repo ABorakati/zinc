@@ -189,6 +189,21 @@ pub struct PageSection {
     pub paragraphs: Vec<String>,
 }
 
+/// Target of a native PDF `/Link` annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PdfLinkTarget {
+    Uri(String),
+    Page { page: usize, y_frac: Option<f32> },
+}
+
+/// Native PDF `/Link` annotation extracted from a page's `/Annots` dictionary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativePdfLink {
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub target: PdfLinkTarget,
+}
+
 /// Parsed, thread-safe PDF document metadata, text layers, outline, and annotations.
 pub struct PdfDocumentData {
     pub bytes: Arc<Vec<u8>>,
@@ -540,22 +555,60 @@ impl PdfDocumentData {
         }
         sections
     }
+
+    /// Render `page_index` at `scale` and crop `rect` (normalized top-left `[0, 1]` coordinates)
+    /// with 2% padding clamped to page image bounds, returning a GPUI `RenderImage` (BGRA8).
+    pub fn crop_region_image(
+        &self,
+        page_index: usize,
+        rect: NormalizedRect,
+        scale: f32,
+    ) -> Option<Arc<RenderImage>> {
+        let (w, h, bgra) = rasterize_page_bgra(
+            &self.bytes,
+            page_index,
+            scale,
+            0,
+            PageAppearance::Normal,
+        )?;
+        crop_region_from_bgra(w, h, &bgra, rect)
+    }
+
+    /// Extract native PDF `/Link` annotations (URI links and internal page GoTo destinations)
+    /// from page `/Annots` dictionaries using `hayro-syntax`.
+    pub fn extract_pdf_links(&self) -> Vec<Vec<NativePdfLink>> {
+        let page_count = self.page_count();
+        if self.bytes.is_empty() || page_count == 0 {
+            return vec![Vec::new(); page_count];
+        }
+        let bytes = Arc::clone(&self.bytes);
+        catch_unwind(AssertUnwindSafe(move || {
+            let Ok(pdf) = Pdf::new(bytes) else {
+                return vec![Vec::new(); page_count];
+            };
+            extract_native_pdf_links(&pdf, page_count)
+        }))
+        .unwrap_or_else(|_| vec![Vec::new(); page_count])
+    }
 }
 
-/// Rasterize one PDF page at `scale` (device px / pt) with `rotation` and `appearance` directly into a GPUI `RenderImage` (BGRA8).
-pub fn rasterize_page(
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation` and `appearance`
+/// into raw BGRA8 pixels `(width, height, bgra_bytes)`.
+pub fn rasterize_page_bgra(
     bytes: &Arc<Vec<u8>>,
     page_index: usize,
     scale: f32,
     rotation: u16,
     appearance: PageAppearance,
-) -> Option<Arc<RenderImage>> {
+) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.is_empty() {
-        return render_placeholder_sheet(612, 792, appearance);
+        let mut buf = vec![255u8; 612 * 792 * 4];
+        recolor_rgba_to_bgra(&mut buf, appearance);
+        return Some((612, 792, buf));
     }
 
     let bytes_clone = Arc::clone(bytes);
-    let rendered = catch_unwind(AssertUnwindSafe(move || {
+    catch_unwind(AssertUnwindSafe(move || {
         let pdf = Pdf::new(bytes_clone).ok()?;
         let pages = pdf.pages();
         let page = pages.get(page_index)?;
@@ -572,13 +625,21 @@ pub fn rasterize_page(
             270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
             _ => Affine::IDENTITY,
         };
-        let transform = Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
+        let transform =
+            Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
 
         let cache = RenderCache::new();
         let interp_settings = InterpreterSettings::default();
         let render_settings = RenderSettings::default();
         let mut ctx = RenderContext::new(fw as u16, fh as u16);
-        render_into(page, &cache, &interp_settings, &render_settings, &mut ctx, transform);
+        render_into(
+            page,
+            &cache,
+            &interp_settings,
+            &render_settings,
+            &mut ctx,
+            transform,
+        );
         ctx.flush();
 
         let mut pm = Pixmap::new(ctx.width(), ctx.height());
@@ -599,9 +660,91 @@ pub fn rasterize_page(
         Some((w, h, buf))
     }))
     .ok()
-    .flatten();
+    .flatten()
+}
 
-    let (w, h, bgra_bytes) = rendered?;
+/// Crop `rect` (top-left normalized `[0, 1]`) with 2% padding from a rendered BGRA8 page bitmap
+/// into a GPUI `RenderImage`.
+pub fn crop_region_from_bgra(
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    rect: NormalizedRect,
+) -> Option<Arc<RenderImage>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+
+    const PAD: f32 = 0.02;
+    let nx0 = (rect.x - PAD).clamp(0.0, 1.0);
+    let ny0 = (rect.y - PAD).clamp(0.0, 1.0);
+    let nx1 = (rect.x + rect.w.max(0.01) + PAD).clamp(nx0, 1.0);
+    let ny1 = (rect.y + rect.h.max(0.01) + PAD).clamp(ny0, 1.0);
+
+    let px0 = ((nx0 * w as f32).floor() as u32).min(w.saturating_sub(1));
+    let py0 = ((ny0 * h as f32).floor() as u32).min(h.saturating_sub(1));
+    let px1 = ((nx1 * w as f32).ceil() as u32).clamp(px0 + 1, w);
+    let py1 = ((ny1 * h as f32).ceil() as u32).clamp(py0 + 1, h);
+
+    let cw = px1 - px0;
+    let ch = py1 - py0;
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+
+    let mut cropped = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    let row_bytes = (cw as usize) * 4;
+    for row in 0..ch {
+        let src_off = (((py0 + row) as usize) * (w as usize) + (px0 as usize)) * 4;
+        let dst_off = (row as usize) * row_bytes;
+        cropped[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+    }
+
+    let rgba_img = RgbaImage::from_raw(cw, ch, cropped)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
+/// Batch-crop figure/table thumbnails from `bytes`, rasterizing each unique page only once.
+pub fn crop_figure_thumbnails_batch(
+    bytes: &Arc<Vec<u8>>,
+    targets: &[(String, usize, NormalizedRect)],
+    scale: f32,
+) -> HashMap<String, Arc<RenderImage>> {
+    let mut out = HashMap::new();
+    if bytes.is_empty() || targets.is_empty() {
+        return out;
+    }
+    let mut page_cache: HashMap<usize, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
+    for (key, page_index, rect) in targets {
+        let rendered = page_cache.entry(*page_index).or_insert_with(|| {
+            rasterize_page_bgra(bytes, *page_index, scale, 0, PageAppearance::Normal)
+        });
+        if let Some((w, h, bgra)) = rendered.as_ref() {
+            if let Some(img) = crop_region_from_bgra(*w, *h, bgra, *rect) {
+                out.insert(key.clone(), img);
+            }
+        }
+    }
+    out
+}
+
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation` and `appearance` directly into a GPUI `RenderImage` (BGRA8).
+pub fn rasterize_page(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return render_placeholder_sheet(612, 792, appearance);
+    }
+    let (w, h, bgra_bytes) = rasterize_page_bgra(bytes, page_index, scale, rotation, appearance)?;
     let rgba_img = RgbaImage::from_raw(w, h, bgra_bytes)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
@@ -1053,47 +1196,99 @@ fn search_words_on_page(
     needle: &str,
     out: &mut Vec<SearchMatch>,
 ) {
-    let mut starts: Vec<usize> = Vec::with_capacity(words.len());
-    let mut joined = String::new();
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            joined.push(' ');
-        }
-        starts.push(joined.len());
-        joined.push_str(&w.text);
+    // Build a single lowercased string with exact byte spans for every non-empty word so that
+    // Unicode case-folding length changes never misalign highlight rects.
+    struct LowerWordSpan {
+        word_idx: usize,
+        byte_start: usize,
+        byte_end: usize,
     }
-    let lower = joined.to_lowercase();
+
+    let mut spans: Vec<LowerWordSpan> = Vec::with_capacity(words.len());
+    let mut lower = String::new();
+    for (i, w) in words.iter().enumerate() {
+        let trimmed = w.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !lower.is_empty() {
+            lower.push(' ');
+        }
+        let start = lower.len();
+        lower.push_str(&trimmed.to_lowercase());
+        let end = lower.len();
+        spans.push(LowerWordSpan {
+            word_idx: i,
+            byte_start: start,
+            byte_end: end,
+        });
+    }
+    if spans.is_empty() || needle.is_empty() {
+        return;
+    }
+
     let mut search_from = 0usize;
-
-    while let Some(rel) = lower[search_from..].find(needle) {
-        let byte_start = search_from + rel;
-        let byte_end = byte_start + needle.len();
-        search_from = byte_end;
-
-        // Map byte span back to word indices (approximate safely when lowercase length shifts).
-        let clamped_start = byte_start.min(joined.len());
-        let clamped_end = byte_end.min(joined.len());
-        let first_word = match starts.binary_search(&clamped_start) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
+    while search_from < lower.len() {
+        let Some(rel) = lower[search_from..].find(needle) else {
+            break;
         };
+        let byte_start = search_from + rel;
+        let byte_end = (byte_start + needle.len()).min(lower.len());
+
+        // Advance safely on a UTF-8 char boundary past this match.
+        let mut next_from = byte_end;
+        if next_from <= byte_start {
+            next_from = byte_start + lower[byte_start..].chars().next().map_or(1, char::len_utf8);
+        }
+        search_from = next_from;
+
+        // Locate the first word span whose `byte_end > byte_start`.
+        let first_span = spans.partition_point(|s| s.byte_end <= byte_start);
+        if first_span >= spans.len() {
+            continue;
+        }
 
         let mut rects: Vec<NormalizedRect> = Vec::new();
         let mut cur_line: Option<(u32, NormalizedRect)> = None;
-        for k in first_word..words.len() {
-            if starts[k] >= clamped_end && k > first_word {
+
+        for sp in &spans[first_span..] {
+            if sp.byte_start >= byte_end {
                 break;
             }
-            let w = &words[k];
+            let w = &words[sp.word_idx];
+            let word_slice = &lower[sp.byte_start..sp.byte_end];
+            let total_chars = word_slice.chars().count().max(1) as f32;
+
+            let ov_start = byte_start.max(sp.byte_start) - sp.byte_start;
+            let ov_end = byte_end.min(sp.byte_end) - sp.byte_start;
+
+            let c0 = if word_slice.is_char_boundary(ov_start) {
+                word_slice[..ov_start].chars().count() as f32
+            } else {
+                0.0
+            };
+            let c1 = if word_slice.is_char_boundary(ov_end) {
+                word_slice[..ov_end].chars().count() as f32
+            } else {
+                total_chars
+            };
+
+            let frac0 = (c0 / total_chars).clamp(0.0, 1.0);
+            let frac1 = (c1 / total_chars).clamp(frac0, 1.0);
+            let sub_x = (w.x + w.w * frac0).clamp(0.0, 1.0);
+            let sub_w = ((w.w * (frac1 - frac0)).max(0.004)).min(1.0 - sub_x);
+            let sub_y = w.y.clamp(0.0, 1.0);
+            let sub_h = w.h.max(0.008).min(1.0 - sub_y);
+
             match cur_line.as_mut() {
                 Some((ln, r)) if *ln == w.line => {
-                    let x2 = (r.x + r.w).max(w.x + w.w);
-                    let y1 = r.y.min(w.y);
-                    let y2 = (r.y + r.h).max(w.y + w.h);
-                    r.x = r.x.min(w.x);
+                    let x2 = (r.x + r.w).max(sub_x + sub_w);
+                    let y1 = r.y.min(sub_y);
+                    let y2 = (r.y + r.h).max(sub_y + sub_h);
+                    r.x = r.x.min(sub_x);
                     r.y = y1;
-                    r.w = (x2 - r.x).max(0.002);
-                    r.h = (y2 - y1).max(0.002);
+                    r.w = (x2 - r.x).max(0.004);
+                    r.h = (y2 - y1).max(0.008);
                 }
                 _ => {
                     if let Some((_, finished)) = cur_line.take() {
@@ -1102,10 +1297,10 @@ fn search_words_on_page(
                     cur_line = Some((
                         w.line,
                         NormalizedRect {
-                            x: w.x,
-                            y: w.y,
-                            w: w.w.max(0.004),
-                            h: w.h.max(0.008),
+                            x: sub_x,
+                            y: sub_y,
+                            w: sub_w,
+                            h: sub_h,
                         },
                     ));
                 }
@@ -1832,4 +2027,374 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
         .as_bytes(),
     );
     out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Native PDF `/Link` Annotation Extraction (hayro-syntax)
+// ------------------------------------------------------------------------------------------------
+
+fn extract_native_pdf_links(pdf: &Pdf, page_count: usize) -> Vec<Vec<NativePdfLink>> {
+    let mut by_page = vec![Vec::new(); page_count];
+    let mut walker = OutlineWalker::new(pdf);
+    let pages = pdf.pages();
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        if page_idx >= page_count {
+            break;
+        }
+        let (pw, ph) = page.render_dimensions();
+        if pw <= 0.0 || ph <= 0.0 {
+            continue;
+        }
+        let init_xform = page.initial_transform(true).to_kurbo();
+        let Some(annots) = page.raw().get::<Array>("Annots") else {
+            continue;
+        };
+
+        for annot in annots.iter::<Dict>() {
+            let is_link = annot
+                .get::<Name>("Subtype")
+                .is_some_and(|n| n.as_str() == "Link");
+            if !is_link {
+                continue;
+            }
+            let Some(rect_arr) = annot.get::<Array>("Rect") else {
+                continue;
+            };
+            let coords: Vec<f32> = rect_arr.iter::<f32>().collect();
+            if coords.len() < 4 {
+                continue;
+            }
+            let (rx0, ry0, rx1, ry1) = (coords[0], coords[1], coords[2], coords[3]);
+            let corners = [
+                init_xform * Point::new(rx0 as f64, ry0 as f64),
+                init_xform * Point::new(rx1 as f64, ry0 as f64),
+                init_xform * Point::new(rx1 as f64, ry1 as f64),
+                init_xform * Point::new(rx0 as f64, ry1 as f64),
+            ];
+            let min_x = corners.iter().map(|p| p.x as f32).fold(f32::MAX, f32::min);
+            let max_x = corners.iter().map(|p| p.x as f32).fold(f32::MIN, f32::max);
+            let min_y = corners.iter().map(|p| p.y as f32).fold(f32::MAX, f32::min);
+            let max_y = corners.iter().map(|p| p.y as f32).fold(f32::MIN, f32::max);
+
+            let nx = unit(min_x / pw);
+            let ny = unit(min_y / ph);
+            let nw = unit((max_x - min_x) / pw).max(0.006).min(1.0 - nx);
+            let nh = unit((max_y - min_y) / ph).max(0.008).min(1.0 - ny);
+            let rect = NormalizedRect {
+                x: nx,
+                y: ny,
+                w: nw,
+                h: nh,
+            };
+
+            let target = if let Some(action) = annot.get::<Dict>("A") {
+                if action.get::<Name>("S").is_some_and(|n| n.as_str() == "URI") {
+                    action
+                        .get::<PdfString>("URI")
+                        .map(|s| decode_pdf_string(s.as_bytes()))
+                        .filter(|u| {
+                            let low = u.to_ascii_lowercase();
+                            low.starts_with("http://")
+                                || low.starts_with("https://")
+                                || low.starts_with("mailto:")
+                        })
+                        .map(PdfLinkTarget::Uri)
+                } else {
+                    walker
+                        .dest_of(&annot)
+                        .map(|d| PdfLinkTarget::Page {
+                            page: d.page,
+                            y_frac: d.y,
+                        })
+                }
+            } else {
+                walker.dest_of(&annot).map(|d| PdfLinkTarget::Page {
+                    page: d.page,
+                    y_frac: d.y,
+                })
+            };
+
+            if let Some(target) = target {
+                by_page[page_idx].push(NativePdfLink {
+                    page_index: page_idx,
+                    rect,
+                    target,
+                });
+            }
+        }
+    }
+    by_page
+}
+
+// ------------------------------------------------------------------------------------------------
+// Single-page PDF extraction (lossless incremental subset + PNG fallback)
+// ------------------------------------------------------------------------------------------------
+
+fn find_last_startxref(bytes: &[u8]) -> Option<usize> {
+    let needle = b"startxref";
+    let pos = bytes
+        .windows(needle.len())
+        .rposition(|w| w == needle)?;
+    let tail = std::str::from_utf8(&bytes[pos + needle.len()..]).ok()?;
+    let offset_str = tail.split_whitespace().next()?;
+    offset_str.parse::<usize>().ok()
+}
+
+/// Build a lossless 1-page PDF via incremental update for classic-xref PDFs.
+/// Returns `None` if the PDF uses xref streams or cannot be re-parsed cleanly as 1 page.
+pub fn extract_single_page_pdf_bytes(orig_bytes: &[u8], page_index: usize) -> Option<Vec<u8>> {
+    if orig_bytes.is_empty() {
+        return None;
+    }
+    let prev_xref = find_last_startxref(orig_bytes)?;
+    let parsed = Pdf::new(Arc::new(orig_bytes.to_vec())).ok()?;
+    let pages = parsed.pages();
+    let page = pages.get(page_index)?;
+    let page_id = page.raw().obj_id()?;
+    let max_id = pages
+        .iter()
+        .filter_map(|p| p.raw().obj_id().map(|id| id.obj_number as u32))
+        .max()
+        .unwrap_or(1)
+        .max(parsed.xref().root_id().obj_number as u32)
+        .max(256);
+
+    let new_pages_num = max_id + 100;
+    let new_cat_num = new_pages_num + 1;
+
+    let mut out = orig_bytes.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+
+    let pages_off = out.len();
+    out.extend_from_slice(
+        format!(
+            "{new_pages_num} 0 obj\n<< /Type /Pages /Kids [ {} {} R ] /Count 1 >>\nendobj\n",
+            page_id.obj_number, page_id.gen_number
+        )
+        .as_bytes(),
+    );
+
+    let cat_off = out.len();
+    out.extend_from_slice(
+        format!(
+            "{new_cat_num} 0 obj\n<< /Type /Catalog /Pages {new_pages_num} 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+
+    let xref_off = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref\n{new_pages_num} 2\n{pages_off:010} 00000 n \n{cat_off:010} 00000 n \ntrailer\n<< /Size {} /Root {new_cat_num} 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n",
+            new_cat_num + 1
+        )
+        .as_bytes(),
+    );
+
+    // Verify hayro parses it cleanly with exactly 1 page before returning.
+    let verify = Pdf::new(Arc::new(out.clone())).ok()?;
+    if verify.pages().len() == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Extract `page_index` to disk: prefers a lossless 1-page `.pdf` next to the source file
+/// (or in the system temp dir for demo documents), falling back to a crisp 2x `.png`.
+pub fn extract_page_to_file(
+    doc: &PdfDocumentData,
+    file_path: Option<&str>,
+    title: &str,
+    page_index: usize,
+    rotation: u16,
+) -> anyhow::Result<std::path::PathBuf> {
+    let (dir, stem) = if let Some(p) = file_path.filter(|_| !doc.is_demo) {
+        let path = std::path::Path::new(p);
+        let parent = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let st = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document")
+            .to_owned();
+        (parent, st)
+    } else {
+        let safe: String = title
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(36)
+            .collect();
+        let st = if safe.trim_matches('_').is_empty() {
+            "zinc_document".to_owned()
+        } else {
+            safe.trim_matches('_').to_owned()
+        };
+        (std::env::temp_dir(), st)
+    };
+
+    let page_num = page_index + 1;
+    if rotation % 360 == 0 {
+        if let Some(pdf_bytes) = extract_single_page_pdf_bytes(&doc.bytes, page_index) {
+            let out_path = dir.join(format!("{stem}_page_{page_num}.pdf"));
+            std::fs::write(&out_path, pdf_bytes)?;
+            return Ok(out_path);
+        }
+    }
+
+    let (w, h, bgra) = rasterize_page_bgra(
+        &doc.bytes,
+        page_index,
+        2.0,
+        rotation,
+        PageAppearance::Normal,
+    )
+    .ok_or_else(|| anyhow::anyhow!("failed to rasterize page {page_num}"))?;
+    let mut rgba = vec![0u8; bgra.len()];
+    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    let img = RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| anyhow::anyhow!("failed to encode extracted page {page_num}"))?;
+    let out_path = dir.join(format!("{stem}_page_{page_num}.png"));
+    img.save_with_format(&out_path, image::ImageFormat::Png)?;
+    Ok(out_path)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit Tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_document_finds_single_partial_punctuation_and_multiword_phrases() {
+        let doc = PdfDocumentData::load(None, "Neural Search Verification Paper");
+        assert!(doc.page_count() >= 3);
+
+        // 1. Single word, case-insensitive
+        let hayro_hits = doc.search_document("HAYRO");
+        assert!(
+            !hayro_hits.is_empty(),
+            "expected case-insensitive matches for 'HAYRO'"
+        );
+        for m in &hayro_hits {
+            assert!(!m.rects.is_empty(), "every search match must have highlight rects");
+            for r in &m.rects {
+                assert!(r.x >= 0.0 && r.x <= 1.0 && r.w > 0.0);
+                assert!(r.y >= 0.0 && r.y <= 1.0 && r.h > 0.0);
+            }
+        }
+
+        // 2. Partial word / substring (e.g. "rasteriz" matches "rasterization")
+        let partial_hits = doc.search_document("rasteriz");
+        assert!(
+            !partial_hits.is_empty(),
+            "expected substring matches for 'rasteriz'"
+        );
+        assert!(!partial_hits[0].rects.is_empty());
+
+        // 3. Punctuation-adjacent word ("Figure 1" appears as "Figure 1," and "Figure 1.")
+        let punct_hits = doc.search_document("Figure 1");
+        assert!(
+            punct_hits.len() >= 2,
+            "expected 'Figure 1' to match both 'Figure 1,' and 'Figure 1.', got {}",
+            punct_hits.len()
+        );
+
+        // 4. Multi-word phrase spanning adjacent words
+        let phrase_hits = doc.search_document("off the UI thread");
+        assert!(
+            !phrase_hits.is_empty(),
+            "expected multi-word phrase match for 'off the UI thread'"
+        );
+        assert!(
+            !phrase_hits[0].rects.is_empty(),
+            "multi-word phrase match must produce bounding rects"
+        );
+    }
+
+    #[test]
+    fn crop_region_image_returns_valid_render_image_on_demo_pdf() {
+        let doc = PdfDocumentData::load(None, "Crop Region Test");
+        let rect = NormalizedRect {
+            x: 0.10,
+            y: 0.25,
+            w: 0.78,
+            h: 0.20,
+        };
+        let img = doc
+            .crop_region_image(1, rect, 2.0)
+            .expect("crop_region_image must return a valid RenderImage for demo PDF page 2");
+        let sz = img.size(0);
+        assert!(
+            sz.width.0 > 40 && sz.height.0 > 20,
+            "cropped RenderImage should have non-empty pixel dimensions, got {sz:?}"
+        );
+    }
+
+    #[test]
+    fn extract_pdf_links_parses_uri_and_goto_annotations() {
+        // Minimal 2-page PDF with one URI Link and one GoTo Page Link on page 1.
+        let mut out = Vec::new();
+        let mut offsets = vec![0usize; 8];
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        offsets[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R 4 0 R ] /Count 2 >>\nendobj\n");
+        offsets[3] = out.len();
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 5 0 R 6 0 R ] >>\nendobj\n",
+        );
+        offsets[4] = out.len();
+        out.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        offsets[5] = out.len();
+        out.extend_from_slice(
+            b"5 0 obj\n<< /Type /Annot /Subtype /Link /Rect [72 680 240 700] /A << /S /URI /URI (https://example.org/zinc) >> >>\nendobj\n",
+        );
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Link /Rect [72 640 160 660] /A << /S /GoTo /D [ 4 0 R /XYZ 0 700 null ] >> >>\nendobj\n",
+        );
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for off in &offsets[1..7] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = PdfDocumentData::from_pdf_bytes(out, false, "Links Test")
+            .expect("synthetic linked PDF should load");
+        let links = doc.extract_pdf_links();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].len(), 2);
+        assert_eq!(
+            links[0][0].target,
+            PdfLinkTarget::Uri("https://example.org/zinc".to_owned())
+        );
+        assert!(matches!(
+            links[0][1].target,
+            PdfLinkTarget::Page { page: 1, .. }
+        ));
+    }
 }

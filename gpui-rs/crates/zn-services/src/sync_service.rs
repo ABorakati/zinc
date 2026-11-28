@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
+use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{FilesConfig, NativeFs, now_iso_utc, own_storage_dir};
@@ -56,6 +58,262 @@ pub struct ImportSummary {
     pub fulltext: usize,
     pub trashed: usize,
     pub message: String,
+}
+
+/// Interactive sync conflict detected between a local item and a remote Zotero server revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflict {
+    pub id: String,
+    pub item_key: String,
+    pub title: String,
+    pub local_modified: String,
+    pub remote_modified: String,
+    pub diff_summary: String,
+}
+
+/// User resolution strategy for a [`SyncConflict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictResolution {
+    KeepLocal,
+    KeepRemote,
+    KeepBoth,
+}
+
+/// Result returned after applying [`resolve_conflict`] to a Zinc library database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictResolutionOutcome {
+    pub conflict_id: String,
+    pub item_key: String,
+    pub resolution: ConflictResolution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_copy_key: Option<String>,
+    pub message: String,
+}
+
+/// Compares local and remote item payloads for `item_key` and returns a [`SyncConflict`] when
+/// meaningful metadata fields diverge.
+pub fn detect_sync_conflict(
+    item_key: &str,
+    local_data: &Map<String, Value>,
+    remote_data: &Map<String, Value>,
+) -> Option<SyncConflict> {
+    const IGNORED_FIELDS: &[&str] = &["key", "version", "dateModified", "dateAdded"];
+    let mut keys: Vec<&str> = local_data
+        .keys()
+        .chain(remote_data.keys())
+        .map(String::as_str)
+        .filter(|k| !IGNORED_FIELDS.contains(k))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+
+    let mut diffs = Vec::new();
+    for field in keys {
+        let lval = local_data.get(field);
+        let rval = remote_data.get(field);
+        if lval != rval {
+            diffs.push(format!(
+                "{field}: local={} vs remote={}",
+                summarize_field_value(lval),
+                summarize_field_value(rval)
+            ));
+        }
+    }
+
+    if diffs.is_empty() {
+        return None;
+    }
+
+    let title = local_data
+        .get("title")
+        .or_else(|| remote_data.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .to_owned();
+    let local_modified = local_data
+        .get("dateModified")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let remote_modified = remote_data
+        .get("dateModified")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    Some(SyncConflict {
+        id: format!("conflict:{item_key}"),
+        item_key: item_key.to_owned(),
+        title,
+        local_modified,
+        remote_modified,
+        diff_summary: diffs.join("; "),
+    })
+}
+
+fn summarize_field_value(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "<empty>".to_owned(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.len() > 40 {
+                format!("\"{}…\"", trimmed.chars().take(39).collect::<String>())
+            } else {
+                format!("\"{trimmed}\"")
+            }
+        }
+        Some(other) => {
+            let s = other.to_string();
+            if s.len() > 40 {
+                format!("{}…", s.chars().take(39).collect::<String>())
+            } else {
+                s
+            }
+        }
+    }
+}
+
+/// Applies the user's chosen [`ConflictResolution`] for `conflict` against `db`.
+///
+/// - `KeepLocal`: preserves the local item unchanged and touches its modified timestamp so the
+///   next push supersedes the remote revision.
+/// - `KeepRemote`: overwrites diverging fields on the local item with `remote_data` (when supplied).
+/// - `KeepBoth`: keeps the local item intact and creates a second item in `db` holding the remote
+///   revision (or a conflict copy of the local item if `remote_data` was omitted).
+pub fn resolve_conflict(
+    db: &RusqliteBackend,
+    conflict: &SyncConflict,
+    resolution: ConflictResolution,
+    remote_data: Option<&Map<String, Value>>,
+) -> Result<SyncConflictResolutionOutcome> {
+    let existing = get_item_detail(db, &conflict.item_key)
+        .map_err(|e| anyhow::anyhow!("failed loading item {}: {e}", conflict.item_key))?;
+
+    match resolution {
+        ConflictResolution::KeepLocal => {
+            if existing.is_some() {
+                let now = now_iso_utc();
+                db.execute(
+                    "UPDATE items SET date_modified = ?, data = json_set(data, '$.dateModified', ?) WHERE key = ?",
+                    &[
+                        SqlValue::Text(now.clone()),
+                        SqlValue::Text(now),
+                        SqlValue::Text(conflict.item_key.clone()),
+                    ],
+                )
+                .map_err(|e| anyhow::anyhow!("failed marking local item kept: {e}"))?;
+            }
+            Ok(SyncConflictResolutionOutcome {
+                conflict_id: conflict.id.clone(),
+                item_key: conflict.item_key.clone(),
+                resolution,
+                created_copy_key: None,
+                message: format!("Kept local version of '{}'", conflict.title),
+            })
+        }
+        ConflictResolution::KeepRemote => {
+            if let Some(remote) = remote_data {
+                if existing.is_some() {
+                    let mut patch = Map::new();
+                    for (k, v) in remote {
+                        if matches!(k.as_str(), "key" | "version" | "dateAdded") {
+                            continue;
+                        }
+                        patch.insert(k.clone(), v.clone());
+                    }
+                    if !patch.is_empty() {
+                        patch_item(db, &conflict.item_key, &patch).map_err(|e| {
+                            anyhow::anyhow!("failed applying remote conflict fields: {e}")
+                        })?;
+                    }
+                } else {
+                    let mut insert_map = remote.clone();
+                    insert_map
+                        .entry("itemType".to_owned())
+                        .or_insert_with(|| Value::String("journalArticle".to_owned()));
+                    create_item(
+                        db,
+                        &insert_map,
+                        Some(USER_LIBRARY),
+                        CreateItemOptions {
+                            key: Some(conflict.item_key.clone()),
+                            now_iso: None,
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("failed inserting remote item: {e}"))?;
+                }
+            }
+            Ok(SyncConflictResolutionOutcome {
+                conflict_id: conflict.id.clone(),
+                item_key: conflict.item_key.clone(),
+                resolution,
+                created_copy_key: None,
+                message: format!("Applied remote version of '{}'", conflict.title),
+            })
+        }
+        ConflictResolution::KeepBoth => {
+            let mut copy_map = if let Some(remote) = remote_data {
+                remote.clone()
+            } else if let Some(det) = existing.as_ref() {
+                det.data.clone()
+            } else {
+                let mut m = Map::new();
+                m.insert("itemType".to_owned(), Value::String("document".to_owned()));
+                m.insert("title".to_owned(), Value::String(conflict.title.clone()));
+                m
+            };
+            copy_map.remove("key");
+            copy_map.remove("version");
+            copy_map
+                .entry("itemType".to_owned())
+                .or_insert_with(|| Value::String("document".to_owned()));
+
+            let local_title = existing
+                .as_ref()
+                .and_then(|d| d.data.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or(&conflict.title);
+            let copy_title = copy_map
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&conflict.title)
+                .to_owned();
+            if copy_title == local_title {
+                copy_map.insert(
+                    "title".to_owned(),
+                    Value::String(format!("{copy_title} (Conflict Copy)")),
+                );
+            }
+
+            let created = create_item(
+                db,
+                &copy_map,
+                Some(USER_LIBRARY),
+                CreateItemOptions::default(),
+            )
+            .map_err(|e| anyhow::anyhow!("failed creating conflict copy item: {e}"))?;
+            let copy_key = created
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            Ok(SyncConflictResolutionOutcome {
+                conflict_id: conflict.id.clone(),
+                item_key: conflict.item_key.clone(),
+                resolution,
+                created_copy_key: copy_key.clone(),
+                message: format!(
+                    "Kept both versions of '{}' (created copy {})",
+                    conflict.title,
+                    copy_key.as_deref().unwrap_or("unknown")
+                ),
+            })
+        }
+    }
 }
 
 /// Perform one Zotero Web API v3 sync cycle (validate key, pull remote updates, push pending local
@@ -443,5 +701,82 @@ fn merge_staged_into_target(staging: &dyn SqlBackend, dst: &dyn SqlBackend) -> R
             let _ = dst.rollback();
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sync_conflict_detection_and_resolution_modes() {
+        let db = RusqliteBackend::open_library(":memory:").expect("open memory DB");
+
+        let local_val = json!({
+            "itemType": "journalArticle",
+            "title": "Local Paper Title",
+            "date": "2025",
+            "DOI": "10.1000/local.1",
+            "dateModified": "2026-01-02T10:00:00Z"
+        });
+        let local_map = local_val.as_object().unwrap().clone();
+        create_item(
+            &db,
+            &local_map,
+            Some(USER_LIBRARY),
+            CreateItemOptions {
+                key: Some("CONF0001".to_owned()),
+                now_iso: Some("2026-01-02T10:00:00Z".to_owned()),
+            },
+        )
+        .expect("create local item");
+
+        // Identical payload produces no conflict.
+        assert!(detect_sync_conflict("CONF0001", &local_map, &local_map).is_none());
+
+        let remote_val = json!({
+            "itemType": "journalArticle",
+            "title": "Remote Revised Title",
+            "date": "2026",
+            "DOI": "10.1000/local.1",
+            "dateModified": "2026-01-03T12:30:00Z"
+        });
+        let remote_map = remote_val.as_object().unwrap().clone();
+
+        let conflict = detect_sync_conflict("CONF0001", &local_map, &remote_map)
+            .expect("diverging local/remote should produce SyncConflict");
+        assert_eq!(conflict.item_key, "CONF0001");
+        assert_eq!(conflict.local_modified, "2026-01-02T10:00:00Z");
+        assert_eq!(conflict.remote_modified, "2026-01-03T12:30:00Z");
+        assert!(conflict.diff_summary.contains("title"));
+        assert!(conflict.diff_summary.contains("date"));
+
+        // 1. KeepLocal preserves local title.
+        let keep_local = resolve_conflict(&db, &conflict, ConflictResolution::KeepLocal, Some(&remote_map))
+            .expect("KeepLocal should succeed");
+        assert_eq!(keep_local.created_copy_key, None);
+        let det1 = get_item_detail(&db, "CONF0001").unwrap().unwrap();
+        assert_eq!(det1.data["title"], "Local Paper Title");
+
+        // 2. KeepBoth preserves local item AND creates a second item with the remote title.
+        let keep_both = resolve_conflict(&db, &conflict, ConflictResolution::KeepBoth, Some(&remote_map))
+            .expect("KeepBoth should succeed");
+        let copy_key = keep_both
+            .created_copy_key
+            .expect("KeepBoth must create a duplicate copy key");
+        assert_ne!(copy_key, "CONF0001");
+        let det_orig = get_item_detail(&db, "CONF0001").unwrap().unwrap();
+        let det_copy = get_item_detail(&db, &copy_key).unwrap().unwrap();
+        assert_eq!(det_orig.data["title"], "Local Paper Title");
+        assert_eq!(det_copy.data["title"], "Remote Revised Title");
+
+        // 3. KeepRemote overwrites local item with remote fields.
+        let keep_remote = resolve_conflict(&db, &conflict, ConflictResolution::KeepRemote, Some(&remote_map))
+            .expect("KeepRemote should succeed");
+        assert_eq!(keep_remote.created_copy_key, None);
+        let det_after = get_item_detail(&db, "CONF0001").unwrap().unwrap();
+        assert_eq!(det_after.data["title"], "Remote Revised Title");
+        assert_eq!(det_after.data["date"], "2026");
     }
 }

@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui::{
-    App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    App, AppContext, ClickEvent, Context, CursorStyle, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
@@ -11,22 +12,237 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, attachment_icon, format_number, icon, item_type_icon, item_type_label,
-    mix_hsla, with_alpha,
+    mix_hsla, parse_hex_color, with_alpha,
 };
 
 use crate::ItemsPaneView;
 use crate::drag::{DragGhostView, build_drag_payload};
-use crate::groups::{child_label, child_look, compute_groups, date10, field_str, webpage_of};
-use crate::menus::{column_label, column_picker_menu, is_plugin_enabled, item_context_menu};
+use crate::groups::{
+    STAR_TAG, child_label, child_look, compute_groups, date10, field_str, webpage_of,
+};
+use crate::menus::{
+    canonical_column_id, column_label, column_picker_menu, is_plugin_enabled, item_context_menu,
+};
 
 const HEADER_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
+pub const MIN_COL_WIDTH: f32 = 48.0;
+pub const MAX_COL_WIDTH: f32 = 640.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColAlign {
     Left,
     Right,
     Center,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColumnSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub sort_key: Option<&'static str>,
+    pub default_width: f32,
+    pub align: ColAlign,
+    pub header_icon: Option<&'static str>,
+}
+
+/// Complete 15-column Zotero set supported by the Classic Table.
+pub(crate) const ALL_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        id: "title",
+        label: "Title",
+        sort_key: Some("title"),
+        default_width: 360.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "creator",
+        label: "Creator",
+        sort_key: Some("creator"),
+        default_width: 160.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "year",
+        label: "Year",
+        sort_key: Some("year"),
+        default_width: 72.0,
+        align: ColAlign::Right,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "publication",
+        label: "Publication",
+        sort_key: Some("publication"),
+        default_width: 180.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "itemType",
+        label: "Item Type",
+        sort_key: Some("itemType"),
+        default_width: 120.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "citationKey",
+        label: "Citation Key",
+        sort_key: Some("citationKey"),
+        default_width: 140.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "DOI",
+        label: "DOI",
+        sort_key: Some("DOI"),
+        default_width: 160.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "tags",
+        label: "Tags",
+        sort_key: None,
+        default_width: 160.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "publisher",
+        label: "Publisher",
+        sort_key: Some("publisher"),
+        default_width: 140.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "language",
+        label: "Language",
+        sort_key: Some("language"),
+        default_width: 90.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "extra",
+        label: "Extra",
+        sort_key: None,
+        default_width: 160.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "dateAdded",
+        label: "Date Added",
+        sort_key: Some("dateAdded"),
+        default_width: 112.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "dateModified",
+        label: "Date Modified",
+        sort_key: Some("dateModified"),
+        default_width: 112.0,
+        align: ColAlign::Left,
+        header_icon: None,
+    },
+    ColumnSpec {
+        id: "attachmentCount",
+        label: "Attachments",
+        sort_key: Some("attachmentCount"),
+        default_width: 48.0,
+        align: ColAlign::Center,
+        header_icon: Some("paperclip"),
+    },
+    ColumnSpec {
+        id: "noteCount",
+        label: "Notes",
+        sort_key: Some("noteCount"),
+        default_width: 48.0,
+        align: ColAlign::Center,
+        header_icon: Some("sticky-note"),
+    },
+];
+
+/// Drag payload for reordering Classic Table columns via drag-and-drop.
+#[derive(Debug, Clone)]
+pub struct DragColumnPayload {
+    pub key: String,
+    pub label: String,
+}
+
+struct DragColumnGhostView {
+    label: String,
+}
+
+impl Render for DragColumnGhostView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded_full()
+            .border_1()
+            .border_color(with_alpha(theme.primary, 0.45))
+            .bg(mix_hsla(theme.primary, 0.08, theme.card))
+            .px(px(12.))
+            .py(px(5.))
+            .shadow(theme.raised_shadow())
+            .font_family(theme.font_sans.clone())
+            .child(icon("grip-vertical", 13., theme.primary))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .whitespace_nowrap()
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+pub(crate) fn clamp_col_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return MIN_COL_WIDTH;
+    }
+    width.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+}
+
+/// Reorder `visible` so `dragged_key` is inserted immediately before `target_key`
+/// (matching the crisp left-border drop indicator on the target column header).
+pub(crate) fn reorder_columns(
+    visible: &mut Vec<String>,
+    dragged_key: &str,
+    target_key: &str,
+) -> bool {
+    if dragged_key == target_key {
+        return false;
+    }
+    let Some(from_idx) = visible.iter().position(|c| c == dragged_key) else {
+        return false;
+    };
+    if !visible.iter().any(|c| c == target_key) {
+        return false;
+    }
+    let col = visible.remove(from_idx);
+    let insert_idx = visible
+        .iter()
+        .position(|c| c == target_key)
+        .unwrap_or(visible.len());
+    visible.insert(insert_idx, col);
+    true
+}
+
+pub(crate) fn find_column_spec(id: &str) -> Option<&'static ColumnSpec> {
+    let canon = canonical_column_id(id);
+    ALL_COLUMNS.iter().find(|spec| spec.id == canon)
 }
 
 #[derive(Clone)]
@@ -58,38 +274,40 @@ pub(crate) enum TableRow {
 }
 
 pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
-    let mut cols: Vec<TableCol> = st
-        .visible_columns
-        .iter()
-        .map(|id| {
-            let (default_w, sort_key, align, header_icon) = match id.as_str() {
-                "title" => (360.0, "title", ColAlign::Left, None),
-                "creator" => (160.0, "creator", ColAlign::Left, None),
-                "year" => (72.0, "year", ColAlign::Right, None),
-                "publicationTitle" => (180.0, "publication", ColAlign::Left, None),
-                "dateAdded" => (112.0, "dateAdded", ColAlign::Left, None),
-                "dateModified" => (112.0, "dateModified", ColAlign::Left, None),
-                "itemType" => (120.0, "itemType", ColAlign::Left, None),
-                "publisher" => (140.0, "publisher", ColAlign::Left, None),
-                "language" => (90.0, "language", ColAlign::Left, None),
-                "citationKey" => (140.0, "citationKey", ColAlign::Left, None),
-                "DOI" => (160.0, "DOI", ColAlign::Left, None),
-                "attachments" => (44.0, "attachmentCount", ColAlign::Center, Some("paperclip")),
-                "notes" => (48.0, "noteCount", ColAlign::Center, Some("sticky-note")),
-                _ => (120.0, "title", ColAlign::Left, None),
-            };
-            let width = st.column_widths.get(id).copied().unwrap_or(default_w);
-            TableCol {
-                id: id.clone(),
-                label: column_label(id).to_owned(),
-                sort_key: Some(sort_key.to_owned()),
-                width,
-                align,
-                header_icon,
-                plugin_id: None,
-            }
-        })
-        .collect();
+    let mut seen_canon: HashSet<&str> = HashSet::new();
+    let mut cols: Vec<TableCol> = Vec::with_capacity(st.visible_columns.len());
+
+    for id in &st.visible_columns {
+        let canon = canonical_column_id(id);
+        if !seen_canon.insert(canon) {
+            continue;
+        }
+        let spec = find_column_spec(id);
+        let default_w = spec.map(|s| s.default_width).unwrap_or(120.0);
+        let raw_w = st
+            .column_widths
+            .get(id)
+            .or_else(|| st.column_widths.get(canon))
+            .copied()
+            .unwrap_or(default_w);
+        let width = clamp_col_width(raw_w);
+        let label = spec
+            .map(|s| s.label.to_owned())
+            .unwrap_or_else(|| column_label(id).to_owned());
+        let sort_key = spec.and_then(|s| s.sort_key.map(str::to_owned));
+        let align = spec.map(|s| s.align).unwrap_or(ColAlign::Left);
+        let header_icon = spec.and_then(|s| s.header_icon);
+
+        cols.push(TableCol {
+            id: id.clone(),
+            label,
+            sort_key,
+            width,
+            align,
+            header_icon,
+            plugin_id: None,
+        });
+    }
 
     // Append enabled plugin-contributed custom columns
     for pcol in &st.plugins.columns {
@@ -99,16 +317,16 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
         if cols.iter().any(|c| c.id == pcol.id) {
             continue;
         }
-        let width = st
+        let raw_w = st
             .column_widths
             .get(&pcol.id)
             .copied()
-            .unwrap_or_else(|| if pcol.width > 0.0 { pcol.width.max(64.0) } else { 120.0 });
+            .unwrap_or_else(|| if pcol.width > 0.0 { pcol.width } else { 120.0 });
         cols.push(TableCol {
             id: pcol.id.clone(),
             label: pcol.label.clone(),
             sort_key: None,
-            width,
+            width: clamp_col_width(raw_w),
             align: ColAlign::Left,
             header_icon: None,
             plugin_id: Some(pcol.plugin_id.clone()),
@@ -163,6 +381,23 @@ fn push_item_and_children(st: &AppState, idx: usize, rows: &mut Vec<TableRow>) {
     }
 }
 
+fn extract_citation_key(item: &ItemSummary) -> Option<String> {
+    if let Some(ck) = field_str(item, "citationKey") {
+        return Some(ck);
+    }
+    if let Some(extra) = field_str(item, "extra") {
+        for line in extra.lines() {
+            if let Some(rest) = line.trim_start().strip_prefix("Citation Key:") {
+                let trimmed = rest.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn cell_text(col: &TableCol, item: &ItemSummary) -> String {
     if let Some(ref plugin_id) = col.plugin_id {
         if let Some(v) = field_str(item, &col.id) {
@@ -174,24 +409,14 @@ fn cell_text(col: &TableCol, item: &ItemSummary) -> String {
         }
         let lower = col.id.to_ascii_lowercase();
         if lower.contains("citekey") || lower.contains("citationkey") || lower.contains("bibtex") {
-            if let Some(ck) = field_str(item, "citationKey") {
+            if let Some(ck) = extract_citation_key(item) {
                 return ck;
-            }
-            if let Some(extra) = field_str(item, "extra") {
-                for line in extra.lines() {
-                    if let Some(rest) = line.trim_start().strip_prefix("Citation Key:") {
-                        let trimmed = rest.trim();
-                        if !trimmed.is_empty() {
-                            return trimmed.to_owned();
-                        }
-                    }
-                }
             }
         }
         return String::new();
     }
 
-    match col.id.as_str() {
+    match canonical_column_id(&col.id) {
         "title" => {
             if item.title.trim().is_empty() {
                 "(untitled)".to_owned()
@@ -201,20 +426,38 @@ fn cell_text(col: &TableCol, item: &ItemSummary) -> String {
         }
         "creator" => item.creators_summary.clone(),
         "year" => item.year.map(|y| y.to_string()).unwrap_or_default(),
-        "publicationTitle" => item.publication.clone().unwrap_or_default(),
+        "publication" => item.publication.clone().unwrap_or_default(),
         "itemType" => item_type_label(&item.item_type).to_owned(),
+        "citationKey" => extract_citation_key(item).unwrap_or_default(),
+        "DOI" => field_str(item, "DOI").unwrap_or_default(),
+        "tags" => item
+            .tags
+            .as_ref()
+            .map(|ts| {
+                ts.iter()
+                    .filter(|t| t.tag != STAR_TAG)
+                    .map(|t| t.tag.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        "publisher" => field_str(item, "publisher").unwrap_or_default(),
+        "language" => field_str(item, "language").unwrap_or_default(),
+        "extra" => field_str(item, "extra")
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default(),
         "dateAdded" => date10(&item.date_added),
         "dateModified" => field_str(item, "dateModified")
             .map(|s| date10(&s))
             .unwrap_or_default(),
-        "attachments" => {
+        "attachmentCount" => {
             if item.attachment_count > 0 {
                 item.attachment_count.to_string()
             } else {
                 String::new()
             }
         }
-        "notes" => {
+        "noteCount" => {
             if item.note_count > 0 {
                 item.note_count.to_string()
             } else {
@@ -230,7 +473,7 @@ pub(crate) fn render_table_view(
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
-    let (cols, rows, is_empty, empty_msg, footer_text, header) = {
+    let (cols, rows, is_empty, empty_msg, footer_text, sort_levels) = {
         let st = this.state.read(cx);
         let cols = resolve_columns(st);
         let rows = build_table_rows(st);
@@ -254,9 +497,25 @@ pub(crate) fn render_table_view(
                 if st.total_items == 1 { "item" } else { "items" }
             )
         };
-        let header = render_table_header(&this.state, st, &cols, theme);
-        (cols, rows, is_empty, empty_msg, footer_text, header)
+        (
+            cols,
+            rows,
+            is_empty,
+            empty_msg,
+            footer_text,
+            st.sort_levels.clone(),
+        )
     };
+
+    let active_resize_col = this.resizing_col.as_ref().map(|(k, _, _)| k.clone());
+    let header = render_table_header(
+        &this.state,
+        &sort_levels,
+        &cols,
+        active_resize_col.as_deref(),
+        theme,
+        cx,
+    );
 
     this.table_cols = cols;
     this.table_rows = rows;
@@ -399,11 +658,17 @@ fn render_table_range(
 
 fn render_table_header(
     state: &Entity<AppState>,
-    st: &AppState,
+    sort_levels: &[SortLevel],
     cols: &[TableCol],
+    active_resize_col: Option<&str>,
     theme: &ThemeTokens,
+    cx: &mut Context<ItemsPaneView>,
 ) -> impl IntoElement + use<> {
     let hover_bg = with_alpha(theme.accent, 0.60);
+    let drop_border = theme.primary;
+    let drop_bg = with_alpha(theme.primary, 0.10);
+    let resize_hover = with_alpha(theme.primary, 0.45);
+    let resize_active = theme.primary;
     let state_ctx = state.clone();
 
     let mut row = div()
@@ -423,14 +688,14 @@ fn render_table_header(
                 cx.stop_propagation();
                 state_ctx.update(cx, |st, cx| {
                     let menu = column_picker_menu(&st.visible_columns);
-                    st.open_popup_menu(ev.position, 210., menu, cx);
+                    st.open_popup_menu(ev.position, 224., menu, cx);
                 });
             },
         );
 
     for (c_idx, col) in cols.iter().enumerate() {
         let sort_match = col.sort_key.as_deref().and_then(|sk| {
-            st.sort_levels
+            sort_levels
                 .iter()
                 .enumerate()
                 .find(|(_, l)| l.key == sk)
@@ -440,29 +705,69 @@ fn render_table_header(
                 SortDir::Asc => "↑",
                 SortDir::Desc => "↓",
             };
-            if st.sort_levels.len() > 1 {
+            if sort_levels.len() > 1 {
                 format!("{arrow}{}", lvl_idx + 1)
             } else {
                 arrow.to_owned()
             }
         });
 
-        let is_title = col.id == "title";
+        let drag_payload = DragColumnPayload {
+            key: col.id.clone(),
+            label: col.label.clone(),
+        };
+        let target_key = col.id.clone();
+        let state_cell_ctx = state.clone();
+        let is_resizing_this = active_resize_col == Some(col.id.as_str());
 
         let mut cell = div()
             .id(("table-col-hdr", c_idx))
+            .relative()
             .flex()
+            .flex_none()
+            .w(px(col.width))
             .h_full()
             .items_center()
             .gap(px(4.))
-            .px(px(8.))
+            .pl(px(8.))
+            .pr(px(10.))
             .border_r_1()
             .border_color(with_alpha(theme.border, 0.40))
             .overflow_hidden()
-            .when(is_title, |d| d.flex_1().min_w(px(140.)))
-            .when(!is_title, |d| d.flex_none().w(px(col.width)))
             .when(col.align == ColAlign::Right, |d| d.justify_end())
-            .when(col.align == ColAlign::Center, |d| d.justify_center());
+            .when(col.align == ColAlign::Center, |d| d.justify_center())
+            .on_drag(
+                drag_payload,
+                |payload: &DragColumnPayload, _pos: Point<Pixels>, _w: &mut Window, cx: &mut App| {
+                    let label = payload.label.clone();
+                    cx.new(|_| DragColumnGhostView { label })
+                },
+            )
+            .drag_over::<DragColumnPayload>(move |style, _payload, _window, _cx| {
+                style.border_l_2().border_color(drop_border).bg(drop_bg)
+            })
+            .on_drop::<DragColumnPayload>(cx.listener(
+                move |this, payload: &DragColumnPayload, _window, cx| {
+                    let dragged = payload.key.clone();
+                    let target = target_key.clone();
+                    this.state.update(cx, |st, cx| {
+                        if reorder_columns(&mut st.visible_columns, &dragged, &target) {
+                            st.save_prefs_now();
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Right,
+                move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_cell_ctx.update(cx, |st, cx| {
+                        let menu = column_picker_menu(&st.visible_columns);
+                        st.open_popup_menu(ev.position, 224., menu, cx);
+                    });
+                },
+            );
 
         if let Some(ref sk) = col.sort_key {
             let state_sort = state.clone();
@@ -507,6 +812,34 @@ fn render_table_header(
                     .child(mark),
             );
         }
+
+        // 6px-wide drag-to-resize handle on the right edge of every column header
+        let resize_key = col.id.clone();
+        let col_w = col.width;
+        cell = cell.child(
+            div()
+                .id(("table-col-resize", c_idx))
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(6.))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .when(is_resizing_this, |d| d.bg(resize_active))
+                .when(!is_resizing_this, |d| d.hover(move |s| s.bg(resize_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.resizing_col =
+                            Some((resize_key.clone(), f32::from(ev.position.x), col_w));
+                        cx.notify();
+                    }),
+                )
+                .on_click(|_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                }),
+        );
 
         row = row.child(cell);
     }
@@ -734,122 +1067,125 @@ fn render_table_row(
         );
 
     for col in cols {
-        let is_title = col.id == "title";
-        let cell = if is_title {
-            // Twisty slot (always 14px so titles align)
-            let mut twisty_slot = div()
-                .flex()
-                .flex_none()
-                .size(px(14.))
-                .items_center()
-                .justify_center();
-            if has_children {
-                let state_tw = state.clone();
-                let key_tw = key.clone();
-                twisty_slot = twisty_slot.child(
-                    div()
-                        .id(("table-twisty", row_idx))
-                        .flex()
-                        .size(px(14.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(twisty_hover))
-                        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                            state_tw.update(cx, |st, cx| st.toggle_item_children(&key_tw, cx));
-                        })
-                        .child(icon(
-                            if expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            11.,
-                            theme.muted_foreground,
-                        )),
-                );
+        let canon = canonical_column_id(&col.id);
+        let cell = match canon {
+            "title" => {
+                // Twisty slot (always 14px so titles align)
+                let mut twisty_slot = div()
+                    .flex()
+                    .flex_none()
+                    .size(px(14.))
+                    .items_center()
+                    .justify_center();
+                if has_children {
+                    let state_tw = state.clone();
+                    let key_tw = key.clone();
+                    twisty_slot = twisty_slot.child(
+                        div()
+                            .id(("table-twisty", row_idx))
+                            .flex()
+                            .size(px(14.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(twisty_hover))
+                            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                                state_tw.update(cx, |st, cx| st.toggle_item_children(&key_tw, cx));
+                            })
+                            .child(icon(
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                11.,
+                                theme.muted_foreground,
+                            )),
+                    );
+                }
+
+                // Type icon + optional 6px unread dot
+                let mut icon_box = div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .size(px(14.))
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        item_type_icon(&item.item_type),
+                        14.,
+                        theme.muted_foreground,
+                    ));
+                if unread {
+                    icon_box = icon_box.child(
+                        div()
+                            .absolute()
+                            .top(px(-2.))
+                            .right(px(-2.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(theme.primary),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(col.width))
+                    .h_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .overflow_hidden()
+                    .child(twisty_slot)
+                    .child(icon_box)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13. * theme.scale))
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(title_str.clone()),
+                    )
             }
+            "attachmentCount" => {
+                let mut att_cell = div()
+                    .flex()
+                    .flex_none()
+                    .w(px(col.width))
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .px(px(4.));
 
-            // Type icon + optional 6px unread dot
-            let mut icon_box = div()
-                .relative()
-                .flex()
-                .flex_none()
-                .size(px(14.))
-                .items_center()
-                .justify_center()
-                .child(icon(
-                    item_type_icon(&item.item_type),
-                    14.,
-                    theme.muted_foreground,
-                ));
-            if unread {
-                icon_box = icon_box.child(
-                    div()
-                        .absolute()
-                        .top(px(-2.))
-                        .right(px(-2.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(theme.primary),
-                );
-            }
-
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(140.))
-                .h_full()
-                .items_center()
-                .gap(px(6.))
-                .px(px(8.))
-                .overflow_hidden()
-                .child(twisty_slot)
-                .child(icon_box)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13. * theme.scale))
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(title_str.clone()),
-                )
-        } else if col.id == "attachments" {
-            let mut att_cell = div()
-                .flex()
-                .flex_none()
-                .w(px(col.width))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .px(px(8.));
-
-            if item.attachment_count > 0 {
-                let att_ic = attachment_icon(
-                    item.primary_attachment
-                        .as_ref()
-                        .map(|p| p.content_type.as_str()),
-                    if item.primary_attachment.is_some() {
-                        None
-                    } else {
-                        Some("linked_url")
-                    },
-                );
-                let state_att = state.clone();
-                let pa_opt = item.primary_attachment.clone();
-                let key_att = key.clone();
-                let title_att = title_str.clone();
-                let hover_att = with_alpha(theme.foreground, 0.12);
-                att_cell = att_cell.child(
-                    div()
+                if item.attachment_count > 0 {
+                    let att_ic = attachment_icon(
+                        item.primary_attachment
+                            .as_ref()
+                            .map(|p| p.content_type.as_str()),
+                        if item.primary_attachment.is_some() {
+                            None
+                        } else {
+                            Some("linked_url")
+                        },
+                    );
+                    let state_att = state.clone();
+                    let pa_opt = item.primary_attachment.clone();
+                    let key_att = key.clone();
+                    let title_att = title_str.clone();
+                    let hover_att = with_alpha(theme.foreground, 0.12);
+                    let mut btn = div()
                         .id(("table-att-btn", row_idx))
                         .flex()
-                        .size(px(24.))
+                        .h(px(24.))
+                        .px(px(4.))
                         .items_center()
                         .justify_center()
+                        .gap(px(3.))
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_att))
@@ -863,30 +1199,117 @@ fn render_table_row(
                                 }
                             });
                         })
-                        .child(icon(att_ic, 14., theme.muted_foreground)),
-                );
+                        .child(icon(att_ic, 14., theme.muted_foreground));
+
+                    if item.attachment_count > 1 {
+                        btn = btn.child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(item.attachment_count.to_string()),
+                        );
+                    }
+                    att_cell = att_cell.child(btn);
+                }
+                att_cell
             }
-            att_cell
-        } else {
-            let txt = cell_text(col, item);
-            div()
-                .flex()
-                .flex_none()
-                .w(px(col.width))
-                .h_full()
-                .items_center()
-                .px(px(8.))
-                .overflow_hidden()
-                .when(col.align == ColAlign::Right, |d| d.justify_end())
-                .when(col.align == ColAlign::Center, |d| d.justify_center())
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_size(px(13. * theme.scale))
-                        .text_color(with_alpha(theme.foreground, 0.80))
-                        .truncate()
-                        .child(txt),
-                )
+            "tags" => {
+                let mut tags_cell = div()
+                    .flex()
+                    .flex_none()
+                    .w(px(col.width))
+                    .h_full()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .overflow_hidden();
+
+                if let Some(ref tags) = item.tags {
+                    let visible_tags: Vec<&str> = tags
+                        .iter()
+                        .filter(|t| t.tag != STAR_TAG)
+                        .map(|t| t.tag.as_str())
+                        .collect();
+                    let shown = visible_tags.len().min(3);
+                    for (t_idx, tag_name) in visible_tags.iter().take(shown).enumerate() {
+                        let (bg, border, fg) = if let Some(tc) = st.tag_colors.get(*tag_name) {
+                            if let Some(c) = parse_hex_color(&tc.color) {
+                                (
+                                    with_alpha(c, 0.16),
+                                    with_alpha(c, 0.36),
+                                    mix_hsla(c, 0.62, theme.foreground),
+                                )
+                            } else {
+                                (theme.muted, theme.border, theme.muted_foreground)
+                            }
+                        } else {
+                            (theme.muted, theme.border, theme.muted_foreground)
+                        };
+                        let tag_id: SharedString = format!("tbl-tag-{row_idx}-{t_idx}").into();
+                        let state_t = state.clone();
+                        let tag_owned = (*tag_name).to_owned();
+                        tags_cell = tags_cell.child(
+                            div()
+                                .id(tag_id)
+                                .flex()
+                                .flex_none()
+                                .h(px(18.))
+                                .max_w(px(84.))
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg)
+                                .px(px(6.))
+                                .cursor_pointer()
+                                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                                    cx.stop_propagation();
+                                    state_t
+                                        .update(cx, |st, cx| st.toggle_tag_filter(&tag_owned, cx));
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(10.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child((*tag_name).to_owned()),
+                                ),
+                        );
+                    }
+                    if visible_tags.len() > shown {
+                        tags_cell = tags_cell.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("+{}", visible_tags.len() - shown)),
+                        );
+                    }
+                }
+                tags_cell
+            }
+            _ => {
+                let txt = cell_text(col, item);
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(col.width))
+                    .h_full()
+                    .items_center()
+                    .px(px(8.))
+                    .overflow_hidden()
+                    .when(col.align == ColAlign::Right, |d| d.justify_end())
+                    .when(col.align == ColAlign::Center, |d| d.justify_center())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(13. * theme.scale))
+                            .text_color(with_alpha(theme.foreground, 0.80))
+                            .truncate()
+                            .child(txt),
+                    )
+            }
         };
 
         row = row.child(cell);
@@ -948,4 +1371,76 @@ fn render_table_child_row(
                 .truncate()
                 .child(label),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::menus::TABLE_PICKER_COLUMNS;
+
+    #[test]
+    fn all_15_zotero_columns_defined_and_widths_clamped() {
+        let expected = [
+            "title",
+            "creator",
+            "year",
+            "publication",
+            "itemType",
+            "citationKey",
+            "DOI",
+            "tags",
+            "publisher",
+            "language",
+            "extra",
+            "dateAdded",
+            "dateModified",
+            "attachmentCount",
+            "noteCount",
+        ];
+
+        assert_eq!(ALL_COLUMNS.len(), 15);
+        assert_eq!(TABLE_PICKER_COLUMNS.len(), 15);
+
+        for id in expected {
+            let spec = find_column_spec(id).unwrap_or_else(|| panic!("missing column spec: {id}"));
+            assert_eq!(spec.id, id);
+            assert!(!spec.label.is_empty());
+            assert_eq!(clamp_col_width(spec.default_width), spec.default_width);
+            assert_eq!(clamp_col_width(10.0), MIN_COL_WIDTH);
+            assert_eq!(clamp_col_width(999.0), MAX_COL_WIDTH);
+            assert_eq!(clamp_col_width(f32::NAN), MIN_COL_WIDTH);
+        }
+
+        // Legacy aliases resolve cleanly
+        assert_eq!(find_column_spec("publicationTitle").unwrap().id, "publication");
+        assert_eq!(find_column_spec("attachments").unwrap().id, "attachmentCount");
+        assert_eq!(find_column_spec("notes").unwrap().id, "noteCount");
+    }
+
+    #[test]
+    fn reorder_columns_moves_left_and_right_and_handles_edge_cases() {
+        let mut cols: Vec<String> = vec![
+            "title".into(),
+            "creator".into(),
+            "year".into(),
+            "publication".into(),
+            "DOI".into(),
+        ];
+
+        // Move right-to-left: DOI before creator
+        assert!(reorder_columns(&mut cols, "DOI", "creator"));
+        assert_eq!(cols, vec!["title", "DOI", "creator", "year", "publication"]);
+
+        // Move left-to-right: DOI before publication
+        assert!(reorder_columns(&mut cols, "DOI", "publication"));
+        assert_eq!(cols, vec!["title", "creator", "year", "DOI", "publication"]);
+
+        // Dropping onto self is a no-op
+        assert!(!reorder_columns(&mut cols, "year", "year"));
+        assert_eq!(cols, vec!["title", "creator", "year", "DOI", "publication"]);
+
+        // Missing keys are no-ops
+        assert!(!reorder_columns(&mut cols, "nonexistent", "title"));
+        assert!(!reorder_columns(&mut cols, "title", "nonexistent"));
+    }
 }

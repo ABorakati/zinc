@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, Div, Element,
-    ElementId, Entity, Focusable, FontWeight, GlobalElementId, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Style, Styled, StyledImage, Subscription,
-    WeakEntity, Window, div, img, point, px, relative, rgba,
+    ElementId, Entity, FocusHandle, Focusable, FontWeight, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled, StyledImage,
+    Subscription, WeakEntity, Window, div, img, point, px, relative, rgba,
 };
 use zn_ui_state::{AppState, MenuAction, ToastKind};
 use zn_ui_theme::{
@@ -17,19 +17,25 @@ use zn_ui_theme::{
     parse_hex_color, v_divider, with_alpha,
 };
 
+use crate::annotation_popup::{
+    ANNOTATION_POPUP_EST_HEIGHT, ANNOTATION_POPUP_WIDTH, AnnotationPopupAction,
+    anchor_rect_for_annotation, render_annotation_popup,
+};
 use crate::citations_overlay::{
-    ActiveReaderPopover, DocumentIntelligence, PopoverAction, PopoverRefView,
-    render_citation_popover,
+    ActiveReaderPopover, DocumentIntelligence, POPOVER_CARD_WIDTH, PopoverAction, PopoverRefView,
+    place_floating_card, render_citation_popover,
 };
 use crate::ink_and_area::{
-    AreaDraft, InkDraft, append_ink_point, erase_ink_near, ink_bounding_rect, render_ink_canvas,
-    save_annotations_to_pdf,
+    AreaDraft, InkDraft, append_ink_point, erase_ink_near, export_area_crop_png, ink_bounding_rect,
+    render_ink_canvas, save_annotations_to_pdf,
 };
 use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch, TextWord,
-    rasterize_page,
+    crop_figure_thumbnails_batch, extract_page_to_file, rasterize_page, rasterize_page_bgra,
 };
-use crate::reading_view::{ReadingViewAction, ReadingViewOptions, render_reading_view};
+use crate::reading_view::{
+    ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, render_reading_view,
+};
 use crate::references_engine::{
     CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
     extract_figures_from_pdf, extract_references_from_pdf, fetch_online_references,
@@ -37,7 +43,9 @@ use crate::references_engine::{
     reference_to_bibtex,
 };
 use crate::right_panel::{RightPanelAction, RightPanelProps, RightPanelTab, render_right_panel};
-use crate::session_and_ops::{ReaderSession, load_reader_session, save_reader_session};
+use crate::session_and_ops::{
+    ReaderSession, load_reader_session, save_reader_session, summarize_pdf_pages,
+};
 use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with_controls};
 
 const CSS_PER_PT: f32 = 96.0 / 72.0;
@@ -268,6 +276,68 @@ impl Element for PageBoundsTracker {
     }
 }
 
+/// Invisible overlay element capturing the PDF canvas pane's window bounds for anchored popovers.
+struct PaneBoundsTracker {
+    slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
+}
+
+impl IntoElement for PaneBoundsTracker {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PaneBoundsTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        *self.slot.borrow_mut() = Some(bounds);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ZoomMode {
     FitWidth,
@@ -358,10 +428,18 @@ pub struct ReaderView {
     tool_color_idx: usize,
 
     // Interactive drag text selection & floating annotation bar
+    focus_handle: FocusHandle,
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     selection: Option<TextSelection>,
     selection_comment_open: bool,
     selection_comment_input: Entity<ZnTextInput>,
+
+    // Per-annotation anchored popup card
+    selected_annotation_id: Option<String>,
+    popup_editing_comment: bool,
+    popup_comment_input: Entity<ZnTextInput>,
+    needs_popup_comment_focus: bool,
 
     // Sidebar inline annotation comment editor, color filter & tag editor
     pub(crate) editing_annotation_id: Option<String>,
@@ -375,11 +453,22 @@ pub struct ReaderView {
     right_panel_tab: RightPanelTab,
     doc_analysis: ReaderDocumentAnalysis,
     doc_intel: DocumentIntelligence,
+    figure_thumbs: HashMap<String, Arc<RenderImage>>,
     ref_filter_input: Entity<ZnTextInput>,
     ref_filter_query: String,
     hide_in_library: bool,
     expanded_ref_index: Option<usize>,
     active_popover: Option<ActiveReaderPopover>,
+    popover_pinned: bool,
+    popover_key: Option<String>,
+    popover_hit_hovered: bool,
+    popover_card_hovered: bool,
+    popover_hide_gen: u64,
+
+    // Live per-page ops (per-page rotations & deleted pages)
+    page_order: Vec<usize>,
+    page_rotations: HashMap<usize, u16>,
+    page_ops_menu_open: bool,
 
     // Ink drawing, area crop & Reading View typography options
     ink_draft: Option<InkDraft>,
@@ -387,6 +476,7 @@ pub struct ReaderView {
     reading_options: ReadingViewOptions,
 
     find_open: bool,
+    needs_find_focus: bool,
     find_input: Entity<ZnTextInput>,
     pub(crate) find_query: String,
     pub(crate) find_matches: Vec<SearchMatch>,
@@ -401,7 +491,7 @@ pub struct ReaderView {
     sidebar_scroll: ScrollHandle,
     reading_scroll: ScrollHandle,
     last_scroll_y: f32,
-    pending_scroll_target: Option<usize>,
+    pending_scroll_target: Option<(usize, f32)>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -446,10 +536,11 @@ impl ReaderView {
                     "100" | "100%" => ZoomMode::Custom,
                     _ => ZoomMode::FitWidth,
                 });
-            let rv = saved_session
-                .as_ref()
-                .map(|s| s.reading_view)
-                .unwrap_or(st.reader_open_reading_view);
+            let rv = st.reader_open_reading_view
+                || saved_session
+                    .as_ref()
+                    .map(|s| s.reading_view)
+                    .unwrap_or(false);
             (app, spread, zm, rv)
         };
         let initial_zoom = saved_session
@@ -506,6 +597,11 @@ impl ReaderView {
                 .with_transparent_bg()
                 .with_font_size(11.5)
         });
+        let popup_comment_input = cx.new(|cx| {
+            ZnTextInput::new("Edit annotation comment…", cx)
+                .with_bordered()
+                .with_font_size(11.5)
+        });
 
         let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed(q) => {
@@ -516,9 +612,26 @@ impl ReaderView {
             }
             TextInputEvent::Cancel => {
                 this.find_open = false;
+                this.needs_find_focus = false;
                 cx.notify();
             }
         });
+
+        let sub_popup_comment = cx.subscribe(
+            &popup_comment_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) => {
+                    if let Some(id) = this.selected_annotation_id.clone() {
+                        this.save_popup_annotation_comment(id, cx);
+                    }
+                }
+                TextInputEvent::Cancel => {
+                    this.popup_editing_comment = false;
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
+            },
+        );
 
         let sub_ref_filter =
             cx.subscribe(&ref_filter_input, |this, _, event: &TextInputEvent, cx| match event {
@@ -581,6 +694,7 @@ impl ReaderView {
             let items = st.read(cx).items.clone();
             match_references_to_library(&mut this.doc_analysis.references, &items);
             match_cited_by_to_library(&mut this.doc_analysis.cited_by, &items);
+            this.apply_pending_reader_jump(cx);
             cx.notify();
         });
 
@@ -610,10 +724,15 @@ impl ReaderView {
                         })
                         .collect();
                     let intel = DocumentIntelligence::analyze(&doc, &author_year_idx);
-                    (doc, refs, figures, cited_by, intel)
+                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
+                        .iter()
+                        .map(|f| (f.id.clone(), f.page_index, f.rect))
+                        .collect();
+                    let fig_thumbs = crop_figure_thumbnails_batch(&doc.bytes, &fig_targets, 2.0);
+                    (doc, refs, figures, cited_by, intel, fig_thumbs)
                 })
                 .await;
-            let (doc_raw, mut refs, figures, mut cited_by, intel) = loaded;
+            let (doc_raw, mut refs, figures, mut cited_by, intel, fig_thumbs) = loaded;
             let doc = Arc::new(doc_raw);
             let _ = this.update(cx, |view, cx| {
                 let library_items = view.state.read(cx).items.clone();
@@ -625,17 +744,21 @@ impl ReaderView {
                     figures,
                 };
                 view.doc_intel = intel;
+                view.figure_thumbs = fig_thumbs;
                 view.annotations = doc.annotations.clone();
-                let max_p = doc.page_count().saturating_sub(1);
+                view.page_order = (0..doc.page_count()).collect();
+                let max_p = view.page_order.len().saturating_sub(1);
                 view.doc = Some(doc);
                 view.loading = false;
-                view.current_page = restore_page.min(max_p);
-                if view.current_page > 0 {
-                    view.pending_scroll_target = Some(view.current_page);
-                }
-                if !view.find_query.trim().is_empty() {
-                    let q = view.find_query.clone();
-                    view.run_find(q, cx);
+                if !view.apply_pending_reader_jump(cx) {
+                    view.current_page = restore_page.min(max_p);
+                    if view.current_page > 0 {
+                        view.pending_scroll_target = Some((view.current_page, 0.0));
+                    }
+                    if !view.find_query.trim().is_empty() {
+                        let q = view.find_query.clone();
+                        view.run_find(q, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -663,10 +786,16 @@ impl ReaderView {
             reading_font_size: initial_reading_options.font_size,
             active_tool: None,
             tool_color_idx: 0,
+            focus_handle: cx.focus_handle(),
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pane_bounds: Rc::new(RefCell::new(None)),
             selection: None,
             selection_comment_open: false,
             selection_comment_input,
+            selected_annotation_id: None,
+            popup_editing_comment: false,
+            popup_comment_input,
+            needs_popup_comment_focus: false,
             editing_annotation_id: None,
             annot_comment_input,
             annot_filter_color: None,
@@ -676,15 +805,25 @@ impl ReaderView {
             right_panel_tab: initial_right_tab,
             doc_analysis: ReaderDocumentAnalysis::default(),
             doc_intel: DocumentIntelligence::empty(0),
+            figure_thumbs: HashMap::new(),
             ref_filter_input,
             ref_filter_query: String::new(),
             hide_in_library: false,
             expanded_ref_index: None,
             active_popover: None,
+            popover_pinned: false,
+            popover_key: None,
+            popover_hit_hovered: false,
+            popover_card_hovered: false,
+            popover_hide_gen: 0,
+            page_order: Vec::new(),
+            page_rotations: HashMap::new(),
+            page_ops_menu_open: false,
             ink_draft: None,
             area_draft: None,
             reading_options: initial_reading_options,
             find_open: false,
+            needs_find_focus: false,
             find_input,
             find_query: String::new(),
             find_matches: Vec::new(),
@@ -700,6 +839,7 @@ impl ReaderView {
             pending_scroll_target: None,
             _subscriptions: vec![
                 sub_find,
+                sub_popup_comment,
                 sub_ref_filter,
                 sub_annot_tag,
                 sub_sel_comment,
@@ -717,18 +857,126 @@ impl ReaderView {
         &self.title
     }
 
+    pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.reading_view != on {
+            self.reading_view = on;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    fn matches_jump_target(&self, target_key: &str, st: &AppState) -> bool {
+        if target_key == self.attachment_key {
+            return true;
+        }
+        st.reader_tabs
+            .iter()
+            .find(|t| t.id == self.attachment_key)
+            .is_some_and(|t| t.item_key == target_key)
+    }
+
+    fn apply_pending_reader_jump(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.doc.is_none() {
+            return false;
+        }
+        let jump = self.state.update(cx, |st, _cx| {
+            let matches = st
+                .pending_reader_jump
+                .as_ref()
+                .is_some_and(|(key, _, _)| self.matches_jump_target(key, st));
+            if matches {
+                st.pending_reader_jump.take()
+            } else {
+                None
+            }
+        });
+        let Some((_, page_idx, query_opt)) = jump else {
+            return false;
+        };
+
+        self.reading_view = false;
+        let clamped_page = page_idx.min(self.page_count().saturating_sub(1));
+        if let Some(q) = query_opt.filter(|s| !s.trim().is_empty()) {
+            self.find_open = true;
+            self.find_input
+                .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
+            self.run_find(q, cx);
+            if page_idx > 0 {
+                if let Some((m_idx, m)) = self
+                    .find_matches
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.page == clamped_page)
+                {
+                    self.active_match_idx = m_idx;
+                    let y_frac = m
+                        .rects
+                        .first()
+                        .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
+                        .unwrap_or(0.0);
+                    self.go_to_page_at(m.page, y_frac, cx);
+                } else {
+                    self.go_to_page(clamped_page, cx);
+                }
+            }
+        } else {
+            self.go_to_page(clamped_page, cx);
+        }
+        true
+    }
+
     pub(crate) fn page_count(&self) -> usize {
-        self.doc.as_ref().map_or(0, |d| d.page_count())
+        if !self.page_order.is_empty() {
+            self.page_order.len()
+        } else {
+            self.doc.as_ref().map_or(0, |d| d.page_count())
+        }
+    }
+
+    fn raw_page_index(&self, display_page: usize) -> usize {
+        self.page_order
+            .get(display_page)
+            .copied()
+            .unwrap_or(display_page)
+    }
+
+    fn display_page_for_raw(&self, raw_page: usize) -> Option<usize> {
+        if self.page_order.is_empty() {
+            Some(raw_page)
+        } else {
+            self.page_order.iter().position(|&p| p == raw_page)
+        }
+    }
+
+    fn effective_page_rotation(&self, raw_page: usize) -> u16 {
+        (self.rotation + self.page_rotations.get(&raw_page).copied().unwrap_or(0)) % 360
     }
 
     pub fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.go_to_page_at(page, 0.0, cx);
+    }
+
+    fn go_to_page_at(&mut self, raw_or_display_page: usize, y_frac: f32, cx: &mut Context<Self>) {
         let count = self.page_count();
         if count == 0 {
             return;
         }
-        let target = page.min(count - 1);
+        let target = self
+            .display_page_for_raw(raw_or_display_page)
+            .unwrap_or_else(|| raw_or_display_page.min(count - 1));
         self.current_page = target;
-        self.pending_scroll_target = Some(target);
+        self.pending_scroll_target = Some((target, y_frac.clamp(0.0, 0.92)));
+        cx.notify();
+    }
+
+    fn go_to_display_page(&mut self, display_page: usize, cx: &mut Context<Self>) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        let target = display_page.min(count - 1);
+        self.current_page = target;
+        self.pending_scroll_target = Some((target, 0.0));
         cx.notify();
     }
 
@@ -742,7 +990,7 @@ impl ReaderView {
             SpreadMode::Single => delta,
         };
         let next = (self.current_page as isize + step).clamp(0, (count - 1) as isize) as usize;
-        self.go_to_page(next, cx);
+        self.go_to_display_page(next, cx);
     }
 
     fn zoom_by(&mut self, factor: f32, current_effective: f32, cx: &mut Context<Self>) {
@@ -772,11 +1020,6 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn rotate_cw(&mut self, cx: &mut Context<Self>) {
-        self.rotation = (self.rotation + 90) % 360;
-        cx.notify();
-    }
-
     fn cycle_appearance(&mut self, cx: &mut Context<Self>) {
         self.appearance = self.appearance.cycle();
         cx.notify();
@@ -785,8 +1028,417 @@ impl ReaderView {
     fn set_spread_mode(&mut self, mode: SpreadMode, cx: &mut Context<Self>) {
         if self.spread_mode != mode {
             self.spread_mode = mode;
-            self.pending_scroll_target = Some(self.current_page);
+            self.pending_scroll_target = Some((self.current_page, 0.0));
             cx.notify();
+        }
+    }
+
+    fn open_find(&mut self, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.needs_find_focus = true;
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.needs_find_focus = false;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.find_input,
+            &self.ref_filter_input,
+            &self.selection_comment_input,
+            &self.annot_comment_input,
+            &self.annot_tag_input,
+            &self.popup_comment_input,
+        ]
+        .iter()
+        .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+
+        // Ctrl+F / Cmd+F always opens & focuses the PDF Find bar
+        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("f") {
+            cx.stop_propagation();
+            self.open_find(cx);
+            return;
+        }
+
+        // F3 / Shift+F3 steps through find matches even while find input is focused
+        if key.eq_ignore_ascii_case("f3") {
+            cx.stop_propagation();
+            if !self.find_open {
+                self.open_find(cx);
+            } else if mods.shift {
+                self.step_find(-1, cx);
+            } else {
+                self.step_find(1, cx);
+            }
+            return;
+        }
+
+        // If Find input is focused: Shift+Enter steps backward; never swallow normal typing!
+        if self.find_input.read(cx).focus_handle(cx).is_focused(window) {
+            if key == "enter" && mods.shift {
+                cx.stop_propagation();
+                self.step_find(-1, cx);
+            }
+            return;
+        }
+
+        // Never steal keys from any other focused text input
+        if self.any_text_input_focused(window, cx) {
+            return;
+        }
+
+        if key == "escape" {
+            if self.page_ops_menu_open {
+                self.page_ops_menu_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.selected_annotation_id.is_some() {
+                self.selected_annotation_id = None;
+                self.popup_editing_comment = false;
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.active_popover.is_some() {
+                self.close_popover(cx);
+                cx.stop_propagation();
+            } else if self.selection.is_some() {
+                self.clear_selection(cx);
+                cx.stop_propagation();
+            } else if self.find_open {
+                self.close_find(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if key == "pagedown" {
+            cx.stop_propagation();
+            self.step_page(1, cx);
+        } else if key == "pageup" {
+            cx.stop_propagation();
+            self.step_page(-1, cx);
+        }
+    }
+
+    fn open_hover_popover(
+        &mut self,
+        key: String,
+        popover: ActiveReaderPopover,
+        cx: &mut Context<Self>,
+    ) {
+        self.popover_hit_hovered = true;
+        self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+        if self.popover_pinned && self.popover_key.as_deref() != Some(key.as_str()) {
+            return;
+        }
+        self.popover_key = Some(key);
+        self.active_popover = Some(popover);
+        cx.notify();
+    }
+
+    fn pin_popover(
+        &mut self,
+        key: String,
+        popover: ActiveReaderPopover,
+        cx: &mut Context<Self>,
+    ) {
+        self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+        self.selected_annotation_id = None;
+        self.popup_editing_comment = false;
+        self.popover_key = Some(key);
+        self.popover_pinned = true;
+        self.active_popover = Some(popover);
+        cx.notify();
+    }
+
+    fn close_popover(&mut self, cx: &mut Context<Self>) {
+        self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+        self.active_popover = None;
+        self.popover_pinned = false;
+        self.popover_key = None;
+        self.popover_hit_hovered = false;
+        self.popover_card_hovered = false;
+        cx.notify();
+    }
+
+    fn schedule_unpinned_popover_hide(&mut self, cx: &mut Context<Self>) {
+        if self.popover_pinned {
+            return;
+        }
+        self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+        let hide_gen = self.popover_hide_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            gpui::Timer::after(std::time::Duration::from_millis(240)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.popover_hide_gen == hide_gen
+                    && !view.popover_pinned
+                    && !view.popover_hit_hovered
+                    && !view.popover_card_hovered
+                {
+                    view.active_popover = None;
+                    view.popover_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rotate_current_page(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
+        if self.page_count() == 0 {
+            return;
+        }
+        let raw_page = self.raw_page_index(self.current_page);
+        let prev = self.page_rotations.get(&raw_page).copied().unwrap_or(0) as i16;
+        let next = (prev + delta_deg).rem_euclid(360) as u16;
+        if next == 0 {
+            self.page_rotations.remove(&raw_page);
+        } else {
+            self.page_rotations.insert(raw_page, next);
+        }
+        let eff = self.effective_page_rotation(raw_page);
+        self.state.update(cx, |s, cx| {
+            s.toast(
+                format!("Rotated page {} to {eff}°", self.current_page + 1),
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn delete_current_page(&mut self, cx: &mut Context<Self>) {
+        if self.page_order.len() <= 1 {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Cannot delete last page",
+                    Some("A PDF document must keep at least one page.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            return;
+        }
+        let disp = self.current_page.min(self.page_order.len() - 1);
+        let removed_raw = self.page_order.remove(disp);
+        self.annotations.retain(|a| a.page_index != removed_raw);
+        if self.current_page >= self.page_order.len() {
+            self.current_page = self.page_order.len().saturating_sub(1);
+        }
+        self.selected_annotation_id = None;
+        self.active_popover = None;
+        self.pending_scroll_target = Some((self.current_page, 0.0));
+        self.state.update(cx, |s, cx| {
+            s.toast(
+                format!("Deleted page {}", disp + 1),
+                Some(format!("{} page(s) remaining in view.", self.page_order.len())),
+                ToastKind::Success,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn extract_current_page(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let raw_page = self.raw_page_index(self.current_page);
+        let rot = self.effective_page_rotation(raw_page);
+        let path_opt = self.file_path.clone();
+        let title = self.title.clone();
+        let disp_num = self.current_page + 1;
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_page_to_file(&doc, path_opt.as_deref(), &title, raw_page, rot)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(out_path) => {
+                    view.state.update(cx, |s, cx| {
+                        s.toast(
+                            format!("Extracted page {disp_num}"),
+                            Some(out_path.display().to_string()),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                }
+                Err(e) => {
+                    view.state.update(cx, |s, cx| {
+                        s.toast("Page extraction failed", Some(e.to_string()), ToastKind::Error, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_popup_annotation_comment(&mut self, ann_id: String, cx: &mut Context<Self>) {
+        let new_comment = self.popup_comment_input.read(cx).text().trim().to_owned();
+        let mut persist_info: Option<(usize, &'static str, &'static str, String)> = None;
+        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
+            ann.comment = new_comment.clone();
+            let kind = match ann.annotation_type.as_str() {
+                "note" => "Note",
+                "underline" => "Underline",
+                "image" | "area" => "Area",
+                "ink" => "Ink",
+                _ => "Highlight",
+            };
+            let color_name = color_name_for_hex(&ann.color);
+            let quote = ann
+                .text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Annotation on page {}", ann.page_index + 1));
+            persist_info = Some((ann.page_index, kind, color_name, quote));
+        }
+        if let Some((page_idx, kind, color_name, quote)) = persist_info {
+            let item_key = self.parent_item_key(cx);
+            self.state.update(cx, |s, cx| {
+                s.save_pdf_annotation_note(
+                    &item_key,
+                    page_idx,
+                    kind,
+                    color_name,
+                    &quote,
+                    &new_comment,
+                    cx,
+                );
+            });
+        }
+        self.popup_editing_comment = false;
+        cx.notify();
+    }
+
+    fn export_area_annotation_png(&mut self, ann_id: String, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let Some(ann) = self.annotations.iter().find(|a| a.id == ann_id).cloned() else {
+            return;
+        };
+        let Some(rect) = ann.rects.first().copied() else {
+            return;
+        };
+        let page_idx = ann.page_index;
+        let out_dir = self
+            .file_path
+            .as_deref()
+            .filter(|_| !doc.is_demo)
+            .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let safe_id: String = ann_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let out_path = out_dir.join(format!("zinc_area_p{}_{safe_id}.png", page_idx + 1));
+        let bytes = Arc::clone(&doc.bytes);
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (w, h, bgra) = rasterize_page_bgra(
+                        &bytes,
+                        page_idx,
+                        2.0,
+                        0,
+                        PageAppearance::Normal,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("failed to rasterize page for crop"))?;
+                    export_area_crop_png(&bgra, w, h, rect, &out_path)?;
+                    Ok::<_, anyhow::Error>(out_path)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(path) => {
+                    view.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Exported area PNG",
+                            Some(path.display().to_string()),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                }
+                Err(e) => {
+                    view.state.update(cx, |s, cx| {
+                        s.toast("PNG export failed", Some(e.to_string()), ToastKind::Error, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_annotation_popup_action(
+        &mut self,
+        action: AnnotationPopupAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AnnotationPopupAction::Close => {
+                self.selected_annotation_id = None;
+                self.popup_editing_comment = false;
+                cx.notify();
+            }
+            AnnotationPopupAction::SetColor { id, color } => {
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                    ann.color = color;
+                }
+                cx.notify();
+            }
+            AnnotationPopupAction::StartEditComment(id) => {
+                let existing = self
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.comment.clone())
+                    .unwrap_or_default();
+                self.popup_editing_comment = true;
+                self.needs_popup_comment_focus = true;
+                self.popup_comment_input
+                    .update(cx, |inp, cx| inp.set_text(existing, cx));
+                cx.notify();
+            }
+            AnnotationPopupAction::SaveComment(id) => {
+                self.save_popup_annotation_comment(id, cx);
+            }
+            AnnotationPopupAction::CancelEditComment => {
+                self.popup_editing_comment = false;
+                cx.notify();
+            }
+            AnnotationPopupAction::AddTag { id, tag } => {
+                self.add_annotation_tag(id, tag, cx);
+            }
+            AnnotationPopupAction::RemoveTag { id, tag } => {
+                self.remove_annotation_tag(id, tag, cx);
+            }
+            AnnotationPopupAction::ExportAreaPng(id) => {
+                self.export_area_annotation_png(id, cx);
+            }
+            AnnotationPopupAction::Delete(id) => {
+                if self.selected_annotation_id.as_deref() == Some(id.as_str()) {
+                    self.selected_annotation_id = None;
+                    self.popup_editing_comment = false;
+                }
+                self.delete_annotation(id, cx);
+            }
         }
     }
 
@@ -821,7 +1473,7 @@ impl ReaderView {
         let h = f32::from(bounds.size.height).max(1.0);
         let dx = ((f32::from(pos.x) - f32::from(bounds.left())) / w).clamp(0.0, 1.0);
         let dy = ((f32::from(pos.y) - f32::from(bounds.top())) / h).clamp(0.0, 1.0);
-        Some(unrotate_point(dx, dy, self.rotation))
+        Some(unrotate_point(dx, dy, self.effective_page_rotation(page_index)))
     }
 
     fn on_page_mouse_down(
@@ -831,6 +1483,13 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.focus_handle);
+        self.page_ops_menu_open = false;
+        self.selected_annotation_id = None;
+        self.popup_editing_comment = false;
+        if self.active_popover.is_some() {
+            self.close_popover(cx);
+        }
         let Some((ux, uy)) = self.point_on_page(page_index, ev.position) else {
             return;
         };
@@ -1502,17 +2161,25 @@ impl ReaderView {
             RightPanelAction::OpenExternalUrl(url) => {
                 self.open_external_url(&url, cx);
             }
+            RightPanelAction::RotateCurrentPage(delta) => {
+                self.rotate_current_page(delta, cx);
+            }
+            RightPanelAction::ExtractCurrentPage => {
+                self.extract_current_page(cx);
+            }
+            RightPanelAction::DeleteCurrentPage => {
+                self.delete_current_page(cx);
+            }
         }
     }
 
     fn handle_popover_action(&mut self, action: PopoverAction, cx: &mut Context<Self>) {
         match action {
             PopoverAction::Close => {
-                self.active_popover = None;
-                cx.notify();
+                self.close_popover(cx);
             }
             PopoverAction::ShowInReferences(idx) => {
-                self.active_popover = None;
+                self.close_popover(cx);
                 self.right_panel_open = true;
                 self.right_panel_tab = RightPanelTab::References;
                 self.expanded_ref_index = Some(idx);
@@ -1522,13 +2189,29 @@ impl ReaderView {
                 cx.notify();
             }
             PopoverAction::JumpToPage(page) => {
-                self.active_popover = None;
+                self.close_popover(cx);
                 self.reading_view = false;
                 self.go_to_page(page, cx);
                 self.persist_session();
             }
+            PopoverAction::JumpToPageAt { page, y_frac } => {
+                self.close_popover(cx);
+                self.reading_view = false;
+                self.go_to_page_at(page, y_frac, cx);
+                self.persist_session();
+            }
+            PopoverAction::JumpToFirstCitation(ref_idx) => {
+                self.close_popover(cx);
+                if let Some(hit) = self.doc_intel.first_citation_for_ref(ref_idx) {
+                    let target_page = hit.page_index;
+                    let y_frac = (hit.rect.y - 0.16).clamp(0.0, 0.85);
+                    self.reading_view = false;
+                    self.go_to_page_at(target_page, y_frac, cx);
+                    self.persist_session();
+                }
+            }
             PopoverAction::OpenLibraryItem(key) => {
-                self.active_popover = None;
+                self.close_popover(cx);
                 self.handle_right_panel_action(RightPanelAction::OpenLibraryItem(key), cx);
             }
             PopoverAction::AddRefIndexToLibrary(idx) => {
@@ -1562,7 +2245,11 @@ impl ReaderView {
                 cx.notify();
             }
             ReadingViewAction::SetMeasure(w) => {
-                self.reading_options.max_width = w.clamp(560.0, 920.0);
+                self.reading_options.max_width = if w <= 0.0 || w >= 1400.0 {
+                    ReadingViewOptions::MEASURE_FULL
+                } else {
+                    w.clamp(560.0, 1280.0)
+                };
                 self.persist_session();
                 cx.notify();
             }
@@ -1572,6 +2259,41 @@ impl ReaderView {
                 self.expanded_ref_index = Some(idx);
                 self.persist_session();
                 cx.notify();
+            }
+            ReadingViewAction::ClickFigureMention { label, page_index } => {
+                let matched = self
+                    .doc_analysis
+                    .figures
+                    .iter()
+                    .find(|f| f.id.eq_ignore_ascii_case(&label));
+                let (caption, target_page, anchor_rect) = matched
+                    .map(|f| (f.caption.clone(), f.page_index, f.rect))
+                    .unwrap_or_else(|| {
+                        (
+                            format!("{label} in document"),
+                            page_index,
+                            NormalizedRect {
+                                x: 0.15,
+                                y: 0.25,
+                                w: 0.50,
+                                h: 0.04,
+                            },
+                        )
+                    });
+                self.reading_view = false;
+                self.go_to_page_at(target_page, (anchor_rect.y - 0.15).clamp(0.0, 0.8), cx);
+                self.pin_popover(
+                    format!("rv-fig:{label}"),
+                    ActiveReaderPopover::FigureMention {
+                        page_index: target_page,
+                        anchor_rect,
+                        label,
+                        caption,
+                        target_page,
+                    },
+                    cx,
+                );
+                self.persist_session();
             }
             ReadingViewAction::JumpToPdfPage(page) => {
                 self.reading_view = false;
@@ -1678,8 +2400,13 @@ impl ReaderView {
             self.find_matches = doc.search_document(&query);
             if let Some(first) = self.find_matches.first() {
                 let target_page = first.page;
-                self.current_page = target_page;
-                self.pending_scroll_target = Some(target_page);
+                let y_frac = first
+                    .rects
+                    .first()
+                    .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
+                    .unwrap_or(0.0);
+                self.go_to_page_at(target_page, y_frac, cx);
+                return;
             }
         } else {
             self.find_matches.clear();
@@ -1694,15 +2421,22 @@ impl ReaderView {
         }
         let next = ((self.active_match_idx as isize + delta).rem_euclid(len as isize)) as usize;
         self.active_match_idx = next;
-        let page = self.find_matches[next].page;
-        self.go_to_page(page, cx);
+        let m = &self.find_matches[next];
+        let page = m.page;
+        let y_frac = m
+            .rects
+            .first()
+            .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
+            .unwrap_or(0.0);
+        self.go_to_page_at(page, y_frac, cx);
     }
 
     fn effective_zoom(&self, viewport_w: f32, viewport_h: f32) -> f32 {
         let Some(doc) = &self.doc else {
             return self.zoom;
         };
-        let (pw, ph) = doc.rotated_dims(self.current_page, self.rotation);
+        let raw_cur = self.raw_page_index(self.current_page);
+        let (pw, ph) = doc.rotated_dims(raw_cur, self.effective_page_rotation(raw_cur));
         let avail_w = (viewport_w
             - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
             - if self.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 }
@@ -1732,14 +2466,15 @@ impl ReaderView {
         }
     }
 
-    fn ensure_page_rendered(&mut self, page: usize, render_scale: f32, cx: &mut Context<Self>) {
+    fn ensure_page_rendered(&mut self, raw_page: usize, render_scale: f32, cx: &mut Context<Self>) {
         let Some(doc) = &self.doc else {
             return;
         };
+        let rot = self.effective_page_rotation(raw_page);
         let key = RenderKey {
-            page,
+            page: raw_page,
             scale_x100: (render_scale * 100.0).round().max(10.0) as u32,
-            rotation: self.rotation,
+            rotation: rot,
             appearance: self.appearance,
         };
         if self.rendered_pages.contains_key(&key) || self.pending_pages.contains(&key) {
@@ -1770,12 +2505,12 @@ impl ReaderView {
         if self.rendered_pages.len() <= MAX_CACHED_PAGES {
             return;
         }
-        let cur = self.current_page;
-        let rot = self.rotation;
+        let cur = self.raw_page_index(self.current_page);
         let app = self.appearance;
         let mut keys: Vec<RenderKey> = self.rendered_pages.keys().copied().collect();
         keys.sort_by_key(|k| {
-            let mismatch = usize::from(k.rotation != rot || k.appearance != app) * 10_000;
+            let expected_rot = self.effective_page_rotation(k.page);
+            let mismatch = usize::from(k.rotation != expected_rot || k.appearance != app) * 10_000;
             mismatch + k.page.abs_diff(cur)
         });
         for stale in keys.into_iter().skip(MAX_CACHED_PAGES) {
@@ -1783,11 +2518,12 @@ impl ReaderView {
         }
     }
 
-    fn cached_page(&self, page: usize, render_scale: f32) -> Option<Arc<RenderImage>> {
+    fn cached_page(&self, raw_page: usize, render_scale: f32) -> Option<Arc<RenderImage>> {
+        let rot = self.effective_page_rotation(raw_page);
         let exact = RenderKey {
-            page,
+            page: raw_page,
             scale_x100: (render_scale * 100.0).round().max(10.0) as u32,
-            rotation: self.rotation,
+            rotation: rot,
             appearance: self.appearance,
         };
         if let Some(hit) = self.rendered_pages.get(&exact) {
@@ -1796,26 +2532,26 @@ impl ReaderView {
         // While zooming, reuse any rendered bitmap for the same page/rotation/appearance as a crisp placeholder.
         self.rendered_pages
             .iter()
-            .find(|(k, _)| {
-                k.page == page && k.rotation == self.rotation && k.appearance == self.appearance
-            })
+            .find(|(k, _)| k.page == raw_page && k.rotation == rot && k.appearance == self.appearance)
             .map(|(_, v)| Arc::clone(v))
     }
 
-    pub(crate) fn ensure_thumbnail_rendered(&mut self, page: usize, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_thumbnail_rendered(&mut self, display_page: usize, cx: &mut Context<Self>) {
         let Some(doc) = &self.doc else {
             return;
         };
+        let raw_page = self.raw_page_index(display_page);
+        let rot = self.effective_page_rotation(raw_page);
         let key = ThumbKey {
-            page,
-            rotation: self.rotation,
+            page: raw_page,
+            rotation: rot,
             appearance: self.appearance,
         };
         if self.thumb_cache.contains_key(&key) || self.pending_thumbs.contains(&key) {
             return;
         }
         self.pending_thumbs.insert(key);
-        let (pw, _) = doc.rotated_dims(page, self.rotation);
+        let (pw, _) = doc.rotated_dims(raw_page, rot);
         let thumb_scale = (180.0 / pw).clamp(0.15, 0.65);
         let bytes = Arc::clone(&doc.bytes);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1836,10 +2572,11 @@ impl ReaderView {
         .detach();
     }
 
-    pub(crate) fn cached_thumbnail(&self, page: usize) -> Option<Arc<RenderImage>> {
+    pub(crate) fn cached_thumbnail(&self, display_page: usize) -> Option<Arc<RenderImage>> {
+        let raw_page = self.raw_page_index(display_page);
         let key = ThumbKey {
-            page,
-            rotation: self.rotation,
+            page: raw_page,
+            rotation: self.effective_page_rotation(raw_page),
             appearance: self.appearance,
         };
         self.thumb_cache.get(&key).cloned()
@@ -2121,15 +2858,48 @@ impl ReaderView {
             .child(v_divider(18., theme))
             .child(
                 icon_button(
+                    "reader-rotate-ccw",
+                    "rotate-ccw",
+                    28.,
+                    15.,
+                    false,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(-90, cx))),
+            )
+            .child(
+                icon_button(
                     "reader-rotate-cw",
                     "rotate-cw",
                     28.,
                     15.,
-                    self.rotation != 0,
+                    self.rotation != 0
+                        || self
+                            .page_rotations
+                            .get(&self.raw_page_index(self.current_page))
+                            .copied()
+                            .unwrap_or(0)
+                            != 0,
                     false,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.rotate_cw(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(90, cx))),
+            )
+            .child(
+                icon_button(
+                    "reader-page-ops-toggle",
+                    "layers",
+                    28.,
+                    15.,
+                    self.page_ops_menu_open,
+                    self.page_ops_menu_open,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page_ops_menu_open = !this.page_ops_menu_open;
+                    cx.notify();
+                })),
             )
             .child(
                 icon_button(
@@ -2387,20 +3157,16 @@ impl ReaderView {
                     )
                     .child(
                         icon_button("reader-find-close", "x", 22., 13., false, false, theme)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.find_open = false;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_find(window, cx);
                             })),
                     ),
             );
         } else {
             right_group = right_group.child(
                 icon_button("reader-find-open", "search", 30., 15., false, false, theme).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.find_open = true;
-                        let fh = this.find_input.read(cx).focus_handle(cx);
-                        window.focus(&fh);
-                        cx.notify();
+                    cx.listener(|this, _, _, cx| {
+                        this.open_find(cx);
                     }),
                 ),
             );
@@ -2770,39 +3536,44 @@ impl ReaderView {
         theme: &ThemeTokens,
         eff_zoom: f32,
         dpr: f32,
+        viewport_w: f32,
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let rows = self.build_rows();
         let paper_bg = self.appearance.paper_color();
         let render_scale = (eff_zoom * CSS_PER_PT * dpr).clamp(0.4, 4.0);
-        let rot = self.rotation;
 
-        // Compute Y offset & height of each row for scroll tracking & jump-to-page.
+        // Compute Y offset & height of each row for scroll tracking, jump-to-page, and anchored popovers.
         let mut row_tops: Vec<f32> = Vec::with_capacity(rows.len());
         let mut row_heights: Vec<f32> = Vec::with_capacity(rows.len());
+        let mut page_layout: HashMap<usize, (f32, f32, f32)> = HashMap::new(); // raw_page -> (row_top, disp_w, disp_h)
         let mut y_acc = CANVAS_PAD_Y;
         for row in &rows {
             row_tops.push(y_acc);
-            let max_h = row
-                .iter()
-                .map(|&p| {
-                    let (_, ph) = self
-                        .doc
-                        .as_ref()
-                        .map(|d| d.rotated_dims(p, rot))
-                        .unwrap_or((612.0, 792.0));
-                    (ph * CSS_PER_PT * eff_zoom).round()
-                })
-                .fold(0.0f32, f32::max);
+            let mut max_h = 0.0f32;
+            for &disp_idx in row {
+                let raw_p = self.raw_page_index(disp_idx);
+                let rot = self.effective_page_rotation(raw_p);
+                let (pw, ph) = self
+                    .doc
+                    .as_ref()
+                    .map(|d| d.rotated_dims(raw_p, rot))
+                    .unwrap_or((612.0, 792.0));
+                let disp_w = (pw * CSS_PER_PT * eff_zoom).round().max(120.0);
+                let disp_h = (ph * CSS_PER_PT * eff_zoom).round().max(160.0);
+                page_layout.insert(raw_p, (y_acc, disp_w, disp_h));
+                max_h = max_h.max(disp_h);
+            }
             row_heights.push(max_h);
             y_acc += max_h + PAGE_GAP;
         }
 
-        // Apply pending programmatic jump-to-page scroll.
-        if let Some(target_page) = self.pending_scroll_target.take() {
-            if let Some(row_idx) = rows.iter().position(|r| r.contains(&target_page)) {
-                let target_y = (row_tops[row_idx] - CANVAS_PAD_Y).max(0.0);
+        // Apply pending programmatic jump-to-page / search-match scroll (supports vertical fraction).
+        if let Some((target_disp_page, y_frac)) = self.pending_scroll_target.take() {
+            if let Some(row_idx) = rows.iter().position(|r| r.contains(&target_disp_page)) {
+                let extra_y = row_heights[row_idx] * y_frac.clamp(0.0, 0.92);
+                let target_y = (row_tops[row_idx] - CANVAS_PAD_Y + extra_y).max(0.0);
                 self.canvas_scroll.set_offset(point(px(0.), px(-target_y)));
                 self.last_scroll_y = target_y;
             }
@@ -2814,8 +3585,8 @@ impl ReaderView {
                 let probe_y = scroll_y + 80.0;
                 for (row_idx, (&top, &h)) in row_tops.iter().zip(row_heights.iter()).enumerate() {
                     if probe_y <= top + h + PAGE_GAP * 0.5 || row_idx + 1 == rows.len() {
-                        if let Some(&first_page) = rows[row_idx].first() {
-                            self.current_page = first_page;
+                        if let Some(&first_disp_page) = rows[row_idx].first() {
+                            self.current_page = first_disp_page;
                         }
                         break;
                     }
@@ -2832,14 +3603,16 @@ impl ReaderView {
             let top = row_tops[row_idx];
             let bot = top + row_heights[row_idx];
             if bot >= vis_lo && top <= vis_hi {
-                to_render.extend_from_slice(row);
+                for &disp_idx in row {
+                    to_render.push(self.raw_page_index(disp_idx));
+                }
             }
         }
         if to_render.is_empty() && self.page_count() > 0 {
-            to_render.push(self.current_page);
+            to_render.push(self.raw_page_index(self.current_page));
         }
-        for page_idx in to_render {
-            self.ensure_page_rendered(page_idx, render_scale, cx);
+        for raw_page in to_render {
+            self.ensure_page_rendered(raw_page, render_scale, cx);
         }
 
         let mut canvas = div()
@@ -2874,9 +3647,37 @@ impl ReaderView {
             );
 
         let active_tool = self.active_tool;
+        let drawing_tool_active = matches!(
+            active_tool,
+            Some(AnnotationTool::Ink | AnnotationTool::Area | AnnotationTool::Eraser)
+        );
         let sel_overlay_bg = with_alpha(theme.primary, 0.28);
         let sel_overlay_border = with_alpha(theme.primary, 0.55);
         let spread_border = with_alpha(theme.border, 0.75);
+
+        // At-rest and hover highlight colors for academic overlays
+        let cite_rest_bg = with_alpha(theme.primary, 0.14);
+        let cite_hover_bg = with_alpha(theme.primary, 0.26);
+        let cite_border = with_alpha(theme.primary, 0.45);
+
+        let teal: gpui::Hsla = gpui::rgb(0x0D9488).into();
+        let fig_rest_bg = with_alpha(teal, 0.13);
+        let fig_hover_bg = with_alpha(teal, 0.24);
+        let fig_border = with_alpha(teal, 0.45);
+
+        let amber: gpui::Hsla = gpui::rgb(0xD97706).into();
+        let supp_rest_bg = with_alpha(amber, 0.13);
+        let supp_hover_bg = with_alpha(amber, 0.24);
+        let supp_border = with_alpha(amber, 0.45);
+
+        let bib_rest_bg = with_alpha(theme.primary, 0.05);
+        let bib_hover_bg = with_alpha(theme.primary, 0.18);
+
+        let link_border = with_alpha(theme.primary, 0.50);
+        let link_hover_bg = with_alpha(theme.primary, 0.14);
+
+        let active_pop_key = self.popover_key.clone();
+        let selected_ann_id = self.selected_annotation_id.clone();
 
         for (row_idx, row) in rows.iter().enumerate() {
             let mut row_div = div()
@@ -2888,7 +3689,9 @@ impl ReaderView {
                 .justify_center()
                 .gap(px(SPREAD_GAP));
 
-            for &page_idx in row {
+            for &disp_idx in row {
+                let page_idx = self.raw_page_index(disp_idx);
+                let rot = self.effective_page_rotation(page_idx);
                 let (pw, ph) = self
                     .doc
                     .as_ref()
@@ -2955,7 +3758,7 @@ impl ReaderView {
                                     } else {
                                         theme.muted_foreground
                                     })
-                                    .child(format!("Rendering page {}…", page_idx + 1)),
+                                    .child(format!("Rendering page {}…", disp_idx + 1)),
                             ),
                     );
                 }
@@ -2970,82 +3773,6 @@ impl ReaderView {
                             bounds_map: Rc::clone(&self.page_bounds),
                         }),
                 );
-
-                // Annotation overlays on this page
-                for ann in self
-                    .annotations
-                    .iter()
-                    .filter(|a| a.page_index == page_idx)
-                {
-                    let base_col = parse_hex_color(&ann.color).unwrap_or(theme.amber);
-                    for raw_rect in &ann.rects {
-                        let r = raw_rect.rotate(rot);
-                        let lx = r.x * disp_w;
-                        let ty = r.y * disp_h;
-                        let rw = (r.w * disp_w).max(6.0);
-                        let rh = (r.h * disp_h).max(6.0);
-
-                        match ann.annotation_type.as_str() {
-                            "underline" => {
-                                sheet = sheet.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(lx))
-                                        .top(px(ty + rh - 2.0))
-                                        .w(px(rw))
-                                        .h(px(2.5))
-                                        .rounded(px(1.))
-                                        .bg(with_alpha(base_col, 0.90)),
-                                );
-                            }
-                            "note" => {
-                                sheet = sheet.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(lx))
-                                        .top(px(ty))
-                                        .flex()
-                                        .size(px(20.))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.))
-                                        .bg(base_col)
-                                        .shadow(theme.sm_shadow())
-                                        .child(icon("sticky-note", 12., gpui::rgb(0xFFFFFF).into())),
-                                );
-                            }
-                            "image" | "area" => {
-                                sheet = sheet.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(lx))
-                                        .top(px(ty))
-                                        .w(px(rw))
-                                        .h(px(rh))
-                                        .rounded(px(3.))
-                                        .border_2()
-                                        .border_color(base_col)
-                                        .bg(with_alpha(base_col, 0.14)),
-                                );
-                            }
-                            "ink" => {
-                                // Rendered below via hardware-accelerated vector PathBuilder canvas
-                            }
-                            _ => {
-                                sheet = sheet.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(lx))
-                                        .top(px(ty))
-                                        .w(px(rw))
-                                        .h(px(rh))
-                                        .rounded(px(2.))
-                                        .bg(with_alpha(base_col, 0.32)),
-                                );
-                            }
-                        }
-                    }
-                }
 
                 // Vector Ink strokes (saved annotations + live InkDraft) on this page
                 let mut page_ink_strokes: Vec<(Vec<(f32, f32)>, gpui::Hsla, f32)> = Vec::new();
@@ -3072,6 +3799,130 @@ impl ReaderView {
                     );
                 }
 
+                // Annotation overlays on this page (clickable to open per-annotation floating popup)
+                for (a_idx, ann) in self
+                    .annotations
+                    .iter()
+                    .filter(|a| a.page_index == page_idx)
+                    .enumerate()
+                {
+                    let base_col = parse_hex_color(&ann.color).unwrap_or(theme.amber);
+                    let is_selected = selected_ann_id.as_deref() == Some(ann.id.as_str());
+                    let rects_to_draw: Vec<NormalizedRect> = if ann.rects.is_empty()
+                        && ann.annotation_type == "ink"
+                    {
+                        vec![anchor_rect_for_annotation(ann)]
+                    } else {
+                        ann.rects.clone()
+                    };
+
+                    for (r_idx, raw_rect) in rects_to_draw.iter().enumerate() {
+                        let r = raw_rect.rotate(rot);
+                        let lx = r.x * disp_w;
+                        let ty = r.y * disp_h;
+                        let rw = (r.w * disp_w).max(6.0);
+                        let rh = (r.h * disp_h).max(6.0);
+                        let click_ann_id = ann.id.clone();
+
+                        let mut el = match ann.annotation_type.as_str() {
+                            "underline" => div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-ov-{page_idx}-{a_idx}-{r_idx}"
+                                )))
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ty))
+                                .w(px(rw))
+                                .h(px(rh))
+                                .border_b_2()
+                                .border_color(with_alpha(base_col, 0.92))
+                                .when(is_selected, |d| d.bg(with_alpha(base_col, 0.18))),
+                            "note" => div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-ov-{page_idx}-{a_idx}-{r_idx}"
+                                )))
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ty))
+                                .flex()
+                                .size(px(20.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .bg(base_col)
+                                .shadow(theme.sm_shadow())
+                                .when(is_selected, |d| d.border_2().border_color(theme.foreground))
+                                .child(icon("sticky-note", 12., gpui::rgb(0xFFFFFF).into())),
+                            "image" | "area" => div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-ov-{page_idx}-{a_idx}-{r_idx}"
+                                )))
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ty))
+                                .w(px(rw))
+                                .h(px(rh))
+                                .rounded(px(3.))
+                                .border_2()
+                                .border_color(if is_selected { theme.primary } else { base_col })
+                                .bg(with_alpha(base_col, if is_selected { 0.22 } else { 0.14 })),
+                            "ink" => div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-ov-{page_idx}-{a_idx}-{r_idx}"
+                                )))
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ty))
+                                .w(px(rw.max(18.0)))
+                                .h(px(rh.max(18.0)))
+                                .rounded(px(3.))
+                                .when(is_selected, |d| {
+                                    d.border_1()
+                                        .border_color(theme.primary)
+                                        .bg(with_alpha(theme.primary, 0.08))
+                                }),
+                            _ => div()
+                                .id(SharedString::from(format!(
+                                    "reader-ann-ov-{page_idx}-{a_idx}-{r_idx}"
+                                )))
+                                .absolute()
+                                .left(px(lx))
+                                .top(px(ty))
+                                .w(px(rw))
+                                .h(px(rh))
+                                .rounded(px(2.))
+                                .bg(with_alpha(base_col, if is_selected { 0.44 } else { 0.32 }))
+                                .when(is_selected, |d| {
+                                    d.border_1().border_color(theme.foreground)
+                                }),
+                        };
+
+                        if !drawing_tool_active {
+                            el = el
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_popover(cx);
+                                    this.selection = None;
+                                    this.selection_comment_open = false;
+                                    if this.selected_annotation_id.as_deref()
+                                        == Some(click_ann_id.as_str())
+                                    {
+                                        this.selected_annotation_id = None;
+                                        this.popup_editing_comment = false;
+                                    } else {
+                                        this.selected_annotation_id = Some(click_ann_id.clone());
+                                        this.popup_editing_comment = false;
+                                    }
+                                    cx.notify();
+                                }));
+                        }
+
+                        sheet = sheet.child(el);
+                    }
+                }
+
                 // Active Area crop drag draft
                 if let Some(draft) = self.area_draft.as_ref().filter(|d| d.page_index == page_idx) {
                     let r = draft.normalized_rect().rotate(rot);
@@ -3090,14 +3941,18 @@ impl ReaderView {
                     );
                 }
 
-                // Clickable inline citations ([1], [1, 2], (Smith et al., 2020))
-                let cite_hover_bg = with_alpha(theme.primary, 0.14);
-                let cite_border = with_alpha(theme.primary, 0.55);
+                // Clickable & hoverable inline citations ([1], [1, 2], (Smith et al., 2020)) — visible blue tint at rest
                 for (c_idx, hit) in self.doc_intel.citations_on_page(page_idx).iter().enumerate() {
                     let r = hit.rect.rotate(rot);
                     let raw_text = hit.raw_text.clone();
                     let ref_indices = hit.ref_indices.clone();
                     let anchor_rect = hit.rect;
+                    let key = format!("cite:{page_idx}:{c_idx}");
+                    let is_active = active_pop_key.as_deref() == Some(key.as_str());
+                    let hover_key = key.clone();
+                    let hover_raw = raw_text.clone();
+                    let hover_refs = ref_indices.clone();
+
                     sheet = sheet.child(
                         div()
                             .id(SharedString::from(format!("reader-cite-{page_idx}-{c_idx}")))
@@ -3107,33 +3962,58 @@ impl ReaderView {
                             .w(px((r.w * disp_w + 2.0).max(12.0)))
                             .h(px((r.h * disp_h + 2.0).max(12.0)))
                             .rounded(px(2.))
+                            .bg(if is_active { cite_hover_bg } else { cite_rest_bg })
                             .border_b_1()
                             .border_color(cite_border)
                             .cursor_pointer()
                             .hover(move |s| s.bg(cite_hover_bg))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.open_hover_popover(
+                                        hover_key.clone(),
+                                        ActiveReaderPopover::Citation {
+                                            page_index: page_idx,
+                                            anchor_rect,
+                                            raw_text: hover_raw.clone(),
+                                            ref_indices: hover_refs.clone(),
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    this.popover_hit_hovered = false;
+                                    this.schedule_unpinned_popover_hide(cx);
+                                }
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.active_popover = Some(ActiveReaderPopover::Citation {
-                                    page_index: page_idx,
-                                    anchor_rect,
-                                    raw_text: raw_text.clone(),
-                                    ref_indices: ref_indices.clone(),
-                                });
-                                cx.notify();
+                                this.pin_popover(
+                                    key.clone(),
+                                    ActiveReaderPopover::Citation {
+                                        page_index: page_idx,
+                                        anchor_rect,
+                                        raw_text: raw_text.clone(),
+                                        ref_indices: ref_indices.clone(),
+                                    },
+                                    cx,
+                                );
                             })),
                     );
                 }
 
-                // Clickable Figure / Table mentions
-                let fig_hover_bg = with_alpha(theme.journal, 0.14);
-                let fig_border = with_alpha(theme.journal, 0.55);
+                // Clickable & hoverable Figure / Table mentions — visible teal tint at rest
                 for (m_idx, hit) in self.doc_intel.mentions_on_page(page_idx).iter().enumerate() {
                     let r = hit.rect.rotate(rot);
                     let label = hit.label.clone();
                     let kind = hit.kind.clone();
                     let number = hit.number;
                     let anchor_rect = hit.rect;
+                    let key = format!("fig:{page_idx}:{m_idx}");
+                    let is_active = active_pop_key.as_deref() == Some(key.as_str());
+                    let hover_key = key.clone();
+                    let hover_label = label.clone();
+                    let hover_kind = kind.clone();
+
                     sheet = sheet.child(
                         div()
                             .id(SharedString::from(format!("reader-mention-{page_idx}-{m_idx}")))
@@ -3143,10 +4023,39 @@ impl ReaderView {
                             .w(px((r.w * disp_w + 2.0).max(16.0)))
                             .h(px((r.h * disp_h + 2.0).max(12.0)))
                             .rounded(px(2.))
+                            .bg(if is_active { fig_hover_bg } else { fig_rest_bg })
                             .border_b_1()
                             .border_color(fig_border)
                             .cursor_pointer()
                             .hover(move |s| s.bg(fig_hover_bg))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    let matched = this
+                                        .doc_analysis
+                                        .figures
+                                        .iter()
+                                        .find(|f| f.kind == hover_kind && f.number == number);
+                                    let (caption, target_page) = matched
+                                        .map(|f| (f.caption.clone(), f.page_index))
+                                        .unwrap_or_else(|| {
+                                            (format!("{hover_label} in document"), page_idx)
+                                        });
+                                    this.open_hover_popover(
+                                        hover_key.clone(),
+                                        ActiveReaderPopover::FigureMention {
+                                            page_index: page_idx,
+                                            anchor_rect,
+                                            label: hover_label.clone(),
+                                            caption,
+                                            target_page,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    this.popover_hit_hovered = false;
+                                    this.schedule_unpinned_popover_hide(cx);
+                                }
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3158,22 +4067,187 @@ impl ReaderView {
                                 let (caption, target_page) = matched
                                     .map(|f| (f.caption.clone(), f.page_index))
                                     .unwrap_or_else(|| (format!("{label} in document"), page_idx));
-                                this.active_popover = Some(ActiveReaderPopover::FigureMention {
-                                    page_index: page_idx,
-                                    anchor_rect,
-                                    label: label.clone(),
-                                    caption,
-                                    target_page,
-                                });
-                                cx.notify();
+                                this.pin_popover(
+                                    key.clone(),
+                                    ActiveReaderPopover::FigureMention {
+                                        page_index: page_idx,
+                                        anchor_rect,
+                                        label: label.clone(),
+                                        caption,
+                                        target_page,
+                                    },
+                                    cx,
+                                );
                             })),
                     );
                 }
 
-                // Clickable URL / DOI links
+                // Clickable & hoverable Supplementary / Appendix mentions — visible amber tint at rest
+                for (s_idx, hit) in self
+                    .doc_intel
+                    .supplementary_on_page(page_idx)
+                    .iter()
+                    .enumerate()
+                {
+                    let r = hit.rect.rotate(rot);
+                    let label = hit.label.clone();
+                    let kind = hit.kind.clone();
+                    let anchor_rect = hit.rect;
+                    let key = format!("supp:{page_idx}:{s_idx}");
+                    let is_active = active_pop_key.as_deref() == Some(key.as_str());
+                    let hover_key = key.clone();
+                    let hover_label = label.clone();
+                    let hover_kind = kind.clone();
+
+                    sheet = sheet.child(
+                        div()
+                            .id(SharedString::from(format!("reader-supp-{page_idx}-{s_idx}")))
+                            .absolute()
+                            .left(px((r.x * disp_w - 1.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.0).max(0.0)))
+                            .w(px((r.w * disp_w + 2.0).max(16.0)))
+                            .h(px((r.h * disp_h + 2.0).max(12.0)))
+                            .rounded(px(2.))
+                            .bg(if is_active { supp_hover_bg } else { supp_rest_bg })
+                            .border_b_1()
+                            .border_color(supp_border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(supp_hover_bg))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    let target_page = this.doc.as_ref().and_then(|d| {
+                                        d.outline
+                                            .iter()
+                                            .find(|o| {
+                                                let tl = o.title.to_ascii_lowercase();
+                                                tl.contains("appendix")
+                                                    || tl.contains("supplement")
+                                            })
+                                            .map(|o| o.page)
+                                    });
+                                    this.open_hover_popover(
+                                        hover_key.clone(),
+                                        ActiveReaderPopover::Supplementary {
+                                            page_index: page_idx,
+                                            anchor_rect,
+                                            label: hover_label.clone(),
+                                            kind: hover_kind.clone(),
+                                            target_page,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    this.popover_hit_hovered = false;
+                                    this.schedule_unpinned_popover_hide(cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let target_page = this.doc.as_ref().and_then(|d| {
+                                    d.outline
+                                        .iter()
+                                        .find(|o| {
+                                            let tl = o.title.to_ascii_lowercase();
+                                            tl.contains("appendix") || tl.contains("supplement")
+                                        })
+                                        .map(|o| o.page)
+                                });
+                                this.pin_popover(
+                                    key.clone(),
+                                    ActiveReaderPopover::Supplementary {
+                                        page_index: page_idx,
+                                        anchor_rect,
+                                        label: label.clone(),
+                                        kind: kind.clone(),
+                                        target_page,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+
+                // Bibliography entries on References pages (hover -> citing sites, click -> jump to first citation)
+                for (b_idx, hit) in self
+                    .doc_intel
+                    .bib_entries_on_page(page_idx)
+                    .iter()
+                    .enumerate()
+                {
+                    let r = hit.rect.rotate(rot);
+                    let ref_index = hit.ref_index;
+                    let anchor_rect = hit.rect;
+                    let key = format!("bib:{page_idx}:{b_idx}");
+                    let is_active = active_pop_key.as_deref() == Some(key.as_str());
+                    let hover_key = key.clone();
+
+                    sheet = sheet.child(
+                        div()
+                            .id(SharedString::from(format!("reader-bib-{page_idx}-{b_idx}")))
+                            .absolute()
+                            .left(px((r.x * disp_w - 1.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.0).max(0.0)))
+                            .w(px((r.w * disp_w + 4.0).max(18.0)))
+                            .h(px((r.h * disp_h + 2.0).max(12.0)))
+                            .rounded(px(2.))
+                            .bg(if is_active { bib_hover_bg } else { bib_rest_bg })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bib_hover_bg))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    let sites: Vec<(usize, NormalizedRect, String)> = this
+                                        .doc_intel
+                                        .all_citations_for_ref(ref_index)
+                                        .into_iter()
+                                        .map(|c| (c.page_index, c.rect, c.raw_text.clone()))
+                                        .collect();
+                                    this.open_hover_popover(
+                                        hover_key.clone(),
+                                        ActiveReaderPopover::BibReverseJump {
+                                            page_index: page_idx,
+                                            anchor_rect,
+                                            ref_index,
+                                            sites,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    this.popover_hit_hovered = false;
+                                    this.schedule_unpinned_popover_hide(cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(first) = this.doc_intel.first_citation_for_ref(ref_index)
+                                {
+                                    let pg = first.page_index;
+                                    let yf = (first.rect.y - 0.16).clamp(0.0, 0.85);
+                                    this.close_popover(cx);
+                                    this.go_to_page_at(pg, yf, cx);
+                                } else {
+                                    this.pin_popover(
+                                        key.clone(),
+                                        ActiveReaderPopover::BibReverseJump {
+                                            page_index: page_idx,
+                                            anchor_rect,
+                                            ref_index,
+                                            sites: Vec::new(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            })),
+                    );
+                }
+
+                // Clickable URL / DOI / native PDF `/Link` annotations — subtle blue underline at rest
                 for (l_idx, hit) in self.doc_intel.links_on_page(page_idx).iter().enumerate() {
                     let r = hit.rect.rotate(rot);
                     let url = hit.target_url.clone();
+                    let target_page = hit.target_page;
+                    let target_y = hit.target_y;
                     sheet = sheet.child(
                         div()
                             .id(SharedString::from(format!("reader-link-{page_idx}-{l_idx}")))
@@ -3182,12 +4256,19 @@ impl ReaderView {
                             .top(px(r.y * disp_h))
                             .w(px((r.w * disp_w).max(16.0)))
                             .h(px((r.h * disp_h).max(12.0)))
+                            .rounded(px(2.))
+                            .border_b_1()
+                            .border_color(link_border)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(cite_hover_bg))
+                            .hover(move |s| s.bg(link_hover_bg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_external_url(&url, cx);
+                                if let Some(pg) = target_page {
+                                    this.go_to_page_at(pg, target_y.unwrap_or(0.0), cx);
+                                } else {
+                                    this.open_external_url(&url, cx);
+                                }
                             })),
                     );
                 }
@@ -3215,7 +4296,7 @@ impl ReaderView {
                     }
                 }
 
-                // Search match highlight overlays on this page
+                // Bright, unmistakable search match highlight overlays on this page
                 for (match_idx, m) in self.find_matches.iter().enumerate() {
                     if m.page != page_idx {
                         continue;
@@ -3223,10 +4304,10 @@ impl ReaderView {
                     let is_active = match_idx == self.active_match_idx;
                     for raw_rect in &m.rects {
                         let r = raw_rect.rotate(rot);
-                        let lx = (r.x * disp_w - 1.5).max(0.0);
-                        let ty = (r.y * disp_h - 1.0).max(0.0);
-                        let rw = (r.w * disp_w + 3.0).max(6.0);
-                        let rh = (r.h * disp_h + 2.0).max(8.0);
+                        let lx = (r.x * disp_w - 2.0).max(0.0);
+                        let ty = (r.y * disp_h - 1.5).max(0.0);
+                        let rw = (r.w * disp_w + 4.0).max(8.0);
+                        let rh = (r.h * disp_h + 3.0).max(10.0);
                         sheet = sheet.child(
                             div()
                                 .absolute()
@@ -3236,12 +4317,12 @@ impl ReaderView {
                                 .h(px(rh))
                                 .rounded(px(2.))
                                 .bg(if is_active {
-                                    rgba(0xEA580C7A)
+                                    rgba(0xFB923CAA)
                                 } else {
-                                    rgba(0xF59E0B55)
+                                    rgba(0xFACC1588)
                                 })
                                 .when(is_active, |d| {
-                                    d.border_1().border_color(gpui::rgb(0xEA580C))
+                                    d.border_2().border_color(gpui::rgb(0xEA580C))
                                 }),
                         );
                     }
@@ -3277,19 +4358,280 @@ impl ReaderView {
             );
         }
 
+        // Helper closure to compute pane-relative normalized rect for anchored floating cards.
+        let est_pane_w = (viewport_w
+            - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
+            - if self.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 })
+            .max(320.0);
+        let est_pane_h = (viewport_h - 84.0).max(280.0);
+        let pane_b_opt = *self.pane_bounds.borrow();
+        let pane_w = pane_b_opt
+            .map(|b| f32::from(b.size.width).max(320.0))
+            .unwrap_or(est_pane_w);
+        let pane_h = pane_b_opt
+            .map(|b| f32::from(b.size.height).max(240.0))
+            .unwrap_or(est_pane_h);
+
+        let anchor_to_pane = |raw_page: usize, raw_rect: NormalizedRect| -> Option<(NormalizedRect, f32, f32)> {
+            let (row_top, disp_w, disp_h) = page_layout.get(&raw_page).copied()?;
+            let rot = self.effective_page_rotation(raw_page);
+            let r = raw_rect.rotate(rot);
+
+            let page_left_in_pane = match (self.page_bounds.borrow().get(&raw_page).copied(), pane_b_opt) {
+                (Some(pb), Some(paneb)) => f32::from(pb.left()) - f32::from(paneb.left()),
+                _ => ((pane_w - disp_w) * 0.5).max(8.0),
+            };
+            // Exact current-frame vertical coordinate using row_top - scroll_y (zero scroll lag!)
+            let page_top_in_pane = row_top - scroll_y;
+
+            let ax = page_left_in_pane + r.x * disp_w;
+            let ay = page_top_in_pane + r.y * disp_h;
+            let aw = (r.w * disp_w).max(12.0);
+            let ah = (r.h * disp_h).max(12.0);
+
+            // Hide card if the anchor has scrolled completely outside the visible PDF pane.
+            if ay + ah < -8.0 || ay > pane_h + 8.0 {
+                return None;
+            }
+            let norm_in_pane = NormalizedRect {
+                x: (ax / pane_w).clamp(0.0, 1.0),
+                y: (ay / pane_h).clamp(0.0, 1.0),
+                w: (aw / pane_w).clamp(0.0, 1.0),
+                h: (ah / pane_h).clamp(0.0, 1.0),
+            };
+            Some((norm_in_pane, ay, ah))
+        };
+
         let floating_bar = self.render_floating_annotation_bar(theme, cx);
-        let citation_popover = self.active_popover.as_ref().map(|pop| {
+
+        // Anchored floating Citation / Figure / Supplementary / Bib Reverse-Jump popover
+        let citation_popover = self.active_popover.as_ref().and_then(|pop| {
+            let (pop_page, pop_rect) = pop.anchor_info();
+            let (norm_in_pane, anchor_y_px, anchor_h_px) = anchor_to_pane(pop_page, pop_rect)?;
+            let placement = place_floating_card(
+                norm_in_pane,
+                pane_w,
+                pane_h,
+                POPOVER_CARD_WIDTH,
+                pop.estimated_height(),
+            );
+
             let resolved = match pop {
                 ActiveReaderPopover::Citation { ref_indices, .. } => {
                     self.resolve_popover_refs(ref_indices)
                 }
-                ActiveReaderPopover::FigureMention { .. } => Vec::new(),
+                _ => Vec::new(),
+            };
+            let fig_thumb = match pop {
+                ActiveReaderPopover::FigureMention { label, .. } => {
+                    self.figure_thumbs.get(label).cloned()
+                }
+                _ => None,
             };
             let entity = cx.entity();
-            render_citation_popover(pop, &resolved, theme, move |act, _win, cx| {
-                entity.update(cx, |this, cx| this.handle_popover_action(act, cx));
-            })
+            let card = render_citation_popover(
+                pop,
+                &resolved,
+                fig_thumb,
+                self.popover_pinned,
+                theme,
+                move |act, _win, cx| {
+                    entity.update(cx, |this, cx| this.handle_popover_action(act, cx));
+                },
+            );
+
+            let mut host = div()
+                .id("reader-anchored-popover-host")
+                .absolute()
+                .left(px(placement.left))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.popover_card_hovered = *hovered;
+                    if *hovered {
+                        this.popover_hide_gen = this.popover_hide_gen.wrapping_add(1);
+                    } else {
+                        this.schedule_unpinned_popover_hide(cx);
+                    }
+                }));
+
+            if placement.placed_above {
+                let bottom_offset = (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.bottom(px(bottom_offset));
+            } else {
+                let top_offset = (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.top(px(top_offset));
+            }
+
+            Some(host.child(card))
         });
+
+        // Anchored Per-Annotation Popup Card
+        let annotation_popup_el = self.selected_annotation_id.as_ref().and_then(|sel_id| {
+            let ann = self.annotations.iter().find(|a| a.id == *sel_id)?.clone();
+            let anchor_rect = anchor_rect_for_annotation(&ann);
+            let (norm_in_pane, anchor_y_px, anchor_h_px) =
+                anchor_to_pane(ann.page_index, anchor_rect)?;
+            let placement = place_floating_card(
+                norm_in_pane,
+                pane_w,
+                pane_h,
+                ANNOTATION_POPUP_WIDTH,
+                ANNOTATION_POPUP_EST_HEIGHT,
+            );
+            let entity = cx.entity();
+            let card = render_annotation_popup(
+                &ann,
+                self.popup_editing_comment,
+                &self.popup_comment_input,
+                theme,
+                move |act, _win, cx| {
+                    entity.update(cx, |this, cx| this.handle_annotation_popup_action(act, cx));
+                },
+            );
+
+            let mut host = div().absolute().left(px(placement.left));
+            if placement.placed_above {
+                let bottom_offset = (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.bottom(px(bottom_offset));
+            } else {
+                let top_offset = (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.top(px(top_offset));
+            }
+            Some(host.child(card))
+        });
+
+        // Optional Page Operations quick dropdown menu from toolbar
+        let page_ops_dropdown = if self.page_ops_menu_open {
+            let hover_bg = with_alpha(theme.foreground, 0.06);
+            let del_hover = with_alpha(theme.destructive, 0.12);
+            Some(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px((pane_w * 0.5 - 108.0).max(12.0)))
+                    .w(px(216.))
+                    .flex()
+                    .flex_col()
+                    .p(px(5.))
+                    .gap(px(2.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(theme.raised_shadow())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Page {} Operations", self.current_page + 1)),
+                    )
+                    .child(
+                        div()
+                            .id("reader-pop-rot-cw")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.page_ops_menu_open = false;
+                                this.rotate_current_page(90, cx);
+                            }))
+                            .child(icon("rotate-cw", 13., theme.foreground))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child("Rotate Page 90° CW"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("reader-pop-rot-ccw")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.page_ops_menu_open = false;
+                                this.rotate_current_page(-90, cx);
+                            }))
+                            .child(icon("rotate-ccw", 13., theme.foreground))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child("Rotate Page 90° CCW"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("reader-pop-extract")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.page_ops_menu_open = false;
+                                this.extract_current_page(cx);
+                            }))
+                            .child(icon("download", 13., theme.primary))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child("Extract Current Page"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("reader-pop-delete")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(del_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.page_ops_menu_open = false;
+                                this.delete_current_page(cx);
+                            }))
+                            .child(icon("trash-2", 13., theme.destructive))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.destructive)
+                                    .child("Delete Current Page"),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
 
         let mut wrapper = div()
             .relative()
@@ -3297,12 +4639,26 @@ impl ReaderView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(canvas);
+            .child(canvas)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(PaneBoundsTracker {
+                        slot: Rc::clone(&self.pane_bounds),
+                    }),
+            );
         if let Some(bar) = floating_bar {
             wrapper = wrapper.child(bar);
         }
         if let Some(pop) = citation_popover {
             wrapper = wrapper.child(pop);
+        }
+        if let Some(ann_pop) = annotation_popup_el {
+            wrapper = wrapper.child(ann_pop);
+        }
+        if let Some(ops) = page_ops_dropdown {
+            wrapper = wrapper.child(ops);
         }
         wrapper
     }
@@ -3312,6 +4668,18 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Focus deferred inputs once they are mounted in the element tree.
+        if self.find_open && self.needs_find_focus {
+            let fh = self.find_input.read(cx).focus_handle(cx);
+            window.focus(&fh);
+            self.needs_find_focus = false;
+        }
+        if self.popup_editing_comment && self.needs_popup_comment_focus {
+            let fh = self.popup_comment_input.read(cx).focus_handle(cx);
+            window.focus(&fh);
+            self.needs_popup_comment_focus = false;
+        }
+
         let theme = cx.global::<ThemeTokens>().clone();
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width).max(640.0);
@@ -3393,10 +4761,25 @@ impl ReaderView {
             if self.reading_view {
                 let rd_scroll = self.reading_scroll.clone();
                 let entity = cx.entity();
+                let reading_figures: Vec<ReadingFigureAsset> = self
+                    .doc_analysis
+                    .figures
+                    .iter()
+                    .map(|f| ReadingFigureAsset {
+                        label: f.id.clone(),
+                        kind: f.kind.clone(),
+                        number: f.number,
+                        page_index: f.page_index,
+                        caption: f.caption.clone(),
+                        image: self.figure_thumbs.get(&f.id).cloned(),
+                    })
+                    .collect();
                 row = row.child(render_reading_view(
                     &self.title,
                     self.doc.as_deref(),
                     &self.annotations,
+                    &reading_figures,
+                    self.find_query.as_str(),
                     self.appearance,
                     self.current_page,
                     &self.reading_options,
@@ -3407,22 +4790,26 @@ impl ReaderView {
                     },
                 ));
             } else {
-                row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_h, cx));
+                row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_w, vp_h, cx));
             }
 
             if self.right_panel_open {
                 let item_detail = self.state.read(cx).selected_detail.clone();
+                let page_ops_summary = self.doc.as_deref().map(summarize_pdf_pages);
                 let entity = cx.entity();
                 let panel = render_right_panel(
                     RightPanelProps {
                         active_tab: self.right_panel_tab,
                         analysis: &self.doc_analysis,
+                        figure_thumbs: &self.figure_thumbs,
                         filter_query: &self.ref_filter_query,
                         hide_in_library: self.hide_in_library,
                         expanded_ref_index: self.expanded_ref_index,
                         filter_input: self.ref_filter_input.clone(),
                         item_detail: item_detail.as_ref(),
                         item_title: &self.title,
+                        page_ops_summary,
+                        current_page: self.current_page,
                     },
                     &theme,
                     move |act, _win, cx| {
@@ -3435,6 +4822,9 @@ impl ReaderView {
         };
 
         div()
+            .id("reader-view-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
             .size_full()

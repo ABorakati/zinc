@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode};
+
+use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -314,6 +318,12 @@ pub struct DragItemsPayload {
 }
 
 #[derive(Debug, Clone)]
+pub struct DragCollectionPayload {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct DuplicateGroupUi {
     pub id: String,
     pub keys: Vec<String>,
@@ -333,6 +343,21 @@ pub enum SyncState {
 pub struct SavedSearchInfo {
     pub key: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchCondition {
+    pub field: String,
+    pub operator: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchDef {
+    pub key: String,
+    pub name: String,
+    pub match_all: bool,
+    pub conditions: Vec<SavedSearchCondition>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +417,38 @@ pub enum MenuAction {
     PinCitekey(String),
     RunPluginAction { plugin_id: String, action_id: String },
     Noop,
+
+    // Collection customization & organization actions
+    TogglePinCollection(String),
+    OpenCollectionStylePicker { key: String, tab: String },
+    SetCollectionColor { key: String, color: Option<String> },
+    SetCollectionIcon { key: String, icon: Option<String> },
+    SetCollectionSection { key: String, section: Option<String> },
+    OpenNewCollectionSectionDialog(Option<String>),
+    OpenRenameCollectionSectionDialog(String),
+    DeleteCollectionSection(String),
+    SetCollectionSort(CollectionSortKey),
+    SetCollectionGroup(CollectionGroupKey),
+    MoveCollectionToTopLevel(String),
+    ExportCollection { key: String, name: String },
+    ConfirmDeleteCollectionAndItems { key: String, name: String },
+
+    // Saved search context actions
+    EditSavedSearch(String),
+    DuplicateSavedSearch(String),
+    OpenRenameSavedSearchDialog { key: String, current: String },
+    DeleteSavedSearch(String),
+
+    // Tag management actions
+    OpenRenameTagDialog(String),
+    OpenMergeTagDialog(String),
+    RemoveTagColor(String),
+
+    // Utility & onboarding dialogs
+    OpenShortcutHelp,
+    OpenDiagnosticReport,
+    OpenFirstRun,
+    OpenSyncStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +490,46 @@ pub enum ActiveDialog {
     DuplicateMerge,
     PluginManager,
     ZoteroSignIn,
+
+    // New dialogs (additive for full backward compatibility)
+    EditSavedSearch { key: String },
+    RenameSavedSearch { key: String, current: String },
+    RenameTag { tag: String },
+    MergeTag { tag: String },
+    CollectionStylePicker { key: String, tab: String },
+    NewCollectionSection { assign_collection_key: Option<String> },
+    RenameCollectionSection { name: String },
+    ConfirmDeleteCollectionAndItems { key: String, name: String },
+    ShortcutHelp,
+    DiagnosticReport,
+    FirstRun,
+    SyncStatus,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_visible_columns() -> Vec<String> {
+    vec![
+        "title".into(),
+        "creator".into(),
+        "year".into(),
+        "publicationTitle".into(),
+        "dateAdded".into(),
+        "attachments".into(),
+    ]
+}
+
+pub fn default_column_widths() -> HashMap<String, f32> {
+    let mut m = HashMap::new();
+    m.insert("title".into(), 360.0);
+    m.insert("creator".into(), 160.0);
+    m.insert("year".into(), 72.0);
+    m.insert("publicationTitle".into(), 180.0);
+    m.insert("dateAdded".into(), 112.0);
+    m.insert("attachments".into(), 40.0);
+    m
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +551,26 @@ pub struct PersistedPrefs {
     pub cite_style: String,
     pub card_density: CardDensity,
     pub show_unread_dots: bool,
+    #[serde(default = "default_true")]
+    pub show_card_tags: bool,
+    #[serde(default = "default_true")]
+    pub show_card_star: bool,
+    #[serde(default = "default_true")]
+    pub show_card_icons: bool,
+    #[serde(default)]
+    pub show_card_abstract: bool,
+    #[serde(default = "default_true")]
+    pub show_card_venue: bool,
+    #[serde(default)]
+    pub show_card_doi: bool,
+    #[serde(default)]
+    pub show_card_citekey: bool,
+    #[serde(default = "default_true")]
+    pub show_card_actions: bool,
+    #[serde(default = "default_visible_columns")]
+    pub visible_columns: Vec<String>,
+    #[serde(default = "default_column_widths")]
+    pub column_widths: HashMap<String, f32>,
 }
 
 impl Default for PersistedPrefs {
@@ -479,6 +596,16 @@ impl Default for PersistedPrefs {
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
             show_unread_dots: true,
+            show_card_tags: true,
+            show_card_star: true,
+            show_card_icons: true,
+            show_card_abstract: false,
+            show_card_venue: true,
+            show_card_doi: false,
+            show_card_citekey: false,
+            show_card_actions: true,
+            visible_columns: default_visible_columns(),
+            column_widths: default_column_widths(),
         }
     }
 }

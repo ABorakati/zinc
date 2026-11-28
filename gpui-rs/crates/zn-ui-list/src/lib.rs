@@ -8,33 +8,34 @@ mod toolbar;
 
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollStrategy, Styled,
-    Subscription, UniformListScrollHandle, Window, div, px,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window, div, px,
 };
 use zn_ui_state::{AppState, GroupBy, LibraryView, QuickSearchMode, ToastKind, ViewMode};
-use zn_ui_theme::{
-    TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call,
-};
+use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
-use crate::cards::{DEFAULT_CARDS_LIMIT, render_cards_view};
+use crate::cards::{CardListRow, render_cards_view};
 use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
-use crate::table::{TableCol, TableRow, render_table_view};
+use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
 use crate::toolbar::{render_duplicates_banner, render_sort_bar, render_toolbar};
 
 const PAGE_STEP: usize = 15;
 
 /// Center library pane: toolbar (quick search, List/Classic toggle, Tools, Add),
-/// Group/Sort bar, optional Duplicates banner, and scrollable Cards, Virtualised
-/// Classic Table, or Full-text search results with full keyboard navigation.
+/// Group/Sort bar, optional Duplicates banner, and virtualised Cards, virtualised
+/// Classic Table (with drag-to-resize and drag-to-reorder columns), or Full-text
+/// search results with full keyboard navigation.
 pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
     search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) card_scroll_handle: UniformListScrollHandle,
+    pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_cols: Vec<TableCol>,
-    pub(crate) cards_limit: usize,
+    pub(crate) resizing_col: Option<(String, f32, f32)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -47,15 +48,14 @@ impl Focusable for ItemsPaneView {
 impl ItemsPaneView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        let card_scroll_handle = UniformListScrollHandle::new();
         let table_scroll_handle = UniformListScrollHandle::new();
 
-        let (initial_query, initial_is_ft, initial_view, initial_group) = {
+        let (initial_query, initial_is_ft) = {
             let st = state.read(cx);
             (
                 st.filter_query.clone(),
                 st.qmode == QuickSearchMode::Fulltext,
-                st.view.clone(),
-                st.group_by,
             )
         };
         let initial_placeholder = if initial_is_ft {
@@ -95,29 +95,17 @@ impl ItemsPaneView {
 
         let input_for_state = search_input.clone();
         let mut last_is_ft = initial_is_ft;
-        let mut last_view = initial_view;
-        let mut last_query = initial_query;
-        let mut last_group = initial_group;
 
-        let sub_state = cx.observe(&state, move |this, st_entity, cx| {
-            let (query, is_ft, view, group) = {
+        let sub_state = cx.observe(&state, move |_this, st_entity, cx| {
+            let (query, is_ft) = {
                 let st = st_entity.read(cx);
                 (
                     st.filter_query.clone(),
                     st.qmode == QuickSearchMode::Fulltext,
-                    st.view.clone(),
-                    st.group_by,
                 )
             };
             let placeholder_changed = is_ft != last_is_ft;
             last_is_ft = is_ft;
-
-            if view != last_view || query != last_query || group != last_group {
-                this.cards_limit = DEFAULT_CARDS_LIMIT;
-                last_view = view;
-                last_query = query.clone();
-                last_group = group;
-            }
 
             input_for_state.update(cx, |inp, cx| {
                 if placeholder_changed {
@@ -141,11 +129,44 @@ impl ItemsPaneView {
             state,
             search_input,
             focus_handle,
+            card_scroll_handle,
+            card_rows: Vec::new(),
             table_scroll_handle,
             table_rows: Vec::new(),
             table_cols: Vec::new(),
-            cards_limit: DEFAULT_CARDS_LIMIT,
+            resizing_col: None,
             _subscriptions: vec![sub_input, sub_state],
+        }
+    }
+
+    fn on_col_resize_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((col_key, start_x, start_w)) = self.resizing_col.clone() else {
+            return;
+        };
+        let dx = f32::from(ev.position.x) - start_x;
+        let next_w = clamp_col_width(start_w + dx);
+        self.state.update(cx, |st, cx| {
+            st.column_widths.insert(col_key, next_w);
+            cx.notify();
+        });
+    }
+
+    fn on_col_resize_end(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resizing_col.take().is_some() {
+            self.state.update(cx, |st, cx| {
+                st.save_prefs_now();
+                cx.notify();
+            });
         }
     }
 
@@ -162,14 +183,18 @@ impl ItemsPaneView {
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
 
-        // Ctrl+A / Cmd+A: Select all items
+        // Ctrl+A / Cmd+A: Select all visible items
         if ctrl && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("a") {
             cx.stop_propagation();
             self.state.update(cx, |st, cx| {
-                if st.items.is_empty() {
+                let order = visible_item_indices(st);
+                if order.is_empty() {
                     return;
                 }
-                st.selected_keys = st.items.iter().map(|i| i.key.clone()).collect();
+                st.selected_keys = order
+                    .iter()
+                    .filter_map(|&i| st.items.get(i).map(|it| it.key.clone()))
+                    .collect();
                 if st.primary_selected.is_none() {
                     st.primary_selected = st.selected_keys.first().cloned();
                     st.load_selected_detail_sync();
@@ -179,22 +204,34 @@ impl ItemsPaneView {
             return;
         }
 
-        // Ctrl+Shift+C / Cmd+Shift+C: Quick Copy bibliography
+        // Ctrl+Shift+C / Cmd+Shift+C: Copy citation for primary/selected items
         if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("c") {
-            cx.stop_propagation();
-            self.quick_copy_selected(true, cx);
-            return;
-        }
-
-        // Ctrl+Shift+A / Cmd+Shift+A: Quick Copy in-text citation
-        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("a") {
             cx.stop_propagation();
             self.quick_copy_selected(false, cx);
             return;
         }
 
+        // Ctrl+Shift+A / Cmd+Shift+A: Copy bibliography for primary/selected items
+        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("a") {
+            cx.stop_propagation();
+            self.quick_copy_selected(true, cx);
+            return;
+        }
+
         if ctrl || mods.alt {
             return;
+        }
+
+        // Keys 1..=9: toggle colored tag assigned to position 1..=9 on selected items
+        if !mods.shift && key.len() == 1 {
+            if let Some(ch) = key.chars().next() {
+                if ('1'..='9').contains(&ch) {
+                    cx.stop_propagation();
+                    let slot = (ch as u8 - b'1') as usize;
+                    self.toggle_colored_tag_slot(slot, cx);
+                    return;
+                }
+            }
         }
 
         match key {
@@ -208,11 +245,21 @@ impl ItemsPaneView {
             }
             "pageup" => {
                 cx.stop_propagation();
-                self.navigate_relative(-(PAGE_STEP as isize), mods.shift, ScrollStrategy::Center, cx);
+                self.navigate_relative(
+                    -(PAGE_STEP as isize),
+                    mods.shift,
+                    ScrollStrategy::Center,
+                    cx,
+                );
             }
             "pagedown" => {
                 cx.stop_propagation();
-                self.navigate_relative(PAGE_STEP as isize, mods.shift, ScrollStrategy::Center, cx);
+                self.navigate_relative(
+                    PAGE_STEP as isize,
+                    mods.shift,
+                    ScrollStrategy::Center,
+                    cx,
+                );
             }
             "home" => {
                 cx.stop_propagation();
@@ -222,15 +269,137 @@ impl ItemsPaneView {
                 cx.stop_propagation();
                 self.navigate_edge(false, mods.shift, cx);
             }
+            "space" | " " | "m" | "M" if !mods.shift => {
+                cx.stop_propagation();
+                self.toggle_read_selected(cx);
+            }
             "enter" if !mods.shift => {
                 cx.stop_propagation();
                 self.open_selected_primary(cx);
             }
             "delete" | "backspace" if !mods.shift => {
                 cx.stop_propagation();
-                self.trash_selected(cx);
+                self.trash_or_restore_selected(cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.handle_escape(cx);
             }
             _ => {}
+        }
+    }
+
+    fn toggle_colored_tag_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| {
+            let keys: Vec<String> = if !st.selected_keys.is_empty() {
+                st.selected_keys.clone()
+            } else if let Some(ref pk) = st.primary_selected {
+                vec![pk.clone()]
+            } else {
+                return;
+            };
+
+            let mut colored: Vec<_> = st.tag_colors.values().cloned().collect();
+            colored.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+
+            let Some(tag_entry) = colored
+                .iter()
+                .find(|tc| tc.position == slot)
+                .or_else(|| colored.get(slot))
+            else {
+                return;
+            };
+            let tag_name = tag_entry.name.clone();
+
+            let all_have_tag = keys.iter().all(|k| {
+                st.items
+                    .iter()
+                    .find(|i| i.key == *k)
+                    .and_then(|i| i.tags.as_ref())
+                    .is_some_and(|ts| ts.iter().any(|t| t.tag == tag_name))
+            });
+
+            if all_have_tag {
+                for k in &keys {
+                    st.remove_tag_from_item(k, &tag_name, cx);
+                }
+                st.toast(
+                    format!("Removed tag #{tag_name}"),
+                    Some(format!("{} item(s)", keys.len())),
+                    ToastKind::Info,
+                    cx,
+                );
+            } else {
+                for k in &keys {
+                    st.add_tag_to_item(k, &tag_name, cx);
+                }
+                st.toast(
+                    format!("Assigned tag #{tag_name}"),
+                    Some(format!("{} item(s)", keys.len())),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+        });
+    }
+
+    fn toggle_read_selected(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| {
+            let keys: Vec<String> = if !st.selected_keys.is_empty() {
+                st.selected_keys.clone()
+            } else if let Some(ref pk) = st.primary_selected {
+                vec![pk.clone()]
+            } else {
+                return;
+            };
+
+            let all_read = keys.iter().all(|k| st.read_keys.contains(k));
+            if all_read {
+                for k in &keys {
+                    st.read_keys.remove(k);
+                }
+                st.toast(
+                    "Marked unread",
+                    Some(format!("{} item(s)", keys.len())),
+                    ToastKind::Info,
+                    cx,
+                );
+            } else {
+                for k in &keys {
+                    st.read_keys.insert(k.clone());
+                }
+                st.toast(
+                    "Marked read",
+                    Some(format!("{} item(s)", keys.len())),
+                    ToastKind::Info,
+                    cx,
+                );
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        let mut cleared_filter = false;
+        self.state.update(cx, |st, cx| {
+            if st.selected_keys.len() > 1 {
+                if let Some(pk) = st
+                    .primary_selected
+                    .clone()
+                    .or_else(|| st.selected_keys.first().cloned())
+                {
+                    st.selected_keys = vec![pk.clone()];
+                    st.primary_selected = Some(pk);
+                    st.load_selected_detail_sync();
+                    cx.notify();
+                }
+            } else if !st.filter_query.is_empty() {
+                st.set_filter_query(String::new(), cx);
+                cleared_filter = true;
+            }
+        });
+        if cleared_filter {
+            self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         }
     }
 
@@ -272,7 +441,7 @@ impl ItemsPaneView {
         strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        let mut target_item_idx: Option<usize> = None;
+        let mut target: Option<(usize, ViewMode)> = None;
         self.state.update(cx, |st, cx| {
             let order = visible_item_indices(st);
             if order.is_empty() {
@@ -304,18 +473,19 @@ impl ItemsPaneView {
             let item_idx = order[next_pos];
             if let Some(item) = st.items.get(item_idx) {
                 let key = item.key.clone();
+                let mode = st.view_mode;
                 st.select_item(key, item_idx, shift, false, cx);
-                target_item_idx = Some(item_idx);
+                target = Some((item_idx, mode));
             }
         });
 
-        if let Some(idx) = target_item_idx {
-            self.scroll_table_to_item(idx, strategy);
+        if let Some((idx, mode)) = target {
+            self.scroll_to_item(idx, strategy, mode);
         }
     }
 
     fn navigate_edge(&mut self, to_start: bool, shift: bool, cx: &mut Context<Self>) {
-        let mut target_item_idx: Option<usize> = None;
+        let mut target: Option<(usize, ViewMode)> = None;
         self.state.update(cx, |st, cx| {
             let order = visible_item_indices(st);
             if order.is_empty() {
@@ -328,49 +498,86 @@ impl ItemsPaneView {
             };
             if let Some(item) = st.items.get(item_idx) {
                 let key = item.key.clone();
+                let mode = st.view_mode;
                 st.select_item(key, item_idx, shift, false, cx);
-                target_item_idx = Some(item_idx);
+                target = Some((item_idx, mode));
             }
         });
 
-        if let Some(idx) = target_item_idx {
+        if let Some((idx, mode)) = target {
             let strategy = if to_start {
                 ScrollStrategy::Top
             } else {
                 ScrollStrategy::Bottom
             };
-            self.scroll_table_to_item(idx, strategy);
+            self.scroll_to_item(idx, strategy, mode);
         }
     }
 
-    fn scroll_table_to_item(&self, item_idx: usize, strategy: ScrollStrategy) {
-        if let Some(row_idx) = self
-            .table_rows
-            .iter()
-            .position(|r| matches!(r, TableRow::Item(i) if *i == item_idx))
-        {
-            self.table_scroll_handle.scroll_to_item(row_idx, strategy);
+    fn scroll_to_item(&self, item_idx: usize, strategy: ScrollStrategy, mode: ViewMode) {
+        match mode {
+            ViewMode::Cards => {
+                if let Some(row_idx) = self
+                    .card_rows
+                    .iter()
+                    .position(|r| matches!(r, CardListRow::Item { item_index, .. } if *item_index == item_idx))
+                {
+                    self.card_scroll_handle.scroll_to_item(row_idx, strategy);
+                }
+            }
+            ViewMode::Table => {
+                if let Some(row_idx) = self
+                    .table_rows
+                    .iter()
+                    .position(|r| matches!(r, TableRow::Item(i) if *i == item_idx))
+                {
+                    self.table_scroll_handle.scroll_to_item(row_idx, strategy);
+                }
+            }
         }
     }
 
     fn open_selected_primary(&mut self, cx: &mut Context<Self>) {
         let mut open_url: Option<String> = None;
         self.state.update(cx, |st, cx| {
-            let Some(ref key) = st.primary_selected else {
+            let Some(ref key) = st.primary_selected.clone() else {
                 return;
             };
-            let Some(item) = st.items.iter().find(|i| i.key == *key).cloned() else {
-                return;
-            };
-            if let Some(ref pa) = item.primary_attachment {
+            if let Some(item) = st.items.iter().find(|i| i.key == *key).cloned() {
                 let title = if item.title.trim().is_empty() {
                     "(untitled)".to_owned()
                 } else {
                     item.title.clone()
                 };
-                st.open_attachment_tab(&pa.key, &title, &item.key, cx);
-            } else if let Some(url) = webpage_of(&item) {
-                open_url = Some(url);
+                if let Some(ref pa) = item.primary_attachment {
+                    st.open_attachment_tab(&pa.key, &title, &item.key, cx);
+                    return;
+                }
+                if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
+                    d.children
+                        .iter()
+                        .find(|c| c.item_type == "attachment")
+                        .map(|c| c.key.clone())
+                }) {
+                    st.open_attachment_tab(&att_key, &title, &item.key, cx);
+                    return;
+                }
+                if let Some(url) = webpage_of(&item) {
+                    open_url = Some(url);
+                }
+            } else if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
+                d.children
+                    .iter()
+                    .find(|c| c.item_type == "attachment")
+                    .map(|c| c.key.clone())
+            }) {
+                let title = st
+                    .selected_detail
+                    .as_ref()
+                    .and_then(|d| d.data.get("title").and_then(|v| v.as_str()))
+                    .unwrap_or("(untitled)")
+                    .to_owned();
+                st.open_attachment_tab(&att_key, &title, key, cx);
             }
         });
         if let Some(url) = open_url {
@@ -378,13 +585,17 @@ impl ItemsPaneView {
         }
     }
 
-    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+    fn trash_or_restore_selected(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |st, cx| {
-            if st.view == LibraryView::Trash || st.selected_keys.is_empty() {
+            let keys: Vec<String> = if !st.selected_keys.is_empty() {
+                st.selected_keys.clone()
+            } else if let Some(ref pk) = st.primary_selected {
+                vec![pk.clone()]
+            } else {
                 return;
-            }
-            let keys = st.selected_keys.clone();
-            st.set_items_deleted(&keys, true, cx);
+            };
+            let restore = st.view == LibraryView::Trash;
+            st.set_items_deleted(&keys, !restore, cx);
         });
     }
 
@@ -418,14 +629,7 @@ impl ItemsPaneView {
             render_fulltext_view(&self.state, &theme, cx)
         } else {
             match view_mode {
-                ViewMode::Cards => render_cards_view(
-                    &self.state,
-                    &self.focus_handle,
-                    self.cards_limit,
-                    cx.entity(),
-                    &theme,
-                    cx,
-                ),
+                ViewMode::Cards => render_cards_view(self, &theme, cx),
                 ViewMode::Table => render_table_view(self, &theme, cx),
             }
         };
@@ -437,6 +641,9 @@ impl ItemsPaneView {
             .overflow_hidden()
             .font_family(theme.font_sans.clone())
             .text_color(theme.foreground)
+            .on_mouse_move(cx.listener(Self::on_col_resize_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_col_resize_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_col_resize_end))
             .child(toolbar);
 
         if let Some(bar) = sort_bar {

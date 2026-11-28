@@ -1,9 +1,13 @@
-use std::ops::Range;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, Div, ElementId, FontStyle, FontWeight,
-    HighlightStyle, Hsla, SharedString, Stateful, StyledText, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable, FontWeight, Hsla,
+    ObjectFit, SharedString, Stateful, div, img, prelude::*, px,
 };
+use serde_json::Value;
+use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
+use zn_db::db::items::get_item_detail;
 use zn_ui_state::{
     ChildSummary, ItemDetail, ItemTag, LibraryView, PluginSectionDef, RelatedItem, ToastKind,
 };
@@ -12,11 +16,15 @@ use zn_ui_theme::{
     item_type_label, parse_hex_color, with_alpha,
 };
 
+use crate::plugin_view::render_plugin_section;
+use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
-    attachment_icon_and_color, citation_key_of, collection_path, data_str, extract_creators,
-    first_note_title, fmt_timestamp,
+    attachment_icon_and_color, canonical_attachment_filename, citation_key_of, collection_path,
+    data_str, extract_creators, first_note_title, fmt_timestamp, format_file_size,
+    is_image_attachment, open_external_url, parse_css_color, reveal_in_explorer,
 };
-use crate::{ItemPaneView, NoteFormatAction, NoteViewMode};
+use crate::views::render_note_editor_box;
+use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
 
 const INFO_FIELDS: &[(&str, &str, Option<&str>)] = &[
     ("title", "Title", Some("type")),
@@ -627,123 +635,6 @@ pub fn render_info_section(
                 theme,
             ));
 
-            // Plugin-contributed collapsible sections at the bottom of Info / Details
-            if !plugin_sections.is_empty() {
-                let mut plugins_wrap = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .mt(px(10.))
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(theme.border_soft)
-                    .gap(px(6.));
-
-                for (idx, psec) in plugin_sections.iter().enumerate() {
-                    let collapse_key = format!("plugin:{}:{}", psec.plugin_id, psec.id);
-                    let collapsed = view
-                        .state
-                        .read(cx)
-                        .collapsed_itempane_sections
-                        .contains(&collapse_key);
-                    let chevron = if collapsed {
-                        "chevron-right"
-                    } else {
-                        "chevron-down"
-                    };
-                    let toggle_key = collapse_key.clone();
-                    let head_hover = with_alpha(theme.foreground, 0.05);
-
-                    let mut card = div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .bg(theme.card)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "ip-plugin-sec-{idx}-{}",
-                                    psec.id
-                                )))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(7.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(head_hover))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    let k = toggle_key.clone();
-                                    this.state.update(cx, |s, cx| {
-                                        if s.collapsed_itempane_sections.contains(&k) {
-                                            s.collapsed_itempane_sections.remove(&k);
-                                        } else {
-                                            s.collapsed_itempane_sections.insert(k);
-                                        }
-                                        cx.notify();
-                                    });
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(icon(chevron, 12., theme.muted_foreground))
-                                        .child(icon("puzzle", 13., theme.primary_deep))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12. * theme.scale))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(psec.title.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(theme.primary_soft)
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .text_size(px(10. * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.primary_deep)
-                                        .whitespace_nowrap()
-                                        .child("Plugin"),
-                                ),
-                        );
-
-                    if !collapsed {
-                        card = card.child(
-                            div()
-                                .w_full()
-                                .border_t_1()
-                                .border_color(theme.border_soft)
-                                .bg(theme.background)
-                                .px(px(10.))
-                                .py(px(8.))
-                                .child(render_markdown_preview(&psec.body, theme)),
-                        );
-                    }
-
-                    plugins_wrap = plugins_wrap.child(card);
-                }
-
-                col = col.child(plugins_wrap);
-            }
-
             col
         },
     )
@@ -886,681 +777,8 @@ pub fn render_abstract_section(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Notes (with Markdown preview & editor powered by zn-notes)
+// 3. Notes (Zotero-Schema Rich Notes)
 // ---------------------------------------------------------------------------
-
-/// Renders Markdown (from `zn_notes::html_to_markdown`) into styled GPUI blocks.
-pub fn render_markdown_preview(markdown: &str, theme: &ThemeTokens) -> Div {
-    let trimmed = markdown.trim();
-    if trimmed.is_empty() {
-        return div()
-            .text_size(px(13. * theme.scale))
-            .italic()
-            .text_color(theme.muted_foreground)
-            .child("Empty note");
-    }
-
-    let mut container = div().flex().flex_col().w_full().gap(px(6.));
-    let mut in_code_block = false;
-    let mut code_lines: Vec<String> = Vec::new();
-
-    for raw_line in trimmed.lines() {
-        let line = raw_line.trim_end();
-        if line.trim_start().starts_with("```") {
-            if in_code_block {
-                let block_text = code_lines.join("\n");
-                code_lines.clear();
-                in_code_block = false;
-                container = container.child(
-                    div()
-                        .w_full()
-                        .rounded(px(6.))
-                        .bg(theme.muted)
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .px(px(10.))
-                        .py(px(8.))
-                        .font_family(theme.font_mono.clone())
-                        .text_size(px(12. * theme.scale))
-                        .line_height(px(17. * theme.scale))
-                        .text_color(theme.foreground)
-                        .child(block_text),
-                );
-            } else {
-                in_code_block = true;
-            }
-            continue;
-        }
-        if in_code_block {
-            code_lines.push(line.to_owned());
-            continue;
-        }
-
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-
-        if s == "---" || s == "***" || s == "___" {
-            container = container.child(div().my(px(4.)).h(px(1.)).w_full().bg(theme.border));
-            continue;
-        }
-
-        if let Some(rest) = s.strip_prefix("### ") {
-            container = container.child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(14. * theme.scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(20. * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(render_inline_md(rest, theme)),
-            );
-        } else if let Some(rest) = s.strip_prefix("## ") {
-            container = container.child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(15.5 * theme.scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(21. * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(render_inline_md(rest, theme)),
-            );
-        } else if let Some(rest) = s.strip_prefix("# ") {
-            container = container.child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(17.5 * theme.scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(23. * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(render_inline_md(rest, theme)),
-            );
-        } else if let Some(rest) = s.strip_prefix("> ") {
-            container = container.child(
-                div()
-                    .w_full()
-                    .border_l_2()
-                    .border_color(theme.primary_line)
-                    .pl(px(10.))
-                    .py(px(2.))
-                    .text_size(px(13. * theme.scale))
-                    .line_height(px(19. * theme.scale))
-                    .italic()
-                    .text_color(theme.secondary_foreground)
-                    .child(render_inline_md(rest, theme)),
-            );
-        } else if let Some(rest) = s.strip_prefix("- [x] ").or_else(|| s.strip_prefix("- [X] ")) {
-            container = container.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .pl(px(4.))
-                    .child(icon("check", 13., theme.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(19. * theme.scale))
-                            .line_through()
-                            .text_color(theme.muted_foreground)
-                            .child(render_inline_md(rest, theme)),
-                    ),
-            );
-        } else if let Some(rest) = s.strip_prefix("- [ ] ") {
-            container = container.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .pl(px(4.))
-                    .child(icon("square", 13., theme.muted_foreground))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(19. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(render_inline_md(rest, theme)),
-                    ),
-            );
-        } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-            container = container.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .pl(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(19. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("•"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(19. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(render_inline_md(rest, theme)),
-                    ),
-            );
-        } else {
-            container = container.child(
-                div()
-                    .text_size(px(13. * theme.scale))
-                    .line_height(px(19. * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(render_inline_md(s, theme)),
-            );
-        }
-    }
-
-    if in_code_block && !code_lines.is_empty() {
-        container = container.child(
-            div()
-                .w_full()
-                .rounded(px(6.))
-                .bg(theme.muted)
-                .px(px(10.))
-                .py(px(8.))
-                .font_family(theme.font_mono.clone())
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.foreground)
-                .child(code_lines.join("\n")),
-        );
-    }
-
-    container
-}
-
-/// Parses inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `[@citekey]`) into `StyledText`.
-fn render_inline_md(src: &str, theme: &ThemeTokens) -> StyledText {
-    let mut plain = String::with_capacity(src.len());
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut rest = src;
-
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**") {
-                if end > 0 {
-                    let start = plain.len();
-                    plain.push_str(&after[..end]);
-                    highlights.push((
-                        start..plain.len(),
-                        HighlightStyle {
-                            font_weight: Some(FontWeight::BOLD),
-                            ..Default::default()
-                        },
-                    ));
-                    rest = &after[end + 2..];
-                    continue;
-                }
-            }
-        }
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`') {
-                if end > 0 {
-                    let start = plain.len();
-                    plain.push_str(&after[..end]);
-                    highlights.push((
-                        start..plain.len(),
-                        HighlightStyle {
-                            background_color: Some(theme.muted),
-                            color: Some(theme.primary_deep),
-                            ..Default::default()
-                        },
-                    ));
-                    rest = &after[end + 1..];
-                    continue;
-                }
-            }
-        }
-        if let Some(after) = rest.strip_prefix('*') {
-            if !after.starts_with('*') {
-                if let Some(end) = after.find('*') {
-                    if end > 0 {
-                        let start = plain.len();
-                        plain.push_str(&after[..end]);
-                        highlights.push((
-                            start..plain.len(),
-                            HighlightStyle {
-                                font_style: Some(FontStyle::Italic),
-                                ..Default::default()
-                            },
-                        ));
-                        rest = &after[end + 1..];
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(after) = rest.strip_prefix("[@") {
-            if let Some(end) = after.find(']') {
-                if end > 0 {
-                    let start = plain.len();
-                    plain.push('[');
-                    plain.push('@');
-                    plain.push_str(&after[..end]);
-                    plain.push(']');
-                    highlights.push((
-                        start..plain.len(),
-                        HighlightStyle {
-                            background_color: Some(theme.primary_soft),
-                            color: Some(theme.primary_deep),
-                            font_weight: Some(FontWeight::MEDIUM),
-                            ..Default::default()
-                        },
-                    ));
-                    rest = &after[end + 1..];
-                    continue;
-                }
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        plain.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-
-    if highlights.is_empty() {
-        StyledText::new(plain)
-    } else {
-        StyledText::new(plain).with_highlights(highlights)
-    }
-}
-
-pub fn render_note_editor_box(
-    view: &ItemPaneView,
-    note_key: &str,
-    markdown: &str,
-    show_close: bool,
-    theme: &ThemeTokens,
-    cx: &mut Context<ItemPaneView>,
-) -> Div {
-    let view_mode = view.note_view_mode;
-    let is_editing = view.is_note_editing();
-    let is_split = view_mode == NoteViewMode::SplitPreview;
-    let key_for_save = note_key.to_owned();
-    let key_for_edit = note_key.to_owned();
-    let key_for_split = note_key.to_owned();
-    let md_for_edit = markdown.to_owned();
-    let md_for_split = markdown.to_owned();
-
-    let cite_token = {
-        let st = view.state.read(cx);
-        st.selected_detail
-            .as_ref()
-            .map(|det| format!("[@{}]", st.compute_citekey(det)))
-    };
-
-    let mode_toggle = div()
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .bg(theme.muted)
-        .p(px(2.))
-        .gap(px(2.))
-        .child(
-            div()
-                .id(SharedString::from(format!("ip-note-mode-edit-{note_key}")))
-                .flex()
-                .h(px(20.))
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(4.))
-                .px(px(7.))
-                .cursor_pointer()
-                .when(view_mode == NoteViewMode::Edit, |d| d.bg(theme.background))
-                .on_click(cx.listener(move |this, _ev, window, cx| {
-                    this.open_note_with_mode(
-                        &key_for_edit,
-                        &md_for_edit,
-                        NoteViewMode::Edit,
-                        window,
-                        cx,
-                    );
-                }))
-                .child(icon(
-                    "pencil",
-                    11.,
-                    if view_mode == NoteViewMode::Edit {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(if view_mode == NoteViewMode::Edit {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child("Edit"),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("ip-note-mode-split-{note_key}")))
-                .flex()
-                .h(px(20.))
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(4.))
-                .px(px(7.))
-                .cursor_pointer()
-                .when(is_split, |d| d.bg(theme.background))
-                .on_click(cx.listener(move |this, _ev, window, cx| {
-                    this.open_note_with_mode(
-                        &key_for_split,
-                        &md_for_split,
-                        NoteViewMode::SplitPreview,
-                        window,
-                        cx,
-                    );
-                }))
-                .child(icon(
-                    "columns-2",
-                    11.,
-                    if is_split {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(if is_split {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child("Split Preview"),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "ip-note-mode-preview-{note_key}"
-                )))
-                .flex()
-                .h(px(20.))
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(4.))
-                .px(px(7.))
-                .cursor_pointer()
-                .when(view_mode == NoteViewMode::Preview, |d| {
-                    d.bg(theme.background)
-                })
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    if this.is_note_editing() {
-                        this.save_active_note(cx);
-                    }
-                    this.note_view_mode = NoteViewMode::Preview;
-                    cx.notify();
-                }))
-                .child(icon(
-                    "eye",
-                    11.,
-                    if view_mode == NoteViewMode::Preview {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(if view_mode == NoteViewMode::Preview {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child("Preview"),
-                ),
-        );
-
-    let save_btn = if is_editing {
-        Some(
-            div()
-                .id(SharedString::from(format!("ip-note-save-{note_key}")))
-                .flex()
-                .h(px(22.))
-                .items_center()
-                .rounded(px(4.))
-                .bg(theme.primary)
-                .px(px(8.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    let md = this.note_input.read(cx).text().to_owned();
-                    this.state.update(cx, |s, cx| {
-                        s.save_note_markdown(&key_for_save, &md, cx);
-                    });
-                    this.note_view_mode = NoteViewMode::Preview;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary_foreground)
-                        .child("Save"),
-                ),
-        )
-    } else {
-        None
-    };
-
-    let close_btn = if show_close {
-        let hover_bg = theme.accent;
-        Some(
-            div()
-                .id(SharedString::from(format!("ip-note-close-{note_key}")))
-                .flex()
-                .h(px(22.))
-                .items_center()
-                .gap(px(3.))
-                .rounded(px(4.))
-                .px(px(6.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    if this.is_note_editing() {
-                        this.save_active_note(cx);
-                    }
-                    this.open_note_key = None;
-                    this.note_view_mode = NoteViewMode::Preview;
-                    this.state.update(cx, |s, cx| {
-                        s.editing_note_key = None;
-                        cx.notify();
-                    });
-                }))
-                .child(icon("x", 12., theme.muted_foreground))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child("Close"),
-                ),
-        )
-    } else {
-        None
-    };
-
-    let toolbar = div()
-        .flex()
-        .h(px(32.))
-        .w_full()
-        .items_center()
-        .gap(px(6.))
-        .px(px(8.))
-        .bg(with_alpha(theme.muted, 0.7))
-        .border_b_1()
-        .border_color(theme.border)
-        .child(mode_toggle)
-        .child(div().flex_1())
-        .when_some(save_btn, |bar, el| bar.child(el))
-        .when_some(close_btn, |bar, el| bar.child(el));
-
-    // Quiet Paper Markdown formatting toolbar (shown in Edit & Split Preview modes)
-    let fmt_bar = if is_editing {
-        const FMT_BTNS: &[(&str, &str, &str, NoteFormatAction)] = &[
-            ("h1", "H1", "heading-1", NoteFormatAction::H1),
-            ("h2", "H2", "heading-2", NoteFormatAction::H2),
-            ("bold", "Bold", "bold", NoteFormatAction::Bold),
-            ("italic", "Italic", "italic", NoteFormatAction::Italic),
-            ("list", "List", "list", NoteFormatAction::List),
-            ("quote", "Quote", "quote", NoteFormatAction::Quote),
-            ("code", "Code", "code", NoteFormatAction::Code),
-            ("cite", "Cite", "book-open", NoteFormatAction::Cite),
-        ];
-        let fmt_hover = with_alpha(theme.foreground, 0.06);
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .gap(px(3.))
-            .px(px(8.))
-            .py(px(5.))
-            .bg(theme.card)
-            .border_b_1()
-            .border_color(theme.border_soft);
-
-        for &(slug, label, ic, action) in FMT_BTNS {
-            let cite = cite_token.clone();
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("ip-note-fmt-{slug}-{note_key}")))
-                    .flex()
-                    .flex_none()
-                    .h(px(22.))
-                    .items_center()
-                    .gap(px(3.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.background)
-                    .px(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(fmt_hover))
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.apply_note_format(action, cite.clone(), window, cx);
-                    }))
-                    .child(icon(ic, 11., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-        Some(bar)
-    } else {
-        None
-    };
-
-    let content = if is_editing {
-        let live_md = view.note_input.read(cx).text().to_owned();
-        let mut edit_col = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .p(px(10.))
-            .gap(px(8.))
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(theme.ring)
-                    .bg(theme.background)
-                    .px(px(8.))
-                    .py(px(6.))
-                    .child(view.note_input.clone()),
-            );
-
-        if is_split {
-            edit_col = edit_col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(6.))
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(theme.border_soft)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(icon("eye", 11., theme.muted_foreground))
-                            .child(
-                                div()
-                                    .text_size(px(10. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("LIVE PREVIEW"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(5.))
-                            .bg(theme.card)
-                            .border_1()
-                            .border_color(theme.border_soft)
-                            .p(px(10.))
-                            .child(render_markdown_preview(&live_md, theme)),
-                    ),
-            );
-        } else {
-            edit_col = edit_col.child(
-                div()
-                    .text_size(px(11. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        "Markdown supported (# heading, **bold**, *italic*, > quote, `code`) · Enter to save",
-                    ),
-            );
-        }
-        edit_col
-    } else {
-        div()
-            .w_full()
-            .p(px(12.))
-            .child(render_markdown_preview(markdown, theme))
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .overflow_hidden()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
-        .child(toolbar)
-        .when_some(fmt_bar, |box_el, bar| box_el.child(bar))
-        .child(content)
-}
 
 pub fn render_notes_section(
     view: &ItemPaneView,
@@ -1621,7 +839,6 @@ pub fn render_notes_section(
                 let nk = note.key.clone();
                 let is_open = open_note_key.as_deref() == Some(nk.as_str());
                 let note_html = view.load_note_html(&nk, cx);
-                let note_md = zn_notes::html_to_markdown(&note_html);
                 let display_title = if !note.title.trim().is_empty() {
                     note.title.clone()
                 } else {
@@ -1641,11 +858,109 @@ pub fn render_notes_section(
                             .mb(px(6.))
                             .w_full()
                             .child(render_note_editor_box(
-                                view, &nk, &note_md, true, theme, cx,
+                                view,
+                                &nk,
+                                &note_html,
+                                &parent_key,
+                                true,
+                                theme,
+                                cx,
                             )),
                     )
                 } else {
                     None
+                };
+
+                let backlinks = collect_annotation_backlinks(&parse_zotero_note_html(&note_html));
+                let backlink_strip = if backlinks.is_empty() {
+                    None
+                } else {
+                    let mut strip = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .pl(px(24.))
+                        .pr(px(4.))
+                        .pt(px(2.))
+                        .pb(px(4.));
+                    for (bl_idx, bl) in backlinks.into_iter().enumerate() {
+                        let accent = bl
+                            .color
+                            .as_deref()
+                            .and_then(parse_css_color)
+                            .unwrap_or(theme.amber);
+                        let pill_bg = with_alpha(accent, if theme.dark { 0.22 } else { 0.18 });
+                        let pill_hover = with_alpha(accent, if theme.dark { 0.34 } else { 0.30 });
+                        let pill_border = with_alpha(accent, 0.50);
+                        let snippet_display: String = if bl.text.chars().count() > 38 {
+                            format!("{}…", bl.text.chars().take(38).collect::<String>())
+                        } else {
+                            bl.text.clone()
+                        };
+                        let page_tag = bl
+                            .page_label
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|p| format!("p. {p}"))
+                            .unwrap_or_else(|| format!("p. {}", bl.page_index + 1));
+
+                        let pk = parent_key.clone();
+                        let att_key = bl.attachment_key.clone();
+                        let p_idx = bl.page_index;
+                        let p_lbl = bl.page_label.clone();
+                        let quote_snip = bl.text.clone();
+
+                        strip = strip.child(
+                            div()
+                                .id(SharedString::from(format!("ip-note-bl-{nk}-{bl_idx}")))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(5.))
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(pill_border)
+                                .px(px(6.))
+                                .py(px(2.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pill_hover))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.jump_to_annotation_backlink(
+                                        &pk,
+                                        att_key.as_deref(),
+                                        p_idx,
+                                        p_lbl.as_deref(),
+                                        Some(quote_snip.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(accent))
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .child(snippet_display),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(px(3.))
+                                        .bg(with_alpha(theme.background, 0.72))
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .text_size(px(9.5 * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_nowrap()
+                                        .child(page_tag),
+                                ),
+                        );
+                    }
+                    Some(strip)
                 };
 
                 let row = div()
@@ -1667,18 +982,19 @@ pub fn render_notes_section(
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener({
                                 let nk = nk.clone();
-                                let md = note_md.clone();
+                                let html = note_html.clone();
                                 move |this, _ev, _window, cx| {
                                     if this.open_note_key.as_deref() == Some(nk.as_str()) {
                                         if this.is_note_editing() {
                                             this.save_active_note(cx);
                                         }
                                         this.open_note_key = None;
-                                        this.note_view_mode = NoteViewMode::Preview;
+                                        this.note_view_mode = NoteViewMode::Rich;
                                     } else {
                                         this.open_note_key = Some(nk.clone());
-                                        this.note_view_mode = NoteViewMode::Preview;
-                                        this.sync_note_input_text(&nk, &md, cx);
+                                        this.note_view_mode = NoteViewMode::Rich;
+                                        let src = ItemPaneView::note_editable_source(&html);
+                                        this.sync_note_input_text(&nk, &src, cx);
                                     }
                                     cx.notify();
                                 }
@@ -1706,10 +1022,10 @@ pub fn render_notes_section(
                                 )
                                 .on_click(cx.listener({
                                     let nk = nk.clone();
-                                    let md = note_md.clone();
+                                    let html = note_html.clone();
                                     move |this, _ev, window, cx| {
                                         cx.stop_propagation();
-                                        this.open_note_for_editing(&nk, &md, window, cx);
+                                        this.open_note_for_editing(&nk, &html, window, cx);
                                     }
                                 })),
                             )
@@ -1729,7 +1045,7 @@ pub fn render_notes_section(
                                         cx.stop_propagation();
                                         if this.open_note_key.as_deref() == Some(nk.as_str()) {
                                             this.open_note_key = None;
-                                            this.note_view_mode = NoteViewMode::Preview;
+                                            this.note_view_mode = NoteViewMode::Rich;
                                         }
                                         this.state.update(cx, |s, cx| {
                                             s.set_items_deleted(&[nk.clone()], true, cx);
@@ -1738,6 +1054,7 @@ pub fn render_notes_section(
                                 })),
                             ),
                     )
+                    .when_some(backlink_strip, |container, strip| container.child(strip))
                     .when_some(editor_box, |container, box_el| container.child(box_el));
 
                 list = list.child(row);
@@ -1748,8 +1065,43 @@ pub fn render_notes_section(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Attachments (Files)
+// 4. Attachments (Full Workflow + Inline Preview Card)
 // ---------------------------------------------------------------------------
+
+fn resolve_attachment_path_and_url(
+    view: &ItemPaneView,
+    att_key: &str,
+    cx: &Context<ItemPaneView>,
+) -> (Option<String>, Option<String>) {
+    let st = view.state.read(cx);
+    let row = get_attachment_with_base(st.db(), att_key, st.attachments_base_dir.as_deref())
+        .ok()
+        .flatten();
+    let mut path = row.as_ref().and_then(|r| r.path.clone());
+    let mut url = row.as_ref().and_then(|r| r.url.clone());
+
+    if path.is_none() || url.is_none() {
+        if let Ok(Some(det)) = get_item_detail(st.db(), att_key) {
+            if path.is_none() {
+                path = det
+                    .data
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if url.is_none() {
+                url = det
+                    .data
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+    }
+    (path, url)
+}
 
 pub fn render_attachments_section(
     view: &ItemPaneView,
@@ -1759,23 +1111,24 @@ pub fn render_attachments_section(
 ) -> Div {
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
-    let atts: Vec<&ChildSummary> = detail
+    let is_standalone_att = data_str(detail, "itemType") == "attachment";
+    let atts: Vec<ChildSummary> = detail
         .children
         .iter()
         .filter(|c| c.item_type == "attachment")
+        .cloned()
         .collect();
     let count = atts.len() as i64;
+    let attach_mode = view.attach_form_mode;
 
     let find_btn = render_small_action_btn("ip-att-find", "file-search", "Find Full Text", theme)
-        .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.state.update(cx, |s, cx| {
-                s.toast(
-                    "Find full text",
-                    Some("Looking up open-access PDF via DOI/Unpaywall…".into()),
-                    ToastKind::Info,
-                    cx,
-                );
-            });
+        .on_click(cx.listener({
+            let pk = parent_key.clone();
+            move |this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.find_full_text_for_item(&pk, cx);
+                });
+            }
         }))
         .into_any_element();
 
@@ -1790,15 +1143,407 @@ pub fn render_attachments_section(
         theme,
         cx,
         |cx| {
-            if atts.is_empty() {
-                return render_empty_hint("No attachments", theme);
+            let mut body = div().flex().flex_col().w_full().gap(px(8.));
+
+            // Attachments Toolbar: Attach Local File / Attach Link to URI / Retrieve Metadata
+            let mut toolbar = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .w_full()
+                .child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-file",
+                        "file-plus",
+                        "Attach File…",
+                        theme,
+                    )
+                    .when(attach_mode == AttachFormMode::LocalFile, |d| {
+                        d.bg(theme.primary_soft).border_color(theme.primary_line)
+                    })
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.open_attach_form(AttachFormMode::LocalFile, window, cx);
+                    })),
+                )
+                .child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-uri",
+                        "link",
+                        "Attach URI…",
+                        theme,
+                    )
+                    .when(attach_mode == AttachFormMode::LinkedUrl, |d| {
+                        d.bg(theme.primary_soft).border_color(theme.primary_line)
+                    })
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.open_attach_form(AttachFormMode::LinkedUrl, window, cx);
+                    })),
+                );
+
+            let has_pdf_child = atts.iter().any(|a| {
+                a.content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("pdf"))
+            });
+            if is_standalone_att || has_pdf_child {
+                let pk_meta = parent_key.clone();
+                toolbar = toolbar.child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-meta",
+                        "sparkles",
+                        "Retrieve Metadata",
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.find_full_text_for_item(&pk_meta, cx);
+                            s.toast(
+                                "Metadata lookup",
+                                Some("Checked DOI / Crossref metadata for PDF attachment".into()),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    })),
+                );
             }
 
-            let mut list = div().flex().flex_col().w_full().gap(px(2.));
-            for att in atts {
+            body = body.child(toolbar);
+
+            // Inline Quick-Attach Form (Local File or Linked URI)
+            if attach_mode != AttachFormMode::None {
+                let is_file = attach_mode == AttachFormMode::LocalFile;
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .bg(theme.card)
+                        .p(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary_deep)
+                                .child(if is_file {
+                                    "ATTACH LOCAL FILE"
+                                } else {
+                                    "ATTACH LINK TO URI"
+                                }),
+                        )
+                        .child(div().w_full().child(view.attach_path_input.clone()))
+                        .child(div().w_full().child(view.attach_title_input.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("ip-att-form-submit")
+                                        .flex()
+                                        .h(px(24.))
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(theme.primary)
+                                        .px(px(10.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.submit_attach_form(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5 * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary_foreground)
+                                                .child(if is_file {
+                                                    "Attach File"
+                                                } else {
+                                                    "Attach Link"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ip-att-form-cancel")
+                                        .flex()
+                                        .h(px(24.))
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .px(px(8.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.attach_form_mode = AttachFormMode::None;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5 * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Cancel"),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+
+            // Inline Preview Card for primary PDF or Image attachment
+            let preview_att = atts.iter().find(|a| {
+                a.link_mode.as_deref() != Some("linked_url")
+                    && (a
+                        .content_type
+                        .as_deref()
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("pdf"))
+                        || is_image_attachment(a, None))
+            });
+
+            if let Some(att) = preview_att {
+                let (path_opt, _) = resolve_attachment_path_and_url(view, &att.key, cx);
+                let is_img = is_image_attachment(att, path_opt.as_deref());
+                let file_meta = path_opt
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok());
+                let file_size_str = file_meta.as_ref().map(|m| format_file_size(m.len()));
+                let disk_exists = file_meta.is_some();
+
+                let badge_label = if is_img { "IMAGE" } else { "PDF" };
+                let doc_title = if !att.title.trim().is_empty() {
+                    att.title.clone()
+                } else if !parent_title.is_empty() {
+                    parent_title.clone()
+                } else {
+                    "Document".to_owned()
+                };
+                let open_att_key = att.key.clone();
+                let open_tab_title = if !parent_title.is_empty() {
+                    parent_title.clone()
+                } else {
+                    doc_title.clone()
+                };
+                let open_parent_key = parent_key.clone();
+                let hover_primary = with_alpha(theme.primary, 0.9);
+
+                let mut preview_card = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .p(px(10.));
+
+                if is_img && disk_exists {
+                    if let Some(ref p) = path_opt {
+                        preview_card = preview_card.child(
+                            div()
+                                .w_full()
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .bg(theme.muted)
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .p(px(4.))
+                                .child(
+                                    img(PathBuf::from(p))
+                                        .w_full()
+                                        .max_h(px(150.))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        );
+                    }
+                } else {
+                    // Miniature paper-sheet preview
+                    preview_card = preview_card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .w_full()
+                            .child(
+                                // Paper miniature thumbnail graphic
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .w(px(44.))
+                                    .h(px(56.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.background)
+                                    .p(px(5.))
+                                    .gap(px(4.))
+                                    .shadow(theme.sm_shadow())
+                                    .child(
+                                        div()
+                                            .rounded(px(2.))
+                                            .bg(if is_img {
+                                                theme.primary_tint
+                                            } else {
+                                                with_alpha(theme.destructive, 0.16)
+                                            })
+                                            .px(px(3.))
+                                            .py(px(1.))
+                                            .text_size(px(8.5 * theme.scale))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_img {
+                                                theme.primary_deep
+                                            } else {
+                                                theme.destructive
+                                            })
+                                            .child(badge_label),
+                                    )
+                                    .child(div().h(px(2.)).w_full().rounded_full().bg(theme.border))
+                                    .child(div().h(px(2.)).w(px(26.)).rounded_full().bg(theme.border_soft))
+                                    .child(div().h(px(2.)).w(px(22.)).rounded_full().bg(theme.border_soft)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5 * theme.scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(doc_title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11. * theme.scale))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        file_size_str.clone().unwrap_or_else(|| {
+                                                            if att.has_file {
+                                                                "Stored locally".to_owned()
+                                                            } else {
+                                                                "Demo preview".to_owned()
+                                                            }
+                                                        }),
+                                                    ),
+                                            )
+                                            .when(att.annotation_count > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(11. * theme.scale))
+                                                        .text_color(theme.primary_deep)
+                                                        .child(format!(
+                                                            "· {} annot.",
+                                                            att.annotation_count
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(path_opt.clone(), |d, p| {
+                                        d.child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.5 * theme.scale))
+                                                .text_color(with_alpha(
+                                                    theme.muted_foreground,
+                                                    0.8,
+                                                ))
+                                                .child(p),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                preview_card = preview_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(if is_img {
+                                    "Inline Image Preview"
+                                } else {
+                                    "Attachment Preview"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "ip-att-preview-open-{}",
+                                    att.key
+                                )))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(5.))
+                                .bg(theme.primary)
+                                .px(px(9.))
+                                .h(px(24.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_primary))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.open_attachment_tab(
+                                            &open_att_key,
+                                            &open_tab_title,
+                                            &open_parent_key,
+                                            cx,
+                                        );
+                                    });
+                                }))
+                                .child(icon("book-open", 11., theme.primary_foreground))
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_foreground)
+                                        .whitespace_nowrap()
+                                        .child("Open in Reader"),
+                                ),
+                        ),
+                );
+
+                body = body.child(preview_card);
+            }
+
+            if atts.is_empty() {
+                body = body.child(render_empty_hint("No attachments", theme));
+                return body;
+            }
+
+            // Attachment Rows with compact action buttons
+            let mut list = div().flex().flex_col().w_full().gap(px(4.));
+            for att in &atts {
                 let (ic_name, ic_color) = attachment_icon_and_color(att, theme.muted_foreground);
                 let is_url = att.link_mode.as_deref() == Some("linked_url");
-                let missing = !is_url && !att.has_file;
+                let is_linked_file = att.link_mode.as_deref() == Some("linked_file");
+                let (resolved_path, resolved_url) =
+                    resolve_attachment_path_and_url(view, &att.key, cx);
+                let has_local_target = att.has_file || resolved_path.is_some();
+                let missing = !is_url && !has_local_target;
+
                 let att_key = att.key.clone();
                 let att_title = if att.title.trim().is_empty() {
                     "Attachment".to_owned()
@@ -1810,89 +1555,374 @@ pub fn render_attachments_section(
                 } else {
                     att_title.clone()
                 };
-                let pk = parent_key.clone();
+                let canonical_name = canonical_attachment_filename(detail, att);
                 let hover_bg = theme.accent;
                 let annot_count = att.annotation_count;
+
+                let open_key = att_key.clone();
+                let open_title = tab_title.clone();
+                let open_pk = parent_key.clone();
+                let open_url = resolved_url.clone();
+
+                let open_btn_key = att_key.clone();
+                let open_btn_title = tab_title.clone();
+                let open_btn_pk = parent_key.clone();
+                let open_btn_url = resolved_url.clone();
+
+                let rename_key = att_key.clone();
+                let rename_target = canonical_name.clone();
+
+                let reveal_path = resolved_path.clone();
+
+                let mode_key = att_key.clone();
+                let next_mode: &'static str = if is_linked_file {
+                    "imported_file"
+                } else {
+                    "linked_file"
+                };
+                let mode_badge = if is_url {
+                    "URL"
+                } else if is_linked_file {
+                    "Linked"
+                } else {
+                    "Stored"
+                };
 
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ip-att-{att_key}")))
                         .flex()
+                        .flex_col()
                         .w_full()
-                        .items_center()
-                        .gap(px(6.))
-                        .rounded(px(5.))
-                        .px(px(6.))
-                        .py(px(4.))
-                        .cursor_pointer()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.background)
+                        .px(px(8.))
+                        .py(px(6.))
+                        .gap(px(4.))
                         .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if !missing {
-                                this.state.update(cx, |s, cx| {
-                                    s.open_attachment_tab(&att_key, &tab_title, &pk, cx);
-                                });
-                            }
-                        }))
                         .child(
                             div()
-                                .flex_none()
-                                .when(missing, |d| d.opacity(0.4))
-                                .child(icon(ic_name, 16., ic_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(13. * theme.scale))
-                                .text_color(if missing {
-                                    theme.muted_foreground
-                                } else {
-                                    theme.foreground
-                                })
-                                .when(missing, |d| d.line_through())
-                                .child(att_title),
-                        )
-                        .when(missing, |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .rounded(px(4.))
-                                    .bg(theme.warning)
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(theme.warning_foreground)
-                                    .whitespace_nowrap()
-                                    .child("File missing"),
-                            )
-                        })
-                        .when(annot_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .child(icon(
-                                        "message-square-text",
-                                        12.,
-                                        theme.muted_foreground,
-                                    ))
-                                    .child(
+                                .id(SharedString::from(format!("ip-att-main-{att_key}")))
+                                .flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if is_url {
+                                        if let Some(ref u) = open_url {
+                                            let _ = open_external_url(u);
+                                            this.state.update(cx, |s, cx| {
+                                                s.toast(
+                                                    "Opened URL",
+                                                    Some(u.clone()),
+                                                    ToastKind::Info,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    } else if !missing {
+                                        this.state.update(cx, |s, cx| {
+                                            s.open_attachment_tab(
+                                                &open_key,
+                                                &open_title,
+                                                &open_pk,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .when(missing, |d| d.opacity(0.4))
+                                        .child(icon(ic_name, 15., ic_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if missing {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .when(missing, |d| d.line_through())
+                                        .child(att_title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .bg(theme.muted)
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .text_size(px(10. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_nowrap()
+                                        .child(mode_badge),
+                                )
+                                .when(missing, |row| {
+                                    row.child(
                                         div()
-                                            .text_size(px(11. * theme.scale))
-                                            .text_color(theme.muted_foreground)
-                                            .child(annot_count.to_string()),
-                                    ),
-                            )
-                        }),
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .bg(theme.warning)
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .text_size(px(10. * theme.scale))
+                                            .text_color(theme.warning_foreground)
+                                            .whitespace_nowrap()
+                                            .child("Missing"),
+                                    )
+                                })
+                                .when(annot_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .child(icon(
+                                                "message-square-text",
+                                                11.,
+                                                theme.muted_foreground,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5 * theme.scale))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(annot_count.to_string()),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // Compact action strip: Open · Rename from Metadata · Show in Explorer · Stored ↔ Linked
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .pl(px(20.))
+                                .child(
+                                    render_compact_att_action(
+                                        SharedString::from(format!("ip-att-act-open-{att_key}")),
+                                        if is_url { "external-link" } else { "book-open" },
+                                        "Open",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            if is_url {
+                                                if let Some(ref u) = open_btn_url {
+                                                    match open_external_url(u) {
+                                                        Ok(()) => {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.toast(
+                                                                    "Opened link in browser",
+                                                                    Some(u.clone()),
+                                                                    ToastKind::Info,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.toast(
+                                                                    "Could not open URL",
+                                                                    Some(e),
+                                                                    ToastKind::Error,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.open_attachment_tab(
+                                                        &open_btn_key,
+                                                        &open_btn_title,
+                                                        &open_btn_pk,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    render_compact_att_action(
+                                        SharedString::from(format!("ip-att-act-rename-{att_key}")),
+                                        "file-pen",
+                                        "Rename from Metadata",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.state.update(cx, |s, cx| {
+                                                s.patch_item_field(
+                                                    &rename_key,
+                                                    "title",
+                                                    Value::String(rename_target.clone()),
+                                                    cx,
+                                                );
+                                                s.toast(
+                                                    "Renamed from metadata",
+                                                    Some(rename_target.clone()),
+                                                    ToastKind::Success,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )),
+                                )
+                                .when(!is_url, |strip| {
+                                    strip
+                                        .child(
+                                            render_compact_att_action(
+                                                SharedString::from(format!(
+                                                    "ip-att-act-reveal-{att_key}"
+                                                )),
+                                                "folder-open",
+                                                "Explorer",
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    match reveal_path.as_deref() {
+                                                        Some(p) => match reveal_in_explorer(p) {
+                                                            Ok(()) => {
+                                                                this.state.update(cx, |s, cx| {
+                                                                    s.toast(
+                                                                        "Revealed in Explorer",
+                                                                        Some(p.to_owned()),
+                                                                        ToastKind::Info,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                            Err(e) => {
+                                                                this.state.update(cx, |s, cx| {
+                                                                    s.toast(
+                                                                        "Could not open Explorer",
+                                                                        Some(e),
+                                                                        ToastKind::Error,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        },
+                                                        None => {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.toast(
+                                                                    "No local file path on disk",
+                                                                    None,
+                                                                    ToastKind::Info,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            render_compact_att_action(
+                                                SharedString::from(format!(
+                                                    "ip-att-act-mode-{att_key}"
+                                                )),
+                                                "arrow-left-right",
+                                                if is_linked_file {
+                                                    "→ Stored"
+                                                } else {
+                                                    "→ Linked"
+                                                },
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.state.update(cx, |s, cx| {
+                                                        let _ = update_attachment_fields(
+                                                            s.db(),
+                                                            &mode_key,
+                                                            Some(next_mode),
+                                                            None,
+                                                            None,
+                                                        );
+                                                        s.patch_item_field(
+                                                            &mode_key,
+                                                            "linkMode",
+                                                            Value::String(next_mode.to_owned()),
+                                                            cx,
+                                                        );
+                                                        s.toast(
+                                                            "Updated storage mode",
+                                                            Some(
+                                                                if next_mode == "linked_file" {
+                                                                    "Switched to Linked file"
+                                                                } else {
+                                                                    "Switched to Stored file"
+                                                                }
+                                                                .into(),
+                                                            ),
+                                                            ToastKind::Success,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )),
+                                        )
+                                }),
+                        ),
                 );
             }
-            list
+
+            body.child(list)
         },
     )
+}
+
+fn render_compact_att_action(
+    id: impl Into<ElementId>,
+    icon_name: &str,
+    label: &str,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_bg = with_alpha(theme.foreground, 0.07);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .h(px(20.))
+        .items_center()
+        .gap(px(3.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .px(px(5.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon(icon_name, 10.5, theme.muted_foreground))
+        .child(
+            div()
+                .text_size(px(10.5 * theme.scale))
+                .text_color(theme.secondary_foreground)
+                .whitespace_nowrap()
+                .child(label.to_owned()),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -2141,7 +2171,7 @@ pub fn render_tags_section(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Related
+// 7. Related (Real Library Search Picker + Jump & Unlink)
 // ---------------------------------------------------------------------------
 
 pub fn render_related_section(
@@ -2150,8 +2180,26 @@ pub fn render_related_section(
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
+    let parent_key = data_str(detail, "key").to_owned();
     let related: Vec<RelatedItem> = detail.related.clone().unwrap_or_default();
     let count = related.len() as i64;
+    let adding = view.adding_related;
+
+    let add_btn = render_small_action_btn("ip-rel-add-btn", "plus", "Add Related", theme)
+        .when(adding, |d| {
+            d.bg(theme.primary_soft).border_color(theme.primary_line)
+        })
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.adding_related = !this.adding_related;
+            if this.adding_related {
+                this.related_search_input
+                    .update(cx, |inp, cx| inp.set_text("", cx));
+                let fh = this.related_search_input.read(cx).focus_handle(cx);
+                window.focus(&fh);
+            }
+            cx.notify();
+        }))
+        .into_any_element();
 
     render_section_frame(
         view,
@@ -2160,17 +2208,139 @@ pub fn render_related_section(
         "link-2",
         Some(count),
         false,
-        None,
+        Some(add_btn),
         theme,
         cx,
         |cx| {
+            let mut wrap = div().flex().flex_col().w_full().gap(px(6.));
+
+            // Inline live-filtered library search picker
+            if adding {
+                let query = view
+                    .related_search_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_ascii_lowercase();
+                let mut exclude: HashSet<String> = related.iter().map(|r| r.key.clone()).collect();
+                exclude.insert(parent_key.clone());
+
+                let candidates: Vec<(String, String, String, String)> = {
+                    let st = view.state.read(cx);
+                    st.items
+                        .iter()
+                        .filter(|it| !exclude.contains(&it.key))
+                        .filter(|it| {
+                            if query.is_empty() {
+                                return true;
+                            }
+                            it.title.to_ascii_lowercase().contains(&query)
+                                || it.creators_summary.to_ascii_lowercase().contains(&query)
+                                || it
+                                    .year
+                                    .map(|y| y.to_string().contains(&query))
+                                    .unwrap_or(false)
+                        })
+                        .take(8)
+                        .map(|it| {
+                            let t = if it.title.trim().is_empty() {
+                                "Untitled".to_owned()
+                            } else {
+                                it.title.clone()
+                            };
+                            let sub = match (it.creators_summary.trim().is_empty(), it.year) {
+                                (false, Some(y)) => {
+                                    format!("{} · {y}", it.creators_summary.trim())
+                                }
+                                (false, None) => it.creators_summary.trim().to_owned(),
+                                (true, Some(y)) => y.to_string(),
+                                (true, None) => String::new(),
+                            };
+                            (it.key.clone(), it.item_type.clone(), t, sub)
+                        })
+                        .collect()
+                };
+
+                let hover_bg = theme.accent;
+                let mut picker = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.card)
+                    .p(px(8.))
+                    .child(div().w_full().child(view.related_search_input.clone()));
+
+                if candidates.is_empty() {
+                    picker = picker.child(render_empty_hint("No matching library items", theme));
+                } else {
+                    let mut results = div().flex().flex_col().w_full().gap(px(2.));
+                    for (cand_key, cand_ty, cand_title, cand_sub) in candidates {
+                        let pk = parent_key.clone();
+                        let ck = cand_key.clone();
+                        let ct = cand_title.clone();
+                        results = results.child(
+                            div()
+                                .id(SharedString::from(format!("ip-rel-pick-{cand_key}")))
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap(px(6.))
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.add_related_item(&pk, &ck, &ct, cx);
+                                }))
+                                .child(icon(item_type_icon(&cand_ty), 13., theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .child(cand_title),
+                                )
+                                .when(!cand_sub.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(100.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.5 * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(cand_sub),
+                                    )
+                                })
+                                .child(icon("plus", 12., theme.primary_deep)),
+                        );
+                    }
+                    picker = picker.child(results);
+                }
+
+                wrap = wrap.child(picker);
+            }
+
             if related.is_empty() {
-                return render_empty_hint("No related items", theme);
+                if !adding {
+                    wrap = wrap.child(render_empty_hint("No related items", theme));
+                }
+                return wrap;
             }
 
             let mut list = div().flex().flex_col().w_full().gap(px(2.));
             for rel in related {
                 let rel_key = rel.key.clone();
+                let rel_key_rm = rel.key.clone();
+                let pk_rm = parent_key.clone();
                 let title = if rel.title.trim().is_empty() {
                     "Untitled".to_owned()
                 } else {
@@ -2225,17 +2395,136 @@ pub fn render_related_section(
                             row.child(
                                 div()
                                     .flex_none()
-                                    .max_w(px(110.))
+                                    .max_w(px(105.))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .child(subtitle),
                             )
-                        }),
+                        })
+                        .child(
+                            icon_button(
+                                SharedString::from(format!("ip-rel-rm-{rel_key_rm}")),
+                                "x",
+                                20.,
+                                11.,
+                                false,
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_related_item(&pk_rm, &rel_key_rm, cx);
+                            })),
+                        ),
                 );
             }
-            list
+            wrap.child(list)
+        },
+    )
+}
+
+struct AnnotationBackLinkInfo {
+    text: String,
+    color: Option<String>,
+    page_label: Option<String>,
+    attachment_key: Option<String>,
+    page_index: usize,
+}
+
+fn collect_annotation_backlinks(blocks: &[NoteBlock]) -> Vec<AnnotationBackLinkInfo> {
+    let mut out = Vec::new();
+    let mut scan_runs = |runs: &[NoteInline]| {
+        for run in runs {
+            if let NoteInline::AnnotationBackLink {
+                text,
+                color,
+                page_label,
+                attachment_key,
+                page_index,
+            } = run
+            {
+                let resolved_page_idx = page_index.unwrap_or_else(|| {
+                    page_label
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .and_then(|n| n.checked_sub(1))
+                        .unwrap_or(0)
+                });
+                out.push(AnnotationBackLinkInfo {
+                    text: text.clone(),
+                    color: color.clone(),
+                    page_label: page_label.clone(),
+                    attachment_key: attachment_key.clone(),
+                    page_index: resolved_page_idx,
+                });
+            }
+        }
+    };
+    for block in blocks {
+        match block {
+            NoteBlock::Heading { runs, .. }
+            | NoteBlock::Paragraph { runs }
+            | NoteBlock::Blockquote { runs } => scan_runs(runs),
+            NoteBlock::BulletList { items } | NoteBlock::OrderedList { items } => {
+                for item in items {
+                    scan_runs(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 8. WASM Plugin Sections (Declarative `zinc:plugin@0.1.0` + Fallback Lines)
+// ---------------------------------------------------------------------------
+
+pub fn render_plugin_sections(
+    view: &ItemPaneView,
+    _detail: &ItemDetail,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let plugin_sections: Vec<PluginSectionDef> = {
+        let st = view.state.read(cx);
+        st.plugins
+            .sections
+            .iter()
+            .filter(|sec| {
+                st.plugins
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == sec.plugin_id)
+                    .map_or(true, |p| p.enabled)
+            })
+            .cloned()
+            .collect()
+    };
+
+    if plugin_sections.is_empty() {
+        return div();
+    }
+
+    let count = plugin_sections.len() as i64;
+    render_section_frame(
+        view,
+        "plugins",
+        "Plugins",
+        "puzzle",
+        Some(count),
+        false,
+        None,
+        theme,
+        cx,
+        |cx| {
+            let mut wrap = div().flex().flex_col().w_full().gap(px(8.));
+            for (idx, psec) in plugin_sections.iter().enumerate() {
+                wrap = wrap.child(render_plugin_section(view, psec, idx, theme, cx));
+            }
+            wrap
         },
     )
 }

@@ -1,3 +1,4 @@
+pub mod annotation_popup;
 pub mod citations_overlay;
 pub mod ink_and_area;
 pub mod pdf_engine;
@@ -8,19 +9,22 @@ pub mod right_panel;
 pub mod session_and_ops;
 mod sidebar;
 
+pub use annotation_popup::AnnotationPopupAction;
 pub use citations_overlay::{
-    ActiveReaderPopover, DocumentIntelligence, FigureMentionHit, InlineCitationHit, PdfLinkHit,
+    ActiveReaderPopover, BibEntryHit, DocumentIntelligence, FigureMentionHit,
+    FloatingCardPlacement, InlineCitationHit, PdfLinkHit, SupplementaryMentionHit,
+    place_floating_card,
 };
 pub use ink_and_area::{
     AreaDraft, InkDraft, append_ink_point, erase_ink_near, export_area_crop_png,
     save_annotations_to_pdf,
 };
 pub use pdf_engine::{
-    NormalizedRect, OutlineEntry, PageAppearance, PageSection, PdfDocumentData, ReaderAnnotation,
-    SearchMatch, TextWord,
+    NativePdfLink, NormalizedRect, OutlineEntry, PageAppearance, PageSection, PdfDocumentData,
+    PdfLinkTarget, ReaderAnnotation, SearchMatch, TextWord,
 };
 pub use reader_view::ReaderView;
-pub use reading_view::{ReadingViewAction, ReadingViewOptions, ReflowBlock};
+pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};
 pub use references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
 };

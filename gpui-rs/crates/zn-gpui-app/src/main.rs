@@ -1,4 +1,5 @@
 mod app;
+mod layout_editor;
 mod win_native;
 
 use gpui::{
@@ -12,12 +13,16 @@ use zn_ui_theme::{
 };
 
 use crate::app::{
-    DismissOverlay, OpenSettings, Quit, ToggleItemPane, ToggleMenubar, ToggleSidebar, ZincApp,
+    DismissOverlay, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
+    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp,
 };
 
 struct LaunchArgs {
     db_path: Option<String>,
     demo: bool,
+    open_reader: bool,
+    reading_view: bool,
+    demo_styled: bool,
     mode: Option<ThemeMode>,
     initial_tab: String,
     initial_view: Option<ViewMode>,
@@ -30,6 +35,9 @@ fn parse_args() -> LaunchArgs {
     let mut out = LaunchArgs {
         db_path: None,
         demo: false,
+        open_reader: false,
+        reading_view: false,
+        demo_styled: false,
         mode: None,
         initial_tab: "library".into(),
         initial_view: None,
@@ -40,6 +48,9 @@ fn parse_args() -> LaunchArgs {
         match arg.as_str() {
             "--db" => out.db_path = args.next(),
             "--demo" => out.demo = true,
+            "--open-reader" => out.open_reader = true,
+            "--reading-view" => out.reading_view = true,
+            "--demo-styled" => out.demo_styled = true,
             "--dark" => out.mode = Some(ThemeMode::Dark),
             "--light" => out.mode = Some(ThemeMode::Light),
             "--tab" => {
@@ -127,8 +138,16 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("ctrl-,", OpenSettings, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
-                KeyBinding::new("ctrl-shift-r", ToggleItemPane, None),
+                KeyBinding::new("ctrl-shift-l", ToggleLayoutEdit, None),
+                KeyBinding::new("cmd-shift-l", ToggleLayoutEdit, None),
+                KeyBinding::new("f1", OpenShortcutHelp, None),
+                KeyBinding::new("ctrl-/", OpenShortcutHelp, None),
+                KeyBinding::new("ctrl-shift-s", SyncNow, None),
+                KeyBinding::new("cmd-shift-s", SyncNow, None),
+                KeyBinding::new("ctrl-shift-r", OpenSyncStatus, None),
+                KeyBinding::new("ctrl-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("ctrl-alt-r", ToggleItemPane, None),
                 KeyBinding::new("alt-m", ToggleMenubar, None),
                 KeyBinding::new("escape", DismissOverlay, None),
             ]);
@@ -143,6 +162,22 @@ fn main() {
                 if let Some(v) = launch.initial_view {
                     st.view_mode = v;
                 }
+                if launch.reading_view {
+                    st.reader_open_reading_view = true;
+                }
+                if launch.demo && launch.demo_styled {
+                    st.collection_styles.pin("COL00001");
+                    st.collection_styles.pin("COL00003");
+                    st.collection_styles.set_color("COL00001", Some("blue"));
+                    st.collection_styles.set_icon("COL00001", Some("microscope"));
+                    st.collection_styles.set_color("COL00002", Some("green"));
+                    st.collection_styles
+                        .set_icon("COL00002", Some("flask-conical"));
+                    st.collection_styles.set_color("COL00003", Some("violet"));
+                    st.collection_styles.set_icon("COL00003", Some("zap"));
+                    st.collection_styles.set_color("COL00004", Some("amber"));
+                    st.collection_styles.set_icon("COL00004", Some("bookmark"));
+                }
                 st
             });
 
@@ -151,7 +186,12 @@ fn main() {
             cx.set_global(initial_theme);
 
             // Apply initial tab selection if requested via CLI
-            match launch.initial_tab.as_str() {
+            let initial_tab = if launch.open_reader {
+                "reader"
+            } else {
+                launch.initial_tab.as_str()
+            };
+            match initial_tab {
                 "settings" => {
                     app_state.update(cx, |s, cx| s.open_settings(Some("appearance"), cx));
                 }

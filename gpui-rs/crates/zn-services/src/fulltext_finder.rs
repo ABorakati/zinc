@@ -15,6 +15,77 @@ use crate::http_client::{UreqHttpBackend, percent_encode};
 /// Default email sent to Unpaywall / OpenAlex polite pools when none is customized.
 const POLITE_EMAIL: &str = "zinc@zotero-next.local";
 
+/// Snapshot of a background Find-Full-Text batch job's progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullTextJobProgress {
+    pub active: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub found: usize,
+    pub failed: usize,
+    pub current_title: String,
+}
+
+/// Runs a batch of Find-Full-Text lookups with a caller-supplied [`HttpBackend`], updating
+/// `progress` as each `(item_key, title, doi, url)` entry completes.
+pub fn run_fulltext_batch_with(
+    http: &dyn HttpBackend,
+    items: Vec<(String, String, Option<String>, Option<String>)>,
+    progress: &std::sync::Mutex<FullTextJobProgress>,
+) -> Vec<(String, FullTextMatch)> {
+    let total = items.len();
+    if let Ok(mut guard) = progress.lock() {
+        *guard = FullTextJobProgress {
+            active: total > 0,
+            total,
+            completed: 0,
+            found: 0,
+            failed: 0,
+            current_title: String::new(),
+        };
+    }
+
+    let mut results = Vec::with_capacity(total);
+    for (item_key, title, doi, url) in items {
+        if let Ok(mut guard) = progress.lock() {
+            guard.current_title = title.clone();
+        }
+        let outcome = find_open_access_pdf_with(http, doi.as_deref(), &title, url.as_deref());
+        let (matched, found_pdf) = match outcome {
+            Ok(m) => {
+                let ok = m.pdf_url.is_some();
+                (m, ok)
+            }
+            Err(err) => (
+                FullTextMatch {
+                    pdf_url: None,
+                    source: "error".to_owned(),
+                    landing_url: url,
+                    candidates: Vec::new(),
+                    message: err.to_string(),
+                },
+                false,
+            ),
+        };
+        if let Ok(mut guard) = progress.lock() {
+            guard.completed += 1;
+            if found_pdf {
+                guard.found += 1;
+            } else {
+                guard.failed += 1;
+            }
+        }
+        results.push((item_key, matched));
+    }
+
+    if let Ok(mut guard) = progress.lock() {
+        guard.active = false;
+        guard.current_title.clear();
+    }
+    results
+}
+
 /// Result of resolving an open-access full-text PDF for a bibliographic item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

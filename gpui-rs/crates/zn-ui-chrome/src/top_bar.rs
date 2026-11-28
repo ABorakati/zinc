@@ -163,8 +163,9 @@ impl TopBarView {
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             let items = this.build_menubar_items(menu_id, cx);
                             let pos = point(ev.position.x, px(28.));
+                            let width = if menu_id == "file" { 290. } else { 244. };
                             this.state.update(cx, |st, cx| {
-                                st.open_popup_menu(pos, 220., items, cx);
+                                st.open_popup_menu(pos, width, items, cx);
                             });
                         }),
                     )
@@ -233,7 +234,7 @@ impl TopBarView {
                 ),
                 PopupMenuItem::Separator,
                 menu_action(
-                    "Import…",
+                    "Import (BibTeX / RIS / Zotero / Mendeley)…",
                     Some("upload"),
                     None,
                     false,
@@ -251,6 +252,15 @@ impl TopBarView {
                     MenuAction::OpenExportDialog,
                 ),
                 PopupMenuItem::Separator,
+                menu_action(
+                    "First-Run Setup…",
+                    Some("sparkles"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenFirstRun,
+                ),
                 menu_action(
                     "Sync Now",
                     Some("refresh-cw"),
@@ -301,18 +311,18 @@ impl TopBarView {
             }
             "view" => vec![
                 menu_action(
-                    "Collections Sidebar",
+                    "Toggle Left Sidebar",
                     None,
-                    None,
+                    Some("Ctrl+B"),
                     st.left_open,
                     false,
                     false,
                     MenuAction::ToggleLeftSidebar,
                 ),
                 menu_action(
-                    "Item Pane",
+                    "Toggle Right Inspector",
                     None,
-                    None,
+                    Some("Ctrl+I"),
                     st.right_open,
                     false,
                     false,
@@ -326,6 +336,16 @@ impl TopBarView {
                     false,
                     false,
                     MenuAction::ToggleMenubar,
+                ),
+                PopupMenuItem::Separator,
+                menu_action(
+                    "Customize Cards…",
+                    Some("sliders-horizontal"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::Noop,
                 ),
                 PopupMenuItem::Separator,
                 menu_action(
@@ -399,24 +419,23 @@ impl TopBarView {
             "tools" => {
                 let mut items = vec![
                     menu_action(
-                        "Sync Library",
-                        Some("refresh-cw"),
+                        "Find Duplicates…",
+                        Some("copy"),
                         None,
                         false,
                         false,
                         false,
-                        MenuAction::SyncNow,
+                        MenuAction::OpenDuplicateMerge,
                     ),
                     menu_action(
-                        "Zotero Account & Sync…",
-                        Some("cloud"),
+                        "Manage Plugins…",
+                        Some("plug"),
                         None,
                         false,
                         false,
                         false,
-                        MenuAction::OpenZoteroSignIn,
+                        MenuAction::OpenPluginManager,
                     ),
-                    PopupMenuItem::Separator,
                     menu_action(
                         "New Saved Search…",
                         Some("search"),
@@ -426,23 +445,33 @@ impl TopBarView {
                         false,
                         MenuAction::OpenSavedSearchBuilder,
                     ),
+                    PopupMenuItem::Separator,
                     menu_action(
-                        "Merge Duplicates…",
-                        Some("copy"),
+                        "Sync Now",
+                        Some("refresh-cw"),
                         None,
                         false,
                         false,
                         false,
-                        MenuAction::OpenDuplicateMerge,
+                        MenuAction::SyncNow,
                     ),
                     menu_action(
-                        "Plugins & Extensions…",
-                        Some("plug"),
+                        "Sync Status & Conflicts…",
+                        Some("cloud"),
                         None,
                         false,
                         false,
                         false,
-                        MenuAction::OpenPluginManager,
+                        MenuAction::OpenSyncStatus,
+                    ),
+                    menu_action(
+                        "Zotero Account & OAuth…",
+                        Some("key-round"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenZoteroSignIn,
                     ),
                 ];
 
@@ -485,6 +514,53 @@ impl TopBarView {
                 items
             }
             "help" => vec![
+                menu_action(
+                    "Keyboard Shortcuts…",
+                    Some("keyboard"),
+                    Some("?"),
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenShortcutHelp,
+                ),
+                menu_action(
+                    "Diagnostic Report…",
+                    Some("activity"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenDiagnosticReport,
+                ),
+                menu_action(
+                    "Check for Updates",
+                    Some("download"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenSettingsSection("updates".into()),
+                ),
+                PopupMenuItem::Separator,
+                menu_action(
+                    "First-Run Setup…",
+                    Some("sparkles"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenFirstRun,
+                ),
+                menu_action(
+                    "Sync Status & Conflicts…",
+                    Some("cloud"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenSyncStatus,
+                ),
+                PopupMenuItem::Separator,
                 menu_action(
                     "Appearance Settings",
                     Some("palette"),

@@ -1,11 +1,14 @@
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
 use gpui::{
     App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
 };
 use zn_ui_state::{
     AppState, CardDensity, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView,
-    MenuAction, ToastKind, ViewMode,
+    MenuAction, ToastKind,
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, format_number, icon, item_type_icon, item_type_label, mix_hsla,
@@ -16,29 +19,191 @@ use crate::ItemsPaneView;
 use crate::drag::{DragGhostView, build_drag_payload};
 use crate::groups::{
     DisplayGroup, STAR_TAG, authors_text, child_label, child_look, compute_groups,
-    extra_attachments, is_regular, is_starred, needs_full_text, open_label, plural, webpage_of,
+    extra_attachments, field_str, is_regular, is_starred, needs_full_text, open_label, plural,
+    webpage_of,
 };
 use crate::menus::item_context_menu;
 
-pub const DEFAULT_CARDS_LIMIT: usize = 400;
+/// Flattened row model for the virtualised Quiet Paper CardList.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardListRow {
+    GroupHeader {
+        label: String,
+        count: i64,
+        group_key: String,
+        collapsed: bool,
+    },
+    Item {
+        item_index: usize,
+        expanded: bool,
+    },
+    Child {
+        parent_index: usize,
+        parent_key: String,
+        child: ChildSummary,
+        child_index: usize,
+        is_last: bool,
+    },
+}
 
-pub fn render_cards_view(
-    state: &Entity<AppState>,
-    focus_handle: &FocusHandle,
-    cards_limit: usize,
-    pane: Entity<ItemsPaneView>,
+pub(crate) fn card_row_height(compact: bool, show_abstract: bool, scale: f32) -> f32 {
+    let base = if compact { 92.0 } else { 132.0 };
+    let abstract_extra = if show_abstract {
+        if compact { 32.0 } else { 38.0 }
+    } else {
+        0.0
+    };
+    (base + abstract_extra) * scale
+}
+
+fn item_citekey(item: &ItemSummary) -> Option<String> {
+    if let Some(ck) = field_str(item, "citationKey") {
+        let trimmed = ck.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(extra) = field_str(item, "extra") {
+        for line in extra.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("Citation Key:")
+                .or_else(|| trimmed.strip_prefix("citation key:"))
+            {
+                let val = rest.trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn abstract_snippet(item: &ItemSummary) -> Option<String> {
+    let raw = field_str(item, "abstractNote")?;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() > 220 {
+        let mut s: String = collapsed.chars().take(219).collect();
+        s.push('…');
+        Some(s)
+    } else {
+        Some(collapsed)
+    }
+}
+
+pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
+    let groups = if st.group_by != GroupBy::None {
+        compute_groups(st)
+    } else {
+        Vec::new()
+    };
+    build_card_rows_from(
+        &st.items,
+        st.group_by,
+        &groups,
+        &st.collapsed_groups,
+        &st.expanded_items,
+        &st.item_children,
+    )
+}
+
+/// Pure flattening helper for grouping, collapsed groups, and expanded child attachment/note rows.
+pub(crate) fn build_card_rows_from(
+    items: &[ItemSummary],
+    group_by: GroupBy,
+    groups: &[DisplayGroup],
+    collapsed_groups: &HashSet<String>,
+    expanded_items: &HashSet<String>,
+    item_children: &HashMap<String, Vec<ChildSummary>>,
+) -> Vec<CardListRow> {
+    let mut rows = Vec::with_capacity(items.len());
+    if group_by != GroupBy::None {
+        for group in groups {
+            let collapsed = collapsed_groups.contains(&group.key);
+            rows.push(CardListRow::GroupHeader {
+                label: group.label.clone(),
+                count: group.count,
+                group_key: group.key.clone(),
+                collapsed,
+            });
+            if !collapsed {
+                for &idx in &group.item_indices {
+                    push_card_item_and_children(
+                        items,
+                        idx,
+                        expanded_items,
+                        item_children,
+                        &mut rows,
+                    );
+                }
+            }
+        }
+    } else {
+        for idx in 0..items.len() {
+            push_card_item_and_children(items, idx, expanded_items, item_children, &mut rows);
+        }
+    }
+    rows
+}
+
+fn push_card_item_and_children(
+    items: &[ItemSummary],
+    idx: usize,
+    expanded_items: &HashSet<String>,
+    item_children: &HashMap<String, Vec<ChildSummary>>,
+    rows: &mut Vec<CardListRow>,
+) {
+    let Some(item) = items.get(idx) else {
+        return;
+    };
+    let has_children = (item.attachment_count + item.note_count) > 0;
+    let expanded = has_children && expanded_items.contains(&item.key);
+    rows.push(CardListRow::Item {
+        item_index: idx,
+        expanded,
+    });
+    if expanded {
+        if let Some(children) = item_children.get(&item.key) {
+            let count = children.len();
+            for (c_idx, child) in children.iter().enumerate() {
+                rows.push(CardListRow::Child {
+                    parent_index: idx,
+                    parent_key: item.key.clone(),
+                    child: child.clone(),
+                    child_index: c_idx,
+                    is_last: c_idx + 1 == count,
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn render_cards_view(
+    this: &mut ItemsPaneView,
     theme: &ThemeTokens,
-    cx: &Context<ItemsPaneView>,
+    cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
-    let st = state.read(cx);
-
-    if st.items.is_empty() {
+    let (rows, is_empty, empty_msg) = {
+        let st = this.state.read(cx);
+        let rows = build_card_rows(st);
+        let is_empty = st.items.is_empty() || rows.is_empty();
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
             LibraryView::Duplicates => "No duplicate items",
             _ => "No items",
         };
+        (rows, is_empty, empty_msg)
+    };
+
+    this.card_rows = rows;
+    let row_count = this.card_rows.len();
+
+    if is_empty {
         return div()
             .flex()
             .flex_1()
@@ -55,338 +220,231 @@ pub fn render_cards_view(
             .into_any_element();
     }
 
-    let mut list = div()
-        .id("items-scroll")
+    // Variable-height scrollable column for <= 250 rows keeps GroupHeader / Child / Card heights
+    // pixel-tight (no uniform-height gap above group headers); seamlessly switches to O(visible)
+    // `uniform_list` virtualization for large libraries.
+    if row_count <= 250 {
+        let rendered = render_cards_range(this, 0..row_count, false, cx);
+        return div()
+            .id("items-cards-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .pb(px(16.))
+            .children(rendered)
+            .into_any_element();
+    }
+
+    let scroll_handle = this.card_scroll_handle.clone();
+    let list = uniform_list(
+        "items-cards-list",
+        row_count,
+        cx.processor(|this, range: Range<usize>, _window, cx| {
+            render_cards_range(this, range, true, cx)
+        }),
+    )
+    .size_full()
+    .track_scroll(scroll_handle);
+
+    div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
-        .pb(px(10.));
-
-    let mut rendered = 0usize;
-    let mut total_visible = 0usize;
-
-    if st.group_by != GroupBy::None {
-        let groups = compute_groups(st);
-        for (g_idx, group) in groups.iter().enumerate() {
-            let collapsed = st.collapsed_groups.contains(&group.key);
-            if !collapsed {
-                total_visible += group.item_indices.len();
-            }
-            if rendered >= cards_limit {
-                continue;
-            }
-            list = list.child(render_group_header(state, group, g_idx, collapsed, theme));
-            if !collapsed {
-                for &idx in &group.item_indices {
-                    if rendered >= cards_limit {
-                        break;
-                    }
-                    if let Some(item) = st.items.get(idx) {
-                        list = list.child(render_card_with_children(
-                            state,
-                            st,
-                            item,
-                            idx,
-                            focus_handle,
-                            theme,
-                        ));
-                        rendered += 1;
-                    }
-                }
-            }
-        }
-    } else {
-        total_visible = st.items.len();
-        for (idx, item) in st.items.iter().enumerate().take(cards_limit) {
-            list = list.child(render_card_with_children(
-                state,
-                st,
-                item,
-                idx,
-                focus_handle,
-                theme,
-            ));
-            rendered += 1;
-        }
-    }
-
-    if total_visible > rendered {
-        let remaining = total_visible - rendered;
-        list = list.child(render_show_more_bar(
-            state,
-            pane,
-            rendered,
-            total_visible,
-            remaining,
-            theme,
-        ));
-    }
-
-    list.into_any_element()
+        .overflow_hidden()
+        .child(list)
+        .into_any_element()
 }
 
-fn render_show_more_bar(
+fn render_cards_range(
+    this: &mut ItemsPaneView,
+    range: Range<usize>,
+    uniform_height: bool,
+    cx: &mut Context<ItemsPaneView>,
+) -> Vec<gpui::AnyElement> {
+    let theme = cx.global::<ThemeTokens>().clone();
+    let st = this.state.read(cx);
+    let compact = st.card_density == CardDensity::Compact;
+    let row_h = card_row_height(compact, st.show_card_abstract, theme.scale);
+    let header_h = if uniform_height {
+        row_h
+    } else {
+        38.0 * theme.scale
+    };
+    let child_h = if uniform_height {
+        row_h
+    } else {
+        36.0 * theme.scale
+    };
+    let mut out = Vec::with_capacity(range.len());
+
+    for row_idx in range {
+        let Some(row) = this.card_rows.get(row_idx) else {
+            continue;
+        };
+        let el = match row {
+            CardListRow::GroupHeader {
+                label,
+                count,
+                group_key,
+                collapsed,
+            } => render_group_header(
+                &this.state,
+                row_idx,
+                label,
+                *count,
+                group_key,
+                *collapsed,
+                header_h,
+                &theme,
+            )
+            .into_any_element(),
+            CardListRow::Item {
+                item_index,
+                expanded,
+            } => {
+                if let Some(item) = st.items.get(*item_index) {
+                    let selected = st.is_selected(&item.key);
+                    let unread = st.is_unread(item);
+                    let has_children = (item.attachment_count + item.note_count) > 0;
+                    render_card_row(
+                        &this.state,
+                        st,
+                        item,
+                        *item_index,
+                        row_idx,
+                        compact,
+                        row_h,
+                        selected,
+                        unread,
+                        has_children,
+                        *expanded,
+                        &this.focus_handle,
+                        &theme,
+                    )
+                    .into_any_element()
+                } else {
+                    div().h(px(row_h)).w_full().into_any_element()
+                }
+            }
+            CardListRow::Child {
+                parent_index,
+                parent_key,
+                child,
+                child_index,
+                is_last,
+            } => render_card_child_row(
+                &this.state,
+                parent_key,
+                child,
+                *parent_index,
+                *child_index,
+                row_idx,
+                *is_last,
+                compact,
+                child_h,
+                &this.focus_handle,
+                &theme,
+            )
+            .into_any_element(),
+        };
+        out.push(el);
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_group_header(
     state: &Entity<AppState>,
-    pane: Entity<ItemsPaneView>,
-    rendered: usize,
-    total_visible: usize,
-    remaining: usize,
+    row_idx: usize,
+    label: &str,
+    count: i64,
+    group_key: &str,
+    collapsed: bool,
+    row_h: f32,
     theme: &ThemeTokens,
-) -> impl IntoElement {
-    let hover_bg = theme.accent;
-    let pane_more = pane.clone();
-    let batch = remaining.min(DEFAULT_CARDS_LIMIT);
+) -> impl IntoElement + use<> {
+    let state_c = state.clone();
+    let gkey = group_key.to_owned();
+    let hover_bg = with_alpha(theme.accent, 0.55);
 
-    let mut controls = div().flex().items_center().gap(px(8.)).child(
-        div()
-            .id("cards-show-more-btn")
-            .flex()
-            .flex_none()
-            .h(px(30.))
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(with_alpha(theme.primary, 0.30))
-            .bg(mix_hsla(theme.primary, 0.08, theme.card))
-            .px(px(12.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                pane_more.update(cx, |v, cx| {
-                    v.cards_limit = v.cards_limit.saturating_add(DEFAULT_CARDS_LIMIT);
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .text_size(px(12.5 * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.primary)
-                    .whitespace_nowrap()
-                    .child(format!(
-                        "Show {} more ({} remaining)",
-                        format_number(batch as i64),
-                        format_number(remaining as i64)
-                    )),
-            ),
-    );
-
-    if remaining <= 1200 {
-        let pane_all = pane;
-        controls = controls.child(
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .h(px(row_h))
+        .w_full()
+        .justify_end()
+        .overflow_hidden()
+        .child(
             div()
-                .id("cards-show-all-btn")
+                .id(("card-group-hdr", row_idx))
                 .flex()
                 .flex_none()
-                .h(px(30.))
+                .w_full()
                 .items_center()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card)
-                .px(px(10.))
+                .gap(px(8.))
+                .border_t_1()
+                .border_b_1()
+                .border_color(with_alpha(theme.border, 0.60))
+                .bg(with_alpha(theme.muted, 0.55))
+                .px(px(20.))
+                .py(px(10.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    pane_all.update(cx, |v, cx| {
-                        v.cards_limit = usize::MAX;
+                    state_c.update(cx, |st, cx| {
+                        if st.collapsed_groups.contains(&gkey) {
+                            st.collapsed_groups.remove(&gkey);
+                        } else {
+                            st.collapsed_groups.insert(gkey.clone());
+                        }
                         cx.notify();
                     });
                 })
                 .child(
                     div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
+                        .font_family(theme.font_title.clone())
+                        .text_size(px(16.7 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child("Show all"),
-                ),
-        );
-    } else {
-        let state_tbl = state.clone();
-        controls = controls.child(
-            div()
-                .id("cards-switch-table-btn")
-                .flex()
-                .flex_none()
-                .h(px(30.))
-                .items_center()
-                .gap(px(5.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card)
-                .px(px(10.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    state_tbl.update(cx, |st, cx| st.set_view_mode(ViewMode::Table, cx));
-                })
-                .child(icon("table-2", 13., theme.muted_foreground))
+                        .child(label.to_owned()),
+                )
                 .child(
                     div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child("Switch to Classic Table"),
-                ),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_none()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .px(px(20.))
-        .py(px(14.))
-        .border_t_1()
-        .border_color(with_alpha(theme.border, 0.50))
-        .child(
-            div()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.muted_foreground)
-                .child(format!(
-                    "Showing {} of {} items",
-                    format_number(rendered as i64),
-                    format_number(total_visible as i64)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded_full()
+                        .bg(with_alpha(theme.primary, 0.10))
+                        .px(px(8.))
+                        .py(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary)
+                                .whitespace_nowrap()
+                                .child(format_number(count)),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(icon(
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    16.,
+                    theme.muted_foreground,
                 )),
         )
-        .child(controls)
-}
-
-fn render_group_header(
-    state: &Entity<AppState>,
-    group: &DisplayGroup,
-    g_idx: usize,
-    collapsed: bool,
-    theme: &ThemeTokens,
-) -> impl IntoElement {
-    let state_c = state.clone();
-    let gkey = group.key.clone();
-
-    div()
-        .id(("card-group-hdr", g_idx))
-        .flex()
-        .flex_none()
-        .w_full()
-        .items_center()
-        .gap(px(8.))
-        .border_b_1()
-        .border_color(with_alpha(theme.border, 0.60))
-        .bg(with_alpha(theme.muted, 0.50))
-        .px(px(20.))
-        .pt(px(12.))
-        .pb(px(6.))
-        .cursor_pointer()
-        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            state_c.update(cx, |st, cx| {
-                if st.collapsed_groups.contains(&gkey) {
-                    st.collapsed_groups.remove(&gkey);
-                } else {
-                    st.collapsed_groups.insert(gkey.clone());
-                }
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .font_family(theme.font_title.clone())
-                .text_size(px(16.7 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.primary_deep)
-                .whitespace_nowrap()
-                .child(group.label.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .rounded_full()
-                .bg(with_alpha(theme.primary, 0.10))
-                .px(px(8.))
-                .py(px(1.))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary)
-                        .whitespace_nowrap()
-                        .child(format_number(group.count)),
-                ),
-        )
-        .child(div().flex_1())
-        .child(icon(
-            if collapsed {
-                "chevron-right"
-            } else {
-                "chevron-down"
-            },
-            16.,
-            theme.muted_foreground,
-        ))
-}
-
-fn render_card_with_children(
-    state: &Entity<AppState>,
-    st: &AppState,
-    item: &ItemSummary,
-    index: usize,
-    focus_handle: &FocusHandle,
-    theme: &ThemeTokens,
-) -> impl IntoElement {
-    let compact = st.card_density == CardDensity::Compact;
-    let selected = st.is_selected(&item.key);
-    let unread = st.is_unread(item);
-    let has_children = (item.attachment_count + item.note_count) > 0;
-    let expanded = has_children && st.expanded_items.contains(&item.key);
-
-    let mut wrapper = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .flex_none()
-        .child(render_card_row(
-            state,
-            st,
-            item,
-            index,
-            compact,
-            selected,
-            unread,
-            has_children,
-            expanded,
-            focus_handle,
-            theme,
-        ));
-
-    if expanded {
-        if let Some(children) = st.item_children.get(&item.key) {
-            let count = children.len();
-            for (c_idx, child) in children.iter().enumerate() {
-                let is_last = c_idx + 1 == count;
-                wrapper = wrapper.child(render_card_child_row(
-                    state,
-                    item,
-                    child,
-                    index,
-                    c_idx,
-                    is_last,
-                    compact,
-                    focus_handle,
-                    theme,
-                ));
-            }
-        }
-    }
-
-    wrapper
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,14 +453,16 @@ fn render_card_row(
     st: &AppState,
     item: &ItemSummary,
     index: usize,
+    row_idx: usize,
     compact: bool,
+    row_h: f32,
     selected: bool,
     unread: bool,
     has_children: bool,
     expanded: bool,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let key = item.key.clone();
     let title_str = if item.title.trim().is_empty() {
         "(untitled)".to_owned()
@@ -412,6 +472,8 @@ fn render_card_row(
     let starred = is_starred(item);
     let hover_card_bg = with_alpha(theme.accent, 0.40);
     let hover_btn_bg = with_alpha(theme.foreground, 0.08);
+    let orange_hover_bg = mix_hsla(theme.orange, 0.14, theme.card);
+    let card_group: SharedString = format!("card-row-{row_idx}").into();
 
     // Left column: unread dot + item type icon + optional twisty
     let mut left_col = div()
@@ -447,7 +509,7 @@ fn render_card_row(
         let tw_sz = if compact { 16. } else { 20. };
         left_col = left_col.child(
             div()
-                .id(("card-twisty", index))
+                .id(("card-twisty", row_idx))
                 .mt(px(if compact { 2. } else { 6. }))
                 .flex()
                 .flex_none()
@@ -473,20 +535,22 @@ fn render_card_row(
         );
     }
 
-    // Right column: title + star/ellipsis, tag badges, metadata line, actions row
+    // Quick-action hover buttons (right side of title row): appear cleanly on card hover
+    // without causing layout shifts or cluttering the resting view.
     let state_more = state.clone();
     let item_more = item.clone();
     let more_btn = div()
-        .id(("card-more", index))
+        .id(("card-more", row_idx))
         .flex()
         .flex_none()
-        .size(px(24.))
+        .size(px(22.))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .opacity(0.45)
+        .rounded(px(5.))
+        .opacity(0.35)
         .cursor_pointer()
-        .hover(|s| s.opacity(1.0))
+        .group_hover(card_group.clone(), |s| s.opacity(1.0))
+        .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
             cx.stop_propagation();
             state_more.update(cx, |st, cx| {
@@ -494,48 +558,101 @@ fn render_card_row(
                 st.open_popup_menu(ev.position(), 236., menu, cx);
             });
         })
-        .child(icon("ellipsis", 16., theme.muted_foreground));
+        .child(icon("ellipsis", 15., theme.muted_foreground));
 
-    let btn_box_w = 24.0 + if st.show_card_star { 20.0 } else { 0.0 };
     let mut right_btns = div()
         .flex()
         .flex_none()
         .flex_row_reverse()
-        .items_start()
-        .w(px(btn_box_w))
+        .items_center()
+        .gap(px(2.))
         .h(px(24.))
         .child(more_btn);
 
-    if st.show_card_star {
-        let state_star = state.clone();
-        let key_star = key.clone();
-        right_btns = right_btns.child(
-            div()
-                .id(("card-star", index))
-                .flex()
-                .flex_none()
-                .size(px(20.))
-                .mt(px(2.))
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .opacity(if starred { 1.0 } else { 0.35 })
-                .cursor_pointer()
-                .hover(|s| s.opacity(1.0))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_star.update(cx, |st, cx| st.toggle_star(&key_star, cx));
-                })
-                .child(icon(
-                    "star",
-                    16.,
-                    if starred {
-                        theme.amber
-                    } else {
-                        with_alpha(theme.muted_foreground, 0.60)
-                    },
-                )),
-        );
+    if st.show_card_actions {
+        if st.show_card_star {
+            let state_star = state.clone();
+            let key_star = key.clone();
+            right_btns = right_btns.child(
+                div()
+                    .id(("card-star", row_idx))
+                    .flex()
+                    .flex_none()
+                    .size(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .opacity(if starred { 1.0 } else { 0.0 })
+                    .cursor_pointer()
+                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_star.update(cx, |st, cx| st.toggle_star(&key_star, cx));
+                    })
+                    .child(icon(
+                        "star",
+                        15.,
+                        if starred {
+                            theme.amber
+                        } else {
+                            with_alpha(theme.muted_foreground, 0.70)
+                        },
+                    )),
+            );
+        }
+
+        if is_regular(item) {
+            let state_qcite = state.clone();
+            let key_qcite = key.clone();
+            right_btns = right_btns.child(
+                div()
+                    .id(("card-hover-cite", row_idx))
+                    .flex()
+                    .flex_none()
+                    .size(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .opacity(0.0)
+                    .cursor_pointer()
+                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_qcite.update(cx, |st, cx| st.copy_citation(&key_qcite, false, cx));
+                    })
+                    .child(icon("copy", 14., theme.muted_foreground)),
+            );
+        }
+
+        if let Some(ref pa) = item.primary_attachment {
+            let state_qpdf = state.clone();
+            let att_key = pa.key.clone();
+            let it_key = key.clone();
+            let it_title = title_str.clone();
+            right_btns = right_btns.child(
+                div()
+                    .id(("card-hover-pdf", row_idx))
+                    .flex()
+                    .flex_none()
+                    .size(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .opacity(0.0)
+                    .cursor_pointer()
+                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(orange_hover_bg).opacity(1.0))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_qpdf.update(cx, |st, cx| {
+                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
+                        });
+                    })
+                    .child(icon("file-text", 14., theme.orange)),
+            );
+        }
     }
 
     let title_row = div()
@@ -548,10 +665,11 @@ fn render_card_row(
                 .flex_1()
                 .min_w_0()
                 .font_family(theme.font_title.clone())
-                .text_size(px((if compact { 14.7 } else { 16.2 }) * theme.scale))
+                .text_size(px((if compact { 14.5 } else { 15.8 }) * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
-                .line_height(px((if compact { 20.0 } else { 22.3 }) * theme.scale))
+                .line_height(px((if compact { 19.5 } else { 21.5 }) * theme.scale))
                 .text_color(theme.foreground)
+                .truncate()
                 .child(title_str.clone()),
         )
         .child(right_btns);
@@ -561,74 +679,11 @@ fn render_card_row(
         .flex_col()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .child(title_row);
 
-    // Tag badges row
-    if st.show_card_tags {
-        let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
-        if let Some(ref tags) = item.tags {
-            for t in tags {
-                if t.tag == STAR_TAG {
-                    continue;
-                }
-                if let Some(tc) = st.tag_colors.get(&t.tag) {
-                    badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
-                } else {
-                    badge_list.push((t.tag.clone(), None, usize::MAX));
-                }
-            }
-        }
-        badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-
-        if !badge_list.is_empty() {
-            let mut tags_row = div().flex().flex_wrap().gap(px(4.)).mt(px(4.));
-            for (t_idx, (tag_name, color_opt, _)) in badge_list.into_iter().enumerate() {
-                let (bg, border, text_c) = if let Some(c) = color_opt {
-                    (
-                        with_alpha(c, 0.16),
-                        with_alpha(c, 0.38),
-                        mix_hsla(c, 0.62, theme.foreground),
-                    )
-                } else {
-                    (theme.muted, theme.border, theme.muted_foreground)
-                };
-                let state_tag = state.clone();
-                let tag_c = tag_name.clone();
-                let tag_id: SharedString = format!("card-tag-{index}-{t_idx}").into();
-                tags_row = tags_row.child(
-                    div()
-                        .id(tag_id)
-                        .flex()
-                        .flex_none()
-                        .h(px(20.))
-                        .max_w(px(192.))
-                        .items_center()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .px(px(8.))
-                        .cursor_pointer()
-                        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                            state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_c)
-                                .truncate()
-                                .child(tag_name),
-                        ),
-                );
-            }
-            right_col = right_col.child(tags_row);
-        }
-    }
-
-    // Metadata line: creators · publication (primary/90) · year · item type
-    let meta_size = px((if compact { 12. } else { 13. }) * theme.scale);
+    // Metadata line: creators · publication (primary/90) · year · item type · DOI pill · @citekey pill
+    let meta_size = px((if compact { 11.8 } else { 12.8 }) * theme.scale);
     let authors = authors_text(item);
     let pub_opt = item
         .publication
@@ -637,12 +692,14 @@ fn render_card_row(
         .filter(|s| !s.is_empty());
     let year_opt = item.year.map(|y| y.to_string());
     let type_lbl = item_type_label(&item.item_type);
+    let doi_opt = field_str(item, "DOI");
+    let citekey_opt = item_citekey(item);
 
     let mut meta_row = div()
-        .mt(px(3.))
+        .mt(px(if compact { 2. } else { 3. }))
         .flex()
         .min_w_0()
-        .items_baseline()
+        .items_center()
         .gap_x(px(4.))
         .overflow_hidden();
 
@@ -651,7 +708,7 @@ fn render_card_row(
         meta_row = meta_row.child(
             div()
                 .min_w_0()
-                .max_w(px(260.))
+                .max_w(px(240.))
                 .text_size(meta_size)
                 .text_color(theme.muted_foreground)
                 .truncate()
@@ -660,26 +717,28 @@ fn render_card_row(
         had_prev = true;
     }
 
-    if let Some(pub_title) = pub_opt {
-        if had_prev {
-            meta_row = meta_row.child(meta_sep(meta_size, theme));
+    if st.show_card_venue {
+        if let Some(pub_title) = pub_opt {
+            if had_prev {
+                meta_row = meta_row.child(meta_sep(meta_size, theme));
+            }
+            let clipped_pub: String = if pub_title.chars().count() > 36 {
+                let mut s: String = pub_title.chars().take(35).collect();
+                s.push('…');
+                s
+            } else {
+                pub_title.to_owned()
+            };
+            meta_row = meta_row.child(
+                div()
+                    .min_w_0()
+                    .text_size(meta_size)
+                    .text_color(with_alpha(theme.primary, 0.90))
+                    .whitespace_nowrap()
+                    .child(clipped_pub),
+            );
+            had_prev = true;
         }
-        let clipped_pub: String = if pub_title.chars().count() > 38 {
-            let mut s: String = pub_title.chars().take(37).collect();
-            s.push('…');
-            s
-        } else {
-            pub_title.to_owned()
-        };
-        meta_row = meta_row.child(
-            div()
-                .min_w_0()
-                .text_size(meta_size)
-                .text_color(with_alpha(theme.primary, 0.90))
-                .whitespace_nowrap()
-                .child(clipped_pub),
-        );
-        had_prev = true;
     }
 
     let mut trailing_parts: Vec<String> = Vec::new();
@@ -702,14 +761,183 @@ fn render_card_row(
                 .child(trailing_parts.join(" · ")),
         );
     }
+
+    if st.show_card_doi {
+        if let Some(doi) = doi_opt {
+            let clean_doi = doi
+                .trim()
+                .trim_start_matches("https://doi.org/")
+                .trim_start_matches("http://doi.org/")
+                .trim_start_matches("doi:")
+                .trim_start_matches("DOI:")
+                .trim();
+            if !clean_doi.is_empty() {
+                meta_row = meta_row.child(
+                    div()
+                        .ml(px(2.))
+                        .flex()
+                        .flex_none()
+                        .h(px(if compact { 16. } else { 18. }))
+                        .max_w(px(180.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(with_alpha(theme.muted, 0.75))
+                        .px(px(5.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_family(theme.font_mono.clone())
+                                .text_size(px((if compact { 10.0 } else { 10.6 }) * theme.scale))
+                                .text_color(with_alpha(theme.muted_foreground, 0.92))
+                                .truncate()
+                                .child(format!("doi:{clean_doi}")),
+                        ),
+                );
+            }
+        }
+    }
+
+    if st.show_card_citekey {
+        if let Some(ck) = citekey_opt {
+            meta_row = meta_row.child(
+                div()
+                    .ml(px(2.))
+                    .flex()
+                    .flex_none()
+                    .h(px(if compact { 16. } else { 18. }))
+                    .max_w(px(150.))
+                    .items_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(with_alpha(theme.primary, 0.24))
+                    .bg(with_alpha(theme.primary, 0.08))
+                    .px(px(5.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px((if compact { 10.0 } else { 10.6 }) * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .truncate()
+                            .child(format!("@{ck}")),
+                    ),
+            );
+        }
+    }
     right_col = right_col.child(meta_row);
 
-    // Actions row
+    // Optional muted 2-line abstract snippet
+    if st.show_card_abstract {
+        if let Some(snippet) = abstract_snippet(item) {
+            let abs_lh = (if compact { 14.5 } else { 16.5 }) * theme.scale;
+            right_col = right_col.child(
+                div()
+                    .mt(px(if compact { 2. } else { 4. }))
+                    .h(px(abs_lh * 2.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .text_size(px((if compact { 11.0 } else { 11.8 }) * theme.scale))
+                    .line_height(px(abs_lh))
+                    .text_color(with_alpha(theme.muted_foreground, 0.90))
+                    .child(snippet),
+            );
+        }
+    }
+
+    // Colored tag pills row (single clipped line in comfortable mode, compact chips in compact mode)
+    if st.show_card_tags {
+        let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
+        if let Some(ref tags) = item.tags {
+            for t in tags {
+                if t.tag == STAR_TAG {
+                    continue;
+                }
+                if let Some(tc) = st.tag_colors.get(&t.tag) {
+                    badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
+                } else {
+                    badge_list.push((t.tag.clone(), None, usize::MAX));
+                }
+            }
+        }
+        badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        if !badge_list.is_empty() {
+            let max_tags = if compact { 4 } else { 6 };
+            let overflow_count = badge_list.len().saturating_sub(max_tags);
+            let mut tags_row = div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .mt(px(if compact { 3. } else { 5. }))
+                .overflow_hidden();
+
+            for (t_idx, (tag_name, color_opt, _)) in
+                badge_list.into_iter().take(max_tags).enumerate()
+            {
+                let (bg, border, text_c) = if let Some(c) = color_opt {
+                    (
+                        with_alpha(c, 0.16),
+                        with_alpha(c, 0.38),
+                        mix_hsla(c, 0.62, theme.foreground),
+                    )
+                } else {
+                    (theme.muted, theme.border, theme.muted_foreground)
+                };
+                let state_tag = state.clone();
+                let tag_c = tag_name.clone();
+                let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
+                tags_row = tags_row.child(
+                    div()
+                        .id(tag_id)
+                        .flex()
+                        .flex_none()
+                        .h(px(if compact { 17. } else { 20. }))
+                        .max_w(px(164.))
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .px(px(if compact { 6. } else { 8. }))
+                        .cursor_pointer()
+                        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                            cx.stop_propagation();
+                            state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
+                        })
+                        .child(
+                            div()
+                                .text_size(px((if compact { 10.2 } else { 11. }) * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_c)
+                                .truncate()
+                                .child(tag_name),
+                        ),
+                );
+            }
+
+            if overflow_count > 0 {
+                tags_row = tags_row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("+{overflow_count}")),
+                );
+            }
+            right_col = right_col.child(tags_row);
+        }
+    }
+
+    // Actions & attachment/note count badges row
     let mut actions_row = div()
         .flex()
-        .flex_wrap()
+        .items_center()
         .gap(px(6.))
-        .mt(px(if compact { 4. } else { 8. }));
+        .mt(px(if compact { 4. } else { 7. }))
+        .overflow_hidden();
     let mut has_any_action = false;
 
     if let Some(ref pa) = item.primary_attachment {
@@ -719,7 +947,7 @@ fn render_card_row(
         let it_key = key.clone();
         let it_title = title_str.clone();
         actions_row = actions_row.child(card_action_btn(
-            ("card-open-pdf", index),
+            ("card-open-pdf", row_idx),
             "file-text",
             open_label(&pa.content_type),
             ActionTint::Orange,
@@ -740,7 +968,7 @@ fn render_card_row(
         let state_ft = state.clone();
         let key_ft = key.clone();
         actions_row = actions_row.child(card_action_btn(
-            ("card-find-ft", index),
+            ("card-find-ft", row_idx),
             "download",
             "Find full text",
             ActionTint::Blue,
@@ -760,7 +988,7 @@ fn render_card_row(
     if let Some(url) = webpage_opt.clone() {
         has_any_action = true;
         actions_row = actions_row.child(card_action_btn(
-            ("card-open-web", index),
+            ("card-open-web", row_idx),
             "external-link",
             "Open webpage",
             ActionTint::Neutral,
@@ -779,7 +1007,7 @@ fn render_card_row(
         let state_cite = state.clone();
         let key_cite = key.clone();
         actions_row = actions_row.child(card_action_btn(
-            ("card-cite", index),
+            ("card-cite", row_idx),
             "copy",
             "Cite",
             ActionTint::Neutral,
@@ -792,42 +1020,44 @@ fn render_card_row(
             },
         ));
 
-        let state_qc = state.clone();
-        let key_qc = key.clone();
-        actions_row = actions_row.child(card_action_btn(
-            ("card-quick-copy", index),
-            "clipboard-copy",
-            "Quick Copy",
-            ActionTint::Neutral,
-            false,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_qc.update(cx, |st, cx| {
-                    let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
-                        st.selected_keys.clone()
-                    } else {
-                        vec![key_qc.clone()]
-                    };
-                    st.trigger_quick_copy_drag(&keys, cx);
-                    let (plain, _) = st.format_quick_copy_payload(&keys, true);
-                    if !plain.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-                        st.toast(
-                            if keys.len() > 1 {
-                                format!("Quick Copied {} citations", keys.len())
-                            } else {
-                                "Quick Copied citation".into()
-                            },
-                            Some(plain),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    }
-                });
-            },
-        ));
+        if !compact {
+            let state_qc = state.clone();
+            let key_qc = key.clone();
+            actions_row = actions_row.child(card_action_btn(
+                ("card-quick-copy", row_idx),
+                "clipboard-copy",
+                "Quick Copy",
+                ActionTint::Neutral,
+                false,
+                compact,
+                theme,
+                move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_qc.update(cx, |st, cx| {
+                        let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
+                            st.selected_keys.clone()
+                        } else {
+                            vec![key_qc.clone()]
+                        };
+                        st.trigger_quick_copy_drag(&keys, cx);
+                        let (plain, _) = st.format_quick_copy_payload(&keys, true);
+                        if !plain.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
+                            st.toast(
+                                if keys.len() > 1 {
+                                    format!("Quick Copied {} citations", keys.len())
+                                } else {
+                                    "Quick Copied citation".into()
+                                },
+                                Some(plain),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                    });
+                },
+            ));
+        }
     }
 
     if st.show_card_icons && item.note_count > 0 {
@@ -840,7 +1070,7 @@ fn render_card_row(
             plural(item.note_count, "note")
         };
         actions_row = actions_row.child(count_chip(
-            ("card-notes", index),
+            ("card-notes", row_idx),
             "sticky-note",
             label,
             true,
@@ -854,14 +1084,21 @@ fn render_card_row(
     }
 
     let extra_atts = extra_attachments(item);
-    if st.show_card_icons && extra_atts > 0 {
+    let badge_atts = if extra_atts > 0 {
+        extra_atts
+    } else if item.attachment_count > 0 && item.primary_attachment.is_none() {
+        item.attachment_count
+    } else {
+        0
+    };
+    if st.show_card_icons && badge_atts > 0 {
         has_any_action = true;
         let state_atts = state.clone();
         let key_atts = key.clone();
         actions_row = actions_row.child(count_chip(
-            ("card-atts", index),
+            ("card-atts", row_idx),
             "paperclip",
-            extra_atts.to_string(),
+            badge_atts.to_string(),
             false,
             compact,
             theme,
@@ -891,14 +1128,17 @@ fn render_card_row(
     let state_drag = state.clone();
 
     let card = div()
-        .id(("card-item", index))
+        .id(("card-item", row_idx))
+        .group(card_group)
         .relative()
         .flex()
+        .flex_1()
         .w_full()
         .items_start()
         .gap(px(12.))
         .px(px(10.))
         .py(px(if compact { 6. } else { 10. }))
+        .overflow_hidden()
         .cursor_pointer()
         .when(selected, |d| {
             d.rounded(px(10.))
@@ -962,64 +1202,118 @@ fn render_card_row(
         .child(left_col)
         .child(right_col);
 
-    div().flex().flex_col().w_full().px(px(10.)).child(card)
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .h(px(row_h))
+        .w_full()
+        .px(px(10.))
+        .py(px(2.))
+        .overflow_hidden()
+        .child(card)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_card_child_row(
     state: &Entity<AppState>,
-    parent: &ItemSummary,
+    parent_key: &str,
     child: &ChildSummary,
     parent_index: usize,
     child_index: usize,
+    row_idx: usize,
     is_last: bool,
     compact: bool,
+    row_h: f32,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let (ic_name, ic_color) = child_look(child, theme);
     let label = child_label(child);
     let ann_count = child.annotation_count;
-    let hover_bg = with_alpha(theme.accent, 0.40);
+    let is_attachment = child.item_type == "attachment";
+    let hover_bg = with_alpha(theme.accent, 0.45);
+    let open_hover = mix_hsla(theme.orange, 0.17, theme.card);
 
     let state_c = state.clone();
     let child_key = child.key.clone();
     let child_type = child.item_type.clone();
     let child_title = label.clone();
-    let parent_key = parent.key.clone();
+    let p_key = parent_key.to_owned();
     let focus_c = focus_handle.clone();
-    let row_id: SharedString = format!("card-child-{parent_index}-{child_index}").into();
+    let row_id: SharedString = format!("card-child-{parent_index}-{child_index}-{row_idx}").into();
+
+    let kind_subtitle = if is_attachment {
+        child
+            .content_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Attachment")
+            .to_owned()
+    } else {
+        "Note".to_owned()
+    };
 
     let mut inner = div()
         .id(row_id)
         .flex()
+        .flex_1()
         .w_full()
-        .h(px(if compact { 26. } else { 28. }))
         .items_center()
-        .gap(px(8.))
-        .rounded(px(7.))
-        .pl(px(44.))
-        .pr(px(10.))
+        .gap(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(with_alpha(theme.border, 0.55))
+        .bg(with_alpha(theme.muted, 0.30))
+        .pl(px(14.))
+        .pr(px(12.))
+        .py(px(if compact { 6. } else { 10. }))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             focus_c.focus(window);
             state_c.update(cx, |st, cx| {
-                st.select_item(parent_key.clone(), parent_index, false, false, cx);
+                st.select_item(p_key.clone(), parent_index, false, false, cx);
                 if ev.click_count() >= 2 && child_type == "attachment" {
-                    st.open_attachment_tab(&child_key, &child_title, &parent_key, cx);
+                    st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
                 }
             });
         })
-        .child(icon(ic_name, 15., ic_color))
         .child(
             div()
+                .flex()
+                .flex_none()
+                .size(px(28.))
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(with_alpha(ic_color, 0.12))
+                .child(icon(ic_name, 15., ic_color)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13. * theme.scale))
-                .text_color(with_alpha(theme.foreground, 0.85))
-                .truncate()
-                .child(label),
+                .gap(px(2.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(13. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(kind_subtitle),
+                ),
         );
 
     if ann_count > 0 {
@@ -1029,26 +1323,81 @@ fn render_card_child_row(
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .child(icon("highlighter", 13., theme.muted_foreground))
+                .rounded_full()
+                .bg(with_alpha(theme.primary, 0.10))
+                .px(px(8.))
+                .py(px(2.))
+                .child(icon("highlighter", 12., theme.primary))
                 .child(
                     div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
                         .child(format_number(ann_count)),
+                ),
+        );
+    }
+
+    if is_attachment {
+        let state_open = state.clone();
+        let open_key = child.key.clone();
+        let open_title = label;
+        let open_parent = parent_key.to_owned();
+        inner = inner.child(
+            div()
+                .id(("card-child-open", row_idx))
+                .flex()
+                .flex_none()
+                .h(px(26.))
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(mix_hsla(theme.orange, 0.32, theme.card))
+                .bg(mix_hsla(theme.orange, 0.10, theme.card))
+                .px(px(9.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(open_hover))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_open.update(cx, |st, cx| {
+                        st.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                    });
+                })
+                .child(icon("file-text", 13., mix_hsla(theme.orange, 0.72, theme.foreground)))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(mix_hsla(theme.orange, 0.72, theme.foreground))
+                        .whitespace_nowrap()
+                        .child("Open"),
                 ),
         );
     }
 
     div()
         .flex()
-        .flex_col()
+        .flex_none()
+        .h(px(row_h))
         .w_full()
-        .px(px(10.))
+        .items_center()
+        .pl(px(40.))
+        .pr(px(18.))
+        .py(px(if compact { 6. } else { 10. }))
+        .overflow_hidden()
         .when(is_last, |d| {
-            d.pb(px(4.))
-                .border_b_1()
-                .border_color(with_alpha(theme.border, 0.60))
+            d.border_b_1().border_color(with_alpha(theme.border, 0.60))
         })
+        .child(
+            div()
+                .flex_none()
+                .w(px(2.))
+                .h(px(if compact { 36. } else { 48. }))
+                .mr(px(10.))
+                .rounded_full()
+                .bg(with_alpha(theme.primary, 0.25)),
+        )
         .child(inner)
 }
 
@@ -1095,23 +1444,23 @@ fn card_action_btn(
         .id(id)
         .flex()
         .flex_none()
-        .h(px(if compact { 24. } else { 28. }))
+        .h(px(if compact { 22. } else { 26. }))
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
         .rounded(px(7.))
         .border_1()
         .border_color(border)
         .bg(bg)
-        .px(px(if compact { 6. } else { 11. }))
+        .px(px(if compact { 6. } else { 10. }))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
-        .child(icon(icon_name, 15., fg));
+        .child(icon(icon_name, if compact { 13. } else { 14. }, fg));
 
     if !compact {
         el = el.child(
             div()
-                .text_size(px(12.5 * theme.scale))
+                .text_size(px(12. * theme.scale))
                 .font_weight(if strong {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1144,18 +1493,18 @@ fn count_chip(
     let pad_x = if compact {
         6.
     } else if is_notes {
-        11.
-    } else {
         10.
+    } else {
+        9.
     };
 
     div()
         .id(id)
         .flex()
         .flex_none()
-        .h(px(if compact { 24. } else { 28. }))
+        .h(px(if compact { 22. } else { 26. }))
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
         .rounded(px(7.))
         .border_1()
         .border_color(theme.border)
@@ -1164,10 +1513,10 @@ fn count_chip(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
-        .child(icon(icon_name, 15., fg))
+        .child(icon(icon_name, if compact { 13. } else { 14. }, fg))
         .child(
             div()
-                .text_size(px(12.5 * theme.scale))
+                .text_size(px(12. * theme.scale))
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(label),
@@ -1180,4 +1529,144 @@ fn meta_sep(size: gpui::Pixels, theme: &ThemeTokens) -> impl IntoElement {
         .text_size(size)
         .text_color(theme.muted_foreground)
         .child("·")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(key: &str, title: &str, year: Option<i64>, atts: i64, notes: i64) -> ItemSummary {
+        ItemSummary {
+            key: key.into(),
+            item_type: "journalArticle".into(),
+            title: title.into(),
+            creators_summary: "Smith".into(),
+            year,
+            publication: Some("Nature".into()),
+            date_added: "2026-01-01T00:00:00Z".into(),
+            primary_attachment: None,
+            attachment_count: atts,
+            note_count: notes,
+            fields: None,
+            creators: None,
+            tags: None,
+        }
+    }
+
+    fn sample_child(key: &str, item_type: &str, title: &str) -> ChildSummary {
+        ChildSummary {
+            key: key.into(),
+            item_type: item_type.into(),
+            title: title.into(),
+            content_type: if item_type == "attachment" {
+                Some("application/pdf".into())
+            } else {
+                None
+            },
+            link_mode: None,
+            has_file: item_type == "attachment",
+            annotation_count: 2,
+        }
+    }
+
+    #[test]
+    fn flattens_grouped_items_collapsed_groups_and_expanded_children() {
+        let items = vec![
+            sample_item("A1", "Paper 1", Some(2026), 1, 1),
+            sample_item("A2", "Paper 2", Some(2026), 0, 0),
+            sample_item("B1", "Paper 3", Some(2025), 1, 0),
+        ];
+        let groups = vec![
+            DisplayGroup {
+                key: "2026".into(),
+                label: "2026".into(),
+                count: 2,
+                item_indices: vec![0, 1],
+            },
+            DisplayGroup {
+                key: "2025".into(),
+                label: "2025".into(),
+                count: 1,
+                item_indices: vec![2],
+            },
+        ];
+
+        let mut collapsed_groups = HashSet::new();
+        collapsed_groups.insert("2025".to_owned());
+
+        let mut expanded_items = HashSet::new();
+        expanded_items.insert("A1".to_owned());
+
+        let mut item_children = HashMap::new();
+        item_children.insert(
+            "A1".to_owned(),
+            vec![
+                sample_child("C1", "attachment", "paper.pdf"),
+                sample_child("C2", "note", "Summary note"),
+            ],
+        );
+
+        let rows = build_card_rows_from(
+            &items,
+            GroupBy::Year,
+            &groups,
+            &collapsed_groups,
+            &expanded_items,
+            &item_children,
+        );
+
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(
+            &rows[0],
+            CardListRow::GroupHeader { group_key, collapsed: false, count: 2, .. } if group_key == "2026"
+        ));
+        assert!(matches!(
+            &rows[1],
+            CardListRow::Item { item_index: 0, expanded: true }
+        ));
+        assert!(matches!(
+            &rows[2],
+            CardListRow::Child { parent_index: 0, child_index: 0, is_last: false, child, .. } if child.key == "C1"
+        ));
+        assert!(matches!(
+            &rows[3],
+            CardListRow::Child { parent_index: 0, child_index: 1, is_last: true, child, .. } if child.key == "C2"
+        ));
+        assert!(matches!(
+            &rows[4],
+            CardListRow::Item { item_index: 1, expanded: false }
+        ));
+        assert!(matches!(
+            &rows[5],
+            CardListRow::GroupHeader { group_key, collapsed: true, count: 1, .. } if group_key == "2025"
+        ));
+    }
+
+    #[test]
+    fn flattens_ungrouped_items_with_children() {
+        let items = vec![
+            sample_item("X1", "First", Some(2024), 1, 0),
+            sample_item("X2", "Second", Some(2023), 0, 0),
+        ];
+        let mut expanded = HashSet::new();
+        expanded.insert("X1".to_owned());
+        expanded.insert("X2".to_owned()); // has no children, so must stay unexpanded
+
+        let mut children = HashMap::new();
+        children.insert("X1".to_owned(), vec![sample_child("P1", "attachment", "doc.pdf")]);
+
+        let rows = build_card_rows_from(
+            &items,
+            GroupBy::None,
+            &[],
+            &HashSet::new(),
+            &expanded,
+            &children,
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[0], CardListRow::Item { item_index: 0, expanded: true }));
+        assert!(matches!(rows[1], CardListRow::Child { parent_index: 0, is_last: true, .. }));
+        assert!(matches!(rows[2], CardListRow::Item { item_index: 1, expanded: false }));
+    }
 }

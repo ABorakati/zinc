@@ -9,12 +9,17 @@
 //! - Duplicate detection & merging (`duplicates_service`).
 
 pub mod connector_server;
+pub mod db_watcher;
 pub mod duplicates_service;
 pub mod fulltext_finder;
 pub mod http_client;
+pub mod oauth_and_mendeley;
 pub mod sync_service;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -23,6 +28,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_bbt::export_bibtex::{BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
 use zn_db::db::libraries::USER_LIBRARY;
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_zport::bbt_rpc::export_better_format;
 
@@ -30,15 +36,24 @@ pub use connector_server::{
     ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, DEFAULT_CONNECTOR_PORT,
     RevealRequest,
 };
+pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher};
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
 };
 pub use fulltext_finder::{
-    FullTextMatch, extract_pdf_from_html, find_open_access_pdf, find_open_access_pdf_with,
+    FullTextJobProgress, FullTextMatch, extract_pdf_from_html, find_open_access_pdf,
+    find_open_access_pdf_with, run_fulltext_batch_with,
 };
 pub use http_client::UreqHttpBackend;
+pub use oauth_and_mendeley::{
+    MendeleyImportReport, OAuthCallbackHandle, OAuthCallbackPayload, ZoteroOAuthConfig,
+    build_zotero_authorize_url, build_zotero_authorize_url_with_config,
+    detect_default_mendeley_databases, import_mendeley_sqlite, start_local_oauth_callback_listener,
+};
 pub use sync_service::{
-    ImportSummary, SyncSummary, ZoteroSyncConfig, import_zotero_sqlite, sync_library_once,
+    ConflictResolution, ImportSummary, SyncConflict, SyncConflictResolutionOutcome, SyncSummary,
+    ZoteroSyncConfig, detect_sync_conflict, import_zotero_sqlite, resolve_conflict,
+    sync_library_once,
 };
 
 /// Unified service events drained by the GPUI event loop.
@@ -85,11 +100,15 @@ pub struct ServicesStatus {
     pub pending_events: usize,
 }
 
-/// Top-level coordinator owning Zinc's optional background local HTTP server and event queue.
+/// Top-level coordinator owning Zinc's optional background local HTTP server,
+/// full-text batch worker state, sync conflict queue, and external DB file watcher.
 #[derive(Default)]
 pub struct ServicesManager {
     connector: Option<ConnectorServerHandle>,
     db_path: Option<String>,
+    fulltext_progress: Arc<Mutex<FullTextJobProgress>>,
+    sync_conflicts: Arc<Mutex<Vec<SyncConflict>>>,
+    db_watcher: Option<DbChangeWatcher>,
 }
 
 impl ServicesManager {
@@ -103,6 +122,12 @@ impl ServicesManager {
     pub fn start_connector(&mut self, cfg: ConnectorServerConfig) -> Result<u16> {
         self.stop_connector();
         self.db_path = cfg.db_path.clone();
+        if let Some(ref p) = cfg.db_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && trimmed != ":memory:" {
+                self.start_db_watcher(PathBuf::from(trimmed));
+            }
+        }
         let handle = ConnectorServerHandle::start(cfg)?;
         let port = handle.port();
         self.connector = Some(handle);
@@ -122,6 +147,123 @@ impl ServicesManager {
     pub fn stop_connector(&mut self) {
         if let Some(mut handle) = self.connector.take() {
             handle.stop();
+        }
+    }
+
+    /// Start watching an on-disk SQLite library file (and its `-wal` companion) for external edits.
+    pub fn start_db_watcher(&mut self, db_path: impl Into<PathBuf>) {
+        self.stop_db_watcher();
+        self.db_watcher = Some(DbChangeWatcher::start(db_path.into()));
+    }
+
+    /// Stop the external SQLite database file watcher if running.
+    pub fn stop_db_watcher(&mut self) {
+        if let Some(mut watcher) = self.db_watcher.take() {
+            watcher.stop();
+        }
+    }
+
+    /// Returns `true` if another process modified the watched SQLite database since the last check.
+    pub fn external_db_changed(&self) -> bool {
+        self.db_watcher
+            .as_ref()
+            .is_some_and(DbChangeWatcher::take_changed)
+    }
+
+    /// Records Zinc's own SQLite write so the file watcher does not emit a false external-change alert.
+    pub fn acknowledge_db_self_write(&self) {
+        if let Some(ref watcher) = self.db_watcher {
+            watcher.acknowledge_self_write();
+        }
+    }
+
+    /// Snapshot of the current background Find-Full-Text batch job progress.
+    pub fn fulltext_progress(&self) -> FullTextJobProgress {
+        self.fulltext_progress
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Launches a background thread resolving open-access PDFs for `(item_key, title, doi, url)`
+    /// entries while updating [`Self::fulltext_progress`].
+    pub fn start_fulltext_batch(
+        &self,
+        items: Vec<(String, String, Option<String>, Option<String>)>,
+    ) {
+        let total = items.len();
+        if let Ok(mut guard) = self.fulltext_progress.lock() {
+            *guard = FullTextJobProgress {
+                active: total > 0,
+                total,
+                completed: 0,
+                found: 0,
+                failed: 0,
+                current_title: String::new(),
+            };
+        }
+        if total == 0 {
+            return;
+        }
+        let progress = Arc::clone(&self.fulltext_progress);
+        let _ = thread::Builder::new()
+            .name("zn-fulltext-batch".to_owned())
+            .spawn(move || {
+                let http = UreqHttpBackend::web();
+                let _ = run_fulltext_batch_with(&http, items, &progress);
+            });
+    }
+
+    /// Returns pending interactive sync conflicts awaiting user resolution.
+    pub fn sync_conflicts(&self) -> Vec<SyncConflict> {
+        self.sync_conflicts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records a detected sync conflict (replacing any prior entry with the same ID).
+    pub fn push_sync_conflict(&self, conflict: SyncConflict) {
+        if let Ok(mut guard) = self.sync_conflicts.lock() {
+            guard.retain(|c| c.id != conflict.id);
+            guard.push(conflict);
+        }
+    }
+
+    /// Resolves and removes a pending sync conflict by `conflict_id`.
+    ///
+    /// When `db` is provided, applies the chosen [`ConflictResolution`] directly to the library
+    /// database via [`resolve_conflict`].
+    pub fn resolve_sync_conflict(
+        &self,
+        conflict_id: &str,
+        resolution: ConflictResolution,
+        db: Option<&RusqliteBackend>,
+        remote_data: Option<&serde_json::Map<String, Value>>,
+    ) -> std::result::Result<SyncConflictResolutionOutcome, String> {
+        let conflict = {
+            let mut guard = self
+                .sync_conflicts
+                .lock()
+                .map_err(|_| "sync conflicts lock poisoned".to_owned())?;
+            let pos = guard
+                .iter()
+                .position(|c| c.id == conflict_id || c.item_key == conflict_id)
+                .ok_or_else(|| format!("unknown sync conflict: {conflict_id}"))?;
+            guard.remove(pos)
+        };
+
+        if let Some(target_db) = db {
+            resolve_conflict(target_db, &conflict, resolution, remote_data)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(SyncConflictResolutionOutcome {
+                conflict_id: conflict.id,
+                item_key: conflict.item_key,
+                resolution,
+                created_copy_key: None,
+                message: format!("Resolved conflict for '{}' ({resolution:?})", conflict.title),
+            })
         }
     }
 

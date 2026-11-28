@@ -1,20 +1,20 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
-    relative,
+    App, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, Collection, DragItemsPayload, Library, LibraryView,
-    MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
+    ActiveDialog, ActiveTab, AppState, Collection, CollectionGroupKey, CollectionHeaderRow,
+    CollectionItemRow, CollectionListRow, CollectionSortKey, CollectionStyleStore,
+    DragCollectionPayload, DragItemsPayload, Library, LibraryView, MenuAction, PopupMenuItem,
+    SavedSearchInfo, TagColor, TagCount, build_collection_rows, palette_hex,
 };
 use zn_ui_theme::{
     TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, collection_folder_color, count_badge,
-    hot_call, icon, parse_hex_color, with_alpha,
+    hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
 };
-
-use crate::RemoveTagColorTarget;
 
 const TAG_LIMIT: usize = 500;
 
@@ -23,6 +23,37 @@ pub struct SidebarView {
     tag_filter_input: Entity<ZnTextInput>,
     searches_section_open: bool,
     groups_section_open: bool,
+    split_drag: Option<(f32, f32)>,
+}
+
+struct DragCollectionGhost {
+    name: String,
+}
+
+impl Render for DragCollectionGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.popover)
+            .px(px(10.))
+            .py(px(5.))
+            .shadow(theme.raised_shadow())
+            .child(icon("folder", 14., theme.primary))
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.popover_foreground)
+                    .whitespace_nowrap()
+                    .child(self.name.clone()),
+            )
+    }
 }
 
 impl SidebarView {
@@ -62,6 +93,26 @@ impl SidebarView {
             tag_filter_input,
             searches_section_open: true,
             groups_section_open: true,
+            split_drag: None,
+        }
+    }
+
+    fn on_split_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_y, start_frac)) = self.split_drag else {
+            return;
+        };
+        let avail_h = (f32::from(window.viewport_size().height) - 64.0).max(240.0);
+        let dy = f32::from(ev.position.y) - start_y;
+        let next = (start_frac + dy / avail_h).clamp(0.25, 0.80);
+        self.state.update(cx, |st, cx| {
+            st.collections_fraction = next;
+            cx.notify();
+        });
+    }
+
+    fn on_split_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.split_drag.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -82,6 +133,7 @@ impl SidebarView {
                 saved_searches: st.saved_searches.clone(),
                 collections: st.collections.clone(),
                 expanded_collections: st.expanded_collections.clone(),
+                collection_styles: st.collection_styles.clone(),
                 libraries: st.libraries.clone(),
                 tags: st.tags.clone(),
                 tag_colors: st.tag_colors.clone(),
@@ -97,7 +149,11 @@ impl SidebarView {
             .cloned()
             .collect();
 
-        let flat_collections = flatten_collections(&snap.collections, &snap.expanded_collections);
+        let collection_rows = build_collection_rows(
+            &snap.collections,
+            &snap.collection_styles,
+            &snap.expanded_collections,
+        );
 
         let mut scroll_content = div()
             .id("sidebar-scroll")
@@ -124,7 +180,7 @@ impl SidebarView {
         // COLLECTIONS section (16px gap above)
         scroll_content = scroll_content.child(self.render_collections_section(
             &snap,
-            &flat_collections,
+            &collection_rows,
             &theme,
             cx,
         ));
@@ -140,7 +196,9 @@ impl SidebarView {
             ));
         }
 
-        let tags_fraction = (1.0 - snap.collections_fraction).clamp(0.20, 0.70);
+        let tags_fraction = (1.0 - snap.collections_fraction).clamp(0.20, 0.75);
+        let handle_hover = theme.primary;
+        let is_dragging_split = self.split_drag.is_some();
 
         div()
             .flex()
@@ -153,23 +211,40 @@ impl SidebarView {
             .pb(px(4.))
             .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
+            .on_mouse_move(cx.listener(Self::on_split_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end))
             // Top scrollable pane (Library + Saved Searches + Collections + Groups)
             .child(scroll_content)
-            // 12px split handle / divider between Collections and Tags
+            // Draggable 12px split handle between Collections and Tags
             .child(
                 div()
+                    .id("sidebar-split-handle")
                     .flex()
                     .h(px(12.))
                     .w_full()
                     .flex_none()
                     .items_center()
                     .justify_center()
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                            let cur_frac = this.state.read(cx).collections_fraction;
+                            this.split_drag = Some((f32::from(ev.position.y), cur_frac));
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(36.))
                             .h(px(3.))
                             .rounded(px(2.))
-                            .bg(theme.border_soft),
+                            .bg(if is_dragging_split {
+                                handle_hover
+                            } else {
+                                theme.border_soft
+                            }),
                     ),
             )
             // Bottom TAGS pane
@@ -434,7 +509,9 @@ impl SidebarView {
                 } else {
                     with_alpha(theme.foreground, 0.9)
                 };
-                let key = s.key.clone();
+                let key_click = s.key.clone();
+                let key_menu = s.key.clone();
+                let name_menu = s.name.clone();
 
                 sec = sec.child(
                     div()
@@ -460,11 +537,68 @@ impl SidebarView {
                                 .hover(move |s| s.bg(hover_bg))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let k = key.clone();
+                            let k = key_click.clone();
                             this.state.update(cx, |st, cx| {
                                 st.set_view(LibraryView::SavedSearch(k), cx);
                             });
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                let pos = ev.position;
+                                let k = key_menu.clone();
+                                let nm = name_menu.clone();
+                                this.state.update(cx, |st, cx| {
+                                    st.open_popup_menu(
+                                        pos,
+                                        190.,
+                                        vec![
+                                            PopupMenuItem::Action {
+                                                label: "Edit Search…".into(),
+                                                icon: Some("pencil".into()),
+                                                shortcut: None,
+                                                checked: false,
+                                                danger: false,
+                                                disabled: false,
+                                                action: MenuAction::EditSavedSearch(k.clone()),
+                                            },
+                                            PopupMenuItem::Action {
+                                                label: "Duplicate".into(),
+                                                icon: Some("copy".into()),
+                                                shortcut: None,
+                                                checked: false,
+                                                danger: false,
+                                                disabled: false,
+                                                action: MenuAction::DuplicateSavedSearch(k.clone()),
+                                            },
+                                            PopupMenuItem::Action {
+                                                label: "Rename…".into(),
+                                                icon: Some("pen-line".into()),
+                                                shortcut: None,
+                                                checked: false,
+                                                danger: false,
+                                                disabled: false,
+                                                action: MenuAction::OpenRenameSavedSearchDialog {
+                                                    key: k.clone(),
+                                                    current: nm,
+                                                },
+                                            },
+                                            PopupMenuItem::Separator,
+                                            PopupMenuItem::Action {
+                                                label: "Delete".into(),
+                                                icon: Some("trash-2".into()),
+                                                shortcut: None,
+                                                checked: false,
+                                                danger: true,
+                                                disabled: false,
+                                                action: MenuAction::DeleteSavedSearch(k),
+                                            },
+                                        ],
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
                         .child(icon("search", 14., icon_color))
                         .child(
                             div()
@@ -492,12 +626,109 @@ impl SidebarView {
     fn render_collections_section(
         &self,
         snap: &SidebarSnapshot,
-        flat_collections: &[FlatCollectionRow],
+        rows: &[CollectionListRow],
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg = with_alpha(theme.foreground, 0.05);
         let accent = theme.accent;
+        let current_sort = snap.collection_styles.sort;
+        let current_group = snap.collection_styles.group;
+        let sort_active = current_sort != CollectionSortKey::NameAsc;
+        let group_active = current_group != CollectionGroupKey::None;
+        let drop_bg = theme.primary_tint;
+        let drop_border = theme.primary_line;
+
+        let sort_btn = div()
+            .id("sidebar-col-sort-btn")
+            .flex()
+            .size(px(20.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    let pos = ev.position;
+                    let mut items = vec![PopupMenuItem::Heading("Sort collections".into())];
+                    for &k in CollectionSortKey::ALL {
+                        items.push(PopupMenuItem::Action {
+                            label: k.label().into(),
+                            icon: None,
+                            shortcut: None,
+                            checked: current_sort == k,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::SetCollectionSort(k),
+                        });
+                    }
+                    this.state.update(cx, |st, cx| {
+                        st.open_popup_menu(pos, 190., items, cx);
+                    });
+                }),
+            )
+            .child(icon(
+                "arrow-up-down",
+                13.,
+                if sort_active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                },
+            ));
+
+        let group_btn = div()
+            .id("sidebar-col-group-btn")
+            .flex()
+            .size(px(20.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    let pos = ev.position;
+                    let mut items = vec![PopupMenuItem::Heading("Group collections".into())];
+                    for &g in CollectionGroupKey::ALL {
+                        items.push(PopupMenuItem::Action {
+                            label: g.label().into(),
+                            icon: None,
+                            shortcut: None,
+                            checked: current_group == g,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::SetCollectionGroup(g),
+                        });
+                    }
+                    items.push(PopupMenuItem::Separator);
+                    items.push(PopupMenuItem::Action {
+                        label: "New section…".into(),
+                        icon: Some("folder-plus".into()),
+                        shortcut: None,
+                        checked: false,
+                        danger: false,
+                        disabled: false,
+                        action: MenuAction::OpenNewCollectionSectionDialog(None),
+                    });
+                    this.state.update(cx, |st, cx| {
+                        st.open_popup_menu(pos, 190., items, cx);
+                    });
+                }),
+            )
+            .child(icon(
+                "layers",
+                13.,
+                if group_active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                },
+            ));
 
         let add_btn = div()
             .id("sidebar-new-collection-btn")
@@ -518,28 +749,54 @@ impl SidebarView {
                     cx.notify();
                 });
             }))
-            .child(icon("plus", 15., theme.muted_foreground))
+            .child(icon("plus", 15., theme.muted_foreground));
+
+        let header_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(sort_btn)
+            .child(group_btn)
+            .child(add_btn)
             .into_any_element();
 
         let mut sec = div().flex().flex_col().w_full().mt(px(16.));
 
-        sec = sec.child(section_header(
-            "sidebar-hdr-collections",
-            "COLLECTIONS",
-            None,
-            snap.collections_section_open,
-            Some(add_btn),
-            theme,
-            cx.listener(|this, _, _, cx| {
-                this.state.update(cx, |st, cx| {
-                    st.collections_section_open = !st.collections_section_open;
-                    cx.notify();
-                });
-            }),
-        ));
+        // Wrap COLLECTIONS header as a drop target for reparenting dragged collections to top level
+        sec = sec.child(
+            div()
+                .id("sidebar-collections-root-drop")
+                .rounded(px(8.))
+                .border_1()
+                .border_color(Hsla::transparent_black())
+                .drag_over::<DragCollectionPayload>(move |style, _payload, _window, _cx| {
+                    style.bg(drop_bg).border_color(drop_border)
+                })
+                .on_drop::<DragCollectionPayload>(cx.listener(
+                    |this, payload: &DragCollectionPayload, _window, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.reparent_collection(&payload.key, None, cx);
+                        });
+                    },
+                ))
+                .child(section_header(
+                    "sidebar-hdr-collections",
+                    "COLLECTIONS",
+                    None,
+                    snap.collections_section_open,
+                    Some(header_actions),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.collections_section_open = !st.collections_section_open;
+                            cx.notify();
+                        });
+                    }),
+                )),
+        );
 
         if snap.collections_section_open {
-            if flat_collections.is_empty() {
+            if rows.is_empty() {
                 sec = sec.child(
                     div()
                         .pl(px(24.))
@@ -549,193 +806,481 @@ impl SidebarView {
                         .child("No collections"),
                 );
             } else {
-                for (idx, row) in flat_collections.iter().enumerate() {
-                    let col = &row.col;
-                    let selected = snap.view == LibraryView::Collection(col.key.clone());
-                    let expanded = snap.expanded_collections.contains(&col.key);
-                    let folder_icon = if expanded || selected {
-                        "folder-open-filled"
-                    } else {
-                        "folder-filled"
-                    };
-                    let tint = collection_folder_color(&col.key, theme.dark);
-                    let label_color = if selected {
-                        theme.primary_deep
-                    } else {
-                        with_alpha(theme.foreground, 0.9)
-                    };
-
-                    let key_for_toggle = col.key.clone();
-                    let key_for_select = col.key.clone();
-                    let key_for_drop = col.key.clone();
-                    let key_for_menu = col.key.clone();
-                    let name_for_menu = col.name.clone();
-                    let has_children = row.has_children;
-                    let drop_bg = theme.primary_tint;
-                    let drop_border = theme.primary_line;
-
-                    let mut chevron_slot = div()
-                        .id(("col-chev", idx))
-                        .flex()
-                        .size(px(16.))
-                        .flex_none()
-                        .items_center()
-                        .justify_center();
-
-                    if has_children {
-                        chevron_slot = chevron_slot
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let k = key_for_toggle.clone();
-                                this.state.update(cx, |st, cx| {
-                                    if !st.expanded_collections.remove(&k) {
-                                        st.expanded_collections.insert(k);
-                                    }
-                                    cx.notify();
-                                });
-                            }))
-                            .child(icon(
-                                if expanded {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                14.,
-                                theme.muted_foreground,
+                for (idx, row) in rows.iter().enumerate() {
+                    match row {
+                        CollectionListRow::Header(hdr) => {
+                            sec = sec.child(self.render_collection_group_header(
+                                idx,
+                                hdr,
+                                idx > 0,
+                                theme,
+                                cx,
                             ));
+                        }
+                        CollectionListRow::Item(item) => {
+                            sec = sec.child(self.render_collection_row(idx, item, snap, theme, cx));
+                        }
                     }
-
-                    let mut body = div()
-                        .id(("col-row", idx))
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h(px(26.))
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let k = key_for_select.clone();
-                            this.state.update(cx, |st, cx| {
-                                st.set_view(LibraryView::Collection(k), cx);
-                            });
-                        }))
-                        .child(icon(folder_icon, 15., tint))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(13. * theme.scale))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(label_color)
-                                .child(col.name.clone()),
-                        );
-
-                    if col.item_count > 0 {
-                        body = body.child(count_badge(col.item_count, theme));
-                    }
-
-                    sec = sec.child(
-                        div()
-                            .id(("col-drop-row", idx))
-                            .flex()
-                            .min_h(px(28.))
-                            .mb(px(1.))
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .pl(px(6. + row.depth as f32 * 14.))
-                            .pr(px(8.))
-                            .when(selected, |d| {
-                                d.bg(theme.background)
-                                    .border_color(theme.pill_ring_color())
-                                    .shadow(theme.pill_shadow())
-                            })
-                            .when(!selected, |d| {
-                                d.border_color(Hsla::transparent_black())
-                                    .hover(move |s| s.bg(hover_bg))
-                            })
-                            .drag_over::<DragItemsPayload>(move |style, _payload, _window, _cx| {
-                                style.bg(drop_bg).border_color(drop_border)
-                            })
-                            .on_drop::<DragItemsPayload>(cx.listener(
-                                move |this, payload: &DragItemsPayload, _window, cx| {
-                                    let k = key_for_drop.clone();
-                                    this.state.update(cx, |st, cx| {
-                                        st.add_items_to_collection(&payload.keys, &k, cx);
-                                    });
-                                },
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                    let pos = ev.position;
-                                    let k = key_for_menu.clone();
-                                    let n = name_for_menu.clone();
-                                    this.state.update(cx, |st, cx| {
-                                        st.open_popup_menu(
-                                            pos,
-                                            200.,
-                                            vec![
-                                                PopupMenuItem::Action {
-                                                    label: "New Subcollection…".into(),
-                                                    icon: Some("folder-plus".into()),
-                                                    shortcut: None,
-                                                    checked: false,
-                                                    danger: false,
-                                                    disabled: false,
-                                                    action: MenuAction::OpenNewCollectionDialog(
-                                                        Some(k.clone()),
-                                                    ),
-                                                },
-                                                PopupMenuItem::Action {
-                                                    label: "Rename…".into(),
-                                                    icon: Some("pencil".into()),
-                                                    shortcut: None,
-                                                    checked: false,
-                                                    danger: false,
-                                                    disabled: false,
-                                                    action: MenuAction::OpenRenameCollectionDialog {
-                                                        key: k.clone(),
-                                                        current: n.clone(),
-                                                    },
-                                                },
-                                                PopupMenuItem::Separator,
-                                                PopupMenuItem::Action {
-                                                    label: "Delete Collection…".into(),
-                                                    icon: Some("trash-2".into()),
-                                                    shortcut: None,
-                                                    checked: false,
-                                                    danger: true,
-                                                    disabled: false,
-                                                    action: MenuAction::ConfirmDeleteCollection {
-                                                        key: k,
-                                                        name: n,
-                                                    },
-                                                },
-                                            ],
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                            .child(chevron_slot)
-                            .child(body),
-                    );
                 }
             }
         }
 
         sec
+    }
+
+    fn render_collection_group_header(
+        &self,
+        idx: usize,
+        hdr: &CollectionHeaderRow,
+        add_top_gap: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = with_alpha(theme.foreground, 0.05);
+        let id_click = hdr.id.clone();
+        let section_for_menu = hdr.section.clone();
+
+        let mut row = div()
+            .id(("col-grp-hdr", idx))
+            .flex()
+            .min_h(px(24.))
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .cursor_pointer()
+            .when(add_top_gap, |d| d.mt(px(6.)))
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let gid = id_click.clone();
+                this.state.update(cx, |st, cx| {
+                    st.toggle_collection_group_collapsed(&gid, cx);
+                });
+            }))
+            .child(icon(
+                if hdr.collapsed {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                },
+                12.,
+                theme.muted_foreground,
+            ));
+
+        if let Some(ref cid) = hdr.color {
+            if let Some(hex) = palette_hex(cid) {
+                let mut dot_col = parse_hex_color(hex).unwrap_or(theme.primary);
+                if theme.dark {
+                    dot_col = mix_hsla(dot_col, 0.25, rgb(0xFFFFFF).into());
+                }
+                row = row.child(div().size(px(8.)).flex_none().rounded_full().bg(dot_col));
+            }
+        } else if hdr.id == "pinned" {
+            row = row.child(icon("pin", 11., theme.muted_foreground));
+        }
+
+        row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(hdr.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(hdr.count.to_string()),
+            );
+
+        if let Some(sec_name) = section_for_menu {
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    let pos = ev.position;
+                    let sname = sec_name.clone();
+                    this.state.update(cx, |st, cx| {
+                        st.open_popup_menu(
+                            pos,
+                            185.,
+                            vec![
+                                PopupMenuItem::Action {
+                                    label: "Rename section…".into(),
+                                    icon: Some("pencil".into()),
+                                    shortcut: None,
+                                    checked: false,
+                                    danger: false,
+                                    disabled: false,
+                                    action: MenuAction::OpenRenameCollectionSectionDialog(
+                                        sname.clone(),
+                                    ),
+                                },
+                                PopupMenuItem::Action {
+                                    label: "Delete section".into(),
+                                    icon: Some("trash-2".into()),
+                                    shortcut: None,
+                                    checked: false,
+                                    danger: true,
+                                    disabled: false,
+                                    action: MenuAction::DeleteCollectionSection(sname),
+                                },
+                            ],
+                            cx,
+                        );
+                    });
+                }),
+            );
+        }
+
+        row
+    }
+
+    fn render_collection_row(
+        &self,
+        idx: usize,
+        row: &CollectionItemRow,
+        snap: &SidebarSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = with_alpha(theme.foreground, 0.05);
+        let col = &row.col;
+        let selected = snap.view == LibraryView::Collection(col.key.clone());
+        let expanded = !row.pinned_copy && snap.expanded_collections.contains(&col.key);
+        let style = snap.collection_styles.style_of(&col.key);
+        let is_pinned = snap.collection_styles.is_pinned(&col.key);
+
+        let icon_name: String = style.icon.clone().unwrap_or_else(|| {
+            if expanded || selected {
+                "folder-open-filled".into()
+            } else {
+                "folder-filled".into()
+            }
+        });
+
+        let tint = if let Some(hex) = style.color.as_deref().and_then(palette_hex) {
+            let base = parse_hex_color(hex).unwrap_or_else(|| collection_folder_color(&col.key, theme.dark));
+            if theme.dark {
+                mix_hsla(base, 0.25, rgb(0xFFFFFF).into())
+            } else {
+                base
+            }
+        } else if snap.collection_styles.group == CollectionGroupKey::Colour {
+            theme.muted_foreground
+        } else {
+            collection_folder_color(&col.key, theme.dark)
+        };
+
+        let label_color = if selected {
+            theme.primary_deep
+        } else {
+            with_alpha(theme.foreground, 0.9)
+        };
+
+        let key_for_toggle = col.key.clone();
+        let key_for_select = col.key.clone();
+        let key_for_item_drop = col.key.clone();
+        let key_for_col_drop = col.key.clone();
+        let key_for_menu = col.key.clone();
+        let name_for_menu = col.name.clone();
+        let key_for_unpin = col.key.clone();
+        let is_nested = col.parent_key.is_some();
+        let has_children = row.has_children;
+        let drop_bg = theme.primary_tint;
+        let drop_border = theme.primary_line;
+
+        let mut chevron_slot = div()
+            .id(("col-chev", idx))
+            .flex()
+            .size(px(16.))
+            .flex_none()
+            .items_center()
+            .justify_center();
+
+        if has_children {
+            chevron_slot = chevron_slot
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let k = key_for_toggle.clone();
+                    this.state.update(cx, |st, cx| {
+                        if !st.expanded_collections.remove(&k) {
+                            st.expanded_collections.insert(k);
+                        }
+                        cx.notify();
+                    });
+                }))
+                .child(icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    14.,
+                    theme.muted_foreground,
+                ));
+        }
+
+        let mut body = div()
+            .id(("col-row", idx))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(26.))
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let k = key_for_select.clone();
+                this.state.update(cx, |st, cx| {
+                    st.set_view(LibraryView::Collection(k), cx);
+                });
+            }))
+            .child(icon(&icon_name, 15., tint))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13. * theme.scale))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(label_color)
+                    .child(col.name.clone()),
+            );
+
+        if row.pinned_copy {
+            let unpin_hover = with_alpha(theme.foreground, 0.08);
+            body = body.child(
+                div()
+                    .id(("col-pin-badge", idx))
+                    .flex()
+                    .size(px(18.))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(unpin_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let k = key_for_unpin.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.toggle_pin_collection(&k, cx);
+                        });
+                    }))
+                    .child(icon("pin", 11., theme.muted_foreground)),
+            );
+        }
+
+        if col.item_count > 0 {
+            body = body.child(count_badge(col.item_count, theme));
+        }
+
+        let drag_payload = DragCollectionPayload {
+            key: col.key.clone(),
+            name: col.name.clone(),
+        };
+
+        div()
+            .id(("col-drop-row", idx))
+            .flex()
+            .min_h(px(28.))
+            .mb(px(1.))
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .pl(px(6. + row.depth as f32 * 14.))
+            .pr(px(8.))
+            .when(selected, |d| {
+                d.bg(theme.background)
+                    .border_color(theme.pill_ring_color())
+                    .shadow(theme.pill_shadow())
+            })
+            .when(!selected, |d| {
+                d.border_color(Hsla::transparent_black())
+                    .hover(move |s| s.bg(hover_bg))
+            })
+            .on_drag(
+                drag_payload,
+                |payload: &DragCollectionPayload, _pos: Point<Pixels>, _window: &mut Window, cx: &mut App| {
+                    let name = payload.name.clone();
+                    cx.new(|_| DragCollectionGhost { name })
+                },
+            )
+            .drag_over::<DragItemsPayload>(move |style, _payload, _window, _cx| {
+                style.bg(drop_bg).border_color(drop_border)
+            })
+            .on_drop::<DragItemsPayload>(cx.listener(
+                move |this, payload: &DragItemsPayload, _window, cx| {
+                    let k = key_for_item_drop.clone();
+                    this.state.update(cx, |st, cx| {
+                        st.add_items_to_collection(&payload.keys, &k, cx);
+                    });
+                },
+            ))
+            .drag_over::<DragCollectionPayload>(move |style, _payload, _window, _cx| {
+                style.bg(drop_bg).border_color(drop_border)
+            })
+            .on_drop::<DragCollectionPayload>(cx.listener(
+                move |this, payload: &DragCollectionPayload, _window, cx| {
+                    let target = key_for_col_drop.clone();
+                    if payload.key != target {
+                        this.state.update(cx, |st, cx| {
+                            st.reparent_collection(&payload.key, Some(&target), cx);
+                        });
+                    }
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    let pos = ev.position;
+                    let k = key_for_menu.clone();
+                    let n = name_for_menu.clone();
+                    this.state.update(cx, |st, cx| {
+                        let mut menu = vec![
+                            PopupMenuItem::Action {
+                                label: if is_pinned {
+                                    "Unpin".into()
+                                } else {
+                                    "Pin to top".into()
+                                },
+                                icon: Some(if is_pinned { "pin-off" } else { "pin" }.into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::TogglePinCollection(k.clone()),
+                            },
+                            PopupMenuItem::Action {
+                                label: "Change colour…".into(),
+                                icon: Some("palette".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenCollectionStylePicker {
+                                    key: k.clone(),
+                                    tab: "color".into(),
+                                },
+                            },
+                            PopupMenuItem::Action {
+                                label: "Change icon…".into(),
+                                icon: Some("shapes".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenCollectionStylePicker {
+                                    key: k.clone(),
+                                    tab: "icon".into(),
+                                },
+                            },
+                        ];
+
+                        if !is_nested {
+                            menu.push(PopupMenuItem::Action {
+                                label: "Move to section…".into(),
+                                icon: Some("folder-tree".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenCollectionStylePicker {
+                                    key: k.clone(),
+                                    tab: "section".into(),
+                                },
+                            });
+                        } else {
+                            menu.push(PopupMenuItem::Action {
+                                label: "Move to top level".into(),
+                                icon: Some("corner-left-up".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::MoveCollectionToTopLevel(k.clone()),
+                            });
+                        }
+
+                        menu.push(PopupMenuItem::Separator);
+                        menu.push(PopupMenuItem::Action {
+                            label: "New subcollection…".into(),
+                            icon: Some("folder-plus".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenNewCollectionDialog(Some(k.clone())),
+                        });
+                        menu.push(PopupMenuItem::Action {
+                            label: "Rename…".into(),
+                            icon: Some("pencil".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenRenameCollectionDialog {
+                                key: k.clone(),
+                                current: n.clone(),
+                            },
+                        });
+                        menu.push(PopupMenuItem::Action {
+                            label: "Export collection…".into(),
+                            icon: Some("download".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::ExportCollection {
+                                key: k.clone(),
+                                name: n.clone(),
+                            },
+                        });
+                        menu.push(PopupMenuItem::Separator);
+                        menu.push(PopupMenuItem::Action {
+                            label: "Delete collection…".into(),
+                            icon: Some("trash-2".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: true,
+                            disabled: false,
+                            action: MenuAction::ConfirmDeleteCollection {
+                                key: k.clone(),
+                                name: n.clone(),
+                            },
+                        });
+                        menu.push(PopupMenuItem::Action {
+                            label: "Delete collection and items…".into(),
+                            icon: Some("trash-2".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: true,
+                            disabled: false,
+                            action: MenuAction::ConfirmDeleteCollectionAndItems { key: k, name: n },
+                        });
+
+                        st.open_popup_menu(pos, 225., menu, cx);
+                    });
+                }),
+            )
+            .child(chevron_slot)
+            .child(body)
     }
 
     fn render_group_libraries_section(
@@ -928,6 +1473,86 @@ impl SidebarView {
             return pane;
         }
 
+        // Active multi-tag AND filter chips with × and "Clear all"
+        if !snap.tag_filter.is_empty() {
+            let mut active_bar = div()
+                .mb(px(6.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .w_full();
+            for (idx, active_tag) in snap.tag_filter.iter().enumerate() {
+                let t_rm = active_tag.clone();
+                let dot = snap
+                    .tag_colors
+                    .get(active_tag)
+                    .and_then(|c| parse_hex_color(&c.color));
+                let mut chip = div()
+                    .id(("active-tag-chip", idx))
+                    .flex()
+                    .h(px(22.))
+                    .max_w_full()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_tint)
+                    .pl(px(8.))
+                    .pr(px(5.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let t = t_rm.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.remove_tag_filter(&t, cx);
+                        });
+                    }));
+                if let Some(c) = dot {
+                    chip = chip.child(div().size(px(6.)).flex_none().rounded_full().bg(c));
+                }
+                chip = chip
+                    .child(
+                        div()
+                            .max_w(px(140.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .child(active_tag.clone()),
+                    )
+                    .child(icon("x", 10., theme.primary_deep));
+                active_bar = active_bar.child(chip);
+            }
+            let hover_clear = with_alpha(theme.foreground, 0.06);
+            active_bar = active_bar.child(
+                div()
+                    .id("sidebar-tags-clear-all")
+                    .flex()
+                    .h(px(22.))
+                    .items_center()
+                    .rounded_full()
+                    .px(px(7.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_clear))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::ClearTagFilter, cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Clear all"),
+                    ),
+            );
+            pane = pane.child(active_bar);
+        }
+
         // Tag filter input row
         let mut search_bar = div()
             .mb(px(6.))
@@ -1028,10 +1653,9 @@ impl SidebarView {
         } else {
             for (idx, tag) in shown.iter().enumerate() {
                 let active = snap.tag_filter.iter().any(|t| t == &tag.tag);
-                let dot_color = snap
-                    .tag_colors
-                    .get(&tag.tag)
-                    .and_then(|c| parse_hex_color(&c.color));
+                let color_info = snap.tag_colors.get(&tag.tag);
+                let dot_color = color_info.and_then(|c| parse_hex_color(&c.color));
+                let slot_num = color_info.filter(|c| c.position < 9).map(|c| c.position + 1);
                 let has_color = dot_color.is_some();
                 let tag_for_click = tag.tag.clone();
                 let tag_for_drop = tag.tag.clone();
@@ -1046,7 +1670,7 @@ impl SidebarView {
                     .h(px(24.))
                     .max_w_full()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .rounded_full()
                     .border_1()
                     .px(px(10.))
@@ -1081,9 +1705,8 @@ impl SidebarView {
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             let pos = ev.position;
                             let t = tag_for_menu.clone();
-                            cx.set_global(RemoveTagColorTarget(Some(t.clone())));
                             let mut items = vec![PopupMenuItem::Action {
-                                label: "Assign Colour…".into(),
+                                label: "Assign Color (1–9)…".into(),
                                 icon: Some("palette".into()),
                                 shortcut: None,
                                 checked: false,
@@ -1099,9 +1722,27 @@ impl SidebarView {
                                     checked: false,
                                     danger: false,
                                     disabled: false,
-                                    action: MenuAction::Noop,
+                                    action: MenuAction::RemoveTagColor(t.clone()),
                                 });
                             }
+                            items.push(PopupMenuItem::Action {
+                                label: "Rename Tag…".into(),
+                                icon: Some("pencil".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenRenameTagDialog(t.clone()),
+                            });
+                            items.push(PopupMenuItem::Action {
+                                label: "Merge into Tag…".into(),
+                                icon: Some("git-merge".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenMergeTagDialog(t.clone()),
+                            });
                             items.push(PopupMenuItem::Separator);
                             items.push(PopupMenuItem::Action {
                                 label: "Delete Tag…".into(),
@@ -1113,7 +1754,7 @@ impl SidebarView {
                                 action: MenuAction::ConfirmDeleteTag(t),
                             });
                             this.state.update(cx, |st, cx| {
-                                st.open_popup_menu(pos, 195., items, cx);
+                                st.open_popup_menu(pos, 200., items, cx);
                             });
                         }),
                     );
@@ -1141,6 +1782,17 @@ impl SidebarView {
                         })
                         .child(tag.tag.clone()),
                 );
+
+                if let Some(slot) = slot_num {
+                    pill = pill.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10. * theme.scale))
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(slot.to_string()),
+                    );
+                }
 
                 wrap = wrap.child(pill);
             }
@@ -1255,76 +1907,10 @@ struct SidebarSnapshot {
     saved_searches: Vec<SavedSearchInfo>,
     collections: Vec<Collection>,
     expanded_collections: HashSet<String>,
+    collection_styles: CollectionStyleStore,
     libraries: Vec<Library>,
     tags: Vec<TagCount>,
     tag_colors: HashMap<String, TagColor>,
     tag_filter: Vec<String>,
     tag_search_query: String,
-}
-
-struct FlatCollectionRow {
-    col: Collection,
-    depth: usize,
-    has_children: bool,
-}
-
-fn flatten_collections(
-    collections: &[Collection],
-    expanded: &HashSet<String>,
-) -> Vec<FlatCollectionRow> {
-    let known_keys: HashSet<&str> = collections.iter().map(|c| c.key.as_str()).collect();
-    let mut children_map: HashMap<Option<&str>, Vec<&Collection>> = HashMap::new();
-
-    for c in collections {
-        let parent = c
-            .parent_key
-            .as_deref()
-            .filter(|pk| known_keys.contains(pk) && *pk != c.key.as_str());
-        children_map.entry(parent).or_default().push(c);
-    }
-
-    let mut out = Vec::with_capacity(collections.len());
-    let mut visited = HashSet::new();
-
-    fn walk<'a>(
-        parent: Option<&'a str>,
-        depth: usize,
-        children_map: &HashMap<Option<&'a str>, Vec<&'a Collection>>,
-        expanded: &HashSet<String>,
-        visited: &mut HashSet<&'a str>,
-        out: &mut Vec<FlatCollectionRow>,
-    ) {
-        if depth > 32 {
-            return;
-        }
-        let Some(list) = children_map.get(&parent) else {
-            return;
-        };
-        for col in list {
-            if !visited.insert(col.key.as_str()) {
-                continue;
-            }
-            let has_children = children_map
-                .get(&Some(col.key.as_str()))
-                .is_some_and(|v| !v.is_empty());
-            out.push(FlatCollectionRow {
-                col: (*col).clone(),
-                depth,
-                has_children,
-            });
-            if has_children && expanded.contains(&col.key) {
-                walk(
-                    Some(col.key.as_str()),
-                    depth + 1,
-                    children_map,
-                    expanded,
-                    visited,
-                    out,
-                );
-            }
-        }
-    }
-
-    walk(None, 0, &children_map, expanded, &mut visited, &mut out);
-    out
 }
