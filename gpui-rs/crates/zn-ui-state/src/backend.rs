@@ -425,6 +425,7 @@ impl AppState {
                 state.primary_selected = Some(first.clone());
                 state.load_selected_detail_sync();
             }
+            state.sync_services_selection();
             state.spawn_background_services();
             state.spawn_background_hydration();
         } else {
@@ -435,6 +436,7 @@ impl AppState {
                 state.primary_selected = Some(first.clone());
                 state.load_selected_detail_sync();
             }
+            state.sync_services_selection();
         }
         trace_mark(
             "state_ready",
@@ -812,6 +814,7 @@ impl AppState {
                 self.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
                 self.services = ready.services;
+                self.sync_services_selection();
                 let svc_st = self.services.status();
                 self.service_status.connector_running = svc_st.running;
                 self.service_status.connector_port = svc_st.port.unwrap_or(23119);
@@ -1012,6 +1015,23 @@ impl AppState {
         }
     }
 
+    /// Push the active library/view/collection/item selection into `ServicesManager` so
+    /// `GET /api/ui/selection` and `/connector/getSelectedCollection` always reflect live UI state.
+    pub fn sync_services_selection(&self) {
+        let (kind, collection_key, view_key) = match &self.view {
+            LibraryView::MyLibrary => ("library", None, None),
+            LibraryView::Unfiled => ("unfiled", None, None),
+            LibraryView::Publications => ("publications", None, None),
+            LibraryView::Trash => ("trash", None, None),
+            LibraryView::Duplicates => ("duplicates", None, None),
+            LibraryView::Collection(k) => ("collection", Some(k.as_str()), Some(k.as_str())),
+            LibraryView::SavedSearch(k) => ("search", None, Some(k.as_str())),
+        };
+        let key = self.primary_selected.as_deref().or(view_key);
+        self.services
+            .set_ui_selection(kind, key, collection_key, self.library_id);
+    }
+
     pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
         self.view = view;
         self.active_tab = ActiveTab::Library;
@@ -1028,6 +1048,7 @@ impl AppState {
             self.primary_selected = None;
         }
         self.load_selected_detail_sync();
+        self.sync_services_selection();
         cx.notify();
     }
 
@@ -1055,6 +1076,7 @@ impl AppState {
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();
+        self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
             self.refresh_plugin_sections();
         }
@@ -1165,6 +1187,7 @@ impl AppState {
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();
+        self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
             self.refresh_plugin_sections();
         }
@@ -1536,6 +1559,7 @@ impl AppState {
                 self.view = LibraryView::MyLibrary;
             }
             self.reload_all_sync();
+            self.sync_services_selection();
             self.toast("Deleted collection", None, ToastKind::Success, cx);
         }
     }
@@ -1597,6 +1621,7 @@ impl AppState {
             }
             self.reload_all_sync();
             self.load_selected_detail_sync();
+            self.sync_services_selection();
             self.toast(
                 "Deleted collection and items",
                 Some(format!("Moved {trashed} item(s) to Trash")),
@@ -2533,10 +2558,26 @@ impl AppState {
                 }
                 ServiceEvent::Reveal(req) => {
                     let found = self.reveal_item(&req.item_key, cx);
-                    if found && req.open_attachment.is_some() {
+                    if found && let Some(ref open_att) = req.open_attachment {
                         if let Some(item) = self.items.iter().find(|i| i.key == req.item_key).cloned() {
-                            if let Some(att) = item.primary_attachment {
-                                self.open_attachment_tab(&att.key, &item.title, &item.key, cx);
+                            let target_att_key = if open_att != "primary" && !open_att.is_empty() {
+                                Some(open_att.clone())
+                            } else {
+                                item.primary_attachment.as_ref().map(|a| a.key.clone()).or_else(
+                                    || {
+                                        self.selected_detail.as_ref().and_then(|det| {
+                                            det.children
+                                                .iter()
+                                                .find(|c| {
+                                                    c.item_type == "attachment" && c.has_file
+                                                })
+                                                .map(|c| c.key.clone())
+                                        })
+                                    },
+                                )
+                            };
+                            if let Some(att_key) = target_att_key {
+                                self.open_attachment_tab(&att_key, &item.title, &item.key, cx);
                             }
                         }
                     }

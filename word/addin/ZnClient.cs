@@ -102,13 +102,13 @@ namespace ZoteroNext.Word
                     var t = new StringBuilder(64); GetWindowText(h, t, 64);
                     var title = t.ToString(); if (title != "Zinc" && title != "zotero-next") return true;
                     var c = new StringBuilder(64); GetClassName(h, c, 64);
-                    // Zed::Window: the GPUI app (zotero-next-gpui.exe); BasicWindowClass: the old Electrobun app
+                    // Zed::Window: the GPUI app (zinc-gpui.exe / zotero-next-gpui.exe); BasicWindowClass: the old Electrobun app
                     var cls = c.ToString();
                     if (cls != "Zed::Window" && cls != "BasicWindowClass") return true;
                     uint pid; GetWindowThreadProcessId(h, out pid);
                     string name = "";
                     try { name = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
-                    if (name != "bun" && name != "launcher" && name != "zotero-next" && name != "zotero-next-gpui") return true;
+                    if (name != "zinc-gpui" && name != "zotero-next-gpui" && name != "zotero-next" && name != "launcher" && name != "bun") return true;
                     if (IsIconic(h)) ShowWindow(h, 9);
                     SetForegroundWindow(h);
                     return false;

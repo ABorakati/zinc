@@ -12,32 +12,272 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
-use zn_base::traits::{HttpBackend, SqlBackend};
+use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_cite_runtime::{
     CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, search_styles,
+    user_styles_dir,
 };
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
 use zn_connector::connector::items::save_translated_item;
 use zn_connector::connector::session::SessionManager;
-use zn_connector::connector::state::ConnectorState;
+use zn_connector::connector::state::{
+    ConnectorState, RevealOpen, SelectionKind, UiSelection, is_valid_key_token,
+};
+use zn_connector::connector::targets::selected_collection;
 use zn_core::http::route_core_api;
-use zn_db::db::items::{ListOptions, get_item_detail, list_items};
+use zn_db::db::items::{ExtraFilter, ListOptions, get_item_detail, item_index, list_items};
+use zn_db::db::libraries::{LibraryType, list_libraries};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
 use zn_mcp::mcp::http::handle_mcp;
+use zn_search::searches::eval::{compile_search_now, normalize_search};
 use zn_zport::bbt_rpc::{NoopBbtHost, handle_bbt_request, handle_rpc, rpc_parse_error};
 
-use crate::http_client::UreqHttpBackend;
+use crate::http_client::{UreqHttpBackend, percent_encode};
 use crate::integrations::handle_integrations_api;
 
 /// Standard Zotero / Zinc local connector port.
 pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;
 
+/// Standard Zinc local API port (Word COM add-in, Office.js add-in, connector native host).
+pub const DEFAULT_API_PORT: u16 = 23120;
+
+/// Resolve the preferred API port from `ZN_PORT`, defaulting to [`DEFAULT_API_PORT`].
+pub fn configured_api_port() -> u16 {
+    std::env::var("ZN_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_API_PORT)
+}
+
 /// Maximum incoming HTTP request body size (32 MiB).
 const MAX_REQUEST_BODY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Live UI selection & reveal snapshot shared across GPUI and both loopback listeners (`23119` & `23120`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSelectionSnapshot {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_key: Option<String>,
+    pub library_id: i64,
+    pub rev: u64,
+    pub reveal_seq: u64,
+}
+
+impl Default for UiSelectionSnapshot {
+    fn default() -> Self {
+        Self {
+            kind: "library".to_owned(),
+            key: None,
+            collection_key: None,
+            library_id: 1,
+            rev: 0,
+            reveal_seq: 0,
+        }
+    }
+}
+
+/// Thread-safe UI selection & reveal state shared between GPUI, the `23119` connector server,
+/// and the `23120` API server.
+#[derive(Debug, Default)]
+pub struct UiSelectionState {
+    inner: Mutex<UiSelectionSnapshot>,
+    connector_state: ConnectorState,
+}
+
+impl UiSelectionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current live selection snapshot.
+    pub fn snapshot(&self) -> UiSelectionSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Borrow the underlying `zn_connector` state synced with this UI selection.
+    pub fn connector_state(&self) -> &ConnectorState {
+        &self.connector_state
+    }
+
+    /// Update active view/collection/item/library state from GPUI.
+    pub fn set_from_ui(
+        &self,
+        kind: &str,
+        key: Option<&str>,
+        collection_key: Option<&str>,
+        library_id: i64,
+    ) {
+        let normalized_kind = normalize_selection_kind(kind).unwrap_or("library");
+        let clean_key = key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let clean_col = collection_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let connector_sel = to_connector_selection(normalized_kind, clean_key.as_deref(), clean_col.as_deref());
+        let _ = self.connector_state.set_selection_typed(connector_sel);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.kind = normalized_kind.to_owned();
+        guard.key = clean_key;
+        guard.collection_key = clean_col;
+        guard.library_id = library_id.max(1);
+    }
+
+    /// Validate and apply a `POST /api/ui/selection` JSON payload.
+    pub fn apply_http_selection(&self, body: &Value) -> std::result::Result<UiSelectionSnapshot, &'static str> {
+        let Some(obj) = body.as_object() else {
+            return Err("invalid selection");
+        };
+        let Some(raw_kind) = obj.get("kind").and_then(Value::as_str) else {
+            return Err("invalid selection");
+        };
+        let Some(kind) = normalize_selection_kind(raw_kind) else {
+            return Err("invalid selection");
+        };
+
+        let raw_key = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_col = obj
+            .get("collectionKey")
+            .or_else(|| obj.get("collection_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (key, collection_key) = match kind {
+            "collection" => {
+                let col = raw_col.or(raw_key).ok_or("invalid selection")?;
+                if !is_valid_key_token(col) {
+                    return Err("invalid selection");
+                }
+                let k = raw_key.unwrap_or(col);
+                if !is_valid_key_token(k) {
+                    return Err("invalid selection");
+                }
+                (Some(k.to_owned()), Some(col.to_owned()))
+            }
+            "search" => {
+                let k = raw_key.ok_or("invalid selection")?;
+                if !is_valid_key_token(k) {
+                    return Err("invalid selection");
+                }
+                (Some(k.to_owned()), None)
+            }
+            _ => {
+                if let Some(k) = raw_key {
+                    if !is_valid_key_token(k) {
+                        return Err("invalid selection");
+                    }
+                }
+                if let Some(c) = raw_col {
+                    if !is_valid_key_token(c) {
+                        return Err("invalid selection");
+                    }
+                }
+                (raw_key.map(str::to_owned), raw_col.map(str::to_owned))
+            }
+        };
+
+        let next_lib = obj
+            .get("libraryId")
+            .or_else(|| obj.get("library_id"))
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 1);
+
+        let connector_sel = to_connector_selection(kind, key.as_deref(), collection_key.as_deref());
+        let _ = self.connector_state.set_selection_typed(connector_sel);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.kind = kind.to_owned();
+        guard.key = key;
+        guard.collection_key = collection_key;
+        if let Some(lib_id) = next_lib {
+            guard.library_id = lib_id;
+        }
+        guard.rev = self.connector_state.get_rev().max(guard.rev);
+        Ok(guard.clone())
+    }
+
+    /// Record a `POST /api/ui/reveal` event, advancing `reveal_seq` and `rev`.
+    pub fn record_reveal(&self, key: &str, title: &str, open: Option<RevealOpen>) -> (u64, u64) {
+        let req = self.connector_state.request_reveal(key, title, open);
+        let rev = self.connector_state.get_rev();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reveal_seq = req.seq;
+        guard.rev = rev;
+        (rev, req.seq)
+    }
+
+    /// Bump the shared revision counter (e.g. after `/connector/saveItems`).
+    pub fn bump_rev(&self) -> u64 {
+        let rev = self.connector_state.bump_rev();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rev = rev;
+        rev
+    }
+}
+
+fn normalize_selection_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "library" => Some("library"),
+        "unfiled" => Some("unfiled"),
+        "trash" => Some("trash"),
+        "collection" => Some("collection"),
+        "search" => Some("search"),
+        "publications" => Some("publications"),
+        "duplicates" => Some("duplicates"),
+        _ => None,
+    }
+}
+
+fn to_connector_selection(
+    kind: &str,
+    key: Option<&str>,
+    collection_key: Option<&str>,
+) -> UiSelection {
+    match kind {
+        "collection" => match collection_key.or(key).filter(|k| is_valid_key_token(k)) {
+            Some(col) => UiSelection {
+                kind: SelectionKind::Collection,
+                key: Some(col.to_owned()),
+            },
+            None => UiSelection::default(),
+        },
+        "search" => match key.filter(|k| is_valid_key_token(k)) {
+            Some(k) => UiSelection {
+                kind: SelectionKind::Search,
+                key: Some(k.to_owned()),
+            },
+            None => UiSelection::default(),
+        },
+        "unfiled" => UiSelection {
+            kind: SelectionKind::Unfiled,
+            key: None,
+        },
+        "trash" => UiSelection {
+            kind: SelectionKind::Trash,
+            key: None,
+        },
+        _ => UiSelection {
+            kind: SelectionKind::Library,
+            key: None,
+        },
+    }
+}
 
 /// Request from Word, browser extension, or external tool to reveal/select an item in GPUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +332,7 @@ pub struct ConnectorServerHandle {
     stop: Arc<AtomicBool>,
     server: Arc<Server>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    ui_selection: Arc<UiSelectionState>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -99,6 +340,22 @@ impl ConnectorServerHandle {
     /// Start the local HTTP server on `127.0.0.1:<cfg.port>` (falling back to an ephemeral port
     /// when `cfg.fallback_ephemeral` is true and the preferred port is occupied).
     pub fn start(cfg: ConnectorServerConfig) -> Result<Self> {
+        Self::start_with_shared(
+            cfg,
+            Arc::new(Mutex::new(Vec::<ConnectorEvent>::new())),
+            Arc::new(UiSelectionState::new()),
+            Arc::new(SessionManager::new()),
+        )
+    }
+
+    /// Start a local HTTP server listener sharing an existing event queue, UI selection state,
+    /// and connector session manager (used for dual-port `23119` + `23120` binding).
+    pub fn start_with_shared(
+        cfg: ConnectorServerConfig,
+        events: Arc<Mutex<Vec<ConnectorEvent>>>,
+        ui_selection: Arc<UiSelectionState>,
+        sessions: Arc<SessionManager>,
+    ) -> Result<Self> {
         let preferred_addr = format!("127.0.0.1:{}", cfg.port);
         let server = match Server::http(&preferred_addr) {
             Ok(srv) => srv,
@@ -129,17 +386,25 @@ impl ConnectorServerHandle {
         let bind_addr = format!("127.0.0.1:{port}");
         let server = Arc::new(server);
         let stop = Arc::new(AtomicBool::new(false));
-        let events = Arc::new(Mutex::new(Vec::<ConnectorEvent>::new()));
 
         let worker_server = Arc::clone(&server);
         let worker_stop = Arc::clone(&stop);
         let worker_events = Arc::clone(&events);
+        let worker_ui = Arc::clone(&ui_selection);
+        let worker_sessions = Arc::clone(&sessions);
         let worker_db_path = cfg.db_path.clone();
 
         let thread = thread::Builder::new()
             .name(format!("zn-connector-http-{port}"))
             .spawn(move || {
-                run_server_loop(worker_server, worker_stop, worker_events, worker_db_path);
+                run_server_loop(
+                    worker_server,
+                    worker_stop,
+                    worker_events,
+                    worker_ui,
+                    worker_sessions,
+                    worker_db_path,
+                );
             })
             .context("failed to spawn zn-services HTTP server thread")?;
 
@@ -150,6 +415,7 @@ impl ConnectorServerHandle {
             stop,
             server,
             events,
+            ui_selection,
             thread: Some(thread),
         })
     }
@@ -167,6 +433,11 @@ impl ConnectorServerHandle {
     /// Configured database path, if file-backed.
     pub fn db_path(&self) -> Option<&str> {
         self.db_path.as_deref()
+    }
+
+    /// Shared live UI selection state.
+    pub fn ui_selection(&self) -> &Arc<UiSelectionState> {
+        &self.ui_selection
     }
 
     /// True while the background thread has not been stopped.
@@ -220,14 +491,14 @@ fn run_server_loop(
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    ui_selection: Arc<UiSelectionState>,
+    sessions: Arc<SessionManager>,
     db_path: Option<String>,
 ) {
     let Some(db) = open_server_db(db_path.as_deref()) else {
         log::error!("zn-services: unable to initialize SQLite backend for HTTP server");
         return;
     };
-    let connector_state = ConnectorState::new();
-    let sessions = SessionManager::new();
     let http_backend = UreqHttpBackend::web();
     let cite_runtime: OnceCell<CiteRuntime> = OnceCell::new();
 
@@ -246,7 +517,7 @@ fn run_server_loop(
         let response = dispatch_http_request(
             &db,
             db_path.as_deref(),
-            &connector_state,
+            &ui_selection,
             &sessions,
             &events,
             &http_backend,
@@ -263,8 +534,8 @@ fn run_server_loop(
 fn dispatch_http_request(
     db: &RusqliteBackend,
     db_path: Option<&str>,
-    connector_state: &ConnectorState,
-    sessions: &SessionManager,
+    ui_selection: &Arc<UiSelectionState>,
+    sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     http_backend: &UreqHttpBackend,
     cite_runtime: &OnceCell<CiteRuntime>,
@@ -307,7 +578,7 @@ fn dispatch_http_request(
         route_request(
             db,
             db_path,
-            connector_state,
+            ui_selection,
             sessions,
             events,
             http_backend,
@@ -369,12 +640,21 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
     if trimmed.starts_with("chrome-extension://")
         || trimmed.starts_with("moz-extension://")
         || trimmed.starts_with("ms-browser-extension://")
+        || trimmed.starts_with("safari-web-extension://")
     {
         return true;
     }
-    if let Ok(extra) = std::env::var("ZINC_TASKPANE_ORIGINS") {
-        if extra.split(',').any(|o| o.trim() == trimmed) {
-            return true;
+    if matches!(
+        trimmed,
+        "https://zotero.github.io" | "https://docs.google.com" | "https://script.google.com"
+    ) {
+        return true;
+    }
+    for env_var in ["ZINC_TASKPANE_ORIGINS", "ZINC_INTEGRATION_ORIGINS"] {
+        if let Ok(extra) = std::env::var(env_var) {
+            if extra.split(',').any(|o| o.trim() == trimmed) {
+                return true;
+            }
         }
     }
     false
@@ -425,11 +705,15 @@ fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {
         CORS_ALLOW_HEADERS.to_owned(),
     );
     headers.insert("access-control-max-age".to_owned(), "600".to_owned());
-    headers.insert("vary".to_owned(), "Origin".to_owned());
-    if req
-        .headers
-        .get("access-control-request-private-network")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    headers.insert(
+        "vary".to_owned(),
+        "Origin, Access-Control-Request-Private-Network".to_owned(),
+    );
+    if req.path.starts_with("/api/")
+        || req
+            .headers
+            .get("access-control-request-private-network")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     {
         headers.insert(
             "access-control-allow-private-network".to_owned(),
@@ -462,6 +746,16 @@ fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
     res.headers
         .entry("access-control-allow-headers".to_owned())
         .or_insert_with(|| CORS_ALLOW_HEADERS.to_owned());
+    if req.path.starts_with("/api/")
+        || req
+            .headers
+            .get("access-control-request-private-network")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        res.headers
+            .entry("access-control-allow-private-network".to_owned())
+            .or_insert_with(|| "true".to_owned());
+    }
     res.headers
         .entry("vary".to_owned())
         .or_insert_with(|| "Origin".to_owned());
@@ -471,8 +765,8 @@ fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
 fn route_request(
     db: &RusqliteBackend,
     db_path: Option<&str>,
-    connector_state: &ConnectorState,
-    sessions: &SessionManager,
+    ui_selection: &Arc<UiSelectionState>,
+    sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     http_backend: &UreqHttpBackend,
     cite_runtime: &OnceCell<CiteRuntime>,
@@ -513,22 +807,22 @@ fn route_request(
         }
     }
 
-    // 2. Connector Save Items -> persist to SQLite AND push ConnectorEvent::ItemsSaved
+    // 2. Connector Save Items -> persist to SQLite (into active collection) AND push ConnectorEvent::ItemsSaved
     if path == "/connector/saveItems" && method == "POST" {
-        return handle_save_items(db, events, req);
+        return handle_save_items(db, ui_selection, events, req);
     }
 
     // 3. Other /connector/* endpoints delegated to zn-connector with live outbound HTTP
     if path.starts_with("/connector/") {
-        let offline = std::env::var("ZN_OFFLINE").as_deref() == Ok("1");
+        let offline = is_offline_env();
         let disabled = DisabledHttpBackend;
         let http_ref: &dyn HttpBackend = if offline { &disabled } else { http_backend };
         let ctx = ConnectorCtx {
             db,
             fs: &NativeFs,
             http: http_ref,
-            state: connector_state,
-            sessions,
+            state: ui_selection.connector_state(),
+            sessions: sessions.as_ref(),
             db_file: db_path,
             storage_cfg: None,
             files_cfg: None,
@@ -551,9 +845,21 @@ fn route_request(
         }
     }
 
-    // 5. Citation HTTP endpoints (`/api/cite/styles`, `/api/cite/format`, `/api/cite/search`)
+    // 5. Citation HTTP endpoints (`/api/cite/styles`, `/api/cite/styles/:id`, `/api/cite/locales/:lang`, `/api/cite/format`, `/api/cite/search`)
     if path == "/api/cite/styles" && method == "GET" {
         return handle_cite_styles(req);
+    }
+    if let Some(style_id_raw) = path.strip_prefix("/api/cite/styles/") {
+        if !style_id_raw.is_empty() && !style_id_raw.contains('/') && method == "GET" {
+            let style_id = percent_decode(style_id_raw);
+            return handle_cite_style_xml(&style_id, req);
+        }
+    }
+    if let Some(lang_raw) = path.strip_prefix("/api/cite/locales/") {
+        if !lang_raw.is_empty() && !lang_raw.contains('/') && method == "GET" {
+            let lang = percent_decode(lang_raw);
+            return handle_cite_locale_xml(&lang, req);
+        }
     }
     if path == "/api/cite/format" && method == "POST" {
         return handle_cite_format(db, cite_runtime, req);
@@ -562,9 +868,39 @@ fn route_request(
         return handle_cite_search(db, req);
     }
 
-    // 6. Library Items listing (`GET /api/items?q=...&limit=...`)
+    // 6. Library metadata, libraries, items, index, by-uri, searches, references, files/websync status
+    if path == "/api/library" && method == "GET" {
+        return handle_get_library(db, db_path, req);
+    }
+    if path == "/api/libraries" && method == "GET" {
+        return handle_get_libraries(db);
+    }
+    if path == "/api/items/index" && method == "GET" {
+        return handle_items_index(db, req);
+    }
+    if path == "/api/items/by-uri" && method == "POST" {
+        return handle_items_by_uri(db, req);
+    }
     if path == "/api/items" && method == "GET" {
         return handle_list_items(db, req);
+    }
+    if let Some(item_key_raw) = path.strip_prefix("/api/items/") {
+        if !item_key_raw.is_empty() && !item_key_raw.contains('/') && method == "GET" {
+            let item_key = percent_decode(item_key_raw);
+            return handle_get_item_detail(db, &item_key);
+        }
+    }
+    if path == "/api/searches/run" && method == "POST" {
+        return handle_searches_run(db, req);
+    }
+    if path == "/api/references/lookup" && method == "GET" {
+        return handle_references_lookup(db, http_backend, req);
+    }
+    if path == "/api/files/settings" && method == "GET" {
+        return handle_files_settings(db_path);
+    }
+    if path == "/api/websync/status" && method == "GET" {
+        return handle_websync_status(db);
     }
 
     // 7. Better BibTeX JSON-RPC (`POST /api/bbt/rpc` and `/better-bibtex/*`)
@@ -578,9 +914,21 @@ fn route_request(
         }
     }
 
-    // 8. UI Reveal trigger (`POST /api/ui/reveal`)
-    if path == "/api/ui/reveal" && method == "POST" {
-        return handle_ui_reveal(events, req);
+    // 8. UI Selection & Reveal (`GET/POST /api/ui/selection`, `POST /api/ui/reveal`)
+    if path == "/api/ui/selection" {
+        if method == "GET" {
+            return handle_get_ui_selection(db, ui_selection);
+        }
+        if method == "POST" {
+            return handle_post_ui_selection(ui_selection, req);
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+    if path == "/api/ui/reveal" {
+        if method == "POST" {
+            return handle_ui_reveal(db, ui_selection, events, req);
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
     // 8b. Local embedded reader endpoints (`GET /reader/snapshot`, `/reader/asset`, `/reader/epub`)
@@ -876,6 +1224,7 @@ fn handle_cite_search(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
 
 fn handle_save_items(
     db: &dyn SqlBackend,
+    ui_selection: &Arc<UiSelectionState>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     req: &ApiRequest,
 ) -> ApiResponse {
@@ -902,6 +1251,11 @@ fn handle_save_items(
         _ => return json_resp(400, &json!({ "error": "items must be an array" })),
     };
 
+    let active_collection = selected_collection(db, ui_selection.connector_state())
+        .ok()
+        .flatten()
+        .map(|c| c.key);
+
     let mut saved_keys = Vec::with_capacity(items_slice.len());
     let mut saved_titles = Vec::with_capacity(items_slice.len());
 
@@ -914,7 +1268,7 @@ fn handle_save_items(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        match save_translated_item(db, obj, None, &[], None) {
+        match save_translated_item(db, obj, active_collection.as_deref(), &[], None) {
             Ok(saved) => {
                 saved_keys.push(saved.key);
                 saved_titles.push(title);
@@ -924,6 +1278,10 @@ fn handle_save_items(
                 return json_resp(500, &json!({ "error": format!("failed to save item: {e}") }));
             }
         }
+    }
+
+    if !saved_keys.is_empty() {
+        ui_selection.bump_rev();
     }
 
     if let Ok(mut queue) = events.lock() {
@@ -943,7 +1301,20 @@ fn handle_save_items(
     )
 }
 
-fn handle_list_items(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+fn parse_csv_query(req: &ApiRequest, key: &str) -> Vec<String> {
+    req.query
+        .get(key)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_list_options_from_query(req: &ApiRequest) -> ListOptions {
     let limit = req
         .query
         .get("limit")
@@ -959,15 +1330,409 @@ fn handle_list_items(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
         .get("library")
         .and_then(|s| s.parse::<i64>().ok());
 
-    let opts = ListOptions {
+    ListOptions {
         library,
-        collection: req.query.get("collection").cloned(),
-        tag: req.query.get("tag").cloned(),
-        q: req.query.get("q").cloned(),
-        sort: req.query.get("sort").cloned(),
-        dir: req.query.get("dir").cloned(),
+        collection: req
+            .query
+            .get("collection")
+            .filter(|s| !s.is_empty())
+            .cloned(),
+        tag: req.query.get("tag").filter(|s| !s.is_empty()).cloned(),
+        q: req.query.get("q").filter(|s| !s.is_empty()).cloned(),
+        qmode: req.query.get("qmode").filter(|s| !s.is_empty()).cloned(),
+        sort: req.query.get("sort").filter(|s| !s.is_empty()).cloned(),
+        dir: req.query.get("dir").filter(|s| !s.is_empty()).cloned(),
+        then: req.query.get("then").filter(|s| !s.is_empty()).cloned(),
         limit,
         offset,
+        unfiled: req.query.get("unfiled").is_some_and(|v| v == "1" || v == "true"),
+        publications: req
+            .query
+            .get("publications")
+            .is_some_and(|v| v == "1" || v == "true"),
+        trash: req.query.get("trash").is_some_and(|v| v == "1" || v == "true"),
+        fields: parse_csv_query(req, "fields"),
+        include: parse_csv_query(req, "include"),
+        extra_filter: None,
+    }
+}
+
+fn handle_list_items(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let opts = build_list_options_from_query(req);
+    match list_items(db, &opts) {
+        Ok(list) => json_resp(200, &list),
+        Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_get_item_detail(db: &dyn SqlBackend, key: &str) -> ApiResponse {
+    if !is_valid_key_token(key) {
+        return json_resp(400, &json!({ "error": "invalid item key" }));
+    }
+    match get_item_detail(db, key) {
+        Ok(Some(detail)) => json_resp(200, &detail),
+        Ok(None) => json_resp(404, &json!({ "error": "item not found" })),
+        Err(e) => json_resp(500, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_items_index(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let opts = build_list_options_from_query(req);
+    if let Some(key) = req
+        .query
+        .get("key")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_key_token(key) {
+            return json_resp(400, &json!({ "error": "key is required" }));
+        }
+        return match item_index(db, key, &opts) {
+            Ok(idx) => json_resp(200, &json!({ "index": idx })),
+            Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+        };
+    }
+
+    // When `key` is omitted, return a lightweight item index for fast Office.js citation search.
+    let mut index_opts = opts;
+    if index_opts.limit.is_none() {
+        index_opts.limit = Some(500);
+    }
+    if !index_opts.fields.iter().any(|f| f == "DOI") {
+        index_opts.fields.push("DOI".to_owned());
+    }
+    match list_items(db, &index_opts) {
+        Ok(list) => {
+            let entries: Vec<Value> = list
+                .items
+                .into_iter()
+                .filter(|it| {
+                    !matches!(
+                        it.item_type.as_str(),
+                        "attachment" | "note" | "annotation"
+                    )
+                })
+                .map(|it| {
+                    let doi = it
+                        .fields
+                        .as_ref()
+                        .and_then(|f| f.get("DOI"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    json!({
+                        "key": it.key,
+                        "itemType": it.item_type,
+                        "title": it.title,
+                        "creatorsSummary": it.creators_summary,
+                        "year": it.year,
+                        "publication": it.publication,
+                        "dateAdded": it.date_added,
+                        "doi": doi,
+                    })
+                })
+                .collect();
+            json_resp(
+                200,
+                &json!({
+                    "total": list.total,
+                    "items": entries,
+                }),
+            )
+        }
+        Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn query_single_text(db: &dyn SqlBackend, sql: &str) -> Option<String> {
+    db.query_rows(sql, &[])
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.get_str("value")).map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn detect_user_id_from_db(db: &dyn SqlBackend) -> Option<String> {
+    if let Some(linked) = query_single_text(db, "SELECT value FROM sync_state WHERE name = 'web_user_id'") {
+        let trimmed = linked.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let Ok(rows) = db.query_rows(
+        "SELECT json_extract(data, '$.relations') AS r FROM items WHERE data LIKE '%zotero.org/users/%' LIMIT 400",
+        &[],
+    ) else {
+        return None;
+    };
+    let mut votes: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let Some(rel) = row.get_str("r") else {
+            continue;
+        };
+        let mut search = rel;
+        while let Some(pos) = search.find("zotero.org/users/") {
+            let after = &search[pos + "zotero.org/users/".len()..];
+            let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 && after.as_bytes().get(digits_len) == Some(&b'/') {
+                let uid = &after[..digits_len];
+                *votes.entry(uid.to_owned()).or_insert(0) += 1;
+            }
+            search = after;
+        }
+    }
+    votes
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(uid, _)| uid)
+}
+
+fn handle_get_library(db: &dyn SqlBackend, db_path: Option<&str>, req: &ApiRequest) -> ApiResponse {
+    let include_count = match req.query.get("count").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "no") => false,
+        _ => true,
+    };
+    let effective_path = db_path.filter(|p| !p.trim().is_empty() && *p != ":memory:");
+    let library_key = query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
+    let user_id = detect_user_id_from_db(db);
+
+    let mut payload = Map::new();
+    payload.insert(
+        "dbPath".to_owned(),
+        effective_path
+            .map(|p| Value::String(p.to_owned()))
+            .unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "libraryKey".to_owned(),
+        library_key.map(Value::String).unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "userId".to_owned(),
+        user_id.map(Value::String).unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "version".to_owned(),
+        Value::String(env!("CARGO_PKG_VERSION").to_owned()),
+    );
+    if include_count {
+        let top_count = db
+            .query_rows(
+                "SELECT COUNT(*) AS n FROM items WHERE deleted = 0 AND parent_key IS NULL AND item_type NOT IN ('attachment','note','annotation')",
+                &[],
+            )
+            .ok()
+            .and_then(|rows| rows.first().and_then(|r| r.get_i64("n")))
+            .unwrap_or(0);
+        payload.insert("items".to_owned(), Value::Number(top_count.into()));
+    }
+    json_resp(200, &Value::Object(payload))
+}
+
+fn handle_get_libraries(db: &dyn SqlBackend) -> ApiResponse {
+    match list_libraries(db, false) {
+        Ok(libs) => {
+            let entries: Vec<Value> = libs
+                .into_iter()
+                .map(|l| {
+                    let mut m = serde_json::to_value(&l)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    m.insert("pending".to_owned(), json!(0));
+                    Value::Object(m)
+                })
+                .collect();
+            json_resp(200, &json!({ "libraries": entries }))
+        }
+        Err(e) => json_resp(500, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn parse_zotero_uri(uri: &str) -> Option<(String, String)> {
+    let trimmed = uri.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let rest = rest
+        .strip_prefix("www.zotero.org/")
+        .or_else(|| rest.strip_prefix("zotero.org/"))?;
+    let (scope, key) = rest.rsplit_once("/items/")?;
+    if !is_valid_key_token(key) {
+        return None;
+    }
+    let valid_scope = if let Some(u) = scope.strip_prefix("users/local/") {
+        !u.is_empty()
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    } else if let Some(u) = scope.strip_prefix("users/") {
+        !u.is_empty()
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    } else if let Some(g) = scope.strip_prefix("groups/") {
+        !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    if !valid_scope {
+        return None;
+    }
+    Some((scope.to_owned(), key.to_owned()))
+}
+
+fn identity_aliases(uri: &str, library_key: Option<&str>, user_id: Option<&str>) -> Vec<String> {
+    let Some((scope, key)) = parse_zotero_uri(uri) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(3);
+    let primary = format!("http://zotero.org/{scope}/items/{key}");
+    out.push(primary);
+    if scope.starts_with("users/") {
+        if let Some(lk) = library_key.filter(|s| !s.is_empty()) {
+            let local = format!("http://zotero.org/users/local/{lk}/items/{key}");
+            if !out.contains(&local) {
+                out.push(local);
+            }
+        }
+        if let Some(uid) = user_id.filter(|s| !s.is_empty()) {
+            let user = format!("http://zotero.org/users/{uid}/items/{key}");
+            if !out.contains(&user) {
+                out.push(user);
+            }
+        }
+    }
+    out
+}
+
+fn like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn handle_items_by_uri(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let raw_bytes = req.body.as_deref().unwrap_or(&[]);
+    let body: Value = match serde_json::from_slice(raw_bytes) {
+        Ok(v) => v,
+        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+    };
+    let Some(uris) = body.get("uris").and_then(Value::as_array) else {
+        return json_resp(200, &json!({}));
+    };
+
+    let library_key = query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
+    let explicit_uid = body
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_owned);
+    let uid = explicit_uid.or_else(|| detect_user_id_from_db(db));
+
+    let mut out = Map::new();
+    for raw_u in uris.iter().take(50) {
+        let Some(u) = raw_u.as_str() else {
+            continue;
+        };
+        let aliases = identity_aliases(u, library_key.as_deref(), uid.as_deref());
+        let mut matched: Option<String> = None;
+        for alias in &aliases {
+            let pat = format!("%\"dc:replaces\":%{}\"%", like_literal(alias));
+            if let Ok(rows) = db.query_rows(
+                "SELECT key FROM items WHERE deleted = 0 AND parent_key IS NULL AND data LIKE ? ESCAPE '\\' LIMIT 1",
+                &[SqlValue::Text(pat)],
+            ) {
+                if let Some(found) = rows.first().and_then(|r| r.get_str("key")) {
+                    matched = Some(found.to_owned());
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            if let Some((_, key)) = parse_zotero_uri(u) {
+                if let Ok(rows) = db.query_rows(
+                    "SELECT key FROM items WHERE key = ? AND deleted = 0 AND parent_key IS NULL LIMIT 1",
+                    &[SqlValue::Text(key)],
+                ) {
+                    if let Some(found) = rows.first().and_then(|r| r.get_str("key")) {
+                        matched = Some(found.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(item_key) = matched {
+            out.insert(u.to_owned(), Value::String(item_key));
+        }
+    }
+
+    json_resp(200, &Value::Object(out))
+}
+
+fn handle_searches_run(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let raw_bytes = req.body.as_deref().unwrap_or(&[]);
+    let body: Value = match serde_json::from_slice(raw_bytes) {
+        Ok(v) => v,
+        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+    };
+    let Some(obj) = body.as_object() else {
+        return json_resp(400, &json!({ "error": "body must be an object" }));
+    };
+
+    let def = match normalize_search(&body) {
+        Ok(d) => d,
+        Err(e) => return json_resp(400, &json!({ "error": e.to_string() })),
+    };
+    let compiled = match compile_search_now(db, &def) {
+        Ok(c) => c,
+        Err(e) => return json_resp(400, &json!({ "error": e.to_string() })),
+    };
+
+    let str_list = |k: &str| -> Vec<String> {
+        obj.get(k)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let library = obj.get("library").and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    let limit = obj
+        .get("limit")
+        .and_then(Value::as_i64)
+        .map(|n| n.clamp(1, 1000));
+    let offset = obj.get("offset").and_then(Value::as_i64).map(|n| n.max(0));
+
+    let opts = ListOptions {
+        library,
+        sort: obj.get("sort").and_then(Value::as_str).map(str::to_owned),
+        dir: obj.get("dir").and_then(Value::as_str).map(str::to_owned),
+        then: obj.get("then").and_then(Value::as_str).map(str::to_owned),
+        limit,
+        offset,
+        fields: str_list("fields"),
+        include: str_list("include"),
+        extra_filter: Some(ExtraFilter {
+            sql: compiled.sql,
+            params: compiled.params,
+            include_trash: compiled.include_trash,
+        }),
         ..Default::default()
     };
 
@@ -975,6 +1740,761 @@ fn handle_list_items(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
         Ok(list) => json_resp(200, &list),
         Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
     }
+}
+
+fn handle_files_settings(db_path: Option<&str>) -> ApiResponse {
+    let effective_path = db_path.filter(|p| !p.trim().is_empty() && *p != ":memory:");
+    let size_bytes = effective_path
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    json_resp(
+        200,
+        &json!({
+            "library": {
+                "dbPath": effective_path,
+                "configPath": Value::Null,
+                "sizeBytes": size_bytes,
+            },
+            "zotero": {
+                "dataDir": "",
+                "source": "zotero",
+                "configured": Value::Null,
+            },
+            "baseDir": {
+                "mode": "none",
+                "configured": Value::Null,
+                "effective": Value::Null,
+                "stored": { "relative": 0, "absolute": 0 },
+            },
+            "storage": {},
+        }),
+    )
+}
+
+fn handle_websync_status(db: &dyn SqlBackend) -> ApiResponse {
+    let user_id = detect_user_id_from_db(db);
+    let key_set = query_single_text(db, "SELECT value FROM sync_state WHERE name = 'web_api_key'").is_some();
+    let account = match user_id.as_deref().and_then(|u| u.parse::<i64>().ok()) {
+        Some(uid) => json!({ "keySet": key_set, "userId": uid }),
+        None => json!({ "keySet": key_set }),
+    };
+    let groups: Vec<Value> = list_libraries(db, false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.library_type == LibraryType::Group)
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "groupId": g.group_id,
+                "name": g.name,
+            })
+        })
+        .collect();
+    json_resp(
+        200,
+        &json!({
+            "mode": "zotero-org",
+            "account": account,
+            "push": false,
+            "files": "off",
+            "pending": 0,
+            "conflicts": 0,
+            "busy": false,
+            "groups": groups,
+        }),
+    )
+}
+
+fn is_offline_env() -> bool {
+    std::env::var("ZN_OFFLINE").as_deref() == Ok("1")
+}
+
+fn wants_raw_xml(req: &ApiRequest) -> bool {
+    if req
+        .query
+        .get("format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xml"))
+        || req
+            .query
+            .get("raw")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(accept) = req.headers.get("accept") {
+        let lower = accept.to_ascii_lowercase();
+        let asks_xml = lower.contains("application/xml")
+            || lower.contains("text/xml")
+            || lower.contains("application/vnd.citationstyles.style+xml");
+        let asks_json = lower.contains("application/json");
+        if asks_xml && !asks_json {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_style_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() || id.len() > 121 || id.contains("..") {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_locale_tag(lang: &str) -> bool {
+    let parts: Vec<&str> = lang.split('-').collect();
+    match parts.as_slice() {
+        [primary] => {
+            (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_lowercase())
+        }
+        [primary, region] => {
+            (2..=3).contains(&primary.len())
+                && primary.bytes().all(|b| b.is_ascii_lowercase())
+                && (2..=4).contains(&region.len())
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn xml_resp(status: u16, xml: String) -> ApiResponse {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/xml; charset=utf-8".to_owned());
+    ApiResponse {
+        status,
+        headers,
+        body: xml.into_bytes(),
+    }
+}
+
+fn candidate_csl_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(user_styles_dir());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                "vendor/styles",
+                "vendor/zotero/styles",
+                "vendor/locales",
+                "styles",
+                "locales",
+            ] {
+                dirs.push(exe_dir.join(rel));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(6) {
+            dirs.push(anc.join("core/vendor/zotero/styles"));
+            dirs.push(anc.join("core/test/cite/fixtures"));
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    dirs.push(manifest_dir.join("../../../core/vendor/zotero/styles"));
+    dirs.push(manifest_dir.join("../../../core/test/cite/fixtures"));
+    dirs
+}
+
+fn fallback_csl_style_xml(id: &str, title: &str, category: &str, default_locale: &str) -> String {
+    let esc_id = escape_html(id);
+    let esc_title = escape_html(title);
+    let esc_cat = escape_html(category);
+    let esc_loc = escape_html(default_locale);
+    match category {
+        "numeric" => format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="{esc_loc}">
+  <info>
+    <title>{esc_title}</title>
+    <id>http://www.zotero.org/styles/{esc_id}</id>
+    <category citation-format="{esc_cat}"/>
+  </info>
+  <citation collapse="citation-number">
+    <layout prefix="(" suffix=")" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush">
+    <layout suffix=".">
+      <text variable="citation-number" suffix=". "/>
+      <group delimiter=". ">
+        <names variable="author"><name initialize-with="" name-as-sort-order="all" delimiter=", "/></names>
+        <text variable="title"/>
+        <text variable="container-title" form="short"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#
+        ),
+        "note" => format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="{esc_loc}">
+  <info>
+    <title>{esc_title}</title>
+    <id>http://www.zotero.org/styles/{esc_id}</id>
+    <category citation-format="{esc_cat}"/>
+  </info>
+  <citation>
+    <layout suffix="." delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author"><name delimiter=", "/></names>
+        <text variable="title" quotes="true"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author"><name name-as-sort-order="first" delimiter=", "/></names>
+        <text variable="title" quotes="true"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#
+        ),
+        _ => format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="{esc_loc}">
+  <info>
+    <title>{esc_title}</title>
+    <id>http://www.zotero.org/styles/{esc_id}</id>
+    <category citation-format="{esc_cat}"/>
+  </info>
+  <citation et-al-min="3" et-al-use-first="1">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author"><name form="short" and="symbol" delimiter=", "/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography hanging-indent="true">
+    <layout suffix=".">
+      <group delimiter=" ">
+        <names variable="author"><name name-as-sort-order="all" initialize-with=". " delimiter=", "/></names>
+        <date variable="issued" prefix="(" suffix=")."><date-part name="year"/></date>
+        <text variable="title" suffix="."/>
+        <text variable="container-title" font-style="italic"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#
+        ),
+    }
+}
+
+fn load_style_xml_by_id(style_id: &str) -> Option<String> {
+    let normalized = style_id
+        .trim()
+        .strip_suffix(".csl")
+        .unwrap_or(style_id.trim())
+        .to_ascii_lowercase();
+
+    for dir in candidate_csl_dirs() {
+        let candidate = dir.join(format!("{normalized}.csl"));
+        if candidate.is_file() {
+            if let Ok(xml) = std::fs::read_to_string(&candidate) {
+                if xml.contains("<style") {
+                    return Some(xml);
+                }
+            }
+        }
+    }
+
+    let catalog = search_styles("", None);
+    let entry = catalog
+        .into_iter()
+        .find(|e| e.id.eq_ignore_ascii_case(&normalized))?;
+    if let Some(path) = entry.path {
+        if let Ok(xml) = std::fs::read_to_string(path) {
+            if xml.contains("<style") {
+                return Some(xml);
+            }
+        }
+    }
+    Some(fallback_csl_style_xml(
+        &entry.id,
+        &entry.title,
+        &entry.category,
+        &entry.default_locale,
+    ))
+}
+
+fn handle_cite_style_xml(style_id: &str, req: &ApiRequest) -> ApiResponse {
+    if !is_valid_style_id(style_id) {
+        return json_resp(400, &json!({ "error": format!("invalid style id: {style_id}") }));
+    }
+    let Some(xml) = load_style_xml_by_id(style_id) else {
+        return json_resp(
+            404,
+            &json!({ "error": format!("style \"{style_id}\" not found") }),
+        );
+    };
+    if wants_raw_xml(req) {
+        xml_resp(200, xml)
+    } else {
+        json_resp(200, &json!({ "id": style_id, "xml": xml }))
+    }
+}
+
+fn minimal_csl_locale_xml(lang: &str) -> String {
+    let esc_lang = escape_html(lang);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="{esc_lang}">
+  <style-options punctuation-in-quote="true"/>
+  <terms>
+    <term name="and">and</term>
+    <term name="and" form="symbol">&amp;</term>
+    <term name="et-al">et al.</term>
+    <term name="ibid">ibid.</term>
+    <term name="in">in</term>
+    <term name="no date">no date</term>
+    <term name="no date" form="short">n.d.</term>
+    <term name="page" form="short"><single>p.</single><multiple>pp.</multiple></term>
+    <term name="editor" form="short"><single>ed.</single><multiple>eds.</multiple></term>
+  </terms>
+</locale>"#
+    )
+}
+
+fn load_locale_xml_from_disk(lang: &str) -> Option<String> {
+    let file_name = format!("locales-{lang}.xml");
+    for dir in candidate_csl_dirs() {
+        let candidate = dir.join(&file_name);
+        if candidate.is_file() {
+            if let Ok(xml) = std::fs::read_to_string(&candidate) {
+                if xml.contains("<locale") {
+                    return Some(xml);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn handle_cite_locale_xml(lang: &str, req: &ApiRequest) -> ApiResponse {
+    if !is_valid_locale_tag(lang) {
+        return if wants_raw_xml(req) {
+            json_resp(400, &json!({ "error": format!("invalid locale: {lang}") }))
+        } else {
+            json_resp(200, &json!({ "lang": lang, "xml": Value::Null }))
+        };
+    }
+
+    let xml = load_locale_xml_from_disk(lang).unwrap_or_else(|| minimal_csl_locale_xml(lang));
+    if wants_raw_xml(req) {
+        xml_resp(200, xml)
+    } else {
+        json_resp(200, &json!({ "lang": lang, "xml": xml }))
+    }
+}
+
+fn normalize_doi_param(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if s.is_empty() || !s.starts_with("10.") || !s.contains('/') {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn doi_in_url_path(doi: &str) -> String {
+    doi.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn reconstruct_oa_abstract(inv: &Map<String, Value>) -> Option<String> {
+    let mut positioned: Vec<(usize, &str)> = Vec::new();
+    for (word, positions) in inv {
+        if let Some(arr) = positions.as_array() {
+            for p in arr {
+                if let Some(idx) = p.as_u64() {
+                    positioned.push((idx as usize, word.as_str()));
+                }
+            }
+        }
+    }
+    if positioned.is_empty() {
+        return None;
+    }
+    positioned.sort_by_key(|(idx, _)| *idx);
+    let text = positioned
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn format_display_author_initials(display: &str) -> String {
+    let parts: Vec<&str> = display.split_whitespace().collect();
+    if parts.len() < 2 {
+        return display.trim().to_owned();
+    }
+    let family = parts[parts.len() - 1];
+    let initials: String = parts[..parts.len() - 1]
+        .iter()
+        .filter_map(|p| p.chars().find(|c| c.is_alphabetic()))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    format!("{family} {initials}").trim().to_owned()
+}
+
+fn oa_work_to_reference_detail(w: &Value, fallback_doi: Option<&str>) -> Option<Map<String, Value>> {
+    let obj = w.as_object()?;
+    let doi = obj
+        .get("doi")
+        .and_then(Value::as_str)
+        .and_then(normalize_doi_param)
+        .or_else(|| fallback_doi.map(str::to_owned));
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let authors: Vec<String> = obj
+        .get("authorships")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(6)
+                .filter_map(|a| a.get("author")?.get("display_name")?.as_str())
+                .map(format_display_author_initials)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let year = obj.get("publication_year").and_then(Value::as_i64);
+    let venue = obj
+        .get("primary_location")
+        .and_then(|l| l.get("source"))
+        .and_then(|s| s.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let url = doi
+        .as_ref()
+        .map(|d| format!("https://doi.org/{d}"))
+        .or_else(|| {
+            obj.get("primary_location")
+                .and_then(|l| l.get("landing_page_url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let oa_url = obj
+        .get("open_access")
+        .and_then(|oa| oa.get("oa_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let abstract_text = obj
+        .get("abstract_inverted_index")
+        .and_then(Value::as_object)
+        .and_then(reconstruct_oa_abstract);
+
+    let mut out = Map::new();
+    out.insert("index".to_owned(), json!(0));
+    if let Some(d) = doi {
+        out.insert("doi".to_owned(), Value::String(d));
+    }
+    if let Some(t) = title {
+        out.insert("title".to_owned(), Value::String(t));
+    }
+    if !authors.is_empty() {
+        out.insert("authors".to_owned(), json!(authors));
+    }
+    if let Some(y) = year {
+        out.insert("year".to_owned(), json!(y));
+    }
+    if let Some(v) = venue {
+        out.insert("venue".to_owned(), Value::String(v));
+    }
+    if let Some(u) = url {
+        out.insert("url".to_owned(), Value::String(u));
+    }
+    if let Some(oau) = oa_url {
+        out.insert("openAccessUrl".to_owned(), Value::String(oau));
+    }
+    if let Some(abs) = abstract_text {
+        out.insert("abstract".to_owned(), Value::String(abs));
+    }
+    if let Some(c) = obj.get("cited_by_count").and_then(Value::as_i64) {
+        out.insert("citedByCount".to_owned(), json!(c));
+    }
+    if let Some(r) = obj.get("referenced_works_count").and_then(Value::as_i64) {
+        out.insert("referenceCount".to_owned(), json!(r));
+    }
+    if let Some(ty) = obj.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("type".to_owned(), Value::String(ty.to_owned()));
+    }
+    Some(out)
+}
+
+fn crossref_work_to_reference_detail(msg: &Value, doi: &str) -> Option<Map<String, Value>> {
+    let obj = msg.as_object()?;
+    let title = obj
+        .get("title")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(strip_html_tags)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let authors: Vec<String> = obj
+        .get("author")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(6)
+                .filter_map(|a| {
+                    if let Some(family) = a.get("family").and_then(Value::as_str) {
+                        let given = a.get("given").and_then(Value::as_str).unwrap_or("");
+                        let initials: String = given
+                            .split(|c: char| c.is_whitespace() || c == '.' || c == '-')
+                            .filter_map(|p| p.chars().next())
+                            .map(|c| c.to_ascii_uppercase())
+                            .collect();
+                        Some(format!("{family} {initials}").trim().to_owned())
+                    } else {
+                        a.get("name").and_then(Value::as_str).map(str::to_owned)
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let year = obj
+        .get("issued")
+        .or_else(|| obj.get("published-print"))
+        .or_else(|| obj.get("published-online"))
+        .and_then(|d| d.get("date-parts"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_i64);
+    let venue = obj
+        .get("container-title")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let abstract_text = obj
+        .get("abstract")
+        .and_then(Value::as_str)
+        .map(|raw| {
+            let cleaned = strip_html_tags(raw);
+            let trimmed = cleaned.trim();
+            trimmed
+                .strip_prefix("Abstract")
+                .or_else(|| trimmed.strip_prefix("ABSTRACT"))
+                .unwrap_or(trimmed)
+                .trim()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut out = Map::new();
+    out.insert("index".to_owned(), json!(0));
+    out.insert("doi".to_owned(), Value::String(doi.to_owned()));
+    out.insert("url".to_owned(), Value::String(format!("https://doi.org/{doi}")));
+    if let Some(t) = title {
+        out.insert("title".to_owned(), Value::String(t));
+    }
+    if !authors.is_empty() {
+        out.insert("authors".to_owned(), json!(authors));
+    }
+    if let Some(y) = year {
+        out.insert("year".to_owned(), json!(y));
+    }
+    if let Some(v) = venue {
+        out.insert("venue".to_owned(), Value::String(v));
+    }
+    if let Some(abs) = abstract_text {
+        out.insert("abstract".to_owned(), Value::String(abs));
+    }
+    if let Some(c) = obj.get("is-referenced-by-count").and_then(Value::as_i64) {
+        out.insert("citedByCount".to_owned(), json!(c));
+    }
+    if let Some(r) = obj.get("references-count").and_then(Value::as_i64) {
+        out.insert("referenceCount".to_owned(), json!(r));
+    }
+    if let Some(ty) = obj.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("type".to_owned(), Value::String(ty.to_owned()));
+    }
+    Some(out)
+}
+
+fn handle_references_lookup(
+    db: &dyn SqlBackend,
+    http_backend: &UreqHttpBackend,
+    req: &ApiRequest,
+) -> ApiResponse {
+    handle_references_lookup_with_offline(db, http_backend, req, is_offline_env())
+}
+
+fn handle_references_lookup_with_offline(
+    db: &dyn SqlBackend,
+    http_backend: &UreqHttpBackend,
+    req: &ApiRequest,
+    offline: bool,
+) -> ApiResponse {
+    let raw_doi = req.query.get("doi").map(String::as_str).unwrap_or("");
+    let doi = normalize_doi_param(raw_doi);
+    let title = req
+        .query
+        .get("title")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if doi.is_none() && title.is_none() {
+        return json_resp(400, &json!({ "error": "doi or title is required" }));
+    }
+
+    if offline {
+        return json_resp(
+            503,
+            &json!({
+                "error": "reference lookup unavailable in offline mode (ZN_OFFLINE=1)",
+                "offline": true
+            }),
+        );
+    }
+
+    let oa_select = "id,doi,title,authorships,publication_year,primary_location,open_access,cited_by_count,referenced_works_count,abstract_inverted_index,type";
+    let mut detail: Option<Map<String, Value>> = None;
+    let mut network_error: Option<String> = None;
+
+    if let Some(ref d) = doi {
+        let oa_url = format!(
+            "https://api.openalex.org/works/doi:{}?select={oa_select}",
+            doi_in_url_path(d)
+        );
+        match http_backend.send(HttpRequest {
+            method: "GET".to_owned(),
+            url: oa_url,
+            headers: BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]),
+            body: None,
+            timeout_ms: Some(5000),
+        }) {
+            Ok(resp) if resp.status == 200 => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
+                    detail = oa_work_to_reference_detail(&val, Some(d));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                network_error = Some(e.to_string());
+            }
+        }
+
+        if detail.is_none() {
+            let cr_url = format!("https://api.crossref.org/works/{}", doi_in_url_path(d));
+            match http_backend.send(HttpRequest {
+                method: "GET".to_owned(),
+                url: cr_url,
+                headers: BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]),
+                body: None,
+                timeout_ms: Some(5000),
+            }) {
+                Ok(resp) if resp.status == 200 => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
+                        if let Some(msg) = val.get("message") {
+                            detail = crossref_work_to_reference_detail(msg, d);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    network_error = Some(e.to_string());
+                }
+            }
+        }
+    } else if let Some(t) = title {
+        let oa_url = format!(
+            "https://api.openalex.org/works?search={}&per-page=1&select={oa_select}",
+            percent_encode(t)
+        );
+        match http_backend.send(HttpRequest {
+            method: "GET".to_owned(),
+            url: oa_url,
+            headers: BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]),
+            body: None,
+            timeout_ms: Some(5000),
+        }) {
+            Ok(resp) if resp.status == 200 => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
+                    if let Some(first) = val
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                    {
+                        detail = oa_work_to_reference_detail(first, None);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                network_error = Some(e.to_string());
+            }
+        }
+    }
+
+    let Some(mut found) = detail else {
+        return if let Some(err) = network_error {
+            json_resp(503, &json!({ "error": format!("upstream lookup failed: {err}") }))
+        } else {
+            json_resp(404, &json!({ "error": "reference not found" }))
+        };
+    };
+
+    if let Some(found_doi) = found.get("doi").and_then(Value::as_str).map(str::to_owned) {
+        if let Ok(rows) = db.query_rows(
+            "SELECT key FROM items WHERE deleted = 0 AND parent_key IS NULL AND lower(json_extract(data, '$.DOI')) = lower(?) LIMIT 1",
+            &[SqlValue::Text(found_doi)],
+        ) {
+            if let Some(in_lib_key) = rows.first().and_then(|r| r.get_str("key")) {
+                found.insert("inLibraryKey".to_owned(), Value::String(in_lib_key.to_owned()));
+            }
+        }
+    }
+
+    json_resp(200, &Value::Object(found))
 }
 
 fn handle_bbt_json_rpc(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
@@ -988,7 +2508,127 @@ fn handle_bbt_json_rpc(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
     json_resp(200, &rpc_resp)
 }
 
+fn read_sqlite_data_version(db: &dyn SqlBackend) -> i64 {
+    db.query_rows("PRAGMA data_version", &[])
+        .ok()
+        .and_then(|rows| {
+            rows.first().and_then(|r| {
+                r.get_i64("data_version").or_else(|| {
+                    r.values().first().and_then(|v| match v {
+                        SqlValue::Integer(n) => Some(*n),
+                        _ => None,
+                    })
+                })
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn handle_get_ui_selection(
+    db: &dyn SqlBackend,
+    ui_selection: &Arc<UiSelectionState>,
+) -> ApiResponse {
+    let snap = ui_selection.snapshot();
+    let ext = read_sqlite_data_version(db);
+    let selection = ui_selection.connector_state().get_selection();
+    let reveal = ui_selection.connector_state().get_reveal();
+
+    json_resp(
+        200,
+        &json!({
+            "kind": snap.kind,
+            "key": snap.key,
+            "collectionKey": snap.collection_key,
+            "libraryId": snap.library_id,
+            "ext": ext,
+            "revealSeq": snap.reveal_seq,
+            "rev": snap.rev,
+            "selection": selection,
+            "reveal": reveal,
+        }),
+    )
+}
+
+fn handle_post_ui_selection(
+    ui_selection: &Arc<UiSelectionState>,
+    req: &ApiRequest,
+) -> ApiResponse {
+    let raw_bytes = req.body.as_deref().unwrap_or(&[]);
+    let body: Value = match serde_json::from_slice(raw_bytes) {
+        Ok(v) => v,
+        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+    };
+    match ui_selection.apply_http_selection(&body) {
+        Ok(snap) => json_resp(
+            200,
+            &json!({
+                "ok": true,
+                "rev": snap.rev,
+                "kind": snap.kind,
+                "key": snap.key,
+                "collectionKey": snap.collection_key,
+                "libraryId": snap.library_id,
+                "revealSeq": snap.reveal_seq,
+            }),
+        ),
+        Err(msg) => json_resp(400, &json!({ "error": msg })),
+    }
+}
+
+fn readable_attachment_for_item(
+    db: &dyn SqlBackend,
+    asked: Option<&str>,
+    parent: &str,
+) -> Option<RevealOpen> {
+    let rows = db
+        .query_rows(
+            "SELECT i.key, i.title, a.content_type
+             FROM items i JOIN attachments a ON a.item_key = i.key
+             WHERE i.parent_key = ? AND i.deleted = 0
+               AND a.link_mode IN ('imported_file', 'imported_url', 'linked_file')",
+            &[SqlValue::Text(parent.to_owned())],
+        )
+        .ok()?;
+    let rank = |ct: &str| -> u8 {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("pdf") {
+            0
+        } else if lower.contains("epub") {
+            1
+        } else if lower.contains("html") {
+            2
+        } else {
+            9
+        }
+    };
+    let mut candidates: Vec<(u8, String, String)> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let key = r.get_str("key")?.to_owned();
+            if let Some(want) = asked {
+                if key != want {
+                    return None;
+                }
+            }
+            let ct = r.get_str("content_type").unwrap_or("");
+            let rk = rank(ct);
+            if rk >= 9 {
+                return None;
+            }
+            let title = r.get_str("title").unwrap_or("").to_owned();
+            Some((rk, key, title))
+        })
+        .collect();
+    candidates.sort_by_key(|(rk, _, _)| *rk);
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, key, title)| RevealOpen { key, title })
+}
+
 fn handle_ui_reveal(
+    db: &dyn SqlBackend,
+    ui_selection: &Arc<UiSelectionState>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     req: &ApiRequest,
 ) -> ApiResponse {
@@ -998,20 +2638,58 @@ fn handle_ui_reveal(
         Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON: {e}") })),
     };
 
-    let item_key = val
-        .get("itemKey")
+    let raw_key = val
+        .get("key")
+        .or_else(|| val.get("itemKey"))
         .or_else(|| val.get("item_key"))
-        .or_else(|| val.get("key"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_key_token(s))
         .map(str::to_owned);
 
-    let Some(item_key) = item_key else {
-        return json_resp(400, &json!({ "error": "missing itemKey" }));
+    let Some(raw_key) = raw_key else {
+        return json_resp(400, &json!({ "error": "key required" }));
     };
 
-    let open_attachment = val
+    // Resolve item in SQLite (following child -> parent if an attachment/note key was passed).
+    let lookup_row = |k: &str| -> Option<(String, String, Option<String>, bool)> {
+        let rows = db
+            .query_rows(
+                "SELECT key, title, parent_key, deleted FROM items WHERE key = ?",
+                &[SqlValue::Text(k.to_owned())],
+            )
+            .ok()?;
+        let row = rows.first()?;
+        let key = row.get_str("key")?.to_owned();
+        let title = row.get_str("title").unwrap_or("").to_owned();
+        let parent_key = row
+            .get_str("parent_key")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let deleted = row.get_i64("deleted").unwrap_or(0) != 0;
+        Some((key, title, parent_key, deleted))
+    };
+
+    let Some(asked_row) = lookup_row(&raw_key) else {
+        return json_resp(404, &json!({ "error": "item not found" }));
+    };
+    let (resolved_key, resolved_title, asked_child_key) = if let Some(ref pk) = asked_row.2 {
+        let Some(parent_row) = lookup_row(pk) else {
+            return json_resp(404, &json!({ "error": "item not found" }));
+        };
+        if parent_row.3 {
+            return json_resp(404, &json!({ "error": "item not found" }));
+        }
+        (parent_row.0, parent_row.1, Some(asked_row.0))
+    } else {
+        if asked_row.3 {
+            return json_resp(404, &json!({ "error": "item not found" }));
+        }
+        (asked_row.0, asked_row.1, None)
+    };
+
+    let open_bool = val.get("open").and_then(Value::as_bool) == Some(true);
+    let explicit_open_att = val
         .get("openAttachment")
         .or_else(|| val.get("open_attachment"))
         .and_then(|v| match v {
@@ -1019,10 +2697,33 @@ fn handle_ui_reveal(
             Value::Bool(true) => Some("primary".to_owned()),
             _ => None,
         });
+    let open_requested = open_bool || explicit_open_att.is_some();
+
+    let preferred_att = explicit_open_att
+        .as_deref()
+        .filter(|s| *s != "primary")
+        .or(asked_child_key.as_deref());
+    let opened_info = if open_requested {
+        readable_attachment_for_item(db, preferred_att, &resolved_key)
+    } else {
+        None
+    };
+
+    let opened_key = opened_info.as_ref().map(|o| o.key.clone());
+    let event_open_attachment = if open_requested {
+        opened_key
+            .clone()
+            .or(explicit_open_att)
+            .or_else(|| Some("primary".to_owned()))
+    } else {
+        None
+    };
+
+    let (rev, seq) = ui_selection.record_reveal(&resolved_key, &resolved_title, opened_info);
 
     let reveal = RevealRequest {
-        item_key: item_key.clone(),
-        open_attachment,
+        item_key: resolved_key,
+        open_attachment: event_open_attachment,
     };
 
     if let Ok(mut queue) = events.lock() {
@@ -1033,6 +2734,9 @@ fn handle_ui_reveal(
         200,
         &json!({
             "ok": true,
+            "rev": rev,
+            "seq": seq,
+            "opened": opened_key,
             "itemKey": reveal.item_key,
             "openAttachment": reveal.open_attachment
         }),
@@ -2185,5 +3889,35 @@ mod reader_tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn references_lookup_returns_clean_503_when_offline_and_400_without_query() {
+        let db = RusqliteBackend::open_library(":memory:").expect("memory db");
+        let http = UreqHttpBackend::web();
+
+        let empty_req = ApiRequest {
+            method: "GET".to_owned(),
+            path: "/api/references/lookup".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        let r400 = handle_references_lookup_with_offline(&db, &http, &empty_req, true);
+        assert_eq!(r400.status, 400);
+
+        let mut doi_query = BTreeMap::new();
+        doi_query.insert("doi".to_owned(), "https://doi.org/10.1000/tx.2021.001".to_owned());
+        let doi_req = ApiRequest {
+            method: "GET".to_owned(),
+            path: "/api/references/lookup".to_owned(),
+            query: doi_query,
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        let r503 = handle_references_lookup_with_offline(&db, &http, &doi_req, true);
+        assert_eq!(r503.status, 503);
+        let parsed: Value = serde_json::from_slice(&r503.body).expect("json body");
+        assert_eq!(parsed["offline"], true);
     }
 }

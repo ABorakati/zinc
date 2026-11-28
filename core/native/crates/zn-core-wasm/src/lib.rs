@@ -371,6 +371,67 @@ pub fn extract_html_text_json(html: &str, max_chars: Option<u32>) -> String {
     zn_core::extract::html::extract_html_text_json(html, max_chars.map(|n| n as usize))
 }
 
+// ---- Phase 1: Pure-Rust PDF annotations (zn-pdf-annot) ----------------------
+
+#[wasm_bindgen]
+pub fn read_pdf_annotations_json(pdf_bytes: &[u8]) -> Result<String, JsValue> {
+    zn_core::pdf_annot::read_pdf_annotations_json(pdf_bytes).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn write_pdf_annotations_json(
+    pdf_bytes: &[u8],
+    annotations_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    zn_core::pdf_annot::write_pdf_annotations_json(pdf_bytes, annotations_json).map_err(to_js_error)
+}
+
+// ---- Phase 1: Pure-Rust Notes HTML <-> Markdown (zn-notes) ------------------
+
+#[wasm_bindgen]
+pub fn html_to_markdown(html: &str) -> String {
+    zn_core::notes::html_to_markdown(html)
+}
+
+#[wasm_bindgen]
+pub fn markdown_to_html(md: &str) -> String {
+    zn_core::notes::markdown_to_html(md)
+}
+
+#[wasm_bindgen]
+pub fn batch_html_to_markdown_json(htmls_json: &str) -> Result<String, JsValue> {
+    zn_core::notes::batch_html_to_markdown_json(htmls_json).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn note_plain_text_and_title_json(html: &str) -> Result<String, JsValue> {
+    let (text, title) = zn_core::notes::note_plain_text_and_title(html);
+    serde_json::to_string(&serde_json::json!({ "text": text, "title": title }))
+        .map_err(to_js_error)
+}
+
+// ---- Phase 1: Pure-Rust Hayagriva CSL Citation Engine (zn-cite) -------------
+
+#[wasm_bindgen]
+pub fn hayagriva_format_json(req_json: &str) -> Result<String, JsValue> {
+    zn_core::cite::hayagriva_format_json(req_json).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn hayagriva_preview_json(req_json: &str) -> Result<String, JsValue> {
+    zn_core::cite::hayagriva_preview_json(req_json).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn hayagriva_format_doc_json(req_json: &str) -> Result<String, JsValue> {
+    zn_core::cite::hayagriva_format_doc_json(req_json).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn hayagriva_clear_cache() {
+    zn_core::cite::hayagriva_clear_cache();
+}
+
 // ---- Phase 2 & 3: Coarse DB / Search / API dispatch over JsSqlBackend -------
 
 #[wasm_bindgen]
@@ -487,5 +548,102 @@ mod tests {
     fn pdf_extraction_smoke_and_rejects_garbage() {
         let res = zn_core::extract::pdf_hayro::extract_pdf_text_json(b"not a pdf", None, None);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn notes_html_markdown_and_plain_text_exports() {
+        let md = html_to_markdown("<h1>Methods</h1><p>Alpha <strong>beta</strong>.</p>");
+        assert_eq!(md, "# Methods\n\nAlpha **beta**.");
+
+        let html = markdown_to_html(&md);
+        assert!(html.contains("<h1>Methods</h1>"));
+        assert!(html.contains("<strong>beta</strong>"));
+
+        let batch = zn_core::notes::batch_html_to_markdown_json(r#"["<p>One</p>","<p>Two</p>"]"#)
+            .unwrap();
+        let parsed_batch: Vec<String> = serde_json::from_str(&batch).unwrap();
+        assert_eq!(parsed_batch, vec!["One", "Two"]);
+
+        let (plain, title) = zn_core::notes::note_plain_text_and_title(
+            "<h1>Study Summary</h1><p>Key result &amp; detail.</p>",
+        );
+        assert_eq!(title, "Study Summary");
+        assert_eq!(plain, "Study Summary Key result & detail.");
+    }
+
+    #[test]
+    fn hayagriva_csl_formatting_smoke_test() {
+        let minimal_style = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>Mini Author-Year</title>
+    <id>http://example.org/mini-author-year</id>
+    <updated>2026-01-01T00:00:00+00:00</updated>
+  </info>
+  <citation>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <names variable="author"><name form="short"/></names>
+      <date variable="issued" prefix=", "><date-part name="year"/></date>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <names variable="author"><name/></names>
+      <text variable="title" prefix=". "/>
+    </layout>
+  </bibliography>
+</style>"#;
+        let minimal_locale = r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="and">and</term></terms>
+</locale>"#;
+        let req = serde_json::json!({
+            "styleXml": minimal_style,
+            "locales": { "en-US": minimal_locale },
+            "lang": "en-US",
+            "items": [{
+                "id": "ITEM1",
+                "type": "article-journal",
+                "title": "Pure Rust Citations in WASM",
+                "author": [{ "family": "Lovelace", "given": "Ada" }],
+                "issued": { "date-parts": [[2026]] }
+            }],
+            "mode": "citation",
+            "formats": ["text"]
+        });
+        let out_json = zn_core::cite::hayagriva_format_json(&req.to_string()).unwrap();
+        let out: Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(out["text"].as_str(), Some("(Lovelace, 2026)"));
+        hayagriva_clear_cache();
+    }
+
+    #[test]
+    fn pdf_annotations_roundtrip_smoke_test() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n");
+        let o3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let annots = r##"[{"id":"HL1","type":"highlight","comment":"WASM roundtrip","color":"#ffd400","position":{"pageIndex":0,"rects":[[72,700,240,714]]},"authorName":"Zinc","dateModified":"2026-11-28T00:00:00Z"}]"##;
+        let updated = zn_core::pdf_annot::write_pdf_annotations_json(&pdf, annots).unwrap();
+        let read_json = zn_core::pdf_annot::read_pdf_annotations_json(&updated).unwrap();
+        let parsed: Value = serde_json::from_str(&read_json).unwrap();
+        assert_eq!(parsed["pageCount"], 1);
+        assert_eq!(parsed["hasAnyAnnotations"], true);
+        assert_eq!(parsed["annotations"][0]["id"], "HL1");
+        assert_eq!(parsed["annotations"][0]["comment"], "WASM roundtrip");
     }
 }

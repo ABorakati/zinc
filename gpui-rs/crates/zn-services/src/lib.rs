@@ -29,14 +29,16 @@ use serde_json::Value;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_bbt::export_bibtex::{BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
+use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_zport::bbt_rpc::export_better_format;
 
 pub use connector_server::{
-    ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, DEFAULT_CONNECTOR_PORT,
-    RevealRequest,
+    ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, DEFAULT_API_PORT,
+    DEFAULT_CONNECTOR_PORT, RevealRequest, UiSelectionSnapshot, UiSelectionState,
+    configured_api_port,
 };
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher};
 pub use duplicates_service::{
@@ -110,26 +112,48 @@ pub struct ServicesStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_path: Option<String>,
     pub pending_events: usize,
 }
 
-/// Top-level coordinator owning Zinc's optional background local HTTP server,
-/// full-text batch worker state, sync conflict queue, and external DB file watcher.
-#[derive(Default)]
+/// Top-level coordinator owning Zinc's optional background local HTTP servers
+/// (`23119` connector + `23120` API), shared UI selection state, full-text batch worker state,
+/// sync conflict queue, and external DB file watcher.
 pub struct ServicesManager {
     connector: Option<ConnectorServerHandle>,
+    api_server: Option<ConnectorServerHandle>,
+    events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    ui_selection: Arc<UiSelectionState>,
+    sessions: Arc<SessionManager>,
     db_path: Option<String>,
     fulltext_progress: Arc<Mutex<FullTextJobProgress>>,
     sync_conflicts: Arc<Mutex<Vec<SyncConflict>>>,
     db_watcher: Option<DbChangeWatcher>,
 }
 
+impl Default for ServicesManager {
+    fn default() -> Self {
+        Self {
+            connector: None,
+            api_server: None,
+            events: Arc::new(Mutex::new(Vec::new())),
+            ui_selection: Arc::new(UiSelectionState::new()),
+            sessions: Arc::new(SessionManager::new()),
+            db_path: None,
+            fulltext_progress: Arc::new(Mutex::new(FullTextJobProgress::default())),
+            sync_conflicts: Arc::new(Mutex::new(Vec::new())),
+            db_watcher: None,
+        }
+    }
+}
+
 impl ServicesManager {
     /// Create an idle `ServicesManager` (call [`Self::start_connector`] or [`Self::start_default`]
-    /// to launch the local HTTP server).
+    /// to launch the local HTTP servers).
     pub fn new() -> Self {
         Self::default()
     }
@@ -144,26 +168,80 @@ impl ServicesManager {
                 self.start_db_watcher(PathBuf::from(trimmed));
             }
         }
-        let handle = ConnectorServerHandle::start(cfg)?;
+        let handle = ConnectorServerHandle::start_with_shared(
+            cfg,
+            Arc::clone(&self.events),
+            Arc::clone(&self.ui_selection),
+            Arc::clone(&self.sessions),
+        )?;
         let port = handle.port();
         self.connector = Some(handle);
         Ok(port)
     }
 
-    /// Start the local HTTP server on port `23119` (auto-falling back to an ephemeral port if busy).
-    pub fn start_default(&mut self, db_path: Option<String>) -> Result<u16> {
-        self.start_connector(ConnectorServerConfig {
-            port: DEFAULT_CONNECTOR_PORT,
+    /// Start both loopback listeners (`connector_port` + `api_port`, auto-falling back to ephemeral
+    /// ports if busy) sharing the exact same SQLite path, event queue, and live `UiSelectionState`.
+    pub fn start_dual(
+        &mut self,
+        connector_port: u16,
+        api_port: u16,
+        db_path: Option<String>,
+    ) -> Result<(u16, u16)> {
+        let bound_connector = self.start_connector(ConnectorServerConfig {
+            port: connector_port,
             fallback_ephemeral: true,
-            db_path,
-        })
+            db_path: db_path.clone(),
+        })?;
+        let api_handle = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: api_port,
+                fallback_ephemeral: true,
+                db_path,
+            },
+            Arc::clone(&self.events),
+            Arc::clone(&self.ui_selection),
+            Arc::clone(&self.sessions),
+        )?;
+        let bound_api = api_handle.port();
+        self.api_server = Some(api_handle);
+        Ok((bound_connector, bound_api))
     }
 
-    /// Stop the local HTTP server if running.
+    /// Start the local HTTP servers on `23119` (connector) and `23120` (API / `ZN_PORT`),
+    /// auto-falling back to ephemeral ports if either preferred port is busy.
+    pub fn start_default(&mut self, db_path: Option<String>) -> Result<u16> {
+        let preferred_api = configured_api_port();
+        let (connector_port, _api_port) =
+            self.start_dual(DEFAULT_CONNECTOR_PORT, preferred_api, db_path)?;
+        Ok(connector_port)
+    }
+
+    /// Stop both local HTTP servers if running.
     pub fn stop_connector(&mut self) {
+        if let Some(mut handle) = self.api_server.take() {
+            handle.stop();
+        }
         if let Some(mut handle) = self.connector.take() {
             handle.stop();
         }
+    }
+
+    /// Update the live UI selection snapshot served by `GET /api/ui/selection` and used by
+    /// `/connector/getSelectedCollection` / `/connector/saveItems`.
+    pub fn set_ui_selection(
+        &self,
+        kind: &str,
+        key: Option<&str>,
+        collection_key: Option<&str>,
+        library_id: i64,
+    ) {
+        self.ui_selection
+            .set_from_ui(kind, key, collection_key, library_id);
+    }
+
+    /// Snapshot of the current shared UI selection state.
+    pub fn ui_selection_snapshot(&self) -> UiSelectionSnapshot {
+        self.ui_selection.snapshot()
     }
 
     /// Start watching an on-disk SQLite library file (and its `-wal` companion) for external edits.
@@ -323,47 +401,62 @@ impl ServicesManager {
         }
     }
 
-    /// Bound local HTTP port, if the server is running.
+    /// Bound local connector HTTP port (`23119`), if running.
     pub fn connector_port(&self) -> Option<u16> {
         self.connector.as_ref().map(ConnectorServerHandle::port)
     }
 
-    /// Bound local HTTP base URL (e.g. `http://127.0.0.1:23119`), if running.
+    /// Bound local API HTTP port (`23120` / `ZN_PORT`), if running.
+    pub fn api_port(&self) -> Option<u16> {
+        self.api_server.as_ref().map(ConnectorServerHandle::port)
+    }
+
+    /// Bound local connector HTTP base URL (e.g. `http://127.0.0.1:23119`), if running.
     pub fn connector_base_url(&self) -> Option<String> {
         self.connector.as_ref().map(ConnectorServerHandle::base_url)
     }
 
-    /// Drain all queued service events for the GPUI window to process.
+    /// Bound local API HTTP base URL (e.g. `http://127.0.0.1:23120`), if running.
+    pub fn api_base_url(&self) -> Option<String> {
+        self.api_server.as_ref().map(ConnectorServerHandle::base_url)
+    }
+
+    /// Drain all queued service events for the GPUI window to process (shared across both ports).
     pub fn drain_events(&self) -> Vec<ServiceEvent> {
-        match &self.connector {
-            Some(handle) => handle
-                .drain_events()
-                .into_iter()
-                .map(ServiceEvent::from)
-                .collect(),
-            None => Vec::new(),
-        }
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+            .into_iter()
+            .map(ServiceEvent::from)
+            .collect()
     }
 
     /// Current status snapshot for the UI.
     pub fn status(&self) -> ServicesStatus {
+        let pending_events = self.events.lock().map(|q| q.len()).unwrap_or(0);
+        let api_port = self.api_port();
         match &self.connector {
             Some(handle) => ServicesStatus {
-                running: handle.is_running(),
+                running: handle.is_running()
+                    || self.api_server.as_ref().is_some_and(ConnectorServerHandle::is_running),
                 port: Some(handle.port()),
+                api_port,
                 base_url: Some(handle.base_url()),
                 db_path: handle
                     .db_path()
                     .map(str::to_owned)
                     .or_else(|| self.db_path.clone()),
-                pending_events: handle.pending_events(),
+                pending_events,
             },
             None => ServicesStatus {
-                running: false,
+                running: self
+                    .api_server
+                    .as_ref()
+                    .is_some_and(ConnectorServerHandle::is_running),
                 port: None,
-                base_url: None,
+                api_port,
+                base_url: self.api_base_url(),
                 db_path: self.db_path.clone(),
-                pending_events: 0,
+                pending_events,
             },
         }
     }
@@ -807,5 +900,543 @@ mod tests {
         );
 
         mgr.stop_connector();
+    }
+
+    #[test]
+    fn dual_port_shared_state_selection_reveal_and_word_officejs_endpoints() {
+        assert_eq!(DEFAULT_CONNECTOR_PORT, 23119);
+        assert_eq!(DEFAULT_API_PORT, 23120);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zn-services-dual-port-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let db_file = tmp_dir.join("library.sqlite");
+        let db_path_str = db_file.to_string_lossy().into_owned();
+
+        // Seed temp SQLite DB with two articles, a PDF child attachment, a trashed item,
+        // library_key meta, and sync_state web_user_id.
+        {
+            let db = RusqliteBackend::open_library(&db_path_str).expect("open temp library");
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO meta(name, value) VALUES('library_key', 'LIBKEY99')",
+                &[],
+            );
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO sync_state(name, value) VALUES('web_user_id', '5106252')",
+                &[],
+            );
+
+            let art1 = json!({
+                "itemType": "journalArticle",
+                "title": "Outcomes after liver transplantation in the United Kingdom",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Omar", "lastName": "Haddad" }
+                ],
+                "publicationTitle": "Transplantation",
+                "date": "2021-03-04",
+                "DOI": "10.1000/tx.2021.001",
+                "relations": {
+                    "dc:replaces": "http://zotero.org/users/local/LIBKEY99/items/OLDK0001"
+                }
+            });
+            create_item(
+                &db,
+                art1.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some("AAAA1111".to_owned()),
+                    now_iso: Some("2026-03-10T10:00:00Z".to_owned()),
+                },
+            )
+            .expect("create AAAA1111");
+
+            let att1 = json!({
+                "itemType": "attachment",
+                "parentItem": "AAAA1111",
+                "title": "Full Text PDF",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "filename": "paper.pdf"
+            });
+            create_item(
+                &db,
+                att1.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some("CHLD1111".to_owned()),
+                    now_iso: Some("2026-03-10T10:05:00Z".to_owned()),
+                },
+            )
+            .expect("create CHLD1111");
+
+            let art2 = json!({
+                "itemType": "journalArticle",
+                "title": "Machine perfusion for donor liver preservation",
+                "creators": [{ "creatorType": "author", "firstName": "Li", "lastName": "Chen" }],
+                "publicationTitle": "Journal of Hepatology",
+                "date": "2019",
+                "DOI": "10.1000/jh.2019.044"
+            });
+            create_item(
+                &db,
+                art2.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some("BBBB2222".to_owned()),
+                    now_iso: Some("2026-03-11T10:00:00Z".to_owned()),
+                },
+            )
+            .expect("create BBBB2222");
+
+            let trashed = json!({
+                "itemType": "journalArticle",
+                "title": "Retracted study in trash",
+                "date": "2020"
+            });
+            create_item(
+                &db,
+                trashed.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some("TRSH1111".to_owned()),
+                    now_iso: Some("2026-03-09T10:00:00Z".to_owned()),
+                },
+            )
+            .expect("create TRSH1111");
+            db.execute("UPDATE items SET deleted = 1 WHERE key = 'TRSH1111'", &[])
+                .expect("mark TRSH1111 deleted");
+        }
+
+        // Start dual listeners on ephemeral ports (0, 0) sharing the temp SQLite file, event queue & UiSelectionState.
+        let mut mgr = ServicesManager::new();
+        let (conn_port, api_port) = mgr
+            .start_dual(0, 0, Some(db_path_str.clone()))
+            .expect("start dual servers");
+        assert!(conn_port > 0);
+        assert!(api_port > 0);
+        assert_ne!(conn_port, api_port);
+
+        let st = mgr.status();
+        assert!(st.running);
+        assert_eq!(st.port, Some(conn_port));
+        assert_eq!(st.api_port, Some(api_port));
+
+        let conn_base = mgr.connector_base_url().expect("connector base");
+        let api_base = mgr.api_base_url().expect("api base");
+
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        // 1. Live UI selection synced from ServicesManager -> visible on BOTH ports
+        mgr.set_ui_selection("collection", Some("AAAA1111"), Some("COLL0001"), 1);
+        for base in [&conn_base, &api_base] {
+            let sel_resp = agent
+                .get(&format!("{base}/api/ui/selection"))
+                .header("Origin", "https://localhost:44321")
+                .call()
+                .expect("GET /api/ui/selection");
+            assert_eq!(sel_resp.status().as_u16(), 200);
+            assert_eq!(
+                sel_resp
+                    .headers()
+                    .get("access-control-allow-private-network")
+                    .and_then(|v| v.to_str().ok()),
+                Some("true")
+            );
+            let sel: Value =
+                serde_json::from_str(&sel_resp.into_body().read_to_string().unwrap()).unwrap();
+            assert_eq!(sel["kind"], "collection");
+            assert_eq!(sel["key"], "AAAA1111");
+            assert_eq!(sel["collectionKey"], "COLL0001");
+            assert_eq!(sel["libraryId"], 1);
+            assert!(sel["ext"].as_i64().unwrap_or(0) >= 1);
+            assert_eq!(sel["revealSeq"], 0);
+        }
+
+        // 2. POST /api/ui/selection on api_base updates state visible on conn_base
+        let post_sel = agent
+            .post(&format!("{api_base}/api/ui/selection"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "kind": "unfiled", "libraryId": 1 }).to_string())
+            .expect("POST /api/ui/selection");
+        assert_eq!(post_sel.status().as_u16(), 200);
+        let sel_after: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{conn_base}/api/ui/selection"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sel_after["kind"], "unfiled");
+
+        // 3. POST /api/ui/reveal ({ key, open: true }) on api_base resolves PDF, bumps revealSeq, emits event
+        let rev_resp = agent
+            .post(&format!("{api_base}/api/ui/reveal"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "key": "AAAA1111", "open": true }).to_string())
+            .expect("POST /api/ui/reveal");
+        assert_eq!(rev_resp.status().as_u16(), 200);
+        let rev_json: Value =
+            serde_json::from_str(&rev_resp.into_body().read_to_string().unwrap()).unwrap();
+        assert_eq!(rev_json["ok"], true);
+        assert_eq!(rev_json["seq"], 1);
+        assert_eq!(rev_json["opened"], "CHLD1111");
+
+        // Reveal on child attachment key resolves parent item and opens that attachment
+        let child_rev = agent
+            .post(&format!("{api_base}/api/ui/reveal"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "key": "CHLD1111", "open": true }).to_string())
+            .expect("POST /api/ui/reveal child");
+        assert_eq!(child_rev.status().as_u16(), 200);
+        let child_rev_json: Value =
+            serde_json::from_str(&child_rev.into_body().read_to_string().unwrap()).unwrap();
+        assert_eq!(child_rev_json["ok"], true);
+        assert_eq!(child_rev_json["itemKey"], "AAAA1111");
+        assert_eq!(child_rev_json["opened"], "CHLD1111");
+        assert_eq!(child_rev_json["seq"], 2);
+
+        // Reveal on missing/trashed item returns 404
+        let missing_rev = agent
+            .post(&format!("{api_base}/api/ui/reveal"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "key": "ZZZZ9999" }).to_string())
+            .expect("POST /api/ui/reveal missing");
+        assert_eq!(missing_rev.status().as_u16(), 404);
+        let trashed_rev = agent
+            .post(&format!("{api_base}/api/ui/reveal"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "key": "TRSH1111" }).to_string())
+            .expect("POST /api/ui/reveal trashed");
+        assert_eq!(trashed_rev.status().as_u16(), 404);
+
+        // Selection endpoint now reports revealSeq == 2
+        let sel_rev: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{conn_base}/api/ui/selection"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sel_rev["revealSeq"], 2);
+
+        let drained = mgr.drain_events();
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(
+            &drained[0],
+            ServiceEvent::Reveal(RevealRequest { item_key, open_attachment })
+                if item_key == "AAAA1111" && open_attachment.as_deref() == Some("CHLD1111")
+        ));
+        assert!(matches!(
+            &drained[1],
+            ServiceEvent::Reveal(RevealRequest { item_key, open_attachment })
+                if item_key == "AAAA1111" && open_attachment.as_deref() == Some("CHLD1111")
+        ));
+
+        // 4. GET /api/library (?count=0 omits items; default / ?count=1 includes count + version)
+        let lib_no_count: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/library?count=0"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lib_no_count["dbPath"], db_path_str);
+        assert_eq!(lib_no_count["libraryKey"], "LIBKEY99");
+        assert_eq!(lib_no_count["userId"], "5106252");
+        assert!(lib_no_count.get("items").is_none());
+        assert_eq!(lib_no_count["version"], env!("CARGO_PKG_VERSION"));
+
+        let lib_with_count: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/library?count=1"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lib_with_count["items"], 2);
+
+        // 4b. GET /api/libraries returns { libraries: [...] }
+        let libs_json: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/libraries"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(libs_json["libraries"].is_array());
+        assert!(!libs_json["libraries"].as_array().unwrap().is_empty());
+
+        // 5. GET /api/items/index (both ?key= and lightweight full index) + GET /api/items/:key
+        let idx_hit: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/items/index?key=AAAA1111"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(idx_hit["index"].as_i64().unwrap() >= 0);
+
+        let idx_miss: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/items/index?key=ZZZZ9999"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idx_miss["index"], -1);
+
+        let idx_list: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/items/index"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idx_list["total"], 2);
+        assert_eq!(idx_list["items"].as_array().unwrap().len(), 2);
+
+        let detail_json: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/items/AAAA1111"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detail_json["data"]["key"], "AAAA1111");
+
+        // 6. POST /api/items/by-uri resolves merged dc:replaces alias URIs
+        let by_uri_json: Value = serde_json::from_str(
+            &agent
+                .post(&format!("{api_base}/api/items/by-uri"))
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({
+                        "uris": [
+                            "http://zotero.org/users/5106252/items/OLDK0001",
+                            "http://zotero.org/users/5106252/items/UNKNOWN1"
+                        ]
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            by_uri_json["http://zotero.org/users/5106252/items/OLDK0001"],
+            "AAAA1111"
+        );
+        assert!(by_uri_json
+            .get("http://zotero.org/users/5106252/items/UNKNOWN1")
+            .is_none());
+
+        // 7. GET /api/cite/styles/:id (JSON default for Office.js + raw application/xml via Accept)
+        let style_json_resp = agent
+            .get(&format!("{api_base}/api/cite/styles/vancouver"))
+            .call()
+            .expect("GET /api/cite/styles/vancouver JSON");
+        assert_eq!(style_json_resp.status().as_u16(), 200);
+        let style_json: Value =
+            serde_json::from_str(&style_json_resp.into_body().read_to_string().unwrap()).unwrap();
+        assert_eq!(style_json["id"], "vancouver");
+        assert!(style_json["xml"].as_str().unwrap().contains("<style"));
+
+        let style_xml_resp = agent
+            .get(&format!("{api_base}/api/cite/styles/apa"))
+            .header("Accept", "application/xml")
+            .call()
+            .expect("GET /api/cite/styles/apa XML");
+        assert_eq!(style_xml_resp.status().as_u16(), 200);
+        let style_ct = style_xml_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(style_ct.starts_with("application/xml"), "got {style_ct}");
+        let style_xml_body = style_xml_resp.into_body().read_to_string().unwrap();
+        assert!(style_xml_body.contains("<style"));
+
+        let style_missing = agent
+            .get(&format!("{api_base}/api/cite/styles/nonexistent-style-xyz"))
+            .call()
+            .unwrap();
+        assert_eq!(style_missing.status().as_u16(), 404);
+
+        // 8. GET /api/cite/locales/:lang (JSON default + application/xml + minimal fallback)
+        let loc_json: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/cite/locales/en-US"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loc_json["lang"], "en-US");
+        assert!(loc_json["xml"].as_str().unwrap().contains("<locale"));
+
+        let loc_xml_resp = agent
+            .get(&format!("{api_base}/api/cite/locales/fr-FR"))
+            .header("Accept", "application/xml")
+            .call()
+            .expect("GET /api/cite/locales/fr-FR XML");
+        assert_eq!(loc_xml_resp.status().as_u16(), 200);
+        let loc_ct = loc_xml_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(loc_ct.starts_with("application/xml"), "got {loc_ct}");
+        let loc_xml_body = loc_xml_resp.into_body().read_to_string().unwrap();
+        assert!(loc_xml_body.contains("<locale") && loc_xml_body.contains("xml:lang=\"fr-FR\""));
+
+        // 9. POST /api/searches/run evaluates DOI and year conditions against SQLite
+        let search_doi: Value = serde_json::from_str(
+            &agent
+                .post(&format!("{api_base}/api/searches/run"))
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({
+                        "conditions": [{ "field": "DOI", "operator": "is", "value": "10.1000/tx.2021.001" }],
+                        "options": { "topLevelOnly": true },
+                        "fields": ["DOI"],
+                        "limit": 20
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_doi["total"], 1);
+        assert_eq!(search_doi["items"][0]["key"], "AAAA1111");
+        assert_eq!(search_doi["items"][0]["fields"]["DOI"], "10.1000/tx.2021.001");
+
+        let search_year: Value = serde_json::from_str(
+            &agent
+                .post(&format!("{api_base}/api/searches/run"))
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({
+                        "conditions": [{ "field": "year", "operator": "is", "value": "2019" }],
+                        "options": { "topLevelOnly": true },
+                        "limit": 20
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_year["total"], 1);
+        assert_eq!(search_year["items"][0]["key"], "BBBB2222");
+
+        // 10. GET /api/files/settings & GET /api/websync/status
+        let files_settings: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/files/settings"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(files_settings["library"]["dbPath"], db_path_str);
+        assert!(files_settings["library"]["sizeBytes"].as_u64().unwrap() > 0);
+
+        let websync_status: Value = serde_json::from_str(
+            &agent
+                .get(&format!("{api_base}/api/websync/status"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(websync_status["mode"], "zotero-org");
+        assert_eq!(websync_status["account"]["userId"], 5106252);
+
+        // 11. GET /api/references/lookup validates missing params (400)
+        let bad_lookup = agent
+            .get(&format!("{api_base}/api/references/lookup"))
+            .call()
+            .unwrap();
+        assert_eq!(bad_lookup.status().as_u16(), 400);
+
+        // 12. OPTIONS preflight on /api/searches/run returns CORS + PNA headers
+        let preflight = ureq::http::Request::builder()
+            .method("OPTIONS")
+            .uri(format!("{api_base}/api/searches/run"))
+            .header("Origin", "https://localhost:44321")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Private-Network", "true")
+            .body(())
+            .unwrap();
+        let pf_resp = agent.run(preflight).expect("OPTIONS /api/searches/run");
+        assert_eq!(pf_resp.status().as_u16(), 204);
+        assert_eq!(
+            pf_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://localhost:44321")
+        );
+        assert_eq!(
+            pf_resp
+                .headers()
+                .get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        mgr.stop_connector();
+        assert!(!mgr.status().running);
+        assert_eq!(mgr.api_port(), None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

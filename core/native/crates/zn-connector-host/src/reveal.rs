@@ -58,7 +58,7 @@ impl Default for RevealOptions<'_> {
     }
 }
 
-/// Where the installer puts the app (`ZN_LAUNCHER` first, then Windows installer folders).
+/// Where the installer puts the app (`ZN_LAUNCHER` first, then platform install folders).
 pub fn launcher_candidates() -> Vec<String> {
     launcher_candidates_with(&|k| std::env::var(k).ok())
 }
@@ -68,18 +68,53 @@ pub fn launcher_candidates_from_map(env: &BTreeMap<String, String>) -> Vec<Strin
 }
 
 pub fn launcher_candidates_with(env_get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    launcher_candidates_for_os(std::env::consts::OS, env_get)
+}
+
+fn launcher_candidates_for_os(
+    target_os: &str,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(launcher) = env_get("ZN_LAUNCHER").filter(|s| !s.is_empty()) {
         out.push(launcher);
     }
     if let Some(local) = env_get("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        for dir in ["Zinc", "Zotero Next"] {
-            let p: PathBuf = Path::new(&local)
-                .join("Programs")
-                .join(dir)
-                .join("zotero-next-gpui.exe");
-            out.push(p.to_string_lossy().into_owned());
+        for exe in ["zinc-gpui.exe", "zotero-next-gpui.exe"] {
+            for dir in ["Zinc", "Zotero Next"] {
+                let p: PathBuf = Path::new(&local)
+                    .join("Programs")
+                    .join(dir)
+                    .join(exe);
+                out.push(p.to_string_lossy().into_owned());
+            }
         }
+    }
+    match target_os {
+        "macos" => {
+            out.push("/Applications/Zinc.app/Contents/MacOS/zinc-gpui".to_owned());
+            if let Some(home) = env_get("HOME").filter(|s| !s.is_empty()) {
+                let user_app: PathBuf = Path::new(&home)
+                    .join("Applications")
+                    .join("Zinc.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("zinc-gpui");
+                out.push(user_app.to_string_lossy().into_owned());
+            }
+        }
+        "linux" => {
+            if let Some(home) = env_get("HOME").filter(|s| !s.is_empty()) {
+                let local_bin: PathBuf = Path::new(&home)
+                    .join(".local")
+                    .join("bin")
+                    .join("zinc-gpui");
+                out.push(local_bin.to_string_lossy().into_owned());
+            }
+            out.push("/usr/local/bin/zinc-gpui".to_owned());
+            out.push("/usr/bin/zinc-gpui".to_owned());
+        }
+        _ => {}
     }
     out
 }
@@ -150,6 +185,9 @@ struct HttpReply {
     body: Vec<u8>,
 }
 
+/// Cap on peer-controlled response bodies (Content-Length, chunks, read-to-end).
+const MAX_REPLY_BODY: usize = 1 << 20;
+
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -176,6 +214,9 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
                 trailer.clear();
             }
             break;
+        }
+        if chunk_len > MAX_REPLY_BODY || out.len() + chunk_len > MAX_REPLY_BODY {
+            return Err("chunked response too large".to_owned());
         }
         let mut buf = vec![0u8; chunk_len];
         reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -251,12 +292,22 @@ fn post_reveal(app_port: u16, key: &str, open: bool) -> Result<HttpReply, String
     } else if chunked {
         read_chunked_body(&mut reader)?
     } else if let Some(len) = content_length {
+        if len > MAX_REPLY_BODY {
+            return Err("response too large".to_owned());
+        }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
         buf
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        reader
+            .by_ref()
+            .take(MAX_REPLY_BODY as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_REPLY_BODY {
+            return Err("response too large".to_owned());
+        }
         buf
     };
 
@@ -644,22 +695,120 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("ZN_LAUNCHER".into(), "C:/z.exe".into());
         env.insert("LOCALAPPDATA".into(), "C:/L".into());
-        let got: Vec<String> = launcher_candidates_from_map(&env)
+        let expected_windows = vec![
+            "C:/z.exe",
+            "C:/L/Programs/Zinc/zinc-gpui.exe",
+            "C:/L/Programs/Zotero Next/zinc-gpui.exe",
+            "C:/L/Programs/Zinc/zotero-next-gpui.exe",
+            "C:/L/Programs/Zotero Next/zotero-next-gpui.exe",
+        ];
+
+        let got_win: Vec<String> = launcher_candidates_for_os("windows", &|k| env.get(k).cloned())
             .into_iter()
             .map(|p| p.replace('\\', "/"))
             .collect();
+        assert_eq!(got_win, expected_windows);
+
+        let got_default: Vec<String> = launcher_candidates_from_map(&env)
+            .into_iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect();
+        #[cfg(windows)]
+        assert_eq!(got_default, expected_windows);
+        #[cfg(not(windows))]
+        assert_eq!(&got_default[..expected_windows.len()], &expected_windows[..]);
+
+        let mut unix_env: BTreeMap<String, String> = BTreeMap::new();
+        unix_env.insert("HOME".into(), "/Users/tester".into());
+        let got_macos: Vec<String> =
+            launcher_candidates_for_os("macos", &|k| unix_env.get(k).cloned())
+                .into_iter()
+                .map(|p| p.replace('\\', "/"))
+                .collect();
         assert_eq!(
-            got,
+            got_macos,
             vec![
-                "C:/z.exe",
-                "C:/L/Programs/Zinc/zotero-next-gpui.exe",
-                "C:/L/Programs/Zotero Next/zotero-next-gpui.exe",
+                "/Applications/Zinc.app/Contents/MacOS/zinc-gpui",
+                "/Users/tester/Applications/Zinc.app/Contents/MacOS/zinc-gpui",
+            ]
+        );
+
+        let got_linux: Vec<String> =
+            launcher_candidates_for_os("linux", &|k| unix_env.get(k).cloned())
+                .into_iter()
+                .map(|p| p.replace('\\', "/"))
+                .collect();
+        assert_eq!(
+            got_linux,
+            vec![
+                "/Users/tester/.local/bin/zinc-gpui",
+                "/usr/local/bin/zinc-gpui",
+                "/usr/bin/zinc-gpui",
             ]
         );
 
         assert!(validate_launcher_path("").is_err());
         assert!(validate_launcher_path("bad\0.exe").is_err());
         assert!(validate_launcher_path("--option").is_err());
+        assert!(validate_launcher_path("C:/Zinc/zinc-gpui.exe").is_ok());
         assert!(validate_launcher_path("C:/Zinc/zotero-next-gpui.exe").is_ok());
+    }
+
+    #[test]
+    fn reveal_prioritizes_zinc_gpui_and_falls_back_to_legacy() {
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        env.insert("LOCALAPPDATA".into(), "C:/L".into());
+        let candidates: Vec<String> =
+            launcher_candidates_for_os("windows", &|k| env.get(k).cloned())
+                .into_iter()
+                .map(|p| p.replace('\\', "/"))
+                .collect();
+
+        // When both zinc-gpui.exe and zotero-next-gpui.exe exist, zinc-gpui.exe wins.
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l_clone = Arc::clone(&launched);
+        let r = reveal_in_app(
+            free_port(),
+            Some("ABCD2345"),
+            RevealOptions {
+                candidates: Some(candidates.clone()),
+                exists: Some(Box::new(|p| {
+                    p == "C:/L/Programs/Zinc/zinc-gpui.exe"
+                        || p == "C:/L/Programs/Zinc/zotero-next-gpui.exe"
+                })),
+                launch: Some(Box::new(move |exe| {
+                    l_clone.lock().unwrap().push(exe.to_owned());
+                    Err("stop after selecting".into())
+                })),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.status, 500);
+        assert_eq!(
+            *launched.lock().unwrap(),
+            vec!["C:/L/Programs/Zinc/zinc-gpui.exe".to_owned()]
+        );
+
+        // When only legacy zotero-next-gpui.exe exists, it is still discovered and launched.
+        let launched_legacy = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ll_clone = Arc::clone(&launched_legacy);
+        let r_legacy = reveal_in_app(
+            free_port(),
+            Some("ABCD2345"),
+            RevealOptions {
+                candidates: Some(candidates),
+                exists: Some(Box::new(|p| p == "C:/L/Programs/Zinc/zotero-next-gpui.exe")),
+                launch: Some(Box::new(move |exe| {
+                    ll_clone.lock().unwrap().push(exe.to_owned());
+                    Err("stop after selecting".into())
+                })),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_legacy.status, 500);
+        assert_eq!(
+            *launched_legacy.lock().unwrap(),
+            vec!["C:/L/Programs/Zinc/zotero-next-gpui.exe".to_owned()]
+        );
     }
 }

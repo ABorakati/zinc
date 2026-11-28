@@ -25,14 +25,25 @@ pub use io_bridge::{
     UreqHttpBackend, export_items, import_text_auto, resolve_identifier_online,
 };
 pub use plugin_ui::{
-    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree,
+    MAX_MCP_SCHEMA_BYTES, MAX_MCP_TOOLS_PER_PLUGIN, MAX_UI_TREE_DEPTH, MAX_UI_TREE_NODES,
+    PluginMcpToolAnnotations, PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction,
+    PluginUiNode, PluginUiTree, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
+    WIT_UI_SURFACES, WitContentUpdate, WitMcpToolDef, WitPatchOp, WitPatchSet, WitRenderResult,
+    WitUiEvent, WitUiTree, WitViewContext, WitViewMeta, is_valid_wit_ui_event_kind,
+    is_valid_wit_ui_node_kind, normalize_reader_event_kind, prefixed_mcp_tool_name,
+    validate_mcp_tool_def,
 };
 pub use plugins::{
-    ContributionKind, PluginContribution, PluginHostRuntime, PluginSummary, WasmInspection,
+    ContributionKind, MAX_PREF_KEYS, MAX_PREF_TEXT_BYTES, PluginContribution, PluginHostRuntime,
+    PluginPrefEntry, PluginSummary, WasmInspection,
 };
 pub use sandbox::{
-    DEFAULT_FUEL_LIMIT, DEFAULT_MEMORY_LIMIT_BYTES, PrecompileArtifact, SandboxPolicy,
-    SandboxState, TranslatorExecResult, WasmArtifactKind, WasmSandboxEngine,
+    ComponentImportDispatcher, ComponentImportError, ComponentInstanceHandle, DEFAULT_FUEL_LIMIT,
+    DEFAULT_MAX_IMPORT_CALLS, DEFAULT_MEMORY_LIMIT_BYTES, MAX_COMPONENT_BYTES_LIST,
+    PrecompileArtifact, ResIds, SandboxPolicy, SandboxState, TranslatorExecResult,
+    WasmArtifactKind, WasmSandboxEngine, ZhwBridge, ZhwVersionInfo, camel_case,
+    component_val_to_json, json_to_component_val, kebab_case, short_iface_name,
+    strip_iface_version,
 };
 pub use translator_js::{
     JsTranslatorResult, extract_embedded_metadata_fallback, is_safe_public_url,

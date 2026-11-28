@@ -141,11 +141,13 @@ namespace ZoteroNext.Word
             catch { }
             add(Get("launcher"));
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            foreach (var dir in new[] { "Zinc", "Zotero Next" })
-                add(Path.Combine(local, "Programs", dir, "zotero-next-gpui.exe"));
+            foreach (var exeName in new[] { "zinc-gpui.exe", "zotero-next-gpui.exe" })
+                foreach (var dir in new[] { "Zinc", "Zotero Next" })
+                    add(Path.Combine(local, "Programs", dir, exeName));
             try
             {
                 // the installer's uninstall entries (Inno Setup: <AppId>_is1), per user
+                var installLocations = new List<string>();
                 using (var u = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
                     if (u != null)
                         foreach (var name in u.GetSubKeyNames())
@@ -154,11 +156,15 @@ namespace ZoteroNext.Word
                             using (var e = u.OpenSubKey(name))
                             {
                                 var loc = e == null ? null : e.GetValue("InstallLocation") as string;
-                                if (string.IsNullOrEmpty(loc)) continue;
-                                var exe = Path.Combine(loc, "zotero-next-gpui.exe");
-                                if (File.Exists(exe)) add(exe);
+                                if (!string.IsNullOrEmpty(loc)) installLocations.Add(loc);
                             }
                         }
+                foreach (var exeName in new[] { "zinc-gpui.exe", "zotero-next-gpui.exe" })
+                    foreach (var loc in installLocations)
+                    {
+                        var exe = Path.Combine(loc, exeName);
+                        if (File.Exists(exe)) add(exe);
+                    }
             }
             catch { }
             add(Path.Combine(local, "dev.zotero-next.app", "stable", "app", "bin", "launcher.exe"));

@@ -1,15 +1,29 @@
-//! Wasmtime 50.0.3 sandbox engine with fuel metering, epoch interruption,
+//! Wasmtime 50.0.2 sandbox engine with fuel metering, epoch interruption,
 //! memory limits (`StoreLimitsBuilder`), `.cwasm` AOT precompilation disk cache,
-//! host policy enforcement, and Wizer-preinitialized QuickJS translator execution.
+//! host policy enforcement, synchronous `zinc:plugin@0.1.0` Component Model
+//! dynamic execution, out-of-process `ZhwBridge` NDJSON client, and
+//! Wizer-preinitialized QuickJS translator execution.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use wasmtime::component::Component;
-use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use serde_json::{Map, Value, json};
+use wasmtime::component::types::{ComponentFunc, ComponentItem};
+use wasmtime::component::{
+    Component, ComponentExportIndex, Func, Linker as ComponentLinker, LinkerInstance,
+    ResourceDynamic, ResourceType, Type, Val,
+};
+use wasmtime::{AsContextMut, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use zn_plugin_sup::{
+    Grants, NdjsonFramer, WireError, WireResult, encode_rpc_message, max_frame_bytes,
+};
 
 use crate::io_bridge::import_text_auto;
 use crate::translators::TranslatorMeta;
@@ -18,6 +32,10 @@ use crate::translators::TranslatorMeta;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// Default fuel budget per untrusted translator / plugin invocation.
 pub const DEFAULT_FUEL_LIMIT: u64 = 10_000_000;
+/// Default per-call import invocation cap matching `plugin-host-wasmtime` (`zhw`).
+pub const DEFAULT_MAX_IMPORT_CALLS: u64 = 1_000_000;
+/// Largest `list<u8>` allowed across the Component Model host boundary in one call (16 MiB).
+pub const MAX_COMPONENT_BYTES_LIST: usize = 16 << 20;
 
 /// Kind of WebAssembly binary detected from its 8-byte header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +115,192 @@ pub struct TranslatorExecResult {
     pub used_wasm_runtime: bool,
 }
 
-/// Wasmtime 50.0.3 sandbox engine configured for safe untrusted Wasm execution and AOT caching.
+/// Error returned by a host import handler invoked from a `zinc:plugin@0.1.0` component.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ComponentImportError {
+    /// Typed WIT `types.error` variant (e.g. `{"tag":"permission-denied","val":"library.read"}`),
+    /// returned as `result::err(...)` to the guest without trapping.
+    Wit(Value),
+    /// Unrecoverable host error that traps the component call.
+    Trap(String),
+}
+
+impl ComponentImportError {
+    pub fn wit(tag: &str, message: impl Into<String>) -> Self {
+        Self::Wit(json!({ "tag": tag, "val": message.into() }))
+    }
+
+    pub fn permission_denied(permission_id: &str) -> Self {
+        Self::wit("permission-denied", permission_id)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::wit("unavailable", message)
+    }
+
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::wit("invalid-argument", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::wit("not-found", message)
+    }
+
+    pub fn limit_exceeded(message: impl Into<String>) -> Self {
+        Self::wit("limit-exceeded", message)
+    }
+}
+
+/// Synchronous import dispatcher implemented by the host to answer `zinc:plugin/*@0.1.0` calls.
+pub trait ComponentImportDispatcher: Send + Sync {
+    fn call_import(
+        &self,
+        plugin_id: &str,
+        iface: &str,
+        func: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, ComponentImportError>;
+
+    fn drop_resource(&self, _plugin_id: &str, _iface: &str, _resource: &str, _rep: u32) {}
+}
+
+struct ComponentStoreState {
+    plugin_id: String,
+    limits: StoreLimits,
+    res_ids: Arc<HashMap<String, u32>>,
+    next_rep: u32,
+    import_calls: u64,
+    max_import_calls: u64,
+    dispatcher: Arc<dyn ComponentImportDispatcher>,
+}
+
+/// Live instantiated `zinc:plugin@0.1.0` WebAssembly Component hosted in-process via Wasmtime 50.
+pub struct ComponentInstanceHandle {
+    plugin_id: String,
+    policy: SandboxPolicy,
+    store: Store<ComponentStoreState>,
+    funcs: HashMap<(String, String), (Func, ComponentFunc)>,
+}
+
+impl std::fmt::Debug for ComponentInstanceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentInstanceHandle")
+            .field("plugin_id", &self.plugin_id)
+            .field("exported_func_count", &self.funcs.len())
+            .finish()
+    }
+}
+
+impl ComponentInstanceHandle {
+    /// Lists every exported `(short_iface, kebab_func)` discovered on this component.
+    pub fn exported_functions(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.funcs.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Returns `true` if this component exports `(iface, func)` (accepting kebab or camelCase
+    /// names and optional `zinc:plugin/` / `@version` affixes).
+    pub fn has_export(&self, iface: &str, func: &str) -> bool {
+        let sh = short_iface_name(iface);
+        let fk = kebab_case(func);
+        self.funcs.contains_key(&(sh.clone(), fk))
+            || self.funcs.contains_key(&(sh, func.to_owned()))
+    }
+
+    /// Invokes an exported component function dynamically using the `zhw` JSON wire shape,
+    /// returning a [`WireResult`] (`Ok(Value)` or `Err(WireError)`).
+    pub fn call_export(&mut self, iface: &str, func_name: &str, args: &[Value]) -> WireResult {
+        let sh = short_iface_name(iface);
+        let fk = kebab_case(func_name);
+        let Some((func, fty)) = self
+            .funcs
+            .get(&(sh.clone(), fk))
+            .or_else(|| self.funcs.get(&(sh.clone(), func_name.to_owned())))
+            .cloned()
+        else {
+            return WireResult::Err(WireError::NoSuchExport {
+                iface: sh,
+                func: camel_case(func_name),
+            });
+        };
+
+        let ids = self.store.data().res_ids.clone();
+        let res_ctx = ResIds {
+            iface: "",
+            ids: &ids,
+        };
+        let mut params = Vec::new();
+        for (i, (pname, pty)) in fty.params().enumerate() {
+            let a = args.get(i).unwrap_or(&Value::Null);
+            match json_to_component_val(&mut self.store, &pty, a, &res_ctx) {
+                Ok(v) => params.push(v),
+                Err(e) => {
+                    return WireResult::Err(WireError::Internal {
+                        message: format!("argument {pname}: {e:#}"),
+                    });
+                }
+            }
+        }
+
+        let rtys: Vec<Type> = fty.results().collect();
+        let mut results = vec![Val::Bool(false); rtys.len()];
+
+        self.store.data_mut().import_calls = 0;
+        if let Err(e) = self.store.set_fuel(self.policy.fuel_limit) {
+            return WireResult::Err(WireError::Internal {
+                message: format!("failed to reset component fuel: {e:#}"),
+            });
+        }
+        self.store.set_epoch_deadline(1);
+
+        if let Err(e) = func.call(&mut self.store, &params, &mut results) {
+            return WireResult::Err(WireError::Trap {
+                message: format!("{e:#}"),
+                stack: None,
+            });
+        }
+
+        match (results.first(), rtys.first()) {
+            (None, _) => WireResult::Ok(Value::Null),
+            (Some(Val::Result(Ok(p))), rty) => match p {
+                Some(p) => {
+                    let ok_ty = match rty {
+                        Some(Type::Result(rt)) => rt.ok(),
+                        _ => None,
+                    };
+                    match component_val_to_json(&mut self.store, p, ok_ty.as_ref()) {
+                        Ok(v) => WireResult::Ok(v),
+                        Err(e) => WireResult::Err(WireError::Internal {
+                            message: format!("{e:#}"),
+                        }),
+                    }
+                }
+                None => WireResult::Ok(Value::Null),
+            },
+            (Some(Val::Result(Err(p))), rty) => {
+                let err_ty = match rty {
+                    Some(Type::Result(rt)) => rt.err(),
+                    _ => None,
+                };
+                let payload = match p {
+                    Some(p) => component_val_to_json(&mut self.store, p, err_ty.as_ref())
+                        .unwrap_or(Value::Null),
+                    None => Value::Null,
+                };
+                WireResult::Err(WireError::Wit { payload })
+            }
+            (Some(v), rty) => match component_val_to_json(&mut self.store, v, rty) {
+                Ok(v) => WireResult::Ok(v),
+                Err(e) => WireResult::Err(WireError::Internal {
+                    message: format!("{e:#}"),
+                }),
+            },
+        }
+    }
+}
+
+/// Wasmtime 50.0.2 sandbox engine configured for safe untrusted Wasm execution and AOT caching.
 #[derive(Clone)]
 pub struct WasmSandboxEngine {
     engine: Engine,
@@ -113,7 +316,7 @@ impl std::fmt::Debug for WasmSandboxEngine {
 }
 
 impl WasmSandboxEngine {
-    /// Creates a new Wasmtime 50.0.3 engine with:
+    /// Creates a new Wasmtime 50.0.2 engine with:
     /// - `consume_fuel(true)`
     /// - `epoch_interruption(true)`
     /// - `wasm_component_model(true)`
@@ -168,6 +371,75 @@ impl WasmSandboxEngine {
             .map_err(|e| anyhow::anyhow!("failed to set store fuel: {e:#}"))?;
         store.set_epoch_deadline(1);
         Ok(store)
+    }
+
+    /// Instantiates a `zinc:plugin@0.1.0` WebAssembly Component dynamically, linking every
+    /// imported interface and resource against `dispatcher` and indexing all exported functions.
+    pub fn instantiate_component(
+        &self,
+        plugin_id: &str,
+        comp: &Component,
+        policy: SandboxPolicy,
+        dispatcher: Arc<dyn ComponentImportDispatcher>,
+    ) -> Result<ComponentInstanceHandle> {
+        let (linker, res_ids) = build_component_linker(&self.engine, comp)
+            .map_err(|e| anyhow::anyhow!("failed to link component for '{plugin_id}': {e:#}"))?;
+        let pre = linker
+            .instantiate_pre(comp)
+            .map_err(|e| anyhow::anyhow!("failed to pre-instantiate '{plugin_id}': {e:#}"))?;
+
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(policy.memory_limit_bytes)
+            .table_elements(policy.table_elements_limit)
+            .instances(policy.max_instances)
+            .tables(policy.max_tables)
+            .memories(policy.max_memories)
+            .build();
+        let fuel = policy.fuel_limit;
+        let state = ComponentStoreState {
+            plugin_id: plugin_id.to_owned(),
+            limits,
+            res_ids,
+            next_rep: 1,
+            import_calls: 0,
+            max_import_calls: DEFAULT_MAX_IMPORT_CALLS,
+            dispatcher,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(fuel)
+            .map_err(|e| anyhow::anyhow!("failed to set component store fuel: {e:#}"))?;
+        store.set_epoch_deadline(1);
+
+        let inst = pre
+            .instantiate(&mut store)
+            .map_err(|e| anyhow::anyhow!("failed to instantiate component '{plugin_id}': {e:#}"))?;
+
+        let mut funcs = HashMap::new();
+        for (name, ext) in comp.component_type().exports(&self.engine) {
+            if let ComponentItem::ComponentInstance(ci) = ext.ty {
+                let Some(iidx) = inst.get_export_index(&mut store, None, name) else {
+                    continue;
+                };
+                for (fname, e) in ci.exports(&self.engine) {
+                    if let ComponentItem::ComponentFunc(ft) = e.ty {
+                        let fidx: Option<ComponentExportIndex> =
+                            inst.get_export_index(&mut store, Some(&iidx), fname);
+                        if let Some(func) = fidx.and_then(|i| inst.get_func(&mut store, i)) {
+                            funcs.insert((short_iface_name(name), fname.to_owned()), (func, ft));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ComponentInstanceHandle {
+            plugin_id: plugin_id.to_owned(),
+            policy,
+            store,
+            funcs,
+        })
     }
 
     /// Enforces network host policy using `zn_plugin_sup::match_net_host`.
@@ -391,13 +663,6 @@ impl WasmSandboxEngine {
     }
 
     /// Executes an untrusted Zotero translator under Wasmtime fuel + 64 MiB memory limits.
-    ///
-    /// - If a Wizer-preinitialized QuickJS Wasm binary (`ZN_TRANSLATOR_WASM` /
-    ///   `vendor/translator-qjs.wasm`) is present, loads it via the `.cwasm` AOT cache and
-    ///   executes the translator script inside a fuel- and memory-limited store using the
-    ///   linear-memory JSON ABI (`alloc`, `translate_json` / `eval_translator`, `memory`).
-    /// - For import translators when no QuickJS `.wasm` binary is installed, automatically uses
-    ///   the pure-Rust fast-path [`import_text_auto`].
     pub fn run_translator_js(
         &self,
         translator: &TranslatorMeta,
@@ -512,6 +777,1161 @@ impl WasmSandboxEngine {
         let text = String::from_utf8(out_buf)
             .context("translator-qjs.wasm output was not valid UTF-8")?;
         Ok((text, initial_fuel.saturating_sub(remaining_fuel)))
+    }
+}
+
+// ============================================================================
+// Dynamic Component Model Linker + `Val <-> JSON` (`plugin-host-wasmtime` parity)
+// ============================================================================
+
+fn build_component_linker(
+    engine: &Engine,
+    comp: &Component,
+) -> wasmtime::Result<(ComponentLinker<ComponentStoreState>, Arc<HashMap<String, u32>>)> {
+    let ct = comp.component_type();
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut seen: Vec<(ResourceType, u32)> = Vec::new();
+    for (name, ext) in ct.imports(engine) {
+        if let ComponentItem::ComponentInstance(ci) = ext.ty {
+            let iface = strip_iface_version(name);
+            for (n, e) in ci.exports(engine) {
+                if let ComponentItem::Resource(rt) = e.ty {
+                    let id = match seen.iter().find(|(t, _)| *t == rt) {
+                        Some((_, id)) => *id,
+                        None => {
+                            let id = seen.len() as u32 + 1;
+                            seen.push((rt, id));
+                            id
+                        }
+                    };
+                    ids.insert(format!("{iface}#{n}"), id);
+                }
+            }
+        }
+    }
+    let ids = Arc::new(ids);
+    let mut linker: ComponentLinker<ComponentStoreState> = ComponentLinker::new(engine);
+
+    for (name, ext) in ct.imports(engine) {
+        match ext.ty {
+            ComponentItem::ComponentInstance(ci) => {
+                let iface = strip_iface_version(name);
+                let mut li = linker.instance(name)?;
+                for (n, e) in ci.exports(engine) {
+                    match e.ty {
+                        ComponentItem::ComponentFunc(_) => {
+                            define_component_import_func(&mut li, &iface, n, ids.clone())?;
+                        }
+                        ComponentItem::Resource(_) => {
+                            let tid = ids[&format!("{iface}#{n}")];
+                            let is_wasi = iface.starts_with("wasi:");
+                            let di = iface.clone();
+                            let dn = n.to_owned();
+                            li.resource(n, ResourceType::host_dynamic(tid), move |cx, rep| {
+                                if !is_wasi {
+                                    let d = cx.data();
+                                    d.dispatcher.drop_resource(&d.plugin_id, &di, &dn, rep);
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ComponentItem::ComponentFunc(_) => {
+                wasmtime::bail!("root-level component function import '{name}' is not supported");
+            }
+            _ => {}
+        }
+    }
+
+    Ok((linker, ids))
+}
+
+fn define_component_import_func(
+    li: &mut LinkerInstance<'_, ComponentStoreState>,
+    iface: &str,
+    fname: &str,
+    ids: Arc<HashMap<String, u32>>,
+) -> wasmtime::Result<()> {
+    let iface = iface.to_owned();
+    let f = fname.to_owned();
+    let is_wasi = iface.starts_with("wasi:");
+    li.func_new(fname, move |mut cx, ty, params, results| {
+        if !is_wasi || !iface.starts_with("wasi:clocks/") {
+            let d = cx.data_mut();
+            d.import_calls = d.import_calls.saturating_add(1);
+            if d.import_calls > d.max_import_calls {
+                let max = d.max_import_calls;
+                wasmtime::bail!("plugin exceeded import call limit ({max})");
+            }
+        }
+        if is_wasi {
+            return handle_wasi_stub(&mut cx, &iface, &f, params, results);
+        }
+
+        let param_tys: Vec<Type> = ty.params().map(|(_, t)| t).collect();
+        let mut args: Vec<Value> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| component_val_to_json(&mut cx, p, param_tys.get(i)))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| wasmtime::format_err!("{e:#}"))?;
+
+        let ctor = f.strip_prefix("[constructor]").map(str::to_owned);
+        let mut ctor_rep = 0u32;
+        if ctor.is_some() {
+            ctor_rep = cx.data().next_rep;
+            cx.data_mut().next_rep = cx.data().next_rep.saturating_add(1);
+            args.insert(0, json!(ctor_rep));
+        }
+
+        let plugin_id = cx.data().plugin_id.clone();
+        let dispatcher = cx.data().dispatcher.clone();
+        let outcome = dispatcher.call_import(&plugin_id, &iface, &f, &args);
+
+        if let Some(name) = ctor {
+            let tid = *ids
+                .get(&format!("{iface}#{name}"))
+                .ok_or_else(|| wasmtime::format_err!("unknown resource {name}"))?;
+            results[0] = Val::Resource(
+                ResourceDynamic::new_own(ctor_rep, tid).try_into_resource_any(&mut cx)?,
+            );
+            return Ok(());
+        }
+
+        let rtys: Vec<Type> = ty.results().collect();
+        let res_ctx = ResIds {
+            iface: &iface,
+            ids: &ids,
+        };
+        match outcome {
+            Ok(value) => match rtys.first() {
+                None => {}
+                Some(Type::Result(rt)) => {
+                    let payload = match rt.ok() {
+                        Some(t) => Some(Box::new(
+                            json_to_component_val(&mut cx, &t, &value, &res_ctx)
+                                .map_err(|e| wasmtime::format_err!("{e:#}"))?,
+                        )),
+                        None => None,
+                    };
+                    results[0] = Val::Result(Ok(payload));
+                }
+                Some(t) => {
+                    results[0] = json_to_component_val(&mut cx, t, &value, &res_ctx)
+                        .map_err(|e| wasmtime::format_err!("{e:#}"))?;
+                }
+            },
+            Err(ComponentImportError::Wit(payload)) => {
+                if let Some(Type::Result(rt)) = rtys.first() {
+                    let p = match rt.err() {
+                        Some(t) => Some(Box::new(
+                            json_to_component_val(&mut cx, &t, &payload, &res_ctx)
+                                .map_err(|e| wasmtime::format_err!("{e:#}"))?,
+                        )),
+                        None => None,
+                    };
+                    results[0] = Val::Result(Err(p));
+                } else {
+                    wasmtime::bail!("host import {iface}#{f} returned WIT error: {payload}");
+                }
+            }
+            Err(ComponentImportError::Trap(msg)) => {
+                wasmtime::bail!("host import {iface}#{f} trapped: {msg}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Minimal sandboxed WASI Preview 2 stubs (no filesystem, no network, no env leakage)
+/// so Rust/QuickJS guests compiled for `wasm32-wasip2` instantiate cleanly in-process.
+fn handle_wasi_stub(
+    cx: &mut wasmtime::StoreContextMut<'_, ComponentStoreState>,
+    iface: &str,
+    func: &str,
+    params: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    if iface.starts_with("wasi:clocks/wall-clock") && func == "now" {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        if !results.is_empty() {
+            results[0] = Val::Record(vec![
+                ("seconds".to_owned(), Val::U64(dur.as_secs())),
+                ("nanoseconds".to_owned(), Val::U32(dur.subsec_nanos())),
+            ]);
+        }
+        return Ok(());
+    }
+    if iface.starts_with("wasi:clocks/monotonic-clock") && func == "now" {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        if !results.is_empty() {
+            results[0] = Val::U64(nanos);
+        }
+        return Ok(());
+    }
+    if iface.starts_with("wasi:random/random") && func == "get-random-bytes" {
+        let len = match params.first() {
+            Some(Val::U64(n)) => (*n).min(64 * 1024) as usize,
+            _ => 0,
+        };
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            ^ 0x9E37_79B9_7F4A_7C15;
+        let mut bytes = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            bytes.push(Val::U8((seed >> 33) as u8));
+        }
+        if !results.is_empty() {
+            results[0] = Val::List(bytes);
+        }
+        return Ok(());
+    }
+    if iface.starts_with("wasi:cli/environment") {
+        if !results.is_empty() {
+            results[0] = Val::List(Vec::new());
+        }
+        return Ok(());
+    }
+    if iface.starts_with("wasi:cli/stdout") || iface.starts_with("wasi:cli/stderr") {
+        let ids = cx.data().res_ids.clone();
+        if let Some(&tid) = ids
+            .iter()
+            .find(|(k, _)| k.ends_with("#output-stream"))
+            .map(|(_, v)| v)
+        {
+            if !results.is_empty() {
+                results[0] = Val::Resource(
+                    ResourceDynamic::new_own(1, tid).try_into_resource_any(&mut *cx)?,
+                );
+            }
+            return Ok(());
+        }
+    }
+    if iface.starts_with("wasi:io/streams") {
+        if func.ends_with("blocking-write-and-flush") || func.ends_with("write") || func.ends_with("flush") {
+            if !results.is_empty() {
+                results[0] = Val::Result(Ok(None));
+            }
+            return Ok(());
+        }
+        if func.ends_with("check-write") {
+            if !results.is_empty() {
+                results[0] = Val::Result(Ok(Some(Box::new(Val::U64(65536)))));
+            }
+            return Ok(());
+        }
+    }
+    if !results.is_empty() {
+        results[0] = Val::Option(None);
+    }
+    Ok(())
+}
+
+/// Converts a kebab-case WIT name to camelCase (e.g. `"item-key"` -> `"itemKey"`).
+pub fn camel_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut up = false;
+    for c in s.chars() {
+        if c == '-' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Converts a camelCase name to kebab-case (e.g. `"onMenuCommand"` -> `"on-menu-command"`).
+pub fn kebab_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            if prev_lower {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+            prev_lower = false;
+        } else {
+            out.push(c);
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        }
+    }
+    out
+}
+
+/// Strips trailing `@version` from a WIT interface name (`"zinc:plugin/prefs@0.1.0"` -> `"zinc:plugin/prefs"`).
+pub fn strip_iface_version(name: &str) -> String {
+    match name.rfind('@') {
+        Some(i) => name[..i].to_owned(),
+        None => name.to_owned(),
+    }
+}
+
+/// Returns the short interface name without package or version (`"zinc:plugin/ui-events@0.1.0"` -> `"ui-events"`).
+pub fn short_iface_name(name: &str) -> String {
+    strip_iface_version(name)
+        .trim_start_matches("zinc:plugin/")
+        .to_owned()
+}
+
+/// Context needed to rebuild resource handles during JSON -> `Val` conversion.
+pub struct ResIds<'a> {
+    pub iface: &'a str,
+    pub ids: &'a HashMap<String, u32>,
+}
+
+/// Converts a Wasmtime Component Model [`Val`] to the `zhw` / `jco` JSON wire representation.
+pub fn component_val_to_json(
+    cx: &mut impl AsContextMut,
+    v: &Val,
+    ty: Option<&Type>,
+) -> Result<Value> {
+    Ok(match v {
+        Val::Bool(b) => json!(b),
+        Val::S8(n) => json!(n),
+        Val::U8(n) => json!(n),
+        Val::S16(n) => json!(n),
+        Val::U16(n) => json!(n),
+        Val::S32(n) => json!(n),
+        Val::U32(n) => json!(n),
+        Val::S64(n) => json!({ "$big": n.to_string() }),
+        Val::U64(n) => json!({ "$big": n.to_string() }),
+        Val::Float32(f) => serde_json::Number::from_f64(*f as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Val::Float64(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Val::Char(c) => Value::String(c.to_string()),
+        Val::String(s) => Value::String(s.clone()),
+        Val::List(items) => {
+            if let Some(Type::List(lt)) = ty {
+                let et = lt.ty();
+                if et == Type::U8 {
+                    check_bytes_len(items.len())?;
+                    let bytes: Vec<u8> = items
+                        .iter()
+                        .map(|i| if let Val::U8(b) = i { *b } else { 0 })
+                        .collect();
+                    json!({ "$bytes": base64_encode(&bytes) })
+                } else {
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|i| component_val_to_json(cx, i, Some(&et)))
+                            .collect::<Result<_>>()?,
+                    )
+                }
+            } else if !items.is_empty() && items.iter().all(|i| matches!(i, Val::U8(_))) {
+                check_bytes_len(items.len())?;
+                let bytes: Vec<u8> = items
+                    .iter()
+                    .map(|i| if let Val::U8(b) = i { *b } else { 0 })
+                    .collect();
+                json!({ "$bytes": base64_encode(&bytes) })
+            } else {
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|i| component_val_to_json(cx, i, None))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        }
+        Val::FixedLengthList(items) => Value::Array(
+            items
+                .iter()
+                .map(|i| component_val_to_json(cx, i, None))
+                .collect::<Result<_>>()?,
+        ),
+        Val::Tuple(items) => {
+            if let Some(Type::Tuple(tt)) = ty {
+                let tys: Vec<Type> = tt.types().collect();
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, i)| component_val_to_json(cx, i, tys.get(idx)))
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|i| component_val_to_json(cx, i, None))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        }
+        Val::Map(kv) => Value::Array(
+            kv.iter()
+                .map(|(k, v)| {
+                    Ok(json!([
+                        component_val_to_json(cx, k, None)?,
+                        component_val_to_json(cx, v, None)?
+                    ]))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Val::Record(fields) => {
+            let mut m = Map::new();
+            for (name, val) in fields {
+                let fty = match ty {
+                    Some(Type::Record(rt)) => rt.fields().find(|f| f.name == name).map(|f| f.ty),
+                    _ => None,
+                };
+                let j = component_val_to_json(cx, val, fty.as_ref())?;
+                if !j.is_null() {
+                    m.insert(camel_case(name), j);
+                }
+            }
+            Value::Object(m)
+        }
+        Val::Variant(name, payload) => {
+            let mut m = Map::new();
+            m.insert("tag".to_owned(), Value::String(name.clone()));
+            if let Some(p) = payload {
+                let pty = match ty {
+                    Some(Type::Variant(vt)) => {
+                        vt.cases().find(|c| c.name == name).and_then(|c| c.ty)
+                    }
+                    _ => None,
+                };
+                m.insert(
+                    "val".to_owned(),
+                    component_val_to_json(cx, p, pty.as_ref())?,
+                );
+            }
+            Value::Object(m)
+        }
+        Val::Enum(s) => Value::String(s.clone()),
+        Val::Option(None) => Value::Null,
+        Val::Option(Some(x)) => {
+            let inner = match ty {
+                Some(Type::Option(ot)) => Some(ot.ty()),
+                _ => None,
+            };
+            let j = component_val_to_json(cx, x, inner.as_ref())?;
+            if matches!(**x, Val::Option(_)) {
+                json!({ "tag": "some", "val": j })
+            } else {
+                j
+            }
+        }
+        Val::Result(r) => {
+            let (tag, p, inner_ty) = match r {
+                Ok(p) => (
+                    "ok",
+                    p,
+                    match ty {
+                        Some(Type::Result(rt)) => rt.ok(),
+                        _ => None,
+                    },
+                ),
+                Err(p) => (
+                    "err",
+                    p,
+                    match ty {
+                        Some(Type::Result(rt)) => rt.err(),
+                        _ => None,
+                    },
+                ),
+            };
+            let mut m = Map::new();
+            m.insert("tag".to_owned(), json!(tag));
+            if let Some(p) = p {
+                m.insert(
+                    "val".to_owned(),
+                    component_val_to_json(cx, p, inner_ty.as_ref())?,
+                );
+            }
+            Value::Object(m)
+        }
+        Val::Flags(names) => {
+            Value::Object(names.iter().map(|n| (camel_case(n), Value::Bool(true))).collect())
+        }
+        Val::Resource(ra) => {
+            let r = ResourceDynamic::try_from_resource_any(*ra, cx.as_context_mut())
+                .map_err(|e| anyhow::anyhow!("not a host resource: {e:#}"))?;
+            json!(r.rep() as i32)
+        }
+        other => bail!("unsupported component Val kind: {other:?}"),
+    })
+}
+
+/// Converts a `zhw` / `jco` JSON value into a typed Wasmtime Component Model [`Val`].
+pub fn json_to_component_val(
+    cx: &mut impl AsContextMut,
+    ty: &Type,
+    j: &Value,
+    res: &ResIds<'_>,
+) -> Result<Val> {
+    Ok(match ty {
+        Type::Bool => Val::Bool(j.as_bool().ok_or_else(|| anyhow::anyhow!("expected bool, got {j}"))?),
+        Type::S8 => Val::S8(json_to_i64(j)? as i8),
+        Type::U8 => Val::U8(json_to_u64(j)? as u8),
+        Type::S16 => Val::S16(json_to_i64(j)? as i16),
+        Type::U16 => Val::U16(json_to_u64(j)? as u16),
+        Type::S32 => Val::S32(json_to_i64(j)? as i32),
+        Type::U32 => Val::U32(json_to_u64(j)? as u32),
+        Type::S64 => Val::S64(json_to_i64(j)?),
+        Type::U64 => Val::U64(json_to_u64(j)?),
+        Type::Float32 => Val::Float32(j.as_f64().unwrap_or(f64::NAN) as f32),
+        Type::Float64 => Val::Float64(j.as_f64().unwrap_or(f64::NAN)),
+        Type::Char => Val::Char(
+            j.as_str()
+                .and_then(|s| s.chars().next())
+                .ok_or_else(|| anyhow::anyhow!("expected char, got {j}"))?,
+        ),
+        Type::String => Val::String(
+            j.as_str()
+                .ok_or_else(|| anyhow::anyhow!("expected string, got {j}"))?
+                .to_owned(),
+        ),
+        Type::List(l) => {
+            let et = l.ty();
+            if let (Type::U8, Some(b)) = (&et, j.get("$bytes").and_then(Value::as_str)) {
+                check_bytes_len(b.len() / 4 * 3)?;
+                let bytes = base64_decode(b)?;
+                Val::List(bytes.into_iter().map(Val::U8).collect())
+            } else {
+                let arr = j
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("expected list, got {j}"))?;
+                Val::List(
+                    arr.iter()
+                        .map(|x| json_to_component_val(cx, &et, x, res))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        }
+        Type::Record(r) => {
+            let obj = j
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("expected record, got {j}"))?;
+            let mut out = Vec::new();
+            for f in r.fields() {
+                let v = obj
+                    .get(&camel_case(f.name))
+                    .or_else(|| obj.get(f.name))
+                    .unwrap_or(&Value::Null);
+                out.push((
+                    f.name.to_owned(),
+                    json_to_component_val(cx, &f.ty, v, res)
+                        .with_context(|| format!("field {}", f.name))?,
+                ));
+            }
+            Val::Record(out)
+        }
+        Type::Tuple(t) => {
+            let arr = j
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("expected tuple, got {j}"))?;
+            Val::Tuple(
+                t.types()
+                    .zip(arr)
+                    .map(|(t, x)| json_to_component_val(cx, &t, x, res))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        Type::Variant(v) => {
+            let tag = j
+                .get("tag")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("expected variant {{tag,val}}, got {j}"))?;
+            let case = v
+                .cases()
+                .find(|c| c.name == tag || camel_case(c.name) == tag)
+                .ok_or_else(|| anyhow::anyhow!("unknown variant case {tag}"))?;
+            let payload = match case.ty {
+                Some(t) => Some(Box::new(json_to_component_val(
+                    cx,
+                    &t,
+                    j.get("val").unwrap_or(&Value::Null),
+                    res,
+                )?)),
+                None => None,
+            };
+            Val::Variant(case.name.to_owned(), payload)
+        }
+        Type::Enum(e) => {
+            let s = j
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("expected enum string, got {j}"))?;
+            let name = e
+                .names()
+                .find(|n| *n == s || camel_case(n) == s)
+                .ok_or_else(|| anyhow::anyhow!("unknown enum case {s}"))?;
+            Val::Enum(name.to_owned())
+        }
+        Type::Option(o) => {
+            let inner_ty = o.ty();
+            let present = if matches!(inner_ty, Type::Option(_)) {
+                nested_option_some(j)
+            } else {
+                (!j.is_null()).then_some(j)
+            };
+            match present {
+                None => Val::Option(None),
+                Some(v) => Val::Option(Some(Box::new(json_to_component_val(
+                    cx, &inner_ty, v, res,
+                )?))),
+            }
+        }
+        Type::Result(r) => {
+            let tag = j.get("tag").and_then(Value::as_str).unwrap_or("ok");
+            let (side, t) = if tag == "err" {
+                (false, r.err())
+            } else {
+                (true, r.ok())
+            };
+            let p = match t {
+                Some(t) => Some(Box::new(json_to_component_val(
+                    cx,
+                    &t,
+                    j.get("val").unwrap_or(&Value::Null),
+                    res,
+                )?)),
+                None => None,
+            };
+            Val::Result(if side { Ok(p) } else { Err(p) })
+        }
+        Type::Flags(f) => {
+            let obj = j
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("expected flags object, got {j}"))?;
+            Val::Flags(
+                f.names()
+                    .filter(|n| {
+                        obj.get(&camel_case(n))
+                            .or_else(|| obj.get(*n))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        Type::Own(_) | Type::Borrow(_) => {
+            let name = j
+                .get("$zinc-resource")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("expected resource marker, got {j}"))?;
+            let id = j
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("resource marker without id"))?;
+            let key = format!("{}#{name}", res.iface);
+            let tid = res
+                .ids
+                .get(&key)
+                .or_else(|| {
+                    let suffix = format!("#{name}");
+                    res.ids.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v)
+                })
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("unknown resource {name}"))?;
+            Val::Resource(
+                ResourceDynamic::new_own(id as i32 as u32, tid)
+                    .try_into_resource_any(cx.as_context_mut())
+                    .map_err(|e| anyhow::anyhow!("resource conversion failed: {e:#}"))?,
+            )
+        }
+        other => bail!("unsupported component type: {other:?}"),
+    })
+}
+
+fn check_bytes_len(n: usize) -> Result<()> {
+    if n > MAX_COMPONENT_BYTES_LIST {
+        bail!("byte list too large ({n} bytes, max {MAX_COMPONENT_BYTES_LIST})");
+    }
+    Ok(())
+}
+
+fn nested_option_some(j: &Value) -> Option<&Value> {
+    if j.is_null() {
+        return None;
+    }
+    match j.get("tag").and_then(Value::as_str) {
+        Some("none") if j.as_object().is_some_and(|o| o.len() == 1) => None,
+        Some("some")
+            if j.as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "tag" || k == "val")) =>
+        {
+            Some(j.get("val").unwrap_or(&Value::Null))
+        }
+        _ => Some(j),
+    }
+}
+
+fn json_to_i64(j: &Value) -> Result<i64> {
+    match j {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .ok_or_else(|| anyhow::anyhow!("bad integer {n}")),
+        Value::Object(o) => o
+            .get("$big")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("expected integer, got {j}"))?
+            .parse::<i64>()
+            .map_err(Into::into),
+        Value::String(s) => Ok(s.parse()?),
+        Value::Bool(b) => Ok(i64::from(*b)),
+        _ => bail!("expected integer, got {j}"),
+    }
+}
+
+fn json_to_u64(j: &Value) -> Result<u64> {
+    match j {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| f as u64))
+            .ok_or_else(|| anyhow::anyhow!("bad unsigned integer {n}")),
+        Value::Object(o) => o
+            .get("$big")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("expected unsigned integer, got {j}"))?
+            .parse::<u64>()
+            .map_err(Into::into),
+        Value::String(s) => Ok(s.parse()?),
+        _ => bail!("expected unsigned integer, got {j}"),
+    }
+}
+
+/// Zero-dependency RFC 4648 standard base64 encoder.
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Zero-dependency RFC 4648 standard base64 decoder.
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        bail!("invalid base64 length {}", clean.len());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| anyhow::anyhow!("invalid base64 byte"))?;
+        let b = val(chunk[1]).ok_or_else(|| anyhow::anyhow!("invalid base64 byte"))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| anyhow::anyhow!("invalid base64 byte"))?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or_else(|| anyhow::anyhow!("invalid base64 byte"))?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Optional Out-of-Process `zhw` NDJSON Subprocess Bridge (`plugin-host-wasmtime`)
+// ============================================================================
+
+/// Version & cache-key metadata reported by `zhw version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhwVersionInfo {
+    pub version: String,
+    pub wasmtime: String,
+    pub os: String,
+    pub arch: String,
+    pub opt: String,
+    pub cache_key: String,
+}
+
+/// Out-of-process NDJSON stdio bridge to the Bun AOT `zhw` Wasmtime plugin host binary
+/// (`plugin-host-wasmtime/`), using `zn-plugin-sup::rpc` framing & `WireResult` types.
+pub struct ZhwBridge {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+    max_frame_bytes: usize,
+    native_interfaces: Vec<String>,
+}
+
+impl std::fmt::Debug for ZhwBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZhwBridge")
+            .field("pid", &self.child.id())
+            .field("native_interfaces", &self.native_interfaces)
+            .finish()
+    }
+}
+
+impl ZhwBridge {
+    /// Locates the `zhw` binary using the exact priority order of
+    /// `plugin-host/src/transport-wasmtime.ts`: `ZHW` -> `ZN_ZHW` -> packaged next to exe ->
+    /// dev build under `plugin-host-wasmtime/target/release/zhw[.exe]`.
+    pub fn find_binary() -> Option<PathBuf> {
+        let exe_name = if cfg!(windows) { "zhw.exe" } else { "zhw" };
+        for var in ["ZHW", "ZN_ZHW"] {
+            if let Ok(p) = std::env::var(var) {
+                let path = PathBuf::from(p.trim());
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(exe_name));
+                candidates.push(dir.join("..").join("Resources").join(exe_name));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(
+                cwd.join("plugin-host-wasmtime")
+                    .join("target")
+                    .join("release")
+                    .join(exe_name),
+            );
+            candidates.push(cwd.join("gpui-ui").join("out").join(exe_name));
+            if let Some(parent) = cwd.parent() {
+                candidates.push(
+                    parent
+                        .join("plugin-host-wasmtime")
+                        .join("target")
+                        .join("release")
+                        .join(exe_name),
+                );
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            candidates.push(
+                repo_root
+                    .join("plugin-host-wasmtime")
+                    .join("target")
+                    .join("release")
+                    .join(exe_name),
+            );
+            candidates.push(repo_root.join("gpui-ui").join("out").join(exe_name));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Queries `zhw version` to inspect its Wasmtime version and `.cwasm` `cacheKey`.
+    pub fn probe_version(zhw_path: &Path) -> Result<ZhwVersionInfo> {
+        let out = Command::new(zhw_path)
+            .arg("version")
+            .output()
+            .with_context(|| format!("failed to run {} version", zhw_path.display()))?;
+        if !out.status.success() {
+            bail!(
+                "zhw version exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        serde_json::from_slice(&out.stdout).context("invalid JSON from zhw version")
+    }
+
+    /// Spawns `zhw run`, performs the `init` -> `ready` handshake, and returns a live bridge.
+    pub fn spawn(zhw_path: &Path, max_memory_mb: usize) -> Result<Self> {
+        let mut child = Command::new(zhw_path)
+            .arg("run")
+            .arg("--max-memory-mb")
+            .arg(max_memory_mb.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn zhw at {}", zhw_path.display()))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("zhw child missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("zhw child missing stdout"))?;
+
+        let mut bridge = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            max_frame_bytes: max_frame_bytes(max_memory_mb),
+            native_interfaces: Vec::new(),
+        };
+
+        bridge.send_frame(&json!({
+            "t": "init",
+            "heartbeatMs": 1000,
+            "maxMemoryMb": max_memory_mb,
+            "maxImportCalls": DEFAULT_MAX_IMPORT_CALLS,
+            "native": ["log", "prefs", "timers", "l10n", "app", "util"],
+            "debugEnabled": false,
+        }))?;
+
+        loop {
+            let msg = bridge.read_frame()?;
+            if msg.get("t").and_then(Value::as_str) == Some("ready") {
+                bridge.native_interfaces = msg
+                    .get("interfaces")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                break;
+            }
+        }
+        Ok(bridge)
+    }
+
+    pub fn native_interfaces(&self) -> &[String] {
+        &self.native_interfaces
+    }
+
+    /// Loads a plugin into `zhw` using the exact `PluginSpec` wire shape.
+    pub fn load_plugin(
+        &mut self,
+        plugin_id: &str,
+        plugin_dir: &Path,
+        cwasm: Option<&Path>,
+        manifest: &Value,
+        grants: &Grants,
+        prefs: Option<&Value>,
+    ) -> Result<WireResult> {
+        let id = self.alloc_id();
+        let mut spec = json!({
+            "id": plugin_id,
+            "dir": plugin_dir.to_string_lossy(),
+            "manifest": manifest,
+            "grants": grants,
+        });
+        if let Some(c) = cwasm {
+            spec["cwasm"] = Value::String(c.to_string_lossy().into_owned());
+        }
+        if let Some(p) = prefs {
+            spec["prefs"] = p.clone();
+        }
+        self.send_frame(&json!({ "t": "load", "id": id, "plugin": spec }))?;
+        self.wait_reply(id, None)
+    }
+
+    /// Calls a plugin export through `zhw`, handling interleaved host `import` frames via `dispatcher`.
+    pub fn call_export(
+        &mut self,
+        plugin_id: &str,
+        iface: &str,
+        func: &str,
+        args: &[Value],
+        timeout_ms: Option<u64>,
+        dispatcher: &dyn ComponentImportDispatcher,
+    ) -> Result<WireResult> {
+        let id = self.alloc_id();
+        let mut frame = json!({
+            "t": "call",
+            "id": id,
+            "plugin": plugin_id,
+            "iface": iface,
+            "fn": func,
+            "args": args,
+        });
+        if let Some(ms) = timeout_ms {
+            frame["timeoutMs"] = json!(ms);
+        }
+        self.send_frame(&frame)?;
+        self.wait_reply(id, Some(dispatcher))
+    }
+
+    /// Pushes updated live [`Grants`] for a loaded plugin into `zhw`.
+    pub fn update_grants(&mut self, plugin_id: &str, grants: &Grants) -> Result<()> {
+        self.send_frame(&json!({
+            "t": "grants",
+            "plugin": plugin_id,
+            "grants": grants,
+        }))
+    }
+
+    /// Pushes updated preference snapshots for `zhw`'s native `prefs` read cache.
+    pub fn push_prefs(&mut self, plugin_id: &str, defaults: &Value, user: &Value) -> Result<()> {
+        self.send_frame(&json!({
+            "t": "prefs",
+            "plugin": plugin_id,
+            "defaults": defaults,
+            "user": user,
+        }))
+    }
+
+    /// Unloads a plugin from `zhw`.
+    pub fn unload_plugin(&mut self, plugin_id: &str) -> Result<WireResult> {
+        let id = self.alloc_id();
+        self.send_frame(&json!({ "t": "unload", "id": id, "plugin": plugin_id }))?;
+        self.wait_reply(id, None)
+    }
+
+    /// Requests a clean shutdown of the `zhw` child process.
+    pub fn shutdown(mut self) {
+        let _ = self.send_frame(&json!({ "t": "exit" }));
+        let _ = self.child.wait();
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn send_frame(&mut self, frame: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(frame)?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes())?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        let mut framer = NdjsonFramer::new(self.max_frame_bytes);
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line)?;
+            if n == 0 {
+                bail!("zhw stdout closed unexpectedly");
+            }
+            for framed in framer.push(line.as_bytes()) {
+                match framed {
+                    zn_plugin_sup::FramedLine::Line(s) => {
+                        if s.trim().is_empty() {
+                            continue;
+                        }
+                        return serde_json::from_str(&s)
+                            .with_context(|| format!("malformed NDJSON from zhw: {s}"));
+                    }
+                    zn_plugin_sup::FramedLine::TooLong { byte_len, .. } => {
+                        bail!("zhw emitted oversized frame ({byte_len} bytes)");
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_reply(
+        &mut self,
+        expected_id: u64,
+        dispatcher: Option<&dyn ComponentImportDispatcher>,
+    ) -> Result<WireResult> {
+        loop {
+            let msg = self.read_frame()?;
+            match msg.get("t").and_then(Value::as_str).unwrap_or("") {
+                "reply" if msg.get("id").and_then(Value::as_u64) == Some(expected_id) => {
+                    let res: WireResult = serde_json::from_value(msg["result"].clone())
+                        .context("invalid WireResult in zhw reply")?;
+                    return Ok(res);
+                }
+                "import" => {
+                    let import_id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let plugin = msg.get("plugin").and_then(Value::as_str).unwrap_or("");
+                    let iface = msg.get("iface").and_then(Value::as_str).unwrap_or("");
+                    let func = msg.get("fn").and_then(Value::as_str).unwrap_or("");
+                    let args = msg
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let wire_res = match dispatcher {
+                        Some(d) => match d.call_import(plugin, iface, func, &args) {
+                            Ok(v) => WireResult::Ok(v),
+                            Err(ComponentImportError::Wit(payload)) => {
+                                WireResult::Err(WireError::Wit { payload })
+                            }
+                            Err(ComponentImportError::Trap(message)) => {
+                                WireResult::Err(WireError::Internal { message })
+                            }
+                        },
+                        None => WireResult::Err(WireError::Wit {
+                            payload: json!({
+                                "tag": "unavailable",
+                                "val": format!("no host import dispatcher for {iface}#{func}")
+                            }),
+                        }),
+                    };
+                    let reply_line =
+                        encode_rpc_message("import-reply", Some(import_id), &wire_res)
+                            .map_err(|e| anyhow::anyhow!("encode import-reply failed: {e}"))?;
+                    self.stdin.write_all(reply_line.as_bytes())?;
+                    self.stdin.flush()?;
+                }
+                // Heartbeats, log batches, waiting counters, and timers are advisory notifications.
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for ZhwBridge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -4,11 +4,13 @@
 .DESCRIPTION
     1. Runs bundle-standalone.ps1 -Release to produce a 100% Bun-free/Node-free gpui-rs/dist/zinc/.
     2. Writes build version metadata (version.txt).
-    3. Optionally signs zinc-gpui.exe using signtool when $env:ZN_SIGN_CERT is set.
+    3. Optionally signs zinc-gpui.exe (and optional add-in / connector binaries) using signtool when $env:ZN_SIGN_CERT is set.
     4. Creates portable archive Zinc-<version>-win-x64.zip + .sha256 + .version.
-    5. Generates a per-user Inno Setup .iss script (%LOCALAPPDATA%\Programs\Zinc, no admin required,
-       keeps user library & unreadable library.json / root storage on uninstall matching commit 7c4cb63b).
-    6. Compiles Zinc-<version>-win-x64-setup.exe with ISCC.exe if installed (and optionally signs it)
+    5. Optionally stages the Word COM add-in (-IncludeWord) and/or the pure-Rust browser connector native messaging host (-IncludeConnector).
+    6. Generates a per-user Inno Setup .iss script (%LOCALAPPDATA%\Programs\Zinc, no admin required,
+       registers the zinc:// URL protocol under HKCU\Software\Classes\zinc, and keeps user library &
+       unreadable library.json / root storage on uninstall matching commit 7c4cb63b).
+    7. Compiles Zinc-<version>-win-x64-setup.exe with ISCC.exe if installed (and optionally signs it)
        + writes .sha256 + .version metadata.
 #>
 [CmdletBinding()]
@@ -16,6 +18,8 @@ param(
     [string]$Version = "",
     [switch]$Offline,
     [switch]$SkipBuild,
+    [switch]$IncludeWord,
+    [switch]$IncludeConnector,
     [string]$OutDir = ""
 )
 
@@ -148,7 +152,105 @@ Write-Host "[package-windows] Creating portable archive: $ZipPath"
 Compress-Archive -Path (Join-Path $BundleDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-ArtifactMetadata -ArtifactPath $ZipPath -Stamp $BuildStamp
 
-# 4. Generate Inno Setup (.iss) script (per-user %LOCALAPPDATA%\Programs\Zinc, no admin, preserves user data)
+# 4. Optional components: Word COM add-in (-IncludeWord) and Browser Connector (-IncludeConnector)
+$WordStageDir = $null
+$WordScriptsDir = Join-Path $RepoRoot "word"
+if ($IncludeWord) {
+    $WordStageDir = Join-Path $OutDir "word-stage"
+    $WordDllPath = Join-Path $WordStageDir "addin\ZoteroNextWord.dll"
+    $WordSidebarPath = Join-Path $WordStageDir "addin\sidebar\index.html"
+    $WordBuildScript = Join-Path $WordScriptsDir "build.ps1"
+    if (-not ($SkipBuild -and (Test-Path -LiteralPath $WordDllPath -PathType Leaf) -and (Test-Path -LiteralPath $WordSidebarPath -PathType Leaf))) {
+        if (-not (Test-Path -LiteralPath $WordBuildScript -PathType Leaf)) {
+            throw "Word add-in build script not found at: $WordBuildScript"
+        }
+        if (Test-Path -LiteralPath $WordStageDir) {
+            Remove-Item -LiteralPath $WordStageDir -Recurse -Force
+        }
+        Write-Host "[package-windows] Building Word COM add-in into $WordStageDir..." -ForegroundColor Cyan
+        & pwsh -NoProfile -File $WordBuildScript -OutDir $WordStageDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "word/build.ps1 failed with exit code $LASTEXITCODE"
+        }
+    }
+    if (-not (Test-Path -LiteralPath $WordDllPath -PathType Leaf) -or -not (Test-Path -LiteralPath $WordSidebarPath -PathType Leaf)) {
+        throw "Word add-in staging incomplete in $WordStageDir (missing ZoteroNextWord.dll or sidebar/index.html)"
+    }
+    Invoke-OptionalCodeSign -TargetFile $WordDllPath
+    Write-Host "[package-windows] Staged Word COM add-in from $WordStageDir"
+}
+
+$ConnStageDir = $null
+$ConnHasHowto = $false
+$ConnHasExtension = $false
+if ($IncludeConnector) {
+    $ConnStageDir = Join-Path $OutDir "connector-stage"
+    $ConnHostDst = Join-Path $ConnStageDir "zotero-next-host.exe"
+    $ConnScriptsSrc = Join-Path $RepoRoot "connector-host"
+    $NativeManifest = Join-Path $RepoRoot "core\native\Cargo.toml"
+    $NativeTargetDir = Join-Path $RepoRoot "core\native\target"
+    $BuiltHostExe = Join-Path $NativeTargetDir "release\zotero-next-host.exe"
+
+    New-Item -ItemType Directory -Path $ConnStageDir -Force | Out-Null
+    if (-not ($SkipBuild -and (Test-Path -LiteralPath $ConnHostDst -PathType Leaf))) {
+        $hostCargoArgs = @(
+            "build",
+            "--release",
+            "-p", "zn-connector-host",
+            "--bin", "zotero-next-host",
+            "--manifest-path", $NativeManifest,
+            "--target-dir", $NativeTargetDir
+        )
+        if ($Offline) { $hostCargoArgs += "--offline" }
+        Write-Host "[package-windows] Building pure-Rust connector host: cargo $($hostCargoArgs -join ' ')" -ForegroundColor Cyan
+        & cargo @hostCargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build zn-connector-host failed with exit code $LASTEXITCODE"
+        }
+        if (-not (Test-Path -LiteralPath $BuiltHostExe -PathType Leaf)) {
+            throw "Expected built connector host not found at: $BuiltHostExe"
+        }
+        Copy-Item -LiteralPath $BuiltHostExe -Destination $ConnHostDst -Force
+    }
+    if (-not (Test-Path -LiteralPath $ConnHostDst -PathType Leaf)) {
+        throw "Connector host not found at: $ConnHostDst"
+    }
+    Invoke-OptionalCodeSign -TargetFile $ConnHostDst
+
+    foreach ($scriptName in @("install.ps1", "uninstall.ps1")) {
+        $srcScript = Join-Path $ConnScriptsSrc $scriptName
+        if (-not (Test-Path -LiteralPath $srcScript -PathType Leaf)) {
+            throw "Connector script not found at: $srcScript"
+        }
+        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $ConnStageDir $scriptName) -Force
+    }
+
+    $HowtoSrc = Join-Path $RepoRoot "gpui-ui\installer\connector-howto.html"
+    if (Test-Path -LiteralPath $HowtoSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $HowtoSrc -Destination (Join-Path $ConnStageDir "connector-howto.html") -Force
+        $ConnHasHowto = $true
+    }
+
+    # Optionally bundle the unpacked Chrome/Edge MV3 extension if a built sibling checkout exists.
+    $ExtRepo = if ($env:ZN_CONNECTOR_DIR) { $env:ZN_CONNECTOR_DIR } else { Join-Path (Split-Path -Parent $RepoRoot) "zotero-next-connector" }
+    $ExtBuildSrc = Join-Path $ExtRepo "build\manifestv3"
+    $ExtDst = Join-Path $ConnStageDir "extension"
+    if (Test-Path -LiteralPath (Join-Path $ExtBuildSrc "manifest.json") -PathType Leaf) {
+        if (Test-Path -LiteralPath $ExtDst) {
+            Remove-Item -LiteralPath $ExtDst -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $ExtDst -Force | Out-Null
+        foreach ($entry in (Get-ChildItem -LiteralPath $ExtBuildSrc -Force | Where-Object { $_.Name -ne "_metadata" })) {
+            Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $ExtDst $entry.Name) -Recurse -Force
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $ExtDst "manifest.json") -PathType Leaf) {
+        $ConnHasExtension = $true
+    }
+    Write-Host "[package-windows] Staged browser connector host in $ConnStageDir (extension bundled: $ConnHasExtension)"
+}
+
+# 5. Generate Inno Setup (.iss) script (per-user %LOCALAPPDATA%\Programs\Zinc, no admin, preserves user data)
 $IconPath = Join-Path $BundleDir "vendor\icon.ico"
 if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
     $IconPath = Join-Path $RepoRoot "gpui-ui\assets\icon.ico"
@@ -157,9 +259,52 @@ $SetupBaseName = "Zinc-$Version-win-x64-setup"
 $IssPath = Join-Path $OutDir "Zinc-$Version-win-x64.iss"
 $SetupIconLine = if (Test-Path -LiteralPath $IconPath -PathType Leaf) { "SetupIconFile=$IconPath" } else { "; SetupIconFile omitted (icon.ico not found)" }
 
+$ComponentsLines = [System.Collections.Generic.List[string]]::new()
+$InstallDeleteLines = [System.Collections.Generic.List[string]]::new()
+$FilesLines = [System.Collections.Generic.List[string]]::new()
+$RegistryLines = [System.Collections.Generic.List[string]]::new()
+$IconsLines = [System.Collections.Generic.List[string]]::new()
+$RunLines = [System.Collections.Generic.List[string]]::new()
+
+if ($IncludeWord) {
+    $ComponentsLines.Add('Name: "word"; Description: "Microsoft Word add-in (cite from your library inside Word)"; Types: full custom')
+    $InstallDeleteLines.Add('Type: filesandordirs; Name: "{app}\word"; Components: word; Check: AddinFilesAllowed')
+    $FilesLines.Add("Source: `"$WordStageDir\addin\*`"; DestDir: `"{app}\word\addin`"; Components: word; Check: AddinFilesAllowed; Flags: ignoreversion recursesubdirs createallsubdirs")
+    $FilesLines.Add("Source: `"$WordScriptsDir\install.ps1`"; DestDir: `"{app}\word`"; Components: word; Check: AddinFilesAllowed; Flags: ignoreversion")
+    $FilesLines.Add("Source: `"$WordScriptsDir\uninstall.ps1`"; DestDir: `"{app}\word`"; Components: word; Check: AddinFilesAllowed; Flags: ignoreversion")
+    $RegistryLines.Add('Root: HKCU; Subkey: "Software\ZoteroNextWord"; ValueType: string; ValueName: "Launcher"; ValueData: "{app}\zinc-gpui.exe"; Components: word; Check: AddinLauncherRegAllowed; Flags: uninsdeletevalue')
+}
+
+if ($IncludeConnector) {
+    $ComponentsLines.Add('Name: "connector"; Description: "Browser connector (save from Chrome/Edge without the app open)"; Types: full custom')
+    $FilesLines.Add("Source: `"$ConnStageDir\zotero-next-host.exe`"; DestDir: `"{app}\connector`"; Components: connector; Flags: ignoreversion")
+    $FilesLines.Add("Source: `"$ConnStageDir\install.ps1`"; DestDir: `"{app}\connector`"; Components: connector; Flags: ignoreversion")
+    $FilesLines.Add("Source: `"$ConnStageDir\uninstall.ps1`"; DestDir: `"{app}\connector`"; Components: connector; Flags: ignoreversion")
+    if ($ConnHasHowto) {
+        $FilesLines.Add("Source: `"$ConnStageDir\connector-howto.html`"; DestDir: `"{app}\connector`"; Components: connector; Flags: ignoreversion")
+        $IconsLines.Add('Name: "{userprograms}\Zinc Connector - how to install"; Filename: "{app}\connector\connector-howto.html"; IconFilename: "{app}\vendor\icon.ico"; Comment: "Add the browser extension to Chrome or Edge"; Components: connector')
+        $RunLines.Add('Filename: "{app}\connector\connector-howto.html"; Description: "Show how to add the browser extension to Chrome or Edge"; Components: connector; Flags: shellexec nowait postinstall skipifsilent')
+    }
+    if ($ConnHasExtension) {
+        $InstallDeleteLines.Add('Type: filesandordirs; Name: "{app}\connector\extension"; Components: connector')
+        $FilesLines.Add("Source: `"$ConnStageDir\extension\*`"; DestDir: `"{app}\connector\extension`"; Components: connector; Flags: ignoreversion recursesubdirs createallsubdirs")
+    }
+}
+
+$ComponentsExtra = ($ComponentsLines -join "`r`n")
+$InstallDeleteExtra = ($InstallDeleteLines -join "`r`n")
+$FilesExtra = ($FilesLines -join "`r`n")
+$RegistryExtra = ($RegistryLines -join "`r`n")
+$IconsExtra = ($IconsLines -join "`r`n")
+$RunExtra = ($RunLines -join "`r`n")
+
+$WordSelectedExpr = if ($IncludeWord) { "WizardIsComponentSelected('word')" } else { "False" }
+$ConnSelectedExpr = if ($IncludeConnector) { "WizardIsComponentSelected('connector')" } else { "False" }
+
 $IssContent = @"
 ; Auto-generated by gpui-rs/scripts/package-windows.ps1
 ; Per-user installer (%LOCALAPPDATA%\Programs\Zinc), no admin privileges required.
+; Registers zinc:// custom URL protocol (HKCU\Software\Classes\zinc).
 ; Uninstall NEVER deletes user libraries (*.sqlite*, *.db), keeps unreadable library.json
 ; and its folders, and protects root storage\ attachments (matching commit 7c4cb63b).
 
@@ -188,28 +333,53 @@ SolidCompression=yes
 CloseApplications=no
 RestartIfNeededByRun=no
 
+[Types]
+Name: "full"; Description: "Full installation"
+Name: "app"; Description: "Application only"
+Name: "custom"; Description: "Custom installation"; Flags: iscustom
+
+[Components]
+Name: "app"; Description: "Zinc"; Types: full app custom; Flags: fixed
+$ComponentsExtra
+
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 
 [InstallDelete]
 ; Drop previous program folders and legacy Bun AOT binaries when upgrading in place
-Type: filesandordirs; Name: "{app}\vendor"
-Type: filesandordirs; Name: "{app}\reader-host"
-Type: filesandordirs; Name: "{app}\note-host"
-Type: filesandordirs; Name: "{app}\pdfium-licenses"
-Type: files; Name: "{app}\zotero-next-gpui.exe"
-Type: files; Name: "{app}\zhw.exe"
-Type: files; Name: "{app}\zn_pdf.dll"
+Type: filesandordirs; Name: "{app}\vendor"; Components: app
+Type: filesandordirs; Name: "{app}\reader-host"; Components: app
+Type: filesandordirs; Name: "{app}\note-host"; Components: app
+Type: filesandordirs; Name: "{app}\pdfium-licenses"; Components: app
+Type: files; Name: "{app}\zotero-next-gpui.exe"; Components: app
+Type: files; Name: "{app}\zhw.exe"; Components: app
+Type: files; Name: "{app}\zn_pdf.dll"; Components: app
+$InstallDeleteExtra
 
 [Files]
-Source: "$BundleDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "$BundleDir\*"; DestDir: "{app}"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs
+$FilesExtra
+
+[UninstallDelete]
+; Generated connector host manifest and any Chrome-written extension metadata (_metadata)
+Type: filesandordirs; Name: "{app}\connector"
+
+[Registry]
+; Register zinc:// custom URL protocol (per-user HKCU\Software\Classes\zinc)
+Root: HKCU; Subkey: "Software\Classes\zinc"; ValueType: string; ValueName: ""; ValueData: "URL:Zinc Protocol"; Components: app; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\zinc"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Components: app
+Root: HKCU; Subkey: "Software\Classes\zinc\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\zinc-gpui.exe"",0"; Components: app
+Root: HKCU; Subkey: "Software\Classes\zinc\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zinc-gpui.exe"" ""%1"""; Components: app
+$RegistryExtra
 
 [Icons]
 Name: "{userprograms}\Zinc"; Filename: "{app}\zinc-gpui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\vendor\icon.ico"; Comment: "Your reference library"
 Name: "{userdesktop}\Zinc"; Filename: "{app}\zinc-gpui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\vendor\icon.ico"; Tasks: desktopicon
+$IconsExtra
 
 [Run]
 Filename: "{app}\zinc-gpui.exe"; Description: "Launch Zinc"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+$RunExtra
 Filename: "{app}\zinc-gpui.exe"; WorkingDir: "{app}"; Flags: nowait; Check: CmdLineParamExists('/ZNRELAUNCH')
 
 [Code]
@@ -217,6 +387,7 @@ type
   TIntArray = array of Integer;
 
 var
+  WordSkipped: Boolean;
   RemoveSettings: Boolean;
   ProtectedLibDir: string;
   ProtectAllFolders: Boolean;
@@ -283,6 +454,11 @@ begin
             (GetArrayLength(FindProcesses('zhw.exe', Dir)) > 0);
 end;
 
+function WordRunning: Boolean;
+begin
+  Result := GetArrayLength(FindProcesses('WINWORD.EXE', '')) > 0;
+end;
+
 procedure CloseAppGracefully(const Dir: string);
 var
   Pids: TIntArray;
@@ -322,9 +498,144 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function TestHive: string;
 begin
-  Result := EnsureAppClosed(ExpandConstant('{app}'));
+  Result := GetParam('ZNTESTHIVE');
+end;
+
+function PowerShell: string;
+var Native: string;
+begin
+  Native := ExpandConstant('{win}\Sysnative\WindowsPowerShell\v1.0\powershell.exe');
+  if FileExists(Native) then
+    Result := Native
+  else
+    Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+function RunAddinScript(const Script, ExtraArgs: string): Integer;
+var
+  Args: string;
+begin
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\word\') + Script + '" -AddinDir "' + ExpandConstant('{app}\word\addin') + '"';
+  if TestHive <> '' then Args := Args + ' -TestHive "' + TestHive + '"';
+  if ExtraArgs <> '' then Args := Args + ' ' + ExtraArgs;
+  Log('running powershell ' + Args);
+  if not Exec(PowerShell, Args, ExpandConstant('{app}\word'), SW_HIDE, ewWaitUntilTerminated, Result) then Result := -1;
+  Log('exit code ' + IntToStr(Result));
+end;
+
+function AddinFilesAllowed: Boolean;
+begin
+  Result := not WordSkipped;
+end;
+
+function AddinLauncherRegAllowed: Boolean;
+begin
+  Result := (not WordSkipped) and (TestHive = '');
+end;
+
+procedure StopConnectorHosts(const Dir: string);
+var
+  Pids: TIntArray;
+  i, rc: Integer;
+begin
+  Pids := FindProcesses('zotero-next-host.exe', Dir + '\connector');
+  for i := 0 to GetArrayLength(Pids) - 1 do
+  begin
+    Log('ending connector host process ' + IntToStr(Pids[i]));
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Pids[i]), '', SW_HIDE, ewWaitUntilTerminated, rc);
+  end;
+  if GetArrayLength(Pids) > 0 then Sleep(500);
+end;
+
+function RunConnectorScript(const Script: string): Integer;
+var
+  Dir, Args: string;
+begin
+  Dir := ExpandConstant('{app}\connector');
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Dir + '\' + Script + '" -ManifestDir "' + Dir + '" -HostName "com.zotero_next.connector_host"';
+  if Script = 'install.ps1' then Args := Args + ' -HostExe "' + Dir + '\zotero-next-host.exe"';
+  Log('running powershell ' + Args);
+  if not Exec(PowerShell, Args, Dir, SW_HIDE, ewWaitUntilTerminated, Result) then Result := -1;
+  Log('exit code ' + IntToStr(Result));
+end;
+
+function EnsureWordClosed(const Dir: string): Boolean;
+var
+  r: Integer;
+begin
+  Result := True;
+  if TestHive <> '' then Exit;
+  while WordRunning do
+  begin
+    if IsSilentRun then begin WordSkipped := True; Log('Word is running: the Word add-in is left as it is'); Exit; end;
+    r := MsgBox('Microsoft Word is running, and the Word add-in cannot be changed while it is open.' + #13#10#13#10 +
+                'Close Word, then click Yes to continue.' + #13#10 + 'Click No to leave the Word add-in as it is this time, or Cancel to stop.', mbConfirmation, MB_YESNOCANCEL);
+    if r = IDCANCEL then begin Result := False; Exit; end;
+    if r = IDNO then begin WordSkipped := True; Exit; end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir: string;
+  AddinInvolved: Boolean;
+begin
+  Dir := ExpandConstant('{app}');
+  Result := EnsureAppClosed(Dir);
+  if Result <> '' then Exit;
+  StopConnectorHosts(Dir);
+  AddinInvolved := FileExists(Dir + '\word\uninstall.ps1') or $WordSelectedExpr;
+  if AddinInvolved and (not EnsureWordClosed(Dir)) then Result := 'Setup stopped: Microsoft Word is open.';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  rc: Integer;
+  Selected, ConnSelected: Boolean;
+begin
+  Selected := $WordSelectedExpr;
+  ConnSelected := $ConnSelectedExpr;
+  if CurStep = ssInstall then
+  begin
+    if (not ConnSelected) and FileExists(ExpandConstant('{app}\connector\uninstall.ps1')) then
+    begin
+      WizardForm.StatusLabel.Caption := 'Removing the browser connector...';
+      RunConnectorScript('uninstall.ps1');
+      DelTree(ExpandConstant('{app}\connector'), True, True, True);
+    end;
+    if (not Selected) and (not WordSkipped) and FileExists(ExpandConstant('{app}\word\uninstall.ps1')) then
+    begin
+      WizardForm.StatusLabel.Caption := 'Removing the Word add-in...';
+      RunAddinScript('uninstall.ps1', '');
+      DelTree(ExpandConstant('{app}\word'), True, True, True);
+    end;
+  end;
+  if (CurStep = ssPostInstall) and ConnSelected then
+  begin
+    WizardForm.StatusLabel.Caption := 'Registering the browser connector...';
+    rc := RunConnectorScript('install.ps1');
+    if rc <> 0 then
+    begin
+      Log('browser connector registration failed (' + IntToStr(rc) + ')');
+      if not WizardSilent then
+        MsgBox('Zinc is installed, but the browser connector could not be registered (exit code ' + IntToStr(rc) + ').' + #13#10 +
+               'You can try again with: powershell -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\connector\install.ps1') + '" -ManifestDir "' + ExpandConstant('{app}\connector') + '"', mbError, MB_OK);
+    end;
+  end;
+  if (CurStep = ssPostInstall) and Selected and (not WordSkipped) then
+  begin
+    WizardForm.StatusLabel.Caption := 'Registering the Word add-in...';
+    rc := RunAddinScript('install.ps1', '');
+    if rc <> 0 then
+    begin
+      Log('Word add-in registration failed (' + IntToStr(rc) + ')');
+      if not WizardSilent then
+        MsgBox('Zinc is installed, but the Word add-in could not be registered (exit code ' + IntToStr(rc) + ').' + #13#10 +
+               'You can try again with: powershell -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\word\install.ps1') + '" -AddinDir "' + ExpandConstant('{app}\word\addin') + '"', mbError, MB_OK);
+    end;
+  end;
 end;
 
 function InitializeUninstall(): Boolean;
@@ -334,6 +645,8 @@ begin
   Result := False;
   Msg := EnsureAppClosed(ExpandConstant('{app}'));
   if Msg <> '' then begin if not UninstallSilent then MsgBox(Msg, mbError, MB_OK); Exit; end;
+  StopConnectorHosts(ExpandConstant('{app}'));
+  if FileExists(ExpandConstant('{app}\word\uninstall.ps1')) and (not EnsureWordClosed(ExpandConstant('{app}'))) then Exit;
   if UninstallSilent then
     RemoveSettings := GetParam('REMOVEDATA') <> ''
   else
@@ -457,8 +770,24 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Base: string;
+  Base, Extra: string;
+  rc: Integer;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if FileExists(ExpandConstant('{app}\connector\uninstall.ps1')) then
+    begin
+      rc := RunConnectorScript('uninstall.ps1');
+      if rc <> 0 then Log('browser connector unregistration failed (' + IntToStr(rc) + ')');
+    end;
+    if FileExists(ExpandConstant('{app}\word\uninstall.ps1')) and (not WordSkipped) then
+    begin
+      Extra := '';
+      if RemoveSettings and (GetParam('ZNAPPDATA') = '') then Extra := '-RemoveData';
+      rc := RunAddinScript('uninstall.ps1', Extra);
+      if rc <> 0 then Log('Word add-in unregistration failed (' + IntToStr(rc) + ')');
+    end;
+  end;
   if (CurUninstallStep = usPostUninstall) and RemoveSettings then
   begin
     Base := GetParam('ZNAPPDATA');
@@ -474,7 +803,7 @@ end;
 Set-Content -LiteralPath $IssPath -Value $IssContent -Encoding UTF8
 Write-Host "[package-windows] Generated Inno Setup script: $IssPath"
 
-# 5. Compile Inno Setup installer if ISCC.exe is installed
+# 6. Compile Inno Setup installer if ISCC.exe is installed
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
 $IsccPath = if ($Iscc) { $Iscc.Source } else { $null }
 if (-not $IsccPath) {
