@@ -14,8 +14,13 @@ import { existsSync } from "node:fs";
 
 const ALWAYS_REFUSED = new Set(["file", "javascript", "data", "vbscript", "blob", "about", "chrome", "view-source", "ms-msdt", "search-ms", "ms-officecmd"]);
 const PLAIN = new Set(["http", "https", "mailto"]);
-// programs and scripts (lifecycle.wit shell.open-file): refused by extension, whatever the platform
-const EXECUTABLE = /\.(exe|bat|cmd|com|msi|msp|scr|pif|ps1|psm1|vbs|vbe|js|jse|jar|wsf|wsh|hta|cpl|reg|lnk|url|app|sh|bash|command|appimage|dll|scf|inf|gadget|msc|cmdline|desktop|workflow|action|apk)$/i;
+// lifecycle.wit shell.open-file: only documents, images and plain text are opened, whatever the platform. Everything else (programs,
+// scripts, shortcuts, macro-enabled Office files, unknown types, no extension) is refused.
+const SAFE_EXT = new Set([
+	"pdf", "epub", "txt", "md", "markdown", "csv", "tsv", "json", "xml", "rtf", "tex", "bib", "ris", "log",
+	"png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "svg", "ico",
+	"docx", "xlsx", "pptx", "odt", "ods", "odp",
+]);
 const confirmedSchemes = new Set<string>();
 const MAX_URL = 4096;
 
@@ -40,7 +45,8 @@ export function checkOpenUrl(input: string, allowedSchemes: readonly string[]): 
 }
 
 export function checkFileName(path: string): void {
-	if (EXECUTABLE.test(path)) throw witError("permission-denied", "programs and scripts are never opened");
+	const ext = /\.([A-Za-z0-9]+)$/.exec(path)?.[1]?.toLowerCase();
+	if (!ext || !SAFE_EXT.has(ext)) throw witError("permission-denied", "programs and scripts are never opened");
 }
 
 function allowedSchemes(ctx: HandlerContext): string[] {

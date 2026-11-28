@@ -104,6 +104,8 @@ export interface QuickCopySettings {
 export interface CiteSettings {
 	quickCopy: QuickCopySettings;
 	engine: CiteEngine;
+	/** Read-only, set on GET/PUT /api/cite/settings responses: whether the native Hayagriva backend is loaded. */
+	hayagrivaAvailable?: boolean;
 }
 
 export const DEFAULT_SETTINGS: CiteSettings = {

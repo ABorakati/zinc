@@ -195,7 +195,7 @@ export class CslFormatter {
 		wantBibliography = true,
 		edits: BibliographyEdits = {},
 	): FormatResult {
-		if (this.engine === "hayagriva") return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
+		if (this.engine === "hayagriva" && nativeSlice("CITE")?.hayagrivaFormatDocJson) return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
 		const engine = this.newEngine((id) => items.get(id));
 		const latest = new Map<string, string>();
 		const pre: [string, number][] = [];
@@ -234,7 +234,7 @@ export class CslFormatter {
 		wantBibliography = true,
 		edits: BibliographyEdits = {},
 	): FormatResult {
-		if (this.engine === "hayagriva") return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
+		if (this.engine === "hayagriva" && nativeSlice("CITE")?.hayagrivaFormatDocJson) return this.formatWithHayagriva(citations, items, uncited, wantBibliography, edits);
 		const itemSig = new Map<string, string>();
 		for (const [id, it] of items) itemSig.set(id, JSON.stringify(it));
 		const sig = new Map<string, string>();

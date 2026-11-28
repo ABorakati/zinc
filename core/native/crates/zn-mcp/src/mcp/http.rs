@@ -226,6 +226,9 @@ fn dispatch_single_message(db: &dyn SqlBackend, opts: &McpOptions<'_>, msg: &Val
     }
 }
 
+/// Maximum number of messages accepted in one JSON-RPC batch.
+const MAX_BATCH_LEN: usize = 100;
+
 /// Dispatch a parsed JSON-RPC 2.0 message (object or batch array).
 /// Returns `None` if all messages were notifications (no responses to send).
 pub fn dispatch_jsonrpc_value(
@@ -237,6 +240,13 @@ pub fn dispatch_jsonrpc_value(
         Value::Array(items) => {
             if items.is_empty() {
                 return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request"));
+            }
+            if items.len() > MAX_BATCH_LEN {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: batch exceeds {MAX_BATCH_LEN} messages"),
+                ));
             }
             let responses: Vec<Value> = items
                 .iter()
@@ -343,6 +353,17 @@ mod tests {
             headers,
             body: Some(serde_json::to_vec(&body).unwrap()),
         }
+    }
+
+    #[test]
+    fn oversized_batch_is_rejected() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let batch: Vec<Value> = (0..=MAX_BATCH_LEN)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let resp = handle_mcp(&db, &rpc_req(Value::Array(batch), &[])).unwrap();
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], -32600);
     }
 
     #[test]

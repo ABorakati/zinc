@@ -49,6 +49,39 @@ export interface RequestInitEx {
 }
 
 const MAX_ATTEMPTS = 5;
+const MAX_HOPS = 5;
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+/** Names and literals that point at this machine or a private network (a browser worker cannot load core's netguard, so a small local check). */
+function isPrivateHostName(raw: string): boolean {
+	const h = raw
+		.trim()
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "")
+		.replace(/\.+$/, "");
+	if (!h) return true;
+	if (h === "localhost" || /\.(localhost|local|internal|lan)$/.test(h) || h.endsWith(".home.arpa")) return true;
+	if (h.includes(":")) {
+		const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+		if (v4) return isPrivateHostName(v4[1]!);
+		return h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+	}
+	if (/^[\d.]+$/.test(h) || /^0x/.test(h)) {
+		const p = h.split(".").map(Number);
+		if (p.length !== 4 || p.some((n) => !(n >= 0 && n <= 255))) return true; // odd numeric spellings cannot be told from a private address
+		const [a, b] = p as [number, number];
+		return (
+			a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224
+		);
+	}
+	return false;
+}
+
+function dropCrossOrigin(headers: Record<string, string>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(headers)) if (!/^(zotero-api-key|authorization|cookie|proxy-authorization)$/i.test(k)) out[k] = v;
+	return out;
+}
 
 function retryAfterMs(res: Response, now: number): number {
 	const v = res.headers.get("retry-after");
@@ -113,8 +146,26 @@ export class ZoteroWebClient {
 	 * A request to a host that is not zotero.org's API (the file host a download redirects to, the upload URL the API hands out).
 	 * It goes through the same injected fetch but never carries the API key or the API headers.
 	 */
-	external(url: string | URL, init: RequestInit = {}): Promise<Response> {
-		return this.doFetch(url, init);
+	async external(url: string | URL, init: RequestInit = {}): Promise<Response> {
+		let cur = new URL(url);
+		let method = init.method ?? "GET";
+		let body = init.body;
+		const apiOrigin = new URL(this.base).origin;
+		for (let hop = 0; ; hop++) {
+			// the configured API origin (a local mock in tests) is trusted; any other host must be https and public
+			if (cur.origin !== apiOrigin && (cur.protocol !== "https:" || isPrivateHostName(cur.hostname)))
+				throw new Error(`refusing to fetch ${cur.protocol}//${cur.hostname}: only public https hosts are allowed`);
+			const res = await this.doFetch(cur, { ...init, method, body, redirect: init.redirect === "follow" ? "follow" : "manual" });
+			const loc = res.headers.get("location");
+			if (init.redirect === "manual" || init.redirect === "follow" || !loc || !REDIRECT_STATUS.has(res.status)) return res;
+			await res.body?.cancel();
+			if (hop >= MAX_HOPS) throw new Error("too many redirects");
+			if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+				method = "GET";
+				body = undefined;
+			}
+			cur = new URL(loc, cur);
+		}
 	}
 
 	async request(method: string, path: string, init: RequestInitEx = {}): Promise<Response> {
@@ -124,11 +175,12 @@ export class ZoteroWebClient {
 		for (const [k, v] of Object.entries(init.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
 		const headers: Record<string, string> = { "Zotero-API-Key": key, "Zotero-API-Version": "3", ...init.headers };
 		let res!: Response;
+		const own = init.redirect === undefined; // follow redirects here, so the API key never leaves the API's origin
 		for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 			await this.acquire();
 			try {
 				await this.gate();
-				res = await this.doFetch(url, { method, headers, body: init.body, redirect: init.redirect ?? "follow" });
+				res = await this.send(url, method, headers, init.body, init.redirect ?? "manual", own);
 			} finally {
 				this.release();
 			}
@@ -136,9 +188,35 @@ export class ZoteroWebClient {
 			if (backoff > 0) this.pause(backoff * 1000);
 			if (res.status !== 429 && res.status !== 503) return res;
 			this.pause(retryAfterMs(res, this.now()));
-			await res.body?.cancel();
+			if (attempt < MAX_ATTEMPTS - 1) await res.body?.cancel(); // the final answer keeps its body for the caller
 		}
 		return res;
+	}
+
+	private async send(
+		start: URL,
+		method: string,
+		headers: Record<string, string>,
+		body: BodyInit | undefined,
+		redirect: "manual" | "follow",
+		follow: boolean,
+	): Promise<Response> {
+		let url = start;
+		let hdrs = headers;
+		for (let hop = 0; ; hop++) {
+			const res = await this.doFetch(url, { method, headers: hdrs, body, redirect });
+			const loc = res.headers.get("location");
+			if (!follow || !loc || !REDIRECT_STATUS.has(res.status)) return res;
+			await res.body?.cancel();
+			if (hop >= MAX_HOPS) throw new Error("too many redirects");
+			const next = new URL(loc, url);
+			if (next.origin !== url.origin) hdrs = dropCrossOrigin(hdrs);
+			if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+				method = "GET";
+				body = undefined;
+			}
+			url = next;
+		}
 	}
 }
 

@@ -3,10 +3,11 @@
 // (translators.ts: translatorsDirFor). Nothing else in the data dir is touched.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { listTranslators } from "./translators";
 
 export const DEFAULT_SOURCE = "https://api.github.com/repos/zotero/translators/tarball/master";
+const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // compressed tarball
+const MAX_TAR_BYTES = 256 * 1024 * 1024; // gunzipped
 const MIN_TRANSLATORS = 300; // a source with fewer is not the translators repo; keep what we have
 
 export interface UpdateResult {
@@ -46,9 +47,47 @@ export function readTar(tar: Uint8Array): [string, Uint8Array][] {
 			name = longName;
 			longName = null;
 		}
-		if (type === "0" || type === "") out.push([name, body]);
+		if (type === "0" || type === "") {
+			// a name that could leave the folder (or is not a plain path) is dropped, never written
+			if (/[\\:]/.test(name) || name.startsWith("/") || name.split("/").includes("..")) continue;
+			out.push([name, body]);
+		}
 	}
 	return out;
+}
+
+function concat(chunks: Uint8Array[], total: number): Uint8Array {
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (const c of chunks) {
+		out.set(c, off);
+		off += c.length;
+	}
+	return out;
+}
+
+async function readCapped(body: ReadableStream<Uint8Array> | null, max: number, what: string): Promise<Uint8Array> {
+	if (!body) return new Uint8Array();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	const reader = body.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.length;
+		if (total > max) {
+			void reader.cancel();
+			throw new Error(`${what} is larger than ${max} bytes`);
+		}
+		chunks.push(value);
+	}
+	return concat(chunks, total);
+}
+
+/** Gunzips with a running size check, so a small archive cannot expand without limit. */
+export async function gunzipCapped(gz: Uint8Array, max: number): Promise<Uint8Array> {
+	const stream = new Blob([gz as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
+	return readCapped(stream as ReadableStream<Uint8Array>, max, "unpacked archive");
 }
 
 async function loadSource(source: string): Promise<{ files: Map<string, Uint8Array>; commit: string | null }> {
@@ -64,7 +103,8 @@ async function loadSource(source: string): Promise<{ files: Map<string, Uint8Arr
 		signal: AbortSignal.timeout(120_000),
 	});
 	if (!res.ok) throw new Error(`download failed: HTTP ${res.status} from ${source}`);
-	const tar = gunzipSync(new Uint8Array(await res.arrayBuffer()));
+	const gz = await readCapped(res.body, MAX_DOWNLOAD_BYTES, "download");
+	const tar = await gunzipCapped(gz, MAX_TAR_BYTES);
 	let commit: string | null = null;
 	for (const [path, bytes] of readTar(tar)) {
 		// <repo>-<sha>/<name>.js at the top level of the repo only

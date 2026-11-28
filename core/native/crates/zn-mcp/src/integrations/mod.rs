@@ -101,7 +101,10 @@ impl IntegrationsHost for NativeIntegrationsHost {
         !path.is_empty() && std::path::Path::new(path).exists()
     }
 
-    fn run(&self, cmd: &[&str], _timeout_ms: u64) -> CoreResult<(i32, String)> {
+    fn run(&self, cmd: &[&str], timeout_ms: u64) -> CoreResult<(i32, String)> {
+        use std::io::Read;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
         let Some((prog, args)) = cmd.split_first() else {
             return Err(zn_base::error::CoreError::InvalidInput("empty command".into()));
         };
@@ -113,12 +116,47 @@ impl IntegrationsHost for NativeIntegrationsHost {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = command
-            .output()
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
             .map_err(|e| zn_base::error::CoreError::Io(e.to_string()))?;
-        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&out.stderr));
-        Ok((out.status.code().unwrap_or(1), combined.trim().to_owned()))
+        fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            })
+        }
+        let out_h = drain(child.stdout.take());
+        let err_h = drain(child.stderr.take());
+
+        let limit = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        let deadline = Instant::now() + Duration::from_millis(limit);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(zn_base::error::CoreError::Io(format!(
+                        "command timed out after {limit} ms: {}",
+                        cmd.first().copied().unwrap_or("")
+                    )));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(zn_base::error::CoreError::Io(e.to_string())),
+            }
+        };
+        let stdout = out_h.join().unwrap_or_default();
+        let stderr = err_h.join().unwrap_or_default();
+        let mut combined = String::from_utf8_lossy(&stdout).into_owned();
+        combined.push_str(&String::from_utf8_lossy(&stderr));
+        Ok((status.code().unwrap_or(1), combined.trim().to_owned()))
     }
 
     fn spawn_detached(&self, cmd: &[&str]) -> CoreResult<()> {

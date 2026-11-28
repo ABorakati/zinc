@@ -369,18 +369,15 @@ pub fn is_integration_origin_with(origin: Option<&str>, extra_origins: Option<&s
         return true;
     }
     // /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/i
-    if origin.len() > "https://".len() && origin[..8].eq_ignore_ascii_case("https://") {
-        let host = &origin[8..];
-        let suffix = "-script.googleusercontent.com";
-        if host.len() > suffix.len()
-            && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    // Byte-based so non-ASCII input can never hit a char-boundary panic.
+    let ob = origin.as_bytes();
+    if ob.len() > 8 && ob[..8].eq_ignore_ascii_case(b"https://") {
+        let host = &ob[8..];
+        let suffix = b"-script.googleusercontent.com";
+        if host.len() > suffix.len() && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
         {
             let prefix = &host[..host.len() - suffix.len()];
-            if !prefix.is_empty()
-                && prefix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !prefix.is_empty() && prefix.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
                 return true;
             }
         }
@@ -1580,6 +1577,15 @@ pub fn route_connector_api(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> Option<A
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integration_origin_non_ascii_does_not_panic() {
+        assert!(!is_integration_origin_with(Some("a\u{20ac}\u{20ac}\u{20ac}"), None));
+        assert!(!is_integration_origin_with(Some("https:/\u{20ac}\u{20ac}x"), None));
+        assert!(!is_integration_origin_with(Some("https://\u{20ac}-script.googleusercontent.com"), None));
+        assert!(is_integration_origin_with(Some("HTTPS://abc-1-script.googleusercontent.com"), None));
+    }
+
     use zn_db::db::collections::{create_collection, CreateCollectionOptions};
     use zn_db::db::items::{get_item_detail, patch_item_at};
     use zn_db::db::rusqlite_backend::RusqliteBackend;

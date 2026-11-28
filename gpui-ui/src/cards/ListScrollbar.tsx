@@ -78,7 +78,15 @@ export function ListScrollbar(p: ListScrollbarProps): JSX.Element {
 		p.scrollTo(row);
 	};
 	const scheduleRow = (row: number) => {
-		if (row === lastRow) return;
+		if (row === lastRow) {
+			// back on the row already shown (A -> B -> A): drop the stale pending B so it is not emitted later
+			pendingRow = null;
+			if (moveTimer) {
+				clearTimeout(moveTimer);
+				moveTimer = undefined;
+			}
+			return;
+		}
 		pendingRow = row;
 		const elapsed = performance.now() - lastEmitAt;
 		if (elapsed >= DRAG_FRAME_MS && !moveTimer) {

@@ -95,11 +95,24 @@ impl TempSqliteFile {
     fn create(bytes: &[u8]) -> Result<Self, ImportError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "znh-browser-import-{}-{n}.sqlite",
+            "znh-browser-import-{}-{n}-{nanos:x}.sqlite",
             std::process::id()
         ));
-        fs::write(&path, bytes).map_err(|e| ImportError::new(e.to_string(), 500))?;
+        // create_new: never follow/overwrite a pre-planted file or symlink.
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| ImportError::new(e.to_string(), 500))?;
+        std::io::Write::write_all(&mut f, bytes).map_err(|e| {
+            let _ = fs::remove_file(&path);
+            ImportError::new(e.to_string(), 500)
+        })?;
         Ok(Self { path })
     }
 }
@@ -499,6 +512,10 @@ fn merge(
 
             let folder = Path::new(&root).join(&key);
             let existed = folder.exists();
+            // Register before writing so a failed write still rolls the partial folder back.
+            if !existed {
+                made.push(folder);
+            }
             for e in entries {
                 let rel_path = format!("{key}/{}", e.rel);
                 let Some(target) = entry_target(&root, &rel_path) else {
@@ -511,9 +528,6 @@ fn merge(
                 fs::write(&target, e.data).map_err(|err| CoreError::Io(err.to_string()))?;
                 file_count += 1;
                 file_bytes += e.data.len() as u64;
-            }
-            if !existed {
-                made.push(folder);
             }
             let target = entry_target(&root, &format!("{key}/{}", main_entry.rel));
             attachment_path.insert(key, target);

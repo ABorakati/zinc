@@ -614,7 +614,7 @@ async function prepareLocales(store: StyleStore, requested: string | undefined, 
 export async function formatItems(store: StyleStore, input: FormatInput): Promise<Record<CiteFormat, string | undefined>> {
 	const { xml, defaultLocale } = await store.resolveStyle(input.style);
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
-	if ((input.engine ?? "citeproc") === "hayagriva") {
+	if ((input.engine ?? "citeproc") === "hayagriva" && isHayagrivaAvailable()) {
 		const native = nativeSlice("CITE");
 		if (!native?.hayagrivaFormatJson) {
 			throw new HttpError(
@@ -671,7 +671,7 @@ export async function previewItems(
 ): Promise<PreviewResult> {
 	const { xml, defaultLocale } = await store.resolveStyle(input.style, 0, "preview");
 	const { lang, locales } = await prepareLocales(store, input.locale, defaultLocale);
-	if ((input.engine ?? "citeproc") === "hayagriva") {
+	if ((input.engine ?? "citeproc") === "hayagriva" && Boolean(nativeSlice("CITE")?.hayagrivaPreviewJson)) {
 		const native = nativeSlice("CITE");
 		if (!native?.hayagrivaPreviewJson) {
 			throw new HttpError(

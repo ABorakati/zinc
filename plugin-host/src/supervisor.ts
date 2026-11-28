@@ -499,11 +499,13 @@ export function createPluginSupervisor(opts: SupervisorOptions = {}): PluginSupe
 			case "plugin-exit": {
 				const r = plugins.get(m.plugin);
 				if (r) {
+					const wasRunning = r.wantRunning || r.status === "running" || r.status === "starting";
 					r.wantRunning = false;
 					if (m.kind === "timeout") {
 						if (r.status !== "disabled") setStatus(r, "disabled", m.message);
 						sendRaw({ t: "unload", id: nextId++, plugin: m.plugin }); // the host keeps no dead instance of it
 						void table.dropPlugin(zincContext(r));
+						if (m.restartable) reloadAfterTimeout(r, wasRunning);
 					} else if (r.status !== "disabled") {
 						setStatus(r, "failed", m.message);
 						void table.dropPlugin(zincContext(r));
@@ -716,6 +718,25 @@ export function createPluginSupervisor(opts: SupervisorOptions = {}): PluginSupe
 		if (prefix && r.status !== "disabled") {
 			setStatus(r, "failed", `${prefix}: ${describe(res.error)}`);
 		}
+	}
+
+	/**
+	 * A timeout the host reports as restartable (fewer than 3 within 10 minutes) loads the plugin again after a short pause,
+	 * so one slow call under load does not leave it disabled until a manual reload. Traps and repeated timeouts stay disabled.
+	 */
+	function reloadAfterTimeout(r: Record_, wasRunning: boolean) {
+		setTimeout(() => {
+			if (shuttingDown || failed || plugins.get(r.id) !== r || r.status !== "disabled") return;
+			void chain(gates, r.id, async () => {
+				try {
+					setStatus(r, "loading");
+					await loadRecord(r);
+					if (wasRunning) await startRecord(r, "app-startup");
+				} catch (e) {
+					if (r.status !== "disabled") setStatus(r, "failed", `reload after a timeout failed: ${(e as Error).message}`);
+				}
+			}).catch(() => {});
+		}, 1000);
 	}
 
 	async function startRecord(r: Record_, why: string, previousVersion?: string) {

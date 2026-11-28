@@ -200,6 +200,9 @@ function ViewToggle() {
 /** Registered app actions of a toolbar menu ("tools" wrench / "add" +). Collapsed while the menu has no entries. */
 function ActionMenu(p: { menu: "add" | "tools" }) {
 	const list = createMemo(() => appActions().filter((a) => a.menu === p.menu && (a.when?.() ?? true)));
+	// The features (and so the add actions) register after the first page of items is painted (start.tsx). Add stays in place
+	// from the first frame in an editable library instead of popping in a moment later; it is hidden only where nothing can be added.
+	const shown = () => list().length > 0 || (p.menu === "add" && store.canEdit());
 	const items = (): MenuItem[] =>
 		list().map((a) => ({
 			label: typeof a.label === "function" ? a.label() : a.label,
@@ -208,7 +211,7 @@ function ActionMenu(p: { menu: "add" | "tools" }) {
 			onSelect: () => a.run(),
 		}));
 	return (
-		<div style={{ display: "flex", flexDirection: "row", marginLeft: 10, ...(list().length ? {} : HIDDEN) }}>
+		<div style={{ display: "flex", flexDirection: "row", marginLeft: 10, ...(shown() ? {} : HIDDEN) }}>
 			<DropdownMenu
 				items={items}
 				align="end"

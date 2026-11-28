@@ -46,7 +46,14 @@ fn resolve_attachment_path(
             .as_deref()
             .and_then(|p| from_relative_attachment_path(p, base_attach));
     }
-    let name = a.path.as_deref().and_then(|p| p.strip_prefix("storage:"));
+    if !super::is_safe_item_key(&item.key) {
+        return None;
+    }
+    let name = a
+        .path
+        .as_deref()
+        .and_then(|p| p.strip_prefix("storage:"))
+        .filter(|n| super::is_safe_relative_path(n));
     name.map(|n| join_path(storage_dir, &[&item.key, n]))
 }
 

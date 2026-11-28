@@ -569,10 +569,19 @@ fn parse_qualified_url(raw: &str) -> Option<QualifiedUrl> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(q) = QualifiedUrl::from_str(trimmed) {
-        return Some(q);
+    if crate::render::is_safe_link_scheme(trimmed) {
+        if let Ok(q) = QualifiedUrl::from_str(trimmed) {
+            return Some(q);
+        }
     }
-    if !trimmed.contains("://") {
+    // Scheme-less input (`example.org/x`) gets https; any other explicit scheme
+    // (`javascript:`, `data:`, `file:` ...) is rejected.
+    let has_other_scheme = trimmed
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|h| h.contains(':') && !h.contains('.') || h.contains("://"))
+        || trimmed.contains("://");
+    if !has_other_scheme {
         let with_scheme = format!("https://{trimmed}");
         if let Ok(q) = QualifiedUrl::from_str(&with_scheme) {
             return Some(q);
@@ -782,7 +791,7 @@ fn json_to_i32(v: &Value) -> Option<i32> {
 fn parse_season_value(v: &Value) -> Option<Season> {
     match v {
         Value::Number(n) => {
-            let num = n.as_u64()? as u8;
+            let num = u8::try_from(n.as_u64()?).ok()?;
             if (1..=4).contains(&num) {
                 Season::try_from_csl_number(num).ok()
             } else if (21..=24).contains(&num) {
@@ -812,9 +821,20 @@ fn parse_season_value(v: &Value) -> Option<Season> {
     }
 }
 
+/// Parse an ISO-like date, rejecting strings whose leading number is not a 4-digit year
+/// (so a stray `3` or `12` fragment is never read as the year 3 / 12).
+fn date_from_iso(s: &str) -> Option<Date> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if digits != 4 {
+        return None;
+    }
+    Date::from_str(s).ok()
+}
+
 fn parse_date_string(raw: &str, approximate: bool, explicit_season: Option<Season>) -> Option<Date> {
     // Direct ISO parsing via Hayagriva (`YYYY-MM-DD`, `YYYY-MM`, `YYYY`)
-    if let Ok(mut d) = Date::from_str(raw) {
+    if let Some(mut d) = date_from_iso(raw) {
         d.approximate |= approximate;
         if d.season.is_none() {
             d.season = explicit_season;
@@ -825,7 +845,7 @@ fn parse_date_string(raw: &str, approximate: bool, explicit_season: Option<Seaso
     // Handle range like "2019-2020" or "2019/2020" -> take start date
     for sep in ['–', '—', '/'] {
         if let Some((a, _)) = raw.split_once(sep) {
-            if let Ok(mut d) = Date::from_str(a.trim()) {
+            if let Some(mut d) = date_from_iso(a.trim()) {
                 d.approximate |= approximate;
                 if d.season.is_none() {
                     d.season = explicit_season;
@@ -988,6 +1008,15 @@ impl InlineTag {
 /// `<span style="font-variant:small-caps">`, `<span class="nocase">`) and HTML entities
 /// into a `ChunkedString` without interpreting `{`, `}`, `$`, `\` as Hayagriva control chars.
 pub fn html_to_chunked_string(input: &str) -> ChunkedString {
+    // Strip our private-use sentinel characters so user text cannot forge formatting.
+    let cleaned: String;
+    let input = if input.chars().any(is_inline_marker) {
+        cleaned = input.chars().filter(|c| !is_inline_marker(*c)).collect();
+        cleaned.as_str()
+    } else {
+        input
+    };
+
     // Fast path: no HTML tags or entities
     if !input.contains('<') && !input.contains('&') {
         let mut cs = ChunkedString::new();
@@ -997,10 +1026,11 @@ pub fn html_to_chunked_string(input: &str) -> ChunkedString {
 
     let mut cs = ChunkedString::new();
     let mut stack: Vec<(String, InlineTag)> = Vec::new();
+    let mut verbatim_depth: usize = 0;
     let mut rest = input;
 
-    let current_kind = |stack: &[(String, InlineTag)]| -> ChunkKind {
-        if stack.iter().any(|(_, t)| t.is_verbatim()) {
+    let kind = |verbatim_depth: usize| -> ChunkKind {
+        if verbatim_depth > 0 {
             ChunkKind::Verbatim
         } else {
             ChunkKind::Normal
@@ -1012,60 +1042,55 @@ pub fn html_to_chunked_string(input: &str) -> ChunkedString {
             if lt > 0 {
                 let text = decode_html_entities(&rest[..lt]);
                 if !text.is_empty() {
-                    cs.push_str(&text, current_kind(&stack));
+                    cs.push_str(&text, kind(verbatim_depth));
                 }
             }
             rest = &rest[lt..];
 
-            // Find matching `>` for an HTML tag (must start with `<[a-zA-Z/]` to avoid eating `a < b`).
             let bytes = rest.as_bytes();
             let looks_like_tag = bytes.len() >= 2
                 && (bytes[1].is_ascii_alphabetic() || bytes[1] == b'/');
             if looks_like_tag {
                 if let Some(gt) = rest.find('>') {
-                    let tag_raw = &rest[1..gt];
-                    rest = &rest[gt + 1..];
-
-                    let trimmed = tag_raw.trim();
-                    if let Some(close_name) = trimmed.strip_prefix('/') {
-                        let name = close_name
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
-                            let (_, tag) = stack.remove(pos);
-                            if let Some(m) = tag.close_marker() {
-                                cs.push_char(m, current_kind(&stack));
+                    if let Some((closing, name, attrs, self_closing)) =
+                        parse_known_tag(&rest[1..gt])
+                    {
+                        rest = &rest[gt + 1..];
+                        if closing {
+                            if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
+                                // Close everything above `pos` too, keeping markers balanced.
+                                while stack.len() > pos {
+                                    let (_, tag) = stack.pop().expect("len > pos");
+                                    if tag.is_verbatim() {
+                                        verbatim_depth -= 1;
+                                    }
+                                    if let Some(m) = tag.close_marker() {
+                                        cs.push_char(m, kind(verbatim_depth));
+                                    }
+                                }
                             }
-                        }
-                    } else {
-                        let self_closing = trimmed.ends_with('/');
-                        let inner = trimmed.trim_end_matches('/').trim();
-                        let (name_raw, attrs) = match inner.find(char::is_whitespace) {
-                            Some(idx) => (&inner[..idx], inner[idx..].trim()),
-                            None => (inner, ""),
-                        };
-                        let name = name_raw.to_ascii_lowercase();
-                        let tag = classify_open_tag(&name, attrs);
-                        if !self_closing {
+                        } else if !self_closing && stack.len() < MAX_TAG_DEPTH {
+                            let tag = classify_open_tag(&name, attrs);
                             if let Some(m) = tag.open_marker() {
-                                cs.push_char(m, current_kind(&stack));
+                                cs.push_char(m, kind(verbatim_depth));
+                            }
+                            if tag.is_verbatim() {
+                                verbatim_depth += 1;
                             }
                             stack.push((name, tag));
                         }
+                        continue;
                     }
-                    continue;
                 }
             }
 
-            // Not a valid tag — treat literal `<` as text.
-            cs.push_char('<', current_kind(&stack));
+            // Not a recognised tag: treat the literal `<` as text.
+            cs.push_char('<', kind(verbatim_depth));
             rest = &rest[1..];
         } else {
             let text = decode_html_entities(rest);
             if !text.is_empty() {
-                cs.push_str(&text, current_kind(&stack));
+                cs.push_str(&text, kind(verbatim_depth));
             }
             break;
         }
@@ -1079,6 +1104,36 @@ pub fn html_to_chunked_string(input: &str) -> ChunkedString {
     }
 
     cs
+}
+
+/// Maximum nesting of inline tags honoured; deeper tags are dropped (their text is kept).
+const MAX_TAG_DEPTH: usize = 64;
+
+/// A recognised inline tag: `(is_closing, lowercase name, attributes, self_closing)`.
+fn parse_known_tag(tag_raw: &str) -> Option<(bool, String, &str, bool)> {
+    let trimmed = tag_raw.trim();
+    let (closing, body) = match trimmed.strip_prefix('/') {
+        Some(b) => (true, b.trim()),
+        None => (false, trimmed),
+    };
+    let self_closing = !closing && body.ends_with('/');
+    let body = body.trim_end_matches('/').trim();
+    let (name_raw, attrs) = match body.find(char::is_whitespace) {
+        Some(idx) => (&body[..idx], body[idx..].trim()),
+        None => (body, ""),
+    };
+    let name = name_raw.to_ascii_lowercase();
+    match name.as_str() {
+        // Plain formatting tags carry no attributes (`A<b and C>d` is text, not a tag).
+        "i" | "b" | "em" | "strong" | "sup" | "sub" | "sc" if attrs.is_empty() => {
+            Some((closing, name, attrs, self_closing))
+        }
+        "span" if closing && attrs.is_empty() => Some((true, name, attrs, false)),
+        "span" if !closing && (attrs.is_empty() || attrs.contains('=')) => {
+            Some((false, name, attrs, self_closing))
+        }
+        _ => None,
+    }
 }
 
 fn classify_open_tag(name: &str, attrs: &str) -> InlineTag {
@@ -1139,12 +1194,12 @@ pub fn decode_html_entities(s: &str) -> String {
 fn decode_single_entity(ent: &str) -> Option<String> {
     if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
         let cp = u32::from_str_radix(hex, 16).ok()?;
-        let ch = char::from_u32(cp)?;
+        let ch = char::from_u32(cp).filter(|c| !is_inline_marker(*c))?;
         return Some(ch.to_string());
     }
     if let Some(dec) = ent.strip_prefix('#') {
         let cp = dec.parse::<u32>().ok()?;
-        let ch = char::from_u32(cp)?;
+        let ch = char::from_u32(cp).filter(|c| !is_inline_marker(*c))?;
         return Some(ch.to_string());
     }
     match ent.to_ascii_lowercase().as_str() {
@@ -1161,5 +1216,61 @@ fn decode_single_entity(ent: &str) -> Option<String> {
         "ldquo" => Some("\u{201C}".to_owned()),
         "rdquo" => Some("\u{201D}".to_owned()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn text_of(cs: &ChunkedString) -> String {
+        cs.0.iter().map(|c| c.value.as_str()).collect()
+    }
+
+    #[test]
+    fn unknown_tags_survive_as_text() {
+        assert_eq!(text_of(&html_to_chunked_string("A<b and C>d")), "A<b and C>d");
+        assert_eq!(text_of(&html_to_chunked_string("x <foo>y</foo>")), "x <foo>y</foo>");
+    }
+
+    #[test]
+    fn known_tags_become_markers() {
+        let t = text_of(&html_to_chunked_string("a <i>b</i>"));
+        assert_eq!(t, format!("a {MARK_ITALIC_OPEN}b{MARK_ITALIC_CLOSE}"));
+    }
+
+    #[test]
+    fn sentinel_chars_are_stripped_and_entities_rejected() {
+        let t = text_of(&html_to_chunked_string("a\u{E010}b &#xE011; &#57360;c"));
+        assert!(!t.chars().any(is_inline_marker), "{t:?}");
+        assert_eq!(decode_single_entity("#xE010"), None);
+        assert_eq!(decode_single_entity("#57361"), None);
+    }
+
+    #[test]
+    fn deep_nesting_is_capped_without_panic() {
+        let s = "<i>".repeat(10_000) + "x" + &"</i>".repeat(10_000);
+        let t = text_of(&html_to_chunked_string(&s));
+        assert!(t.contains('x'));
+    }
+
+    #[test]
+    fn season_out_of_range_is_none() {
+        assert!(parse_season_value(&json!(257)).is_none());
+        assert!(parse_season_value(&json!(2)).is_some());
+    }
+
+    #[test]
+    fn short_fragments_are_not_years() {
+        assert!(parse_date_string("3/4/2020", false, None).map(|d| d.year) != Some(3));
+        assert!(date_from_iso("12").is_none());
+        assert_eq!(date_from_iso("2019").map(|d| d.year), Some(2019));
+    }
+
+    #[test]
+    fn unsafe_urls_rejected() {
+        assert!(parse_qualified_url("javascript:alert(1)").is_none());
+        assert!(parse_qualified_url("https://example.org/a").is_some());
     }
 }

@@ -888,6 +888,7 @@ impl L10nManager {
                                 messages: &bundle.res.messages,
                                 terms: &bundle.res.terms,
                                 on_error: &mut on_err,
+                                budget: fluent::FormatBudget::default(),
                             };
                             let text = fluent::format_message(&mut fctx, id, args);
                             for msg in errs {
@@ -1411,14 +1412,27 @@ pub fn clean_issn(text: &str) -> Option<String> {
     }
 }
 
+/// Largest string a native util function will process (guards super-linear/huge-allocation paths).
+const MAX_NATIVE_STRING: usize = 8 << 20;
+
+fn check_str_len(what: &str, s: &str) -> Result<()> {
+    if s.len() > MAX_NATIVE_STRING {
+        bail!("{what}: string argument too large ({} bytes, max {MAX_NATIVE_STRING})", s.len());
+    }
+    Ok(())
+}
+
 fn strip_tag_blocks_ci(input: &str, tag: &str) -> String {
     let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
+    // Once a closing tag is known to be absent past some position it is absent for every later opener too.
+    let mut no_close = false;
     while i < input.len() {
         let rest = &input[i..];
-        if rest.len() >= open_pat.len()
+        if !no_close
+            && rest.len() >= open_pat.len()
             && rest.is_char_boundary(open_pat.len())
             && rest[..open_pat.len()].eq_ignore_ascii_case(&open_pat)
             && rest.as_bytes().get(open_pat.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>' || *c == b'/')
@@ -1440,6 +1454,7 @@ fn strip_tag_blocks_ci(input: &str, tag: &str) -> String {
                 i = end;
                 continue;
             }
+            no_close = true;
         }
         let ch = rest.chars().next().unwrap();
         out.push(ch);
@@ -1487,9 +1502,10 @@ pub fn html_to_text(html: &str) -> String {
     // Process tags cleanly in a single pass
     let mut no_tags = String::with_capacity(s2.len());
     let mut i = 0;
+    let mut no_gt = false; // no '>' remains past this point, so later '<' can't close either
     while i < s2.len() {
         let rest = &s2[i..];
-        if rest.starts_with('<') {
+        if rest.starts_with('<') && !no_gt {
             if let Some(gt) = rest.find('>') {
                 let inside = rest[1..gt].trim();
                 let lower = inside.to_ascii_lowercase();
@@ -1507,6 +1523,7 @@ pub fn html_to_text(html: &str) -> String {
                 i += gt + 1;
                 continue;
             }
+            no_gt = true;
         }
         let ch = rest.chars().next().unwrap();
         no_tags.push(ch);
@@ -1939,6 +1956,7 @@ pub async fn call(
             let (Some(Val::Enum(alg)), Some(Val::List(items))) = (params.first(), params.get(1)) else {
                 bail!("util.hash: bad arguments");
             };
+            crate::conv::check_bytes_len(items.len())?;
             let mut bytes = Vec::with_capacity(items.len());
             for item in items {
                 if let Val::U8(b) = item {
@@ -1956,32 +1974,38 @@ pub async fn call(
         }
         ("util", "clean-doi") => {
             let Some(Val::String(t)) = params.first() else { bail!("util.clean-doi: bad arguments") };
+            check_str_len("util.clean-doi", t)?;
             results[0] = Val::Option(clean_doi(t).map(|s| Box::new(Val::String(s))));
         }
         ("util", "clean-isbn") => {
             let (Some(Val::String(t)), Some(Val::Bool(to13))) = (params.first(), params.get(1)) else {
                 bail!("util.clean-isbn: bad arguments");
             };
+            check_str_len("util.clean-isbn", t)?;
             results[0] = Val::Option(clean_isbn(t, *to13).map(|s| Box::new(Val::String(s))));
         }
         ("util", "clean-issn") => {
             let Some(Val::String(t)) = params.first() else { bail!("util.clean-issn: bad arguments") };
+            check_str_len("util.clean-issn", t)?;
             results[0] = Val::Option(clean_issn(t).map(|s| Box::new(Val::String(s))));
         }
         ("util", "html-to-text") => {
             let Some(Val::String(h)) = params.first() else { bail!("util.html-to-text: bad arguments") };
+            check_str_len("util.html-to-text", h)?;
             results[0] = Val::String(html_to_text(h));
         }
         ("util", "text-to-html") => {
             let (Some(Val::String(t)), Some(Val::Bool(single))) = (params.first(), params.get(1)) else {
                 bail!("util.text-to-html: bad arguments");
             };
+            check_str_len("util.text-to-html", t)?;
             results[0] = Val::String(text_to_html(t, *single));
         }
         ("util", "capitalize-title") => {
             let (Some(Val::String(t)), Some(Val::Bool(force))) = (params.first(), params.get(1)) else {
                 bail!("util.capitalize-title: bad arguments");
             };
+            check_str_len("util.capitalize-title", t)?;
             results[0] = Val::String(capitalize_title(t, *force));
         }
 
@@ -1994,6 +2018,17 @@ pub async fn call(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn html_scans_are_linear_on_unterminated_input() {
+        let start = Instant::now();
+        let a = "<script ".repeat(200_000);
+        assert_eq!(html_to_text(&a), a.trim());
+        let b = "<".repeat(200_000);
+        assert_eq!(html_to_text(&b), b);
+        assert!(start.elapsed().as_secs() < 5);
+        assert!(check_str_len("t", &"a".repeat(MAX_NATIVE_STRING + 1)).is_err());
+    }
 
     #[test]
     fn html_to_text_survives_text_after_an_ampersand() {

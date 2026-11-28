@@ -639,7 +639,7 @@ pub fn decode_entities(s: &str) -> String {
     let b = s.as_bytes();
     while i < b.len() {
         if b[i] == b'&'
-            && let Some(rel) = s[i..].find(';')
+            && let Some(rel) = b[i..(i + 34).min(b.len())].iter().position(|&c| c == b';')
         {
             let e = &s[i + 1..i + rel];
             if let Some(hex) = e.strip_prefix("#x").or_else(|| e.strip_prefix("#X"))

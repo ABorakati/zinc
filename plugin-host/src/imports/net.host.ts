@@ -24,7 +24,11 @@ const MAX_REDIRECTS = 20;
 const DEFAULT_TIMEOUT = 30_000;
 const HARD_TIMEOUT = 10 * 60_000;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
-const MAX_MAX_BYTES = 512 * 1024 * 1024;
+const MAX_MAX_BYTES = 256 * 1024 * 1024;
+/** Response bytes one plugin may hold in flight at once, across all its running send / send-many calls. */
+const PLUGIN_INFLIGHT_BUDGET = 256 * 1024 * 1024;
+/** The longest a Retry-After (or a configured delay) may make a retry wait. */
+const MAX_RETRY_WAIT_MS = 60_000;
 const FORBIDDEN_HEADERS = /^(host|content-length|connection|cookie|proxy-.*|sec-.*|transfer-encoding|upgrade|te|keep-alive)$/i;
 const METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 
@@ -286,7 +290,50 @@ function responseRecord(res: Response, url: string, body: Uint8Array) {
 	return { status: res.status, statusText: res.statusText, url, headers: headersOf(res), body };
 }
 
-async function readCapped(ex: Exchange, cap: number): Promise<Uint8Array> {
+const inflight = new Map<string, number>(); // plugin -> response bytes held by running calls
+
+/** Bytes a call holds from the plugin's in-flight budget; `release` gives them all back when the call ends. */
+interface Budget {
+	add(n: number): void;
+	release(): void;
+}
+function newBudget(ctx: HandlerContext): Budget {
+	let held = 0;
+	return {
+		add(n) {
+			held += n;
+			inflight.set(ctx.pluginId, (inflight.get(ctx.pluginId) ?? 0) + n);
+			if ((inflight.get(ctx.pluginId) ?? 0) > PLUGIN_INFLIGHT_BUDGET) throw netError("too-large");
+		},
+		release() {
+			const left = (inflight.get(ctx.pluginId) ?? 0) - held;
+			held = 0;
+			if (left > 0) inflight.set(ctx.pluginId, left);
+			else inflight.delete(ctx.pluginId);
+		},
+	};
+}
+
+/** A retry wait that a `cancel` with the request's cancel-key ends early. */
+function waitCancellable(ctx: HandlerContext, key: string | undefined, ms: number): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const ac = new AbortController();
+		let m = cancels.get(ctx.pluginId);
+		const registered = !!key && !(m?.has(key));
+		if (registered) {
+			if (!m) cancels.set(ctx.pluginId, (m = new Map()));
+			m.set(key!, ac);
+		}
+		const finish = () => {
+			clearTimeout(t);
+			if (registered) cancels.get(ctx.pluginId)?.delete(key!);
+		};
+		const t = setTimeout(() => (finish(), resolve()), ms);
+		ac.signal.addEventListener("abort", () => (finish(), reject(netError("cancelled"))));
+	});
+}
+
+async function readCapped(ex: Exchange, cap: number, budget?: Budget): Promise<Uint8Array> {
 	const len = Number(ex.res.headers.get("content-length") ?? NaN);
 	if (Number.isFinite(len) && len > cap) {
 		ex.controller.abort();
@@ -304,7 +351,13 @@ async function readCapped(ex: Exchange, cap: number): Promise<Uint8Array> {
 				ex.controller.abort();
 				throw netError("too-large");
 			}
-			chunks.push(value);
+			try {
+					budget?.add(value.byteLength);
+				} catch (e) {
+					ex.controller.abort();
+					throw e;
+				}
+				chunks.push(value);
 		}
 	}
 	if (chunks.length === 1) return chunks[0];
@@ -322,7 +375,16 @@ const okStatus = (req: Req, status: number) => (req.successCodes === undefined |
 const capOf = (req: Req) => Math.min(Number(req.maxResponseBytes ?? BigInt(DEFAULT_MAX_BYTES)), MAX_MAX_BYTES);
 
 /** One request with the retry policy; returns the response record or throws a net-error. */
-async function send(ctx: HandlerContext, req: Req) {
+async function send(ctx: HandlerContext, req: Req, budget?: Budget) {
+	const own = budget ?? newBudget(ctx);
+	try {
+		return await sendInner(ctx, req, own);
+	} finally {
+		if (!budget) own.release();
+	}
+}
+
+async function sendInner(ctx: HandlerContext, req: Req, budget: Budget) {
 	const retry = req.retry;
 	const delays = retry?.delaysMs ?? [];
 	let waited = 0;
@@ -330,17 +392,17 @@ async function send(ctx: HandlerContext, req: Req) {
 		let ex: Exchange | undefined;
 		try {
 			ex = await exchange(ctx, req);
-			const body = await readCapped(ex, capOf(req));
+			const body = await readCapped(ex, capOf(req), budget);
 			const rec = responseRecord(ex.res, ex.url, body);
 			const throttle = ex.res.status === 429 || ex.res.status === 503;
 			const retryable = ex.res.status >= 500 || ex.res.status === 429;
 			ex.done();
 			if (retryable && attempt < delays.length && !(throttle && retry?.surfaceThrottle && ex.res.headers.has("retry-after"))) {
 				const ra = Number(ex.res.headers.get("retry-after"));
-				const wait = Number.isFinite(ra) && ra > 0 ? ra * 1000 : delays[attempt];
+				const wait = Math.min(Number.isFinite(ra) && ra > 0 ? ra * 1000 : delays[attempt], MAX_RETRY_WAIT_MS);
 				if (waited + wait <= (retry?.maxTotalMs || Infinity)) {
 					waited += wait;
-					await new Promise((r) => setTimeout(r, wait));
+					await waitCancellable(ctx, req.cancelKey, wait);
 					continue;
 				}
 			}
@@ -351,8 +413,9 @@ async function send(ctx: HandlerContext, req: Req) {
 			const err = e instanceof WitError ? e : classify(e, ex?.flags ?? { timedOut: false, cancelled: false });
 			const tag = (err.payload as { tag: string }).tag;
 			if ((tag === "connection" || tag === "dns") && attempt < delays.length && waited + delays[attempt] <= (retry?.maxTotalMs || Infinity)) {
-				waited += delays[attempt];
-				await new Promise((r) => setTimeout(r, delays[attempt]));
+				const w = Math.min(delays[attempt], MAX_RETRY_WAIT_MS);
+				waited += w;
+				await waitCancellable(ctx, req.cancelKey, w);
 				continue;
 			}
 			throw err;
@@ -376,14 +439,19 @@ export default defineHandler({
 		async "send-many"(ctx, reqs: Req[]) {
 			if (reqs.length > 16) throw netError("other", "at most 16 requests per call");
 			// result<..., net-error> per entry, in the jco shape of a list of results: { tag: "ok", val } | { tag: "err", val }
-			return Promise.all(
+			const budget = newBudget(ctx); // the bodies of every entry are held until the whole list is returned
+			try {
+			return await Promise.all(
 				reqs.map((r) =>
-					send(ctx, r).then(
+					send(ctx, r, budget).then(
 						(val) => ({ tag: "ok", val }),
 						(e: any) => ({ tag: "err", val: e?.payload ?? { tag: "other", val: String(e?.message ?? e) } }),
 					),
 				),
 			);
+			} finally {
+				budget.release();
+			}
 		},
 
 		async download(ctx, req: Req, dest: PathRef, options: { onConflict?: string; createParents?: boolean; inactivityTimeoutMs?: number; reportProgress?: boolean }) {
@@ -435,7 +503,7 @@ export default defineHandler({
 						reset = setTimeout(() => ((ex.flags.timedOut = true), ex.controller.abort()), options.inactivityTimeoutMs ?? 30_000);
 						bytes += value!.byteLength;
 						if (bytes > cap) throw netError("too-large");
-						if (r.root === "data" && bytes > len) checkQuota(r, value!.byteLength);
+						if ((r.root === "data" || r.root === "temp") && bytes > len) checkQuota(r, value!.byteLength);
 						await writer.write(value!);
 					}
 					await writer.close();

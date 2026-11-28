@@ -264,9 +264,13 @@ export function dirBytes(dir: string): number {
 
 /** Refuse a write that would take the plugin's data folder over its quota. `adding` is the size of the new data. */
 export function checkQuota(r: Resolved, adding: number): void {
-	if (r.root !== "data") return;
+	if (r.root !== "data" && r.root !== "temp") return; // granted folders are the user's own disk; the bundled root is read only
+	// An incremental counter: the folder is walked again only when the count is a minute old or the write would come near the quota
+	// (so deletes made behind our back are noticed before a write is refused), not on every write.
+	const now = Date.now();
 	const c = sizeCache.get(r.rootDir);
-	const bytes = c && Date.now() - c.at < 1500 ? c.bytes : dirBytes(r.rootDir);
-	if (bytes + adding > QUOTA_BYTES) throw witError("limit-exceeded", "the plugin's data folder is over its 512 MiB quota");
-	sizeCache.set(r.rootDir, { at: Date.now(), bytes: bytes + adding });
+	let bytes = c && now - c.at < 60_000 ? c.bytes : undefined;
+	if (bytes === undefined || bytes + adding > QUOTA_BYTES * 0.9) bytes = dirBytes(r.rootDir);
+	if (bytes + adding > QUOTA_BYTES) throw witError("limit-exceeded", `the plugin's ${r.root} folder is over its 512 MiB quota`);
+	sizeCache.set(r.rootDir, { at: c && bytes === c.bytes ? c.at : now, bytes: bytes + adding });
 }

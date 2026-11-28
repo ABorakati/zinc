@@ -589,6 +589,18 @@ pub struct FormatCtx<'a> {
     pub messages: &'a HashMap<String, Message>,
     pub terms: &'a HashMap<String, Message>,
     pub on_error: &'a mut dyn FnMut(String),
+    pub budget: FormatBudget,
+}
+
+/// Per-format work limit so a hostile bundle (wide x deep message references) can't expand exponentially.
+pub const MAX_FORMAT_NODES: usize = 100_000;
+pub const MAX_FORMAT_OUTPUT: usize = 1 << 20;
+
+#[derive(Default, Debug, Clone)]
+pub struct FormatBudget {
+    nodes: usize,
+    out_bytes: usize,
+    reported: bool,
 }
 
 pub fn format_message(ctx: &mut FormatCtx<'_>, id: &str, args: &HashMap<String, FluentArg>) -> Option<String> {
@@ -617,8 +629,19 @@ fn resolve_pattern(ctx: &mut FormatCtx<'_>, p: &Pattern, args: &HashMap<String, 
     }
     let mut out = String::new();
     for el in p {
+        ctx.budget.nodes += 1;
+        if ctx.budget.nodes > MAX_FORMAT_NODES || ctx.budget.out_bytes > MAX_FORMAT_OUTPUT {
+            if !ctx.budget.reported {
+                ctx.budget.reported = true;
+                (ctx.on_error)("format budget exceeded".to_string());
+            }
+            return "{???}".into();
+        }
         match el {
-            PatternElement::Text(t) => out.push_str(t),
+            PatternElement::Text(t) => {
+                ctx.budget.out_bytes += t.len();
+                out.push_str(t)
+            }
             PatternElement::Placeable(expr) => {
                 let v = eval_expr(ctx, expr, args, depth + 1);
                 match v {
@@ -1172,4 +1195,36 @@ pub fn format_date_locale(locale: &str, when_ms: i64, style: &str, with_time: bo
         _ => format!("{h12}:{minute:02}:{second:02} {ampm} {tz_abbr}"),
     };
     format!("{d}, {t}")
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn wide_deep_reference_chain_is_bounded() {
+        // 20 levels, each message references the next level 10 times.
+        let mut src = String::new();
+        for i in 0..20 {
+            let refs = (0..10).map(|_| format!("{{ m{} }}", i + 1)).collect::<Vec<_>>().join(" ");
+            src.push_str(&format!("m{i} = {refs}\n"));
+        }
+        src.push_str("m20 = leaf\n");
+        let res = parse_fluent(&src);
+        let mut errs: Vec<String> = Vec::new();
+        let mut on_err = |e: String| errs.push(e);
+        let mut ctx = FormatCtx {
+            locale: "en",
+            time_zone: None,
+            messages: &res.messages,
+            terms: &res.terms,
+            on_error: &mut on_err,
+            budget: FormatBudget::default(),
+        };
+        let start = std::time::Instant::now();
+        let out = format_message(&mut ctx, "m0", &HashMap::new()).unwrap();
+        assert!(start.elapsed().as_secs() < 5);
+        assert!(out.contains("{???}"));
+        assert!(!errs.is_empty());
+    }
 }

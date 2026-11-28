@@ -97,7 +97,7 @@ namespace ZoteroNext.Word
                 bool hooked = ReferenceEquals(_seenCore, core);
                 Log.Write("pane: init run " + run + ", CoreWebView2 " + (hooked ? "is the one already set up: left as it is" : "is a new one"));
                 if (hooked) return;
-                core.Settings.AreDevToolsEnabled = WebGuard.DevTools(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
+                core.Settings.AreDevToolsEnabled = WebGuard.DevToolsEnabled(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.SetVirtualHostNameToFolderMapping("zn-sidebar.local", site, CoreWebView2HostResourceAccessKind.Allow);
@@ -108,7 +108,7 @@ namespace ZoteroNext.Word
                 {
                     if (IsSidebarUri(e.Uri)) return;
                     e.Cancel = true;
-                    try { if (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://")) System.Diagnostics.Process.Start(e.Uri); } catch { }
+                    try { if (WebGuard.IsSafeExternalUrl(e.Uri)) System.Diagnostics.Process.Start(e.Uri); } catch { }
                 };
                 core.NavigationCompleted += (s, e) =>
                 {
@@ -118,7 +118,7 @@ namespace ZoteroNext.Word
                 core.NewWindowRequested += (s, e) =>
                 {
                     e.Handled = true;
-                    try { var u = e.Uri; if (u.StartsWith("https://") || u.StartsWith("http://")) System.Diagnostics.Process.Start(u); } catch { }
+                    try { var u = e.Uri; if (WebGuard.IsSafeExternalUrl(u)) System.Diagnostics.Process.Start(u); } catch { }
                 };
                 _theme = OfficeTheme.Current();
                 _web.DefaultBackgroundColor = OfficeTheme.Background(_theme);

@@ -197,6 +197,7 @@ fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
     let b = text.as_bytes();
     let n = b.len();
     let mut i = 0;
+    let mut unbalanced_errors = 0usize;
 
     while i < n {
         let Some(rel_at) = b[i..].iter().position(|&c| c == b'@') else {
@@ -234,7 +235,8 @@ fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
                 let nm_start = i;
                 let limit = (i + 100).min(n);
                 while i < limit && !b[i].is_ascii_whitespace() && b[i] != b'=' {
-                    i += 1;
+                    // advance by whole chars so `i` always stays on a boundary
+                    i += if b[i] < 0x80 { 1 } else { text[i..].chars().next().map_or(1, char::len_utf8) };
                 }
                 if i == nm_start {
                     return Err("bad @string".to_owned());
@@ -337,8 +339,20 @@ fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
         })();
 
         if let Err(msg) = res {
-            let utf16_pos = text[..i].encode_utf16().count();
+            // Each unbalanced-brace failure rescans to EOF; bound the total work.
+            if msg == "unbalanced braces" {
+                unbalanced_errors += 1;
+            }
+            let mut ci = i.min(n);
+            while !text.is_char_boundary(ci) {
+                ci -= 1;
+            }
+            let utf16_pos = text[..ci].encode_utf16().count();
             errors.push(format!("{} (near character {})", msg, utf16_pos));
+            if unbalanced_errors > 64 {
+                errors.push("too many unbalanced braces; stopped parsing".to_owned());
+                break;
+            }
             if let Some(nx) = find_next_entry_start(text, at + 1) {
                 i = nx;
             } else {
@@ -790,4 +804,23 @@ pub fn parse_bibtex_json(text: &str) -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+mod utf8_safety_tests {
+    use super::*;
+
+    #[test]
+    fn string_name_cut_mid_char_does_not_panic() {
+        let text = format!("@string{{{}", "é".repeat(60));
+        let (_r, errs) = parse_bib_records(&text);
+        assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn many_unclosed_comments_terminate() {
+        let text = "@comment{ x\n".repeat(5000);
+        let (_r, errs) = parse_bib_records(&text);
+        assert!(errs.len() < 200);
+    }
 }

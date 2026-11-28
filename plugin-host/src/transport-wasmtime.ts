@@ -75,7 +75,8 @@ export function decodeWire(v: unknown): unknown {
 		}
 		const out: Record<string, unknown> = {};
 		for (const [k, val] of Object.entries(o)) {
-			out[k] = decodeWire(val);
+				if (k === "__proto__" || k === "constructor" || k === "prototype") continue; // never let wire data reach the prototype chain
+				out[k] = decodeWire(val);
 		}
 		return out;
 	}
@@ -156,6 +157,7 @@ function prepareInbound(raw: Record<string, unknown>): FromHost {
 				plugin: String(raw.plugin ?? ""),
 				kind: raw.kind === "timeout" || raw.kind === "trap" ? raw.kind : undefined,
 				message: String(raw.message ?? ""),
+				...(raw.restartable === true ? { restartable: true } : {}),
 			};
 		default:
 			return raw as unknown as FromHost;

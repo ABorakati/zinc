@@ -31,7 +31,7 @@ namespace ZoteroNext.Word
     internal sealed class McpServer : IDisposable
     {
         public const int DefaultPort = 23125;
-        const int MaxHeaderBytes = 32 * 1024, MaxBodyBytes = 8 * 1024 * 1024, MaxConnections = 32;
+        const int MaxHeaderBytes = 32 * 1024, MaxBodyBytes = 8 * 1024 * 1024, MaxConnections = 32, PreAuthTimeoutMs = 5000, PostAuthTimeoutMs = 120000;
         static readonly string[] SupportedVersions = { "2025-06-18", "2025-03-26", "2024-11-05" };
 
         readonly Control _ui;
@@ -244,13 +244,13 @@ namespace ZoteroNext.Word
             try
             {
                 client.NoDelay = true;
-                client.ReceiveTimeout = 120000;
+                client.ReceiveTimeout = PreAuthTimeoutMs;
                 client.SendTimeout = 30000;
                 var conn = new Conn(client.GetStream());
                 while (!_stopped)
                 {
                     Request req;
-                    try { req = ReadRequest(conn); }
+                    try { req = ReadRequest(conn, client); }
                     catch (HttpError he) { WriteJson(conn.Stream, he.Status, Json.Dump(Json.Map("error", he.Message)), false); return; }
                     catch { return; }   // closed, timed out, or malformed
                     if (req == null) return;
@@ -263,6 +263,7 @@ namespace ZoteroNext.Word
                         return;
                     }
                     if (!keep) return;
+                    client.ReceiveTimeout = PostAuthTimeoutMs;   // authenticated connection: allow a longer idle wait for the next request
                 }
             }
             catch { }
@@ -273,7 +274,15 @@ namespace ZoteroNext.Word
             }
         }
 
-        static Request ReadRequest(Conn c)
+        bool Authorized(Request r)
+        {
+            var auth = r.Header("Authorization") ?? "";
+            return auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) && FixedTimeEquals(auth.Substring(7).Trim(), _token);
+        }
+
+        // The bearer token is checked right after the headers and before any body is read, so unauthenticated clients never make us
+        // buffer a body; they only get the short pre-auth timeout (set by the caller) to finish the headers.
+        Request ReadRequest(Conn c, TcpClient client)
         {
             int budget = MaxHeaderBytes;
             string line;
@@ -291,6 +300,8 @@ namespace ZoteroNext.Word
                 r.Headers[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
             }
             if (line == null) throw new EndOfStreamException();
+            if (!Authorized(r)) throw new HttpError(401, "missing or wrong bearer token");
+            client.ReceiveTimeout = PostAuthTimeoutMs;
             var te = r.Header("Transfer-Encoding");
             var cl = r.Header("Content-Length");
             if ((te != null || cl != null) && "100-continue".Equals(r.Header("Expect"), StringComparison.OrdinalIgnoreCase))

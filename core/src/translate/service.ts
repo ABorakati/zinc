@@ -142,15 +142,22 @@ export async function selectWeb(
 	const collectionKey = body.collectionKey === undefined ? s.collectionKey : checkCollection(db, body.collectionKey);
 	const { dir } = translatorsDirFor(db);
 	const publicOnly = s.publicOnly || body.publicOnly === true;
-	const r = await job<WebResult>("web", {
-		url: s.url,
-		translatorsDir: dir,
-		limits: limits(publicOnly),
-		cache: s.cache,
-		translatorID: s.translatorID,
-		selectedKeys: body.keys,
-	});
+	// take the session before awaiting, so two concurrent selects cannot both run it and save the items twice
 	sessions.delete(body.session);
+	let r: WebResult;
+	try {
+		r = await job<WebResult>("web", {
+			url: s.url,
+			translatorsDir: dir,
+			limits: limits(publicOnly),
+			cache: s.cache,
+			translatorID: s.translatorID,
+			selectedKeys: body.keys,
+		});
+	} catch (e) {
+		sessions.set(body.session, s);
+		throw e;
+	}
 	if (r.kind === "choices") throw new HttpError(502, "the translator offered the choices again instead of saving");
 	return finishWeb(db, r, collectionKey, body.attachments ?? s.attachments, publicOnly);
 }
@@ -181,6 +188,53 @@ async function finishWeb(db: Database, r: WebResult, collectionKey: string | nul
 	return { items: saved, translator: r.translator?.label ?? null, fallback: r.fallback };
 }
 
+/** Fetch with at most 5 redirect hops; publicOnly resolves, checks and pins every hop. */
+async function fetchLimited(url: string, init: RequestInit, publicOnly: boolean): Promise<Response> {
+	if (publicOnly) return fetchPublic(url, init, 5);
+	let cur = url;
+	for (let hop = 0; ; hop++) {
+		const res = await fetch(cur, { ...init, redirect: "manual" });
+		const loc = res.headers.get("location");
+		if (!loc || res.status < 300 || res.status >= 400) return res;
+		void res.body?.cancel();
+		if (hop >= 5) throw new Error("too many redirects");
+		cur = new URL(loc, cur).href;
+		if (!/^https?:\/\//i.test(cur)) throw new Error("redirect to a non-http address");
+	}
+}
+
+/** The body, streamed with a byte counter; null (stream cancelled) once it passes `max`. */
+async function readCappedBytes(res: Response, max: number): Promise<Uint8Array | null> {
+	if (Number(res.headers.get("content-length") ?? 0) > max) {
+		void res.body?.cancel();
+		return null;
+	}
+	if (!res.body) {
+		const b = new Uint8Array(await res.arrayBuffer());
+		return b.length > max ? null : b;
+	}
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	const reader = res.body.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.length;
+		if (total > max) {
+			void reader.cancel();
+			return null;
+		}
+		chunks.push(value);
+	}
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (const c of chunks) {
+		out.set(c, off);
+		off += c.length;
+	}
+	return out;
+}
+
 /** PDFs (and other non-snapshot files) a translator listed: downloaded best effort, never failing the item. Exported for tests. */
 export async function saveFileAttachments(db: Database, parentKey: string, raw: Record<string, any>, _cache: CachedResponse[], publicOnly: boolean): Promise<void> {
 	for (const a of Array.isArray(raw.attachments) ? raw.attachments : []) {
@@ -189,15 +243,17 @@ export async function saveFileAttachments(db: Database, parentKey: string, raw: 
 		if (mime !== "application/pdf" && mime !== "application/epub+zip") continue;
 		try {
 			// publicOnly: the download is resolved, checked and pinned on every redirect hop, like the translator's own requests
-			const res = await (publicOnly ? fetchPublic : fetch)(a.url, {
-				signal: AbortSignal.timeout(45_000),
-				headers: { Accept: "application/pdf,*/*", Referer: str(raw.url) || a.url },
-			});
-			if (!res.ok) continue;
-			const declared = Number(res.headers.get("content-length") ?? 0);
-			if (declared > translateLimits.maxAttachmentBytes) continue;
-			const bytes = new Uint8Array(await res.arrayBuffer());
-			if (bytes.length > translateLimits.maxAttachmentBytes) continue;
+			const res = await fetchLimited(
+				a.url,
+				{ signal: AbortSignal.timeout(45_000), headers: { Accept: "application/pdf,*/*", Referer: str(raw.url) || a.url } },
+				publicOnly,
+			);
+			if (!res.ok) {
+				void res.body?.cancel();
+				continue;
+			}
+			const bytes = await readCappedBytes(res, translateLimits.maxAttachmentBytes);
+			if (!bytes) continue;
 			if (mime === "application/pdf" && new TextDecoder("latin1").decode(bytes.subarray(0, 1024)).indexOf("%PDF") < 0) continue;
 			const dir = join(tmpdir(), `zn-translate-${crypto.randomUUID().slice(0, 8)}`);
 			mkdirSync(dir, { recursive: true });

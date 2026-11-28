@@ -1,7 +1,7 @@
 // Per-machine Wasmtime `.cwasm` cache (`<cacheRoot>/<safeCacheKey>/<wasmSha256>.cwasm`).
 // `cacheKey` comes from `zhw version` (encoding zhw version, Wasmtime version, OS/CPU and engine settings), so an upgrade of Zinc or
 // `zhw` moves to a fresh subfolder and `prune()` deletes stale directories automatically.
-import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveZhwPath } from "../transport-wasmtime";
@@ -69,12 +69,20 @@ export class CwasmCache {
 		return join(this.opts.cacheRoot, key, `${wasmSha256}.cwasm`);
 	}
 
-	/** Returns the `.cwasm` path if present and non-empty under the current `cacheKey`, else `undefined` (caller may JIT or rebuild). */
+	/**
+	 * Returns the `.cwasm` path if present under the current `cacheKey` and it still matches the size and SHA-256 recorded in its
+	 * `.meta` sidecar when it was written, else `undefined` (caller rebuilds). A file placed by name alone is never trusted.
+	 */
 	getIfFresh(wasmSha256: string): string | undefined {
 		const p = this.pathFor(wasmSha256);
 		if (!p || !existsSync(p)) return undefined;
 		try {
-			return statSync(p).size > 0 ? p : undefined;
+			const size = statSync(p).size;
+			if (size <= 0) return undefined;
+			const meta = JSON.parse(readFileSync(p + ".meta", "utf8")) as { size?: number; sha256?: string };
+			if (meta.size !== size || typeof meta.sha256 !== "string") return undefined;
+			const h = new Bun.CryptoHasher("sha256").update(readFileSync(p)).digest("hex");
+			return h === meta.sha256 ? p : undefined;
 		} catch {
 			return undefined;
 		}
@@ -99,12 +107,15 @@ export class CwasmCache {
 				throw new Error((err || out || `zhw precompile failed (exit ${code})`).trim());
 			}
 			rmSync(target, { force: true });
+			rmSync(target + ".meta", { force: true });
 			try {
 				renameSync(part, target);
 			} catch {
 				cpSync(part, target);
 				rmSync(part, { force: true });
 			}
+			const built = readFileSync(target);
+			writeFileSync(target + ".meta", JSON.stringify({ size: built.length, sha256: new Bun.CryptoHasher("sha256").update(built).digest("hex") }));
 			return target;
 		} catch (e) {
 			await rm(part, { force: true }).catch(() => {});
@@ -136,9 +147,16 @@ export class CwasmCache {
 			}
 			if (validWasmHashes && e.isDirectory()) {
 				for (const f of readdirSync(full)) {
+					if (f.endsWith(".cwasm.meta")) {
+						if (!existsSync(join(full, f.slice(0, -".meta".length)))) rmSync(join(full, f), { force: true });
+						continue;
+					}
 					if (!f.endsWith(".cwasm") || f.endsWith(".tmp.cwasm")) continue;
 					const sha = f.slice(0, -".cwasm".length);
-					if (!validWasmHashes.has(sha)) rmSync(join(full, f), { force: true });
+					if (!validWasmHashes.has(sha)) {
+						rmSync(join(full, f), { force: true });
+						rmSync(join(full, f + ".meta"), { force: true });
+					}
 				}
 			}
 		}

@@ -42,64 +42,64 @@ fn map_core_err(err: CoreError) -> Error {
 }
 
 /// Kept for backwards compatibility; `zn-core` embeds `schema.json` directly.
-#[napi]
+#[napi(catch_unwind)]
 pub fn init_schema(_item_types: Vec<SchemaItemTypeInput>) {
     let _ = zn_core::schema::schema_version();
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn get_schema_json() -> Result<String> {
     serde_json::to_string(zn_core::schema::get_schema()).map_err(|e| Error::from_reason(e.to_string()))
 }
 
 // ---- Phase 0 & 1: IO importers, exporters, detection ------------------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_endnote_xml_json(xml: String) -> String {
     zn_core::io::endnote::parse_endnote_xml_json(&xml)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_mods_json(xml: String) -> String {
     zn_core::io::mods::parse_mods_json(&xml)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_nbib_json(text: String) -> String {
     zn_core::io::pubmed::parse_nbib_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_ris_json(text: String) -> String {
     zn_core::io::ris::parse_ris_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_zotero_rdf_json(xml: String) -> String {
     zn_core::io::rdf::parse_zotero_rdf_json(&xml)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_bibtex_json(text: String) -> String {
     zn_core::io::bibtex::parse_bibtex_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_csl_json(text: String) -> String {
     zn_core::io::csljson::parse_csl_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn detect_format(text: String) -> Option<String> {
     zn_core::io::detect::detect_format(&text).map(str::to_owned)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn to_latex(input: String) -> String {
     zn_core::io::export::to_latex(&input)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn export_items_json(format: String, items_json: String, opts_json: Option<String>) -> Result<String> {
     zn_core::io::export::export_items_json(&format, &items_json, opts_json.as_deref())
         .map_err(|e| Error::from_reason(e.to_string()))
@@ -107,61 +107,61 @@ pub fn export_items_json(format: String, items_json: String, opts_json: Option<S
 
 // ---- Phase 1: Better BibTeX -------------------------------------------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn bbt_parse_formula_json(source: String) -> String {
     zn_core::bbt::formula::parse_formula_json(&source)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn bbt_evaluate_formula_json(source: String, item_json: String, settings_json: String) -> String {
     zn_core::bbt::formula::evaluate_formula_json(&source, &item_json, &settings_json)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn bbt_generate_citekey_json(item_json: String, settings_json: String) -> String {
     zn_core::bbt::formula::generate_citekey_json(&item_json, &settings_json)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn bbt_export_json(format: String, items_json: String, settings_json: String) -> String {
     zn_core::bbt::export_bibtex::export_bbt_json(&format, &items_json, &settings_json)
 }
 
 // ---- Phase 1: References, identifiers, venue, dates, version ----------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_bibliography_json(text: String) -> String {
     zn_core::references::parse::parse_bibliography_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_identifiers_json(text: String) -> String {
     zn_core::additems::identifiers::parse_identifiers_json(&text)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn venue_of_json(data_json: String, item_type: Option<String>) -> String {
     zn_core::util::venue::venue_of_json(&data_json, item_type.as_deref())
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn preprint_server_json(data_json: String) -> String {
     zn_core::util::venue::preprint_server_json(&data_json)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn zotero_str_to_multipart(input: String, current_year: i32) -> String {
     zn_core::zotero_db::date::str_to_multipart(&input, current_year)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn compare_versions(a: String, b: String) -> Result<i32> {
     zn_core::util::version::compare_versions(&a, &b).map_err(|e| Error::from_reason(e.to_string()))
 }
 
 // ---- Phase 1: Pure-Rust hayro PDF & HTML text extraction --------------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn extract_pdf_text_json(bytes: Buffer, max_pages: Option<u32>, max_chars: Option<u32>) -> Result<String> {
     zn_core::extract::pdf_hayro::extract_pdf_text_json(
         bytes.as_ref(),
@@ -171,7 +171,7 @@ pub fn extract_pdf_text_json(bytes: Buffer, max_pages: Option<u32>, max_chars: O
     .map_err(|e| Error::from_reason(e.to_string()))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn extract_html_text_json(html: String, max_chars: Option<u32>) -> String {
     zn_core::extract::html::extract_html_text_json(&html, max_chars.map(|n| n as usize))
 }
@@ -839,7 +839,8 @@ pub struct NativeDb {
 
 impl NativeDb {
     fn with_db<T>(&self, f: impl FnOnce(&RusqliteBackend) -> std::result::Result<T, CoreError>) -> Result<T> {
-        let guard = self.inner.lock().map_err(|_| Error::from_reason("NativeDb mutex poisoned"))?;
+        // Recover from poisoning: a panic in one call must not fail every later call.
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(db) = guard.as_ref() else {
             return Err(Error::from_reason("NativeDb is closed"));
         };
@@ -849,7 +850,7 @@ impl NativeDb {
 
 #[napi]
 impl NativeDb {
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub fn open(path: String) -> Result<Self> {
         let db = RusqliteBackend::open_existing(&path).map_err(map_core_err)?;
         Ok(Self {
@@ -857,14 +858,13 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn close(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn list_items_json(&self, opts_json: String) -> Result<String> {
         let input: ListOptsInput =
             serde_json::from_str(&opts_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
@@ -875,7 +875,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn list_item_groups_json(&self, by: String, dir: Option<String>, opts_json: String) -> Result<String> {
         let input: ListOptsInput =
             serde_json::from_str(&opts_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
@@ -886,7 +886,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn item_index(&self, key: String, opts_json: String) -> Result<i64> {
         let input: ListOptsInput =
             serde_json::from_str(&opts_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
@@ -896,7 +896,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn get_item_detail_json(&self, key: String) -> Result<Option<String>> {
         self.with_db(|db| {
             let Some(detail) = zn_core::db::items::get_item_detail(db, &key)? else {
@@ -906,7 +906,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn list_collections_json(&self, library: Option<i64>) -> Result<String> {
         self.with_db(|db| {
             let lib = library.unwrap_or(zn_core::db::libraries::USER_LIBRARY);
@@ -915,7 +915,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn list_tags_json(&self, library: Option<i64>) -> Result<String> {
         self.with_db(|db| {
             let lib = library.unwrap_or(zn_core::db::libraries::USER_LIBRARY);
@@ -924,7 +924,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn search_json(
         &self,
         query: String,
@@ -946,7 +946,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn detect_duplicates_json(&self, include_summary: Option<bool>, library: Option<i64>) -> Result<String> {
         self.with_db(|db| {
             db.execute_batch(zn_core::migrations::DUPLICATES_SCHEMA_SQL)?;
@@ -961,7 +961,7 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn export_db_json(&self, req_json: String) -> Result<String> {
         let req: ExportDbInput =
             serde_json::from_str(&req_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
@@ -971,21 +971,21 @@ impl NativeDb {
         })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn flush_dirty_bbt_keys(&self, settings_json: String, formula_version: String) -> Result<u32> {
         let settings: zn_core::bbt::types::BbtSettings =
             serde_json::from_str(&settings_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
         self.with_db(|db| run_bbt_batch_keys(db, &settings, &formula_version, BbtBatchMode::FlushDirty, None))
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn backfill_bbt_keys(&self, settings_json: String, formula_version: String) -> Result<u32> {
         let settings: zn_core::bbt::types::BbtSettings =
             serde_json::from_str(&settings_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
         self.with_db(|db| run_bbt_batch_keys(db, &settings, &formula_version, BbtBatchMode::Backfill, None))
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn refresh_bbt_keys(
         &self,
         settings_json: String,
@@ -1003,7 +1003,7 @@ impl NativeDb {
         self.with_db(|db| run_bbt_batch_keys(db, &settings, &formula_version, BbtBatchMode::Refresh, only_keys.as_deref()))
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn route_api_json(&self, req_json: String) -> Result<Option<String>> {
         let req: zn_core::types::ApiRequest =
             serde_json::from_str(&req_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
@@ -1088,7 +1088,7 @@ fn build_onnx_outputs(out_map: HashMap<String, zn_onnx::OnnxOutput>) -> OnnxRunO
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 pub fn onnx_run(
     model_path: String,
     inputs: Vec<OnnxTensorInput>,
@@ -1138,7 +1138,7 @@ impl Task for OnnxRunTask {
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 pub fn onnx_run_async(
     model_path: String,
     inputs: Vec<OnnxTensorInput>,
@@ -1156,13 +1156,13 @@ pub fn onnx_run_async(
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 pub fn onnx_capabilities_json() -> String {
     serde_json::to_string(&zn_onnx::capabilities()).unwrap_or_else(|_| "{}".to_owned())
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn onnx_detect_layout_json(
     engine: String,
@@ -1232,7 +1232,7 @@ impl Task for OnnxDetectLayoutTask {
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn onnx_detect_layout_async(
     engine: String,
@@ -1260,7 +1260,7 @@ pub fn onnx_detect_layout_async(
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 pub fn onnx_release_sessions() {
     zn_onnx::release_all_sessions();
 }
@@ -1274,7 +1274,7 @@ pub struct CroppedImageOut {
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn crop_and_trim_bgra(
     bgra_pixels: Buffer,
@@ -1307,7 +1307,7 @@ pub fn crop_and_trim_bgra(
 }
 
 #[cfg(feature = "onnx-ort")]
-#[napi]
+#[napi(catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_table_onnx_json(
     model_path: String,
@@ -1342,12 +1342,12 @@ pub fn reconstruct_table_onnx_json(
 
 // ---- Pure-Rust PDF Annotations (zn-pdf-annot) -------------------------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn read_pdf_annotations_json(pdf_bytes: Buffer) -> Result<String> {
     zn_core::pdf_annot::read_pdf_annotations_json(pdf_bytes.as_ref()).map_err(map_core_err)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn write_pdf_annotations_json(pdf_bytes: Buffer, annotations_json: String) -> Result<Buffer> {
     let out = zn_core::pdf_annot::write_pdf_annotations_json(pdf_bytes.as_ref(), &annotations_json)
         .map_err(map_core_err)?;
@@ -1356,39 +1356,84 @@ pub fn write_pdf_annotations_json(pdf_bytes: Buffer, annotations_json: String) -
 
 // ---- Pure-Rust Notes HTML <-> Markdown (zn-notes) ---------------------------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn html_to_markdown(html: String) -> String {
     zn_core::notes::html_to_markdown(&html)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn markdown_to_html(md: String) -> String {
     zn_core::notes::markdown_to_html(&md)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn batch_html_to_markdown_json(htmls_json: String) -> Result<String> {
     zn_core::notes::batch_html_to_markdown_json(&htmls_json).map_err(map_core_err)
 }
 
+#[napi(catch_unwind)]
+pub fn note_plain_text_and_title_json(html: String) -> Result<String> {
+    let (plain, title) = zn_core::notes::note_plain_text_and_title(&html);
+    serde_json::to_string(&json!({ "text": plain, "title": title })).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[cfg(feature = "onnx-ort")]
+#[napi(catch_unwind)]
+pub fn reconstruct_table_geometric_json(words_json: String) -> Result<String> {
+    let words: Vec<zn_onnx::table_formula::TableWord> =
+        serde_json::from_str(&words_json).map_err(|e| Error::from_reason(format!("__ZN_HTTP__:400:{e}")))?;
+    let res = zn_onnx::table_formula::reconstruct_table_geometric(&words);
+    serde_json::to_string(&res).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+// ---- Plugin supervisor permissions and NDJSON framing (zn-plugin-sup) ---------------------------------------------------
+// Not called from TypeScript yet (plugin-host/src still has its own); kept so the Rust port and its tests are not lost.
+
+#[napi(catch_unwind)]
+pub fn diff_plugin_permissions_json(req_json: String) -> Result<String> {
+    zn_core::plugin_sup::diff_plugin_permissions_json(&req_json).map_err(map_core_err)
+}
+
+#[napi(catch_unwind)]
+pub fn check_net_host_allowed(patterns_json: String, url: String) -> Result<bool> {
+    zn_core::plugin_sup::check_net_host_allowed(&patterns_json, &url).map_err(map_core_err)
+}
+
+#[napi(catch_unwind)]
+pub fn parse_ndjson_frames_count(chunk: Buffer) -> u32 {
+    zn_core::plugin_sup::parse_ndjson_frames(chunk.as_ref()).frames.len() as u32
+}
+
+// ---- Find Full Text HTML scraper (zn-connector::fulltext::scrape); not called from TypeScript yet ----------------------
+
+#[napi(catch_unwind)]
+pub fn extract_pdf_candidates_json(html: String, base_url: String) -> String {
+    zn_core::fulltext::scrape::extract_pdf_candidates_json(&html, &base_url)
+}
+
+#[napi(catch_unwind)]
+pub fn sniff_response_json(bytes: Buffer, content_type: Option<String>) -> String {
+    zn_core::fulltext::scrape::sniff_response_json(bytes.as_ref(), content_type.as_deref())
+}
+
 // ---- Pure-Rust Hayagriva CSL Citation & Bibliography Engine (zn-cite) -------
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn hayagriva_format_json(req_json: String) -> Result<String> {
     zn_core::cite::hayagriva_format_json(&req_json).map_err(map_core_err)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn hayagriva_preview_json(req_json: String) -> Result<String> {
     zn_core::cite::hayagriva_preview_json(&req_json).map_err(map_core_err)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn hayagriva_format_doc_json(req_json: String) -> Result<String> {
     zn_core::cite::hayagriva_format_doc_json(&req_json).map_err(map_core_err)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn hayagriva_clear_cache() {
     zn_core::cite::hayagriva_clear_cache();
 }

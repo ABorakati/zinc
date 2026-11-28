@@ -206,7 +206,6 @@ describe("manifest/manifest.xml", () => {
 			"IconUrl",
 			"HighResolutionIconUrl",
 			"SupportUrl",
-			"AppDomains",
 			"Hosts",
 			"Requirements",
 			"DefaultSettings",
@@ -229,8 +228,7 @@ describe("manifest/manifest.xml", () => {
 		expect(sourceLoc?.attrs.DefaultValue).toBe("https://localhost:44321/taskpane.html");
 
 		const domains = findAll(root, "AppDomain").map((d) => d.text);
-		expect(domains.length).toBeGreaterThan(0);
-		expect(domains).toContain("https://aborakati.github.io");
+		expect(domains).toEqual([]); // no extra AppDomains: SupportUrl does not need one
 
 		expect(findFirst(root, "TaskpaneId")?.text).toBe("Office.AutoShowTaskpaneWithDocument");
 	});

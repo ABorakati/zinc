@@ -104,7 +104,7 @@ function resolveActiveEngine(): LayoutEngineId {
 	return "builtin";
 }
 
-async function build(key: string, pdf: Uint8Array, id: string, engine: LayoutEngineId): Promise<DocStructure> {
+async function build(key: string, pdf: Uint8Array, id: string, engine: LayoutEngineId, signal?: AbortSignal): Promise<DocStructure> {
 	const emit = (pct: number) => {
 		for (const f of listeners.get(key) ?? []) f(pct);
 	};
@@ -119,7 +119,7 @@ async function build(key: string, pdf: Uint8Array, id: string, engine: LayoutEng
 		}
 		const modelPath = modelFilePath(engine);
 		if (modelPath) {
-			const doc = await buildVisionStructure(engine, modelPath, pdf, reflowSettings().onnxAccelerator, emit);
+			const doc = await buildVisionStructure(engine, modelPath, pdf, reflowSettings().onnxAccelerator, emit, signal);
 			cacheWrite(key, dir, file, doc);
 			return doc;
 		}
@@ -152,9 +152,14 @@ async function build(key: string, pdf: Uint8Array, id: string, engine: LayoutEng
 
 /**
  * DocStructure of an attachment's PDF. Concurrent callers for the same attachment (reflow + academic) share one run.
- * `onProgress` receives 0..100.
+ * `onProgress` receives 0..100. `signal` stops a vision-model run (checked per page) when the reader closes; an aborted run is not remembered.
  */
-export function loadStructure(attachmentKey: string, pdfBytes: Uint8Array, onProgress?: (pct: number) => void): Promise<DocStructure> {
+export function loadStructure(
+	attachmentKey: string,
+	pdfBytes: Uint8Array,
+	onProgress?: (pct: number) => void,
+	signal?: AbortSignal,
+): Promise<DocStructure> {
 	if (onProgress) {
 		let set = listeners.get(attachmentKey);
 		if (!set) listeners.set(attachmentKey, (set = new Set()));
@@ -165,7 +170,7 @@ export function loadStructure(attachmentKey: string, pdfBytes: Uint8Array, onPro
 	const id = fingerprint(pdfBytes);
 	const memoId = engine === "builtin" ? id : `${id}:${engine}`;
 	return remember(attachmentKey, memoId, () =>
-		build(attachmentKey, pdfBytes, id, engine).finally(() => {
+		build(attachmentKey, pdfBytes, id, engine, signal).finally(() => {
 			listeners.delete(attachmentKey);
 		}),
 	);

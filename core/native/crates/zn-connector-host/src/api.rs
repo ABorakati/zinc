@@ -646,17 +646,60 @@ fn find_header_end(part: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Split `s` on `;` outside double-quoted strings (backslash escapes honoured inside quotes).
+fn split_params(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut in_q, mut esc) = (0, false, false);
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+        } else if in_q && c == '\\' {
+            esc = true;
+        } else if c == '"' {
+            in_q = !in_q;
+        } else if c == ';' && !in_q {
+            out.push(&s[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn unquote_param(v: &str) -> String {
+    let v = v.trim();
+    let Some(inner) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return v.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut esc = false;
+    for c in inner.chars() {
+        if esc {
+            out.push(c);
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_content_disposition(hdr_str: &str) -> Option<(String, bool)> {
     for line in hdr_str.lines() {
         if line.to_ascii_lowercase().starts_with("content-disposition:") {
-            let mut name = None;
+            let mut name: Option<String> = None;
             let mut has_filename = false;
-            for seg in line.split(';') {
+            for seg in split_params(line) {
                 let t = seg.trim();
                 if let Some((k, v)) = t.split_once('=') {
                     let kl = k.trim().to_ascii_lowercase();
                     if kl == "name" {
-                        name = Some(v.trim().trim_matches('"').to_owned());
+                        // First `name` wins; later duplicates are ignored.
+                        if name.is_none() {
+                            name = Some(unquote_param(v));
+                        }
                     } else if kl == "filename" {
                         has_filename = true;
                     }
@@ -2608,6 +2651,15 @@ fn sample_bbt_item() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_disposition_is_quote_aware() {
+        let h = "Content-Disposition: form-data; name=\"path\"; filename=\"a;name=zzz\"";
+        assert_eq!(parse_content_disposition(h), Some(("path".to_owned(), true)));
+        let dup = "Content-Disposition: form-data; name=\"a\"; name=\"b\"";
+        assert_eq!(parse_content_disposition(dup), Some(("a".to_owned(), false)));
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use zn_core::connector::attachments::{store_web_attachment, StoreOpts};

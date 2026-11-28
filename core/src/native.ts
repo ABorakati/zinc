@@ -112,6 +112,7 @@ export interface NativeCoreAddon {
 		trimWhite: boolean,
 		margin?: number | null,
 	): { width: number; height: number; pixels: Buffer };
+	reconstructTableGeometricJson?(wordsJson: string): string;
 	reconstructTableOnnxJson?(
 		modelPath: string,
 		bgraPixels: Buffer | Uint8Array,
@@ -126,6 +127,13 @@ export interface NativeCoreAddon {
 	htmlToMarkdown?(html: string): string;
 	markdownToHtml?(md: string): string;
 	batchHtmlToMarkdownJson?(htmlsJson: string): string;
+	notePlainTextAndTitleJson?(html: string): string;
+	// zn-plugin-sup and the Find Full Text scraper: native ports not called from TypeScript yet
+	diffPluginPermissionsJson?(reqJson: string): string;
+	checkNetHostAllowed?(patternsJson: string, url: string): boolean;
+	parseNdjsonFramesCount?(chunk: Buffer | Uint8Array): number;
+	extractPdfCandidatesJson?(html: string, baseUrl: string): string;
+	sniffResponseJson?(bytes: Buffer | Uint8Array, contentType?: string | null): string;
 	hayagrivaFormatJson?(reqJson: string): string;
 	hayagrivaPreviewJson?(reqJson: string): string;
 	hayagrivaFormatDocJson?(reqJson: string): string;

@@ -232,6 +232,8 @@ pub fn run_host<R: Read, W: Write + Send>(
                 }
             };
 
+            // Sweep stale uploads on every frame, not only when a chunk arrives.
+            up_buf.sweep_if_due();
             let t = msg.get("t").and_then(Value::as_str).unwrap_or("");
             match t {
                 "hello" => {

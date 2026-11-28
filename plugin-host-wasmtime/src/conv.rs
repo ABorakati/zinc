@@ -9,6 +9,16 @@ use wasmtime::component::{ResourceDynamic, Type, Val};
 use wasmtime::error::Context;
 use wasmtime::{bail, format_err as anyhow, AsContextMut, Result};
 
+/// Largest `list<u8>` allowed across the host boundary in one call (each byte becomes a 16+ byte `Val`).
+pub const MAX_BYTES_LIST: usize = 16 << 20;
+
+pub fn check_bytes_len(n: usize) -> Result<()> {
+    if n > MAX_BYTES_LIST {
+        bail!("byte list too large ({n} bytes, max {MAX_BYTES_LIST})");
+    }
+    Ok(())
+}
+
 pub fn camel(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut up = false;
@@ -102,6 +112,7 @@ pub fn val_to_json_typed(cx: &mut impl AsContextMut, v: &Val, ty: Option<&Type>)
             if let Some(Type::List(lt)) = ty {
                 let et = lt.ty();
                 if et == Type::U8 {
+                    check_bytes_len(items.len())?;
                     let bytes: Vec<u8> = items.iter().map(|i| if let Val::U8(b) = i { *b } else { 0 }).collect();
                     json!({ "$bytes": base64::engine::general_purpose::STANDARD.encode(bytes) })
                 } else {
@@ -113,6 +124,7 @@ pub fn val_to_json_typed(cx: &mut impl AsContextMut, v: &Val, ty: Option<&Type>)
                     )
                 }
             } else if !items.is_empty() && items.iter().all(|i| matches!(i, Val::U8(_))) {
+                check_bytes_len(items.len())?;
                 let bytes: Vec<u8> = items.iter().map(|i| if let Val::U8(b) = i { *b } else { 0 }).collect();
                 json!({ "$bytes": base64::engine::general_purpose::STANDARD.encode(bytes) })
             } else {
@@ -265,6 +277,8 @@ pub fn json_to_val(cx: &mut impl AsContextMut, ty: &Type, j: &Value, res: &ResId
         Type::List(l) => {
             let et = l.ty();
             if let (Type::U8, Some(b)) = (&et, j.get("$bytes").and_then(|b| b.as_str())) {
+                // Check the encoded length first so an oversized payload is never decoded or lifted into Vec<Val>.
+                check_bytes_len(b.len() / 4 * 3)?;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(b)?;
                 Val::List(bytes.into_iter().map(Val::U8).collect())
             } else {

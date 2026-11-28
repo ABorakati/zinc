@@ -687,7 +687,11 @@ impl<'a> Session<'a> {
         if lm == 2 {
             return from_relative_attachment_path(path, self.base_attach);
         }
+        if !super::is_safe_item_key(key) {
+            return None;
+        }
         path.strip_prefix("storage:")
+            .filter(|rel| super::is_safe_relative_path(rel))
             .map(|rel| join_path(self.data_dir, &["storage", key, rel]))
     }
 
@@ -1520,10 +1524,12 @@ impl<'a> Session<'a> {
             }
         }
 
-        if let Some(att) = self.get(
-            "SELECT linkMode FROM itemAttachments WHERE itemID = ?",
-            &[SqlValue::Integer(item_id)],
-        )? && matches!(att.get_i64("linkMode"), Some(0 | 1))
+        if super::is_safe_item_key(key)
+            && let Some(att) = self.get(
+                "SELECT linkMode FROM itemAttachments WHERE itemID = ?",
+                &[SqlValue::Integer(item_id)],
+            )?
+            && matches!(att.get_i64("linkMode"), Some(0 | 1))
         {
             self.files
                 .queue_remove_dir(join_path(self.data_dir, &["storage", key]));
@@ -2334,7 +2340,10 @@ mod native_writer {
             if !Path::new(src).exists() {
                 return Err(WriteErr::Soft(format!("attachment file not found: {src}")));
             }
-            let dir = join_path(&self.data_dir, &["storage", key]);
+            if !super::super::is_safe_item_key(key) || !super::super::is_safe_relative_path(filename) {
+                return Err(WriteErr::Soft(format!("unsafe attachment path: {key}/{filename}")));
+            }
+            let dir =join_path(&self.data_dir, &["storage", key]);
             let dest = join_path(&dir, &[filename]);
             let stage = format!("{dest}.zn-stage");
             self.file_undo.push(FileUndo {

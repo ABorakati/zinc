@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentFunc, ComponentItem};
 use wasmtime::component::{Component, ComponentExportIndex, Func, Linker, LinkerInstance, ResourceDynamic, ResourceType, Type, Val};
 use wasmtime::error::Context;
@@ -175,6 +175,19 @@ pub struct Host {
     pub l10n: Arc<L10nManager>,
     pub timers: Arc<TimerManager>,
     pub slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Recent epoch timeouts per plugin id (a timeout traps the instance, so only a reload revives it).
+    pub timeouts: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+/// A plugin that times out this many times within `TIMEOUT_WINDOW` is not offered for restart any more.
+pub const TIMEOUT_RESTART_LIMIT: usize = 3;
+pub const TIMEOUT_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Record a timeout at `now` and report whether the plugin may still be restarted (fewer than the limit in the window).
+pub fn note_timeout(history: &mut Vec<Instant>, now: Instant) -> bool {
+    history.retain(|t| now.duration_since(*t) < TIMEOUT_WINDOW);
+    history.push(now);
+    history.len() < TIMEOUT_RESTART_LIMIT
 }
 
 fn ticks(ms: u64) -> u64 {
@@ -430,6 +443,7 @@ impl Host {
             out,
             parent,
             slots: Mutex::new(HashMap::new()),
+            timeouts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -482,25 +496,9 @@ impl Host {
                     "message": format!("cwasm {} missing; falling back to JIT", cwasm_path.display())
                 }));
             }
-        } else if self.cfg.prefer_cwasm {
-            let aot_cwasm = wasm.with_extension("cwasm");
-            if aot_cwasm.exists() {
-                match unsafe { Component::deserialize_file(&self.engine, &aot_cwasm) } {
-                    Ok(c) => {
-                        from_cwasm = true;
-                        loaded_comp = Some(c);
-                    }
-                    Err(e) => {
-                        self.out.send(json!({
-                            "t": "log",
-                            "plugin": id,
-                            "level": "warn",
-                            "message": format!("failed to deserialize cwasm {}: {e:#}; falling back to JIT", aot_cwasm.display())
-                        }));
-                    }
-                }
-            }
         }
+        // No `<plugin>.cwasm` next to the wasm: precompiled code is native code, so only the host-managed cache path
+        // above (`spec.cwasm`) may supply it, never a file a plugin package shipped.
 
         let comp = match loaded_comp {
             Some(c) => c,
@@ -825,11 +823,18 @@ impl Host {
                 } else {
                     msg
                 };
+                // Traps stay fatal. A timeout also leaves the instance unusable (wasmtime can't re-enter a trapped component),
+                // but a slow call is not proof of a broken plugin: tell the supervisor it may reload it, unless it keeps happening.
+                let restartable = is_timeout && {
+                    let mut t = self.timeouts.lock().unwrap();
+                    note_timeout(t.entry(plugin.to_string()).or_default(), Instant::now())
+                };
                 self.out.send(json!({
                     "t": "plugin-exit",
                     "plugin": plugin,
                     "kind": kind,
-                    "message": note
+                    "message": note,
+                    "restartable": restartable
                 }));
                 json!({"ok":false,"error":error})
             }
@@ -968,5 +973,21 @@ mod tests {
         host.unload("p@x");
         assert!(slot.cancel.is_set());
         assert!(host.loaded_plugin_ids().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn restart_is_offered_until_three_timeouts_within_the_window() {
+        let t0 = Instant::now();
+        let mut h = Vec::new();
+        assert!(note_timeout(&mut h, t0));
+        assert!(note_timeout(&mut h, t0 + Duration::from_secs(1)));
+        assert!(!note_timeout(&mut h, t0 + Duration::from_secs(2)));
+        // old entries age out of the window
+        assert!(note_timeout(&mut h, t0 + TIMEOUT_WINDOW + Duration::from_secs(10)));
     }
 }

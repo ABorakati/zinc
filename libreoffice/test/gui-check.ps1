@@ -49,6 +49,8 @@ $env:ZN_LO_PANE_SHOT = Join-Path $Out 'page.png'
 $env:ZN_LO_LOG_DIR = $logdir
 # the page clicks its first search result (cites it at the cursor), as a user would
 $env:ZN_LO_PANE_EVAL = "document.querySelector('#results li')?.click()"
+# a Release pane honours ZN_LO_PANE_EVAL only with this test-hook switch
+$env:ZN_TEST_HOOKS = '1'
 
 $refs = @('System.Drawing.Common', 'System.Drawing.Primitives', 'System.Threading.Thread', 'System.Threading', 'System.Runtime.InteropServices', 'System.Runtime')
 if ($PSVersionTable.PSVersion.Major -ge 7) { $refs += @('System.Private.Windows.Core', 'System.Private.Windows.GdiPlus') | Where-Object { [AppDomain]::CurrentDomain.GetAssemblies().Name -contains $_ -or (Test-Path (Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "$_.dll")) -or (Test-Path (Join-Path $PSHOME "$_.dll")) } }

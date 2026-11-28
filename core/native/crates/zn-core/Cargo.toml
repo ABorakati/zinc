@@ -25,5 +25,6 @@ zn-connector = { path = "../zn-connector" }
 zn-mcp = { path = "../zn-mcp" }
 zn-pdf-annot = { path = "../zn-pdf-annot" }
 zn-notes = { path = "../zn-notes" }
+zn-plugin-sup = { path = "../zn-plugin-sup" }
 serde.workspace = true
 serde_json.workspace = true

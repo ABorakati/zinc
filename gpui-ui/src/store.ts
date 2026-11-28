@@ -527,7 +527,8 @@ function createStore(): AppStore {
 	// last big jump (or immediately on endDragScroll), the pages then in view load, and requests for pages far from there are aborted.
 	const FAST_JUMP_PAGES = process.env.ZN_NO_SETTLE ? Infinity : 2,
 		SETTLE_MS = 60, // ZN_NO_SETTLE=1: the old fetch-everything behaviour, for A/B
-		DRAG_FETCH_MS = 45;
+		DRAG_FETCH_MS = 45,
+		DRAG_WATCHDOG_MS = 2000; // a drag with no update for this long is treated as ended (lost mouse-up)
 	let fastUntil = 0;
 	let draggingScroll = false;
 	let lastDragFetchAt = 0;
@@ -929,8 +930,17 @@ function createStore(): AppStore {
 		lastVisible = { fp, lp, dir: scrollDir };
 		for (const p of missing) void loadPage(p, gen);
 	}
+	let dragWatchdog: ReturnType<typeof setTimeout> | undefined;
+	function armDragWatchdog() {
+		if (dragWatchdog) clearTimeout(dragWatchdog);
+		dragWatchdog = setTimeout(() => {
+			dragWatchdog = undefined;
+			if (draggingScroll) endDragScroll();
+		}, DRAG_WATCHDOG_MS);
+	}
 	function beginDragScroll() {
 		draggingScroll = true;
+		armDragWatchdog();
 		fastUntil = performance.now() + SETTLE_MS;
 		lastDragFetchAt = 0;
 		if (prefetchTimer) {
@@ -949,6 +959,10 @@ function createStore(): AppStore {
 	function endDragScroll(first?: number, last?: number) {
 		if (!draggingScroll) return;
 		draggingScroll = false;
+		if (dragWatchdog) {
+			clearTimeout(dragWatchdog);
+			dragWatchdog = undefined;
+		}
 		fastUntil = 0;
 		lastDragFetchAt = 0;
 		if (settleTimer) {
@@ -973,6 +987,7 @@ function createStore(): AppStore {
 			lp = Math.max(fp, Math.floor(last / PAGE));
 		lastRange = [first, last];
 		if (draggingScroll) {
+			armDragWatchdog();
 			fastUntil = performance.now() + SETTLE_MS;
 			if (prefetchTimer) {
 				clearTimeout(prefetchTimer);

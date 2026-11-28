@@ -344,6 +344,12 @@ export class WtHost implements Runner {
 		};
 		const spec: Record<string, any> = { id, dir, manifest, grants };
 		if (over.cwasm !== undefined) spec.cwasm = over.cwasm;
+		// AOT variants: the precompiled file goes in the load spec, as Zinc's cwasm cache sends it (zhw no longer reads a
+		// `<plugin>.cwasm` beside the wasm, since a package could ship native code that way)
+		else if (this.opts.aot) {
+			const cwasm = join(dir, String(manifest.main?.wasm ?? "plugin.wasm").replace(/\.wasm$/i, ".cwasm"));
+			if (existsSync(cwasm)) spec.cwasm = cwasm;
+		}
 		if (over.prefs !== undefined) spec.prefs = over.prefs;
 		if (over.l10n !== undefined) spec.l10n = over.l10n;
 		this.specs.set(id, spec);

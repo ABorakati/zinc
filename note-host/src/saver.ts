@@ -13,6 +13,9 @@ export interface SaverOptions {
 	onSaved: () => void;
 	onError: (error: string) => void;
 	delay?: number;
+	/** Base delay of the retry after a failed save; doubles per consecutive failure up to retryMaxDelay. */
+	retryDelay?: number;
+	retryMaxDelay?: number;
 }
 
 export function createNoteSaver(o: SaverOptions) {
@@ -21,6 +24,9 @@ export function createNoteSaver(o: SaverOptions) {
 	let lastSaved: string | null = null;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let inflight: Promise<void> = Promise.resolve();
+	let failures = 0;
+	const retryBase = o.retryDelay ?? 2000;
+	const retryMax = o.retryMaxDelay ?? 30000;
 
 	async function patch(html: string, keepalive: boolean) {
 		const body = JSON.stringify({ data: { note: html } });
@@ -34,13 +40,20 @@ export function createNoteSaver(o: SaverOptions) {
 	}
 
 	function done(html: string) {
+		// An older request finishing after a newer one was queued must not make the newer text look unsaved or saved.
 		lastSaved = html;
+		failures = 0;
 		o.onSaved();
 	}
 	function failed(html: string, e: unknown) {
 		pendingHtml = pendingHtml ?? html;
 		console.error("note save failed", e);
 		o.onError(String(e));
+		// Retry with backoff; the unsaved text stays pending (a newer edit replaces it) until a save succeeds.
+		if (timer) clearTimeout(timer);
+		const wait = Math.min(retryMax, retryBase * 2 ** Math.min(failures, 10));
+		failures++;
+		timer = setTimeout(() => void flush(), wait);
 	}
 
 	/**

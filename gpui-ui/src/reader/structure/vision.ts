@@ -121,7 +121,12 @@ export async function buildVisionStructure(
 	pdfBytes: Uint8Array,
 	accelerator: OnnxAccelerator,
 	onProgress?: (pct: number) => void,
+	signal?: AbortSignal,
 ): Promise<DocStructure> {
+	const throwIfAborted = () => {
+		if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("Layout analysis aborted", "AbortError");
+	};
+	throwIfAborted();
 	const native = nativeSlice("ONNX");
 	if (!native?.onnxDetectLayoutAsync && !native?.onnxDetectLayoutJson) {
 		throw new Error("Native ONNX vision runtime is not available");
@@ -150,18 +155,30 @@ export async function buildVisionStructure(
 		let inReferences = false;
 		let hasTitle = false;
 
-		nextPrepared = pageCount > 0 ? preparePage(0) : null;
+		// a prefetched page nobody awaits (abort / error) must not become an unhandled rejection
+		const prepare = (p: number) => {
+			const pr = preparePage(p);
+			pr.catch(() => {});
+			return pr;
+		};
+		nextPrepared = pageCount > 0 ? prepare(0) : null;
 		for (let p = 0; p < pageCount; p++) {
+			throwIfAborted();
 			onProgress?.(Math.min(95, Math.round((p / Math.max(1, pageCount)) * 95)));
 			const current = nextPrepared!;
-			nextPrepared = p + 1 < pageCount ? preparePage(p + 1) : null;
+			nextPrepared = p + 1 < pageCount ? prepare(p + 1) : null;
 			const [layer, rendered] = await current;
+			if (signal?.aborted) {
+				rendered?.release();
+				throwIfAborted();
+			}
 			const pageW = layer.pw || 612;
 			const pageH = layer.ph || 792;
 			const words = layer.words;
 			if (!rendered) continue;
 			let regions: DetectedRegion[];
 			try {
+				throwIfAborted();
 				const raw = native.onnxDetectLayoutAsync
 					? await native.onnxDetectLayoutAsync(
 							engine,
@@ -192,6 +209,7 @@ export async function buildVisionStructure(
 			} finally {
 				rendered.release();
 			}
+			throwIfAborted();
 
 			const wordRects = words.map((w) => wordToPdfRect(w, pageW, pageH));
 			const ordered = sortRegionsReadingOrder(regions, pageW);

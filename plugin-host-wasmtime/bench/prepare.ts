@@ -81,12 +81,8 @@ async function ensureKacheWrapper(): Promise<Record<string, string>> {
 		: {};
 	if (process.platform !== "win32") return base;
 	const kacheSrc = join(cargoBinDir, "kache.exe");
-	const kacheDst = join(scratch, "kache-rustc.exe");
-	if (existsSync(kacheSrc) && !existsSync(kacheDst)) {
-		await mkdir(scratch, { recursive: true });
-		await cp(kacheSrc, kacheDst);
-	}
-	return existsSync(kacheDst) ? { ...base, RUSTC_WRAPPER: kacheDst } : base;
+	// the installed kache, in place: it finds kache-engine.exe next to itself, which a copy elsewhere does not have
+	return existsSync(kacheSrc) ? { ...base, RUSTC_WRAPPER: kacheSrc } : base;
 }
 
 async function stageSource(src: string, staged: string) {

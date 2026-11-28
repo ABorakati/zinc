@@ -921,12 +921,20 @@ pub fn format_picks(picks: &[Pick], params: &BTreeMap<String, String>) -> CoreRe
 
 fn first_four_digits(s: &str) -> Option<&str> {
     let b = s.as_bytes();
-    for i in 0..=b.len().saturating_sub(4) {
-        if b[i..i + 4].iter().all(u8::is_ascii_digit) {
-            return Some(&s[i..i + 4]);
-        }
+    let i = b.windows(4).position(|w| w.iter().all(u8::is_ascii_digit))?;
+    Some(&s[i..i + 4])
+}
+
+#[cfg(test)]
+mod first_four_digits_tests {
+    use super::first_four_digits;
+
+    #[test]
+    fn short_strings_do_not_panic() {
+        assert_eq!(first_four_digits(""), None);
+        assert_eq!(first_four_digits("99"), None);
+        assert_eq!(first_four_digits("x1999y"), Some("1999"));
     }
-    None
 }
 
 pub fn scannable_cites(
@@ -1577,6 +1585,12 @@ fn check_export_target(path: &str) -> Result<(), (i64, String)> {
     {
         return Err((INVALID_PARAMETERS, "invalid export path".to_owned()));
     }
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err((
+            INVALID_PARAMETERS,
+            "export path must not contain \"..\" segments".to_owned(),
+        ));
+    }
     let ext = path
         .rsplit(['/', '\\'])
         .next()
@@ -2190,8 +2204,22 @@ fn handle_one_rpc(
                         "aux must be a local .aux file".to_owned(),
                     ));
                 }
+                if aux.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err((
+                        INVALID_PARAMETERS,
+                        "aux path must not contain \"..\" segments".to_owned(),
+                    ));
+                }
                 if !fs.exists(aux) {
                     return Err((INVALID_PARAMETERS, format!("{aux} does not exist")));
+                }
+                const MAX_AUX_BYTES: u64 = 16 * 1024 * 1024;
+                if fs
+                    .file_size(aux)
+                    .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
+                    > MAX_AUX_BYTES
+                {
+                    return Err((INVALID_PARAMETERS, "aux file is too large".to_owned()));
                 }
                 let text = fs
                     .read_to_string(aux)
@@ -3327,5 +3355,17 @@ mod tests {
         assert_eq!(pv["errors"]["missing"], "not found");
         assert_eq!(pv["items"][&key_a]["title"], "Deep learning for radiology");
         assert_eq!(pv["zotero"][&key_a]["itemID"], "AAAAAAA1");
+    }
+}
+
+#[cfg(test)]
+mod export_target_dotdot_tests {
+    use super::check_export_target;
+
+    #[test]
+    fn rejects_dotdot_segments() {
+        assert!(check_export_target("/tmp/../etc/out.bib").is_err());
+        assert!(check_export_target(r"C:\a\..\b\out.bib").is_err());
+        assert!(check_export_target("/tmp/out.bib").is_ok());
     }
 }

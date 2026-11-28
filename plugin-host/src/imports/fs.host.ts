@@ -116,10 +116,13 @@ export default defineHandler({
 
 		async "read-range"(ctx, file: PathRef, offset: bigint, length: number) {
 			const r = resolveRef(ctx, file, "read");
-			const n = Math.min(length, RANGE_MAX);
+			const want = Math.min(length, RANGE_MAX);
 			return io(file.path, async () => {
 				const fh = await open(r.abs, "r");
 				try {
+					// never allocate more than the file has past the offset: a huge `length` on a small file must not reserve its size
+					const size = (await fh.stat()).size;
+					const n = Math.max(0, Math.min(want, size - Number(offset)));
 					const buf = new Uint8Array(n);
 					const { bytesRead } = await fh.read(buf, 0, n, Number(offset));
 					return buf.subarray(0, bytesRead);

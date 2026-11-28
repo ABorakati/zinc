@@ -1,9 +1,9 @@
 // Client for Zotero's document worker running in a Bun Worker (see docworker-entry.ts), modelled on
 // reader-next/src/structure/worker.ts and reader-host/src/host.js: request/response by numeric id, plus the worker's own Fetch*
 // requests for cmaps / fonts / wasm / models, answered from the build directory on disk.
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { nativeSlice } from "../../../../core/src/native";
 import { reflowSettings } from "../reflow/state";
@@ -124,10 +124,15 @@ export class DocumentWorker {
 							outputNames?: string[] | null;
 						};
 						const root = resolve(workerDir());
-						const modelPath = resolve(root, String(req?.model ?? ""));
-						const rel = relative(root, modelPath);
-						if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-							throw new Error(`Refused ONNX model path outside worker dir: ${String(req?.model ?? "")}`);
+						const refuse = () => new Error(`Refused ONNX model path outside worker dir: ${String(req?.model ?? "")}`);
+						let modelPath = resolve(root, String(req?.model ?? ""));
+						try {
+							// real paths on both sides: a symlink or junction inside the dir cannot lead out of it
+							modelPath = realpathSync(modelPath);
+							const rel = relative(realpathSync(root), modelPath);
+							if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw refuse();
+						} catch (e) {
+							throw e instanceof Error && e.message.startsWith("Refused") ? e : refuse();
 						}
 						const acc = reflowSettings().onnxAccelerator;
 						data = native.onnxRunAsync

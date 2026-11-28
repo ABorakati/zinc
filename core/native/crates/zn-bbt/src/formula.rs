@@ -1234,7 +1234,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FormulaError> {
             continue;
         }
         if i + 2 <= b.len() {
-            let two = &src[i..i + 2];
+            let two = src.get(i..i + 2).unwrap_or("");
             if matches!(two, "||" | "&&" | ">=" | "<=" | "==" | "!=") {
                 out.push(Tok::Punct {
                     v: two.to_owned(),
@@ -4242,5 +4242,18 @@ mod tests {
         assert_eq!(key("Pages.replace(/(\\d+)/, '[$1]')", paper()), "[123]-145");
         assert_eq!(key("Pages.replace(/(\\d+)/g, '[$1]')", paper()), "[123]-[145]");
         assert_eq!(key("Title.match(/deep/ig)", paper()), "Deep");
+    }
+}
+
+#[cfg(test)]
+mod tokenize_utf8_tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_does_not_panic() {
+        // Err (unexpected character) is fine; a panic is not.
+        let _ = tokenize("auth€");
+        let _ = tokenize("auth + 日本");
+        let _ = tokenize("é");
     }
 }

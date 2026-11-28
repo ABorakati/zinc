@@ -7,6 +7,7 @@ use std::time::Instant;
 use wasmtime::component::{ResourceDynamic, Val};
 use wasmtime::{bail, format_err as anyhow, Result, StoreContextMut};
 
+const RANDOM_BYTES_MAX: u64 = 1 << 20;
 const STDIN: u32 = 1;
 const STDOUT: u32 = 2;
 const STDERR: u32 = 3;
@@ -154,7 +155,8 @@ pub fn call(cx: &mut StoreContextMut<'_, St>, iface: &str, name: &str, params: &
         }
         ("wasi:random/random" | "wasi:random/insecure", "get-random-bytes" | "get-insecure-random-bytes") => {
             let n = match params.first() {
-                Some(Val::U64(n)) => (*n).min(1 << 20) as usize,
+                Some(Val::U64(n)) if *n <= RANDOM_BYTES_MAX => *n as usize,
+                Some(Val::U64(n)) => bail!("wasi:random: requested {n} bytes, at most {RANDOM_BYTES_MAX} per call"),
                 _ => 0,
             };
             let v = random_bytes(iface == "wasi:random/random", n)?;
@@ -172,6 +174,10 @@ pub fn call(cx: &mut StoreContextMut<'_, St>, iface: &str, name: &str, params: &
             "write" | "blocking-write-and-flush" => {
                 let rep = *reps.first().ok_or_else(|| anyhow!("expected a resource as first argument"))?;
                 if let Some(Val::List(items)) = params.get(1) {
+                    // check-write advertises 65536; a larger write is a protocol violation, not something to copy.
+                    if items.len() > 65536 {
+                        bail!("wasi:io/streams: write of {} bytes exceeds check-write budget", items.len());
+                    }
                     let bytes: Vec<u8> = items.iter().filter_map(|v| if let Val::U8(b) = v { Some(*b) } else { None }).collect();
                     sink(cx, rep, &bytes);
                 }

@@ -212,6 +212,13 @@ pub(crate) fn parse_xml_str(xml: &str) -> XmlDoc {
     // Scratch buffer for candidate attributes of the current tag (only committed if tag matches completely)
     let mut tag_attrs: Vec<(&str, &str)> = Vec::with_capacity(8);
 
+    // Once a terminator is known absent from some position it is absent from
+    // every later position, so remember it and stop rescanning (avoids O(n^2)).
+    let mut no_cdata_end = false;
+    let mut no_comment_end = false;
+    let mut no_pi_end = false;
+    let mut no_doctype_end = false;
+
     let mut pos = 0;
     while pos < len {
         if bytes[pos] != b'<' {
@@ -230,34 +237,46 @@ pub(crate) fn parse_xml_str(xml: &str) -> XmlDoc {
 
         // 1. CDATA: <![CDATA[...]]>
         if rest.starts_with(b"<![CDATA[") {
-            if let Some(end_rel) = find_bytes(&rest[9..], b"]]>") {
-                let inner = &xml[pos + 9..pos + 9 + end_rel];
-                let (ts, tl) = push_str(&mut strings, inner);
-                let top = *stack.last().unwrap() as usize;
-                build_nodes[top].parts.push(Part::Text { start: ts, len: tl });
-                pos += 9 + end_rel + 3;
-                continue;
+            if !no_cdata_end {
+                if let Some(end_rel) = find_bytes(&rest[9..], b"]]>") {
+                    let inner = &xml[pos + 9..pos + 9 + end_rel];
+                    let (ts, tl) = push_str(&mut strings, inner);
+                    let top = *stack.last().unwrap() as usize;
+                    build_nodes[top].parts.push(Part::Text { start: ts, len: tl });
+                    pos += 9 + end_rel + 3;
+                    continue;
+                }
+                no_cdata_end = true;
             }
         }
         // 2. Comment: <!--...-->
         else if rest.starts_with(b"<!--") {
-            if let Some(end_rel) = find_bytes(&rest[4..], b"-->") {
-                pos += 4 + end_rel + 3;
-                continue;
+            if !no_comment_end {
+                if let Some(end_rel) = find_bytes(&rest[4..], b"-->") {
+                    pos += 4 + end_rel + 3;
+                    continue;
+                }
+                no_comment_end = true;
             }
         }
         // 3. Processing instruction: <?...?>
         else if rest.starts_with(b"<?") {
-            if let Some(end_rel) = find_bytes(&rest[2..], b"?>") {
-                pos += 2 + end_rel + 2;
-                continue;
+            if !no_pi_end {
+                if let Some(end_rel) = find_bytes(&rest[2..], b"?>") {
+                    pos += 2 + end_rel + 2;
+                    continue;
+                }
+                no_pi_end = true;
             }
         }
         // 4. DOCTYPE: <!DOCTYPE...>
         else if rest.starts_with(b"<!DOCTYPE") {
-            if let Some(end_rel) = rest[9..].iter().position(|&b| b == b'>') {
-                pos += 9 + end_rel + 1;
-                continue;
+            if !no_doctype_end {
+                if let Some(end_rel) = rest[9..].iter().position(|&b| b == b'>') {
+                    pos += 9 + end_rel + 1;
+                    continue;
+                }
+                no_doctype_end = true;
             }
         }
 
@@ -686,5 +705,18 @@ impl XmlDoc {
             out.push(' ');
         }
         out.trim_matches(is_js_ws_char).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod unterminated_tests {
+    use super::*;
+
+    #[test]
+    fn unterminated_constructs_do_not_hang() {
+        for pat in ["<![CDATA[", "<!--", "<?x ", "<!DOCTYPE "] {
+            let s = pat.repeat(20000);
+            let _ = parse_xml_str(&s);
+        }
     }
 }

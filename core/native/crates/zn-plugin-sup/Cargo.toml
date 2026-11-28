@@ -1,0 +1,12 @@
+[package]
+name = "zn-plugin-sup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust plugin host permission evaluator and NDJSON JSON-RPC batch framer for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true

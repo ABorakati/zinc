@@ -226,7 +226,10 @@ pub fn decode_entities(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = s[i + 1..].find(';') {
+            // Bound the search: entities are short, and an unbounded scan makes
+            // inputs full of bare `&` quadratic.
+            let window_end = (i + 34).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..window_end].iter().position(|&c| c == b';') {
                 let inner = &s[i + 1..i + 1 + semi_rel];
                 if let Some(decoded) = decode_entity_inner(inner) {
                     out.push_str(&decoded);

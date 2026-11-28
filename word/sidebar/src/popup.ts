@@ -167,7 +167,7 @@ function renderItem(it: PopupItemView): HTMLElement {
 		acts.append(
 			h(
 				"button",
-				{ class: "ghost", onclick: () => void host.call("app.openUrl", { url: "https://doi.org/" + it.doi }).catch(() => {}) },
+				{ class: "ghost", onclick: () => void host.call("app.openUrl", { url: "https://doi.org/" + it.doi.split("/").map(encodeURIComponent).join("/") }).catch(() => {}) },
 				"DOI",
 			),
 		);

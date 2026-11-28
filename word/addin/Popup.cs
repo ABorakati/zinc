@@ -279,7 +279,7 @@ namespace ZoteroNext.Word
                 var env = await WebHost.EnvAsync(_web);
                 await _web.EnsureCoreWebView2Async(env);
                 var core = _web.CoreWebView2;
-                core.Settings.AreDevToolsEnabled = WebGuard.DevTools(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
+                core.Settings.AreDevToolsEnabled = WebGuard.DevToolsEnabled(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.SetVirtualHostNameToFolderMapping("zn-sidebar.local", WebHost.SiteDir(), CoreWebView2HostResourceAccessKind.Allow);

@@ -295,17 +295,27 @@ describe("wasmtime wire codec & cwasm cache", () => {
 			expect(c1.getIfFresh("aaaa")).toBeUndefined();
 
 			mkdirSync(join(layout.cacheRoot, "zhw-v1"), { recursive: true });
-			writeFileSync(join(layout.cacheRoot, "zhw-v1", "aaaa.cwasm"), "compiled-aaaa");
-			writeFileSync(join(layout.cacheRoot, "zhw-v1", "dead.cwasm"), "compiled-dead");
+			const put = (dir: string, name: string, text: string, meta = true) => {
+	writeFileSync(join(layout.cacheRoot, dir, name), text);
+	if (meta) writeFileSync(join(layout.cacheRoot, dir, name + ".meta"), JSON.stringify({ size: Buffer.byteLength(text), sha256: new Bun.CryptoHasher("sha256").update(text).digest("hex") }));
+};
+// a file placed by name alone (no recorded size/hash) is not trusted
+put("zhw-v1", "aaaa.cwasm", "compiled-aaaa", false);
+expect(c1.getIfFresh("aaaa")).toBeUndefined();
+put("zhw-v1", "aaaa.cwasm", "compiled-aaaa");
+			put("zhw-v1", "dead.cwasm", "compiled-dead");
 			expect(c1.getIfFresh("aaaa")).toBe(join(layout.cacheRoot, "zhw-v1", "aaaa.cwasm"));
 
 			c1.prune(new Set(["aaaa"]));
-			expect(readdirSync(join(layout.cacheRoot, "zhw-v1"))).toEqual(["aaaa.cwasm"]);
+			expect(readdirSync(join(layout.cacheRoot, "zhw-v1")).sort()).toEqual(["aaaa.cwasm", "aaaa.cwasm.meta"]);
+// tampered after it was written
+writeFileSync(join(layout.cacheRoot, "zhw-v1", "aaaa.cwasm"), "compiled-XXXX");
+expect(c1.getIfFresh("aaaa")).toBeUndefined();
 
 			// Simulate a zhw upgrade: zhw-v1 folder is pruned, zhw-v2 is active
 			const c2 = new CwasmCache({ cacheRoot: layout.cacheRoot, zhwVersionOverride: "zhw-v2" });
 			mkdirSync(join(layout.cacheRoot, "zhw-v2"), { recursive: true });
-			writeFileSync(join(layout.cacheRoot, "zhw-v2", "aaaa.cwasm"), "compiled-v2");
+			put("zhw-v2", "aaaa.cwasm", "compiled-v2");
 			c2.prune(new Set(["aaaa"]));
 			expect(readdirSync(layout.cacheRoot)).toEqual(["zhw-v2"]);
 			expect(c2.getIfFresh("aaaa")).toBe(join(layout.cacheRoot, "zhw-v2", "aaaa.cwasm"));

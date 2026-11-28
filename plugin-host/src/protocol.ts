@@ -194,7 +194,7 @@ export type FromHost =
 	/** How many imports of this plugin are in flight. While n > 0 the plugin's call timers are paused. */
 	| { t: "waiting"; plugin: string; n: number }
 	/** Single-plugin fault (`zhw` timeout or trap). */
-	| { t: "plugin-exit"; plugin: string; kind?: "timeout" | "trap"; message: string }
+	| { t: "plugin-exit"; plugin: string; kind?: "timeout" | "trap"; message: string; /** a timeout `zhw` counts as occasional: Zinc may load the plugin again */ restartable?: boolean }
 	/** Plugin log output (stderr of a Rust guest, host diagnostics, or single log entry). */
 	| { t: "log"; plugin?: string; level: LogLevel; message: string; stack?: string; isError?: boolean; dropped?: number }
 	/** `zhw`: batched native `log.write` / `log.write-error` lines, flushed before `reply` or `import`. */

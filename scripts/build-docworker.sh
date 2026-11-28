@@ -18,8 +18,13 @@ fi
 git submodule update --init --recursive --depth 1
 
 rm -rf node_modules
-# Upstream pins its packages in package-lock.json, which bun reads and keeps; a bun.lock, if it ever has one, is then enforced.
-if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile; else bun install; fi
+# Never resolve dependencies afresh: a lockfile is required and enforced (bun migrates upstream's package-lock.json).
+if [ -f bun.lock ] || [ -f bun.lockb ] || [ -f package-lock.json ]; then
+  bun install --frozen-lockfile
+else
+  echo "build-docworker: upstream document-worker has no lockfile at $DOCWORKER_COMMIT; refusing a non-frozen bun install. Add a vetted bun.lock." >&2
+  exit 1
+fi
 bun --bun x webpack --mode production
 
 rm -rf build/wasm build/onnx build/block-seg build/table-grid build/cmaps build/standard_fonts

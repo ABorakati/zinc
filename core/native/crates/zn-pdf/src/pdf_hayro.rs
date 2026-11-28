@@ -302,17 +302,23 @@ fn build_lines(mut words: Vec<Word>) -> Vec<Line> {
     });
 
     let mut groups: Vec<Vec<Word>> = Vec::new();
+    // Running stats of the current (last) line, so membership is O(1) per word.
+    let mut cur_sum = 0f32;
+    let mut cur_max_h = 0.5f32;
     for w in words {
         let w_cy = w.cy();
         let w_h = w.h();
         let belongs = groups.last().is_some_and(|line| {
-            let line_cy = line.iter().map(Word::cy).sum::<f32>() / line.len() as f32;
-            let line_h = line.iter().map(Word::h).fold(0.5f32, f32::max);
-            (w_cy - line_cy).abs() <= line_h.max(w_h) * 0.5
+            let line_cy = cur_sum / line.len() as f32;
+            (w_cy - line_cy).abs() <= cur_max_h.max(w_h) * 0.5
         });
         if belongs {
+            cur_sum += w_cy;
+            cur_max_h = cur_max_h.max(w_h);
             groups.last_mut().unwrap().push(w);
         } else {
+            cur_sum = w_cy;
+            cur_max_h = 0.5f32.max(w_h);
             groups.push(vec![w]);
         }
     }
@@ -602,6 +608,7 @@ pub fn extract_pdf_text(
 
     let mut cache = InterpreterCache::new();
     let mut combined = String::new();
+    let mut combined_chars = 0usize;
     let mut indexed_pages = 0u32;
 
     for page in pages.iter().take(page_limit) {
@@ -617,11 +624,13 @@ pub fn extract_pdf_text(
         if !page_text.is_empty() {
             if !combined.is_empty() {
                 combined.push('\n');
+                combined_chars += 1;
             }
             combined.push_str(&page_text);
+            combined_chars += page_text.chars().count();
         }
         if let Some(limit) = max_chars {
-            if combined.chars().count() >= limit {
+            if combined_chars >= limit {
                 break;
             }
         }

@@ -249,12 +249,42 @@ export function addFile(db: Database, req: AddFileRequest, bytes?: Uint8Array): 
 	}
 	clearFileCache();
 	indexItem(db, key);
+	runAfterImport(db, key);
+	return getItemDetail(db, key)!;
+}
+
+// A caller that wraps addFile in its own transaction defers the hook until that transaction has committed
+// (the hook may read the new rows from another connection or start work that must not see a rolled-back item).
+let pendingAfterImport: string[] | null = null;
+
+function runAfterImport(db: Database, key: string): void {
+	if (pendingAfterImport) {
+		pendingAfterImport.push(key);
+		return;
+	}
 	try {
 		hooks.afterImport(db, key);
 	} catch (e) {
 		console.error("after import failed:", e);
 	}
-	return getItemDetail(db, key)!;
+}
+
+/** Runs `fn` (which opens a transaction around addFile calls); afterImport runs for its new files once `fn` has returned, and not at all if it throws. */
+export function withDeferredAfterImport<T>(db: Database, fn: () => T): T {
+	const outer = pendingAfterImport;
+	const mine: string[] = [];
+	pendingAfterImport = mine;
+	let result: T;
+	try {
+		result = fn();
+	} finally {
+		pendingAfterImport = outer;
+	}
+	for (const key of mine) {
+		if (outer) outer.push(key);
+		else runAfterImport(db, key);
+	}
+	return result;
 }
 
 export function addLink(

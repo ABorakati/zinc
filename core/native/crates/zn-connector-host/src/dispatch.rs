@@ -283,13 +283,25 @@ fn fetch_app_selection(app_port: u16) -> Option<Value> {
         }
     }
 
+    // Peer-controlled: never allocate/read more than 1 MiB.
+    const MAX_SELECTION_BODY: usize = 1 << 20;
     let body = if let Some(len) = content_length {
+        if len > MAX_SELECTION_BODY {
+            return None;
+        }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).ok()?;
         buf
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).ok()?;
+        reader
+            .by_ref()
+            .take(MAX_SELECTION_BODY as u64 + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > MAX_SELECTION_BODY {
+            return None;
+        }
         buf
     };
     serde_json::from_slice(&body).ok()
@@ -501,6 +513,25 @@ fn take_upload(uploads: &mut HashMap<String, Vec<u8>>, uid: &str) -> Result<Vec<
         .ok_or_else(|| format!("unknown upload {uid}"))
 }
 
+/// Percent-escape `"`, CR and LF so a name/filename cannot break out of the
+/// quoted Content-Disposition parameter or inject headers (browser behaviour).
+fn no_crlf(s: &str) -> bool {
+    !s.contains(|c| c == '\r' || c == '\n')
+}
+
+fn escape_disposition_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("%22"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn build_multipart_body(
     fields: &BTreeMap<String, WireField>,
     uploads: &mut HashMap<String, Vec<u8>>,
@@ -510,6 +541,7 @@ fn build_multipart_body(
     let mut out = Vec::new();
 
     for (name, field) in fields {
+        let name = &escape_disposition_param(name);
         out.extend_from_slice(b"--");
         out.extend_from_slice(boundary.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -535,14 +567,14 @@ fn build_multipart_body(
                     );
                     out.extend_from_slice(String::from_utf8_lossy(&bytes).as_bytes());
                 } else {
-                    let fname = filename.as_deref().unwrap_or(name.as_str());
+                    let fname = escape_disposition_param(filename.as_deref().unwrap_or(name.as_str()));
                     out.extend_from_slice(
                         format!(
                             "Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\n"
                         )
                         .as_bytes(),
                     );
-                    if let Some(ct) = content_type.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(ct) = content_type.as_deref().filter(|s| !s.is_empty() && no_crlf(s)) {
                         out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
                     }
                     out.extend_from_slice(b"\r\n");
@@ -555,14 +587,14 @@ fn build_multipart_body(
                 filename,
             } => {
                 let bytes = decode_base64(b64).map_err(|e| e.to_string())?;
-                let fname = filename.as_deref().unwrap_or(name.as_str());
+                let fname = escape_disposition_param(filename.as_deref().unwrap_or(name.as_str()));
                 out.extend_from_slice(
                     format!(
                         "Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\n"
                     )
                     .as_bytes(),
                 );
-                if let Some(ct) = content_type.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(ct) = content_type.as_deref().filter(|s| !s.is_empty() && no_crlf(s)) {
                     out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
                 }
                 out.extend_from_slice(b"\r\n");

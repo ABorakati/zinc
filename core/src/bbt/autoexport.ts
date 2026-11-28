@@ -102,13 +102,28 @@ export function checkExportTarget(path: string): string {
 }
 
 /** Whether an existing file looks like a bibliography export (or is empty), so overwriting it with an export is plausible. */
-function looksLikeExport(file: string): boolean {
+export function looksLikeExport(file: string, format: string): boolean {
 	try {
-		const head = readFileSync(file, "utf8").slice(0, 4096).trimStart();
-		return head === "" || /^(@|%|\[|\{|---|#|references:|\*\s*Better)/i.test(head);
+		return headLooksLikeExport(readFileSync(file, "utf8").slice(0, 4096), format);
 	} catch {
 		return false;
 	}
+}
+
+/** Format-specific signature of the first bytes of a file (empty counts): an arbitrary .json/.yml/.txt is not an export. */
+export function headLooksLikeExport(raw: string, format: string): boolean {
+	const head = raw.replace(/^﻿/, "").trimStart();
+	if (head === "") return true;
+	if (format === "betterbibtex" || format === "betterbiblatex") {
+		// optional % / # comment lines, then an entry, @string, @preamble or @comment
+		return /^(?:[%#][^\n]*\n\s*)*@\w+\s*[{(]/.test(head);
+	}
+	if (format === "bettercsljson") {
+		// a JSON array of objects (Better CSL JSON) with an "id" or "type", or an empty array
+		return /^\[\s*\]/.test(head) || /^\[\s*\{[\s\S]*?"(?:id|type)"\s*:/.test(head);
+	}
+	if (format === "bettercslyaml") return /^(?:#[^\n]*\n\s*)*---\s*\n(?:[\s\S]*?\n)?references:/.test(head);
+	return false;
 }
 
 export function addAutoExport(
@@ -173,9 +188,43 @@ export function runAutoExport(db: Database, id: number): AutoExport {
 		checkExportTarget(r.path);
 		const exists = existsSync(r.path);
 		// a file Zinc never wrote (no recorded hash) is only replaced when it already looks like a bibliography export
-		if (exists && r.hash === null && !looksLikeExport(r.path))
+		if (exists && r.hash === null && !looksLikeExport(r.path, r.format))
 			throw new Error("refusing to overwrite an existing file that is not a bibliography export");
 		if (hash !== r.hash || !exists || readFileSync(r.path, "utf8") !== text) writeFileAtomic(r.path, text);
+		db.query("UPDATE bbt_autoexport SET status = 'done', error = NULL, last_export = ?, count = ?, hash = ? WHERE id = ?").run(
+			nowIso(),
+			items.length,
+			hash,
+			id,
+		);
+	} catch (e) {
+		db.query("UPDATE bbt_autoexport SET status = 'error', error = ? WHERE id = ?").run(e instanceof Error ? e.message : String(e), id);
+	}
+	return toExport(db, getRow(db, id));
+}
+
+/** Same as runAutoExport, but the existing file is read asynchronously (the scheduler yields between exports). */
+export async function runAutoExportAsync(db: Database, id: number): Promise<AutoExport> {
+	const r = getRow(db, id);
+	db.query("UPDATE bbt_autoexport SET status = 'running' WHERE id = ?").run(id);
+	try {
+		const opts = JSON.parse(r.options || "{}") as AutoExportOptions;
+		const scope = r.scope_type === "collection" ? { collectionKey: r.scope_key! } : {};
+		const items = gatherItems(db, { format: "bibtex", includeNotes: !!opts.includeNotes, ...scope });
+		const text = exportBetterFormat(db, r.format as BbtExportFormat, items, { ascii: opts.ascii, includeNotes: opts.includeNotes });
+		const hash = Bun.hash(text).toString(36);
+		checkExportTarget(r.path);
+		const file = Bun.file(r.path);
+		const exists = await file.exists();
+		if (exists && r.hash === null) {
+			const head = await file
+				.slice(0, 4096)
+				.text()
+				.catch(() => null);
+			if (head === null || !headLooksLikeExport(head, r.format))
+				throw new Error("refusing to overwrite an existing file that is not a bibliography export");
+		}
+		if (hash !== r.hash || !exists || (await file.text()) !== text) writeFileAtomic(r.path, text);
 		db.query("UPDATE bbt_autoexport SET status = 'done', error = NULL, last_export = ?, count = ?, hash = ? WHERE id = ?").run(
 			nowIso(),
 			items.length,
@@ -196,8 +245,11 @@ export interface SchedulerOptions {
 }
 
 /** Start the scheduler for this database. Returns stop(). */
-export function startAutoExport(db: Database, o: SchedulerOptions = {}): { stop(): void; tick(now?: number): void } {
+export function startAutoExport(db: Database, o: SchedulerOptions = {}): { stop(): void; tick(now?: number): Promise<void> } {
 	let seen = readChanges(db);
+	const ranAt = new Map<number, number>(); // export id -> change counter its last successful run rendered
+	let queue: Promise<void> = Promise.resolve(); // batches run one after another, never overlapping
+	const yieldLoop = () => new Promise<void>((r) => setTimeout(r, 0));
 	const due = new Map<number, number>(); // export id -> time it should run
 	const schedule = (now: number) => {
 		const st = getSettings(db);
@@ -206,27 +258,42 @@ export function startAutoExport(db: Database, o: SchedulerOptions = {}): { stop(
 			db.query("UPDATE bbt_autoexport SET status = 'pending' WHERE id = ? AND status <> 'error'").run(r.id);
 		}
 	};
-	const tick = (now = Date.now()) => {
+	const runDue = async (now: number) => {
+		for (const [id, at] of [...due]) {
+			if (at > now) continue;
+			due.delete(id);
+			const row = db.query("SELECT status FROM bbt_autoexport WHERE id = ?").get(id) as { status: string } | null;
+			if (!row) {
+				ranAt.delete(id);
+				continue;
+			}
+			const counter = readChanges(db);
+			if (ranAt.get(id) === counter && row.status !== "error") {
+				// nothing changed since this export last ran: do not render it again
+				db.query("UPDATE bbt_autoexport SET status = 'done' WHERE id = ? AND status = 'pending'").run(id);
+				continue;
+			}
+			const out = await runAutoExportAsync(db, id);
+			if (out.status === "done") ranAt.set(id, counter);
+			else ranAt.delete(id);
+			await yieldLoop(); // let requests and timers run between exports
+		}
+	};
+	const tick = (now = Date.now()): Promise<void> => {
 		const cur = readChanges(db);
 		if (cur !== seen) {
 			seen = cur;
 			schedule(now);
 		}
-		for (const [id, at] of [...due]) {
-			if (at > now) continue;
-			due.delete(id);
-			if (db.query("SELECT 1 FROM bbt_autoexport WHERE id = ?").get(id)) runAutoExport(db, id);
-		}
+		const p = queue.then(() => runDue(now));
+		queue = p.catch(() => {});
+		return p;
 	};
 	if (o.runAtStart !== false) {
 		for (const r of db.query("SELECT id FROM bbt_autoexport").all() as { id: number }[]) due.set(r.id, Date.now());
 	}
 	const timer = setInterval(() => {
-		try {
-			tick();
-		} catch (e) {
-			console.error("[bbt] auto-export:", e);
-		}
+		tick().catch((e) => console.error("[bbt] auto-export:", e));
 	}, o.pollMs ?? 1000);
 	(timer as { unref?: () => void }).unref?.();
 	return { stop: () => clearInterval(timer), tick };

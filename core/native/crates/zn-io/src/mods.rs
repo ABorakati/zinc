@@ -548,9 +548,9 @@ fn apply_extent_text(text: &str, data: &mut ItemFields, schema: &HashMap<String,
     for i in 0..b.len() {
         if b[i] == b'p' && (i == 0 || !is_word(b[i - 1])) {
             let mut p = i + 1;
-            if lower[p..].starts_with("ages") {
+            if b[p..].starts_with(b"ages") {
                 p += 4;
-            } else if lower[p..].starts_with("age") {
+            } else if b[p..].starts_with(b"age") {
                 p += 3;
             }
             if p < b.len() && b[p] == b'.' {
@@ -617,9 +617,9 @@ fn apply_extent_text(text: &str, data: &mut ItemFields, schema: &HashMap<String,
     for i in 0..b.len() {
         if b[i] == b'v' && (i == 0 || !is_word(b[i - 1])) {
             let mut p = i + 1;
-            if lower[p..].starts_with("olume") {
+            if b[p..].starts_with(b"olume") {
                 p += 5;
-            } else if lower[p..].starts_with("ol") {
+            } else if b[p..].starts_with(b"ol") {
                 p += 2;
             }
             if p < b.len() && b[p] == b'.' {
@@ -646,13 +646,13 @@ fn apply_extent_text(text: &str, data: &mut ItemFields, schema: &HashMap<String,
     for i in 0..b.len() {
         if i == 0 || !is_word(b[i - 1]) {
             let mut p = i;
-            let matched = if lower[p..].starts_with("issue") {
+            let matched = if b[p..].starts_with(b"issue") {
                 p += 5;
                 true
-            } else if lower[p..].starts_with("iss") {
+            } else if b[p..].starts_with(b"iss") {
                 p += 3;
                 true
-            } else if lower[p..].starts_with("no") {
+            } else if b[p..].starts_with(b"no") {
                 p += 2;
                 true
             } else if b[p] == b'n' {
@@ -696,9 +696,9 @@ fn apply_extent_text(text: &str, data: &mut ItemFields, schema: &HashMap<String,
             }
             if p < b.len() && b[p] == b'p' {
                 let mut q = p + 1;
-                if lower[q..].starts_with("ages") {
+                if b[q..].starts_with(b"ages") {
                     q += 4;
-                } else if lower[q..].starts_with("age") {
+                } else if b[q..].starts_with(b"age") {
                     q += 3;
                 }
                 if q == b.len() || !is_word(b[q]) {
@@ -724,7 +724,7 @@ fn apply_extent_text(text: &str, data: &mut ItemFields, schema: &HashMap<String,
             if p > ws {
                 let words = ["volumes", "volume", "scores", "score", "sound", "video", "v"];
                 let ok = words.iter().any(|w| {
-                    lower[p..].starts_with(w) && (p + w.len() == b.len() || !is_word(b[p + w.len()]))
+                    b[p..].starts_with(w.as_bytes()) && (p + w.len() == b.len() || !is_word(b[p + w.len()]))
                 });
                 if ok {
                     data.set_base(schema, "numberOfVolumes", &text[i..d_end], false);
@@ -1117,4 +1117,18 @@ pub fn parse_mods_json(xml: &str) -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+mod utf8_safety_tests {
+    use super::*;
+
+    #[test]
+    fn extent_text_non_ascii_does_not_panic() {
+        let schema: HashMap<String, ItemTypeSchema> = HashMap::new();
+        for s in ["300 páginas", "医学 no. 3", "é", "vol é1 pp é"] {
+            let mut data = ItemFields::new("book");
+            apply_extent_text(s, &mut data, &schema);
+        }
+    }
 }

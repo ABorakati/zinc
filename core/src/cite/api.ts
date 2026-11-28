@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ZoteroItemData } from "../api-types";
 import { HttpError } from "../db";
-import { type FetchFn, StyleStore, formatItems, previewItems } from "./engine";
+import { type FetchFn, StyleStore, formatItems, isHayagrivaAvailable, previewItems } from "./engine";
 import {
 	type CiteEngine,
 	type CiteFormat,
@@ -101,7 +101,13 @@ function mergeSettings(base: CiteSettings, patch: unknown, strict = true): CiteS
 			else bad("format");
 		}
 	}
+	// Never persist an engine this build cannot run.
+	if (engine === "hayagriva" && !isHayagrivaAvailable()) engine = "citeproc";
 	return { quickCopy: qc, engine };
+}
+
+function withAvailability(s: CiteSettings): CiteSettings {
+	return { ...s, hayagrivaAvailable: isHayagrivaAvailable() };
 }
 
 /** Top-level item data for each key, in order; children resolve to their parent; duplicates, missing and trashed dropped. */
@@ -352,8 +358,8 @@ export async function handleCiteApi(req: Request, db: Database): Promise<Respons
 			return json(await svc.format(db, await body()));
 		}
 		if (parts.length === 1 && parts[0] === "settings") {
-			if (m === "GET") return json(svc.getSettings());
-			if (m === "PUT") return json(svc.putSettings(await body()));
+			if (m === "GET") return json(withAvailability(svc.getSettings()));
+			if (m === "PUT") return json(withAvailability(svc.putSettings(await body())));
 			throw new HttpError(405, "method not allowed");
 		}
 		throw new HttpError(404, "not found");

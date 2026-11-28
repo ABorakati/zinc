@@ -466,6 +466,14 @@ describe("hayagriva HTTP API & settings toggle", () => {
 		return { status: res!.status, json: (await res!.json()) as any };
 	};
 
+	test("settings report backend availability and only persist hayagriva when it can run", async () => {
+		const s = await call("GET", "/api/cite/settings");
+		expect(s.json.hayagrivaAvailable).toBe(isHayagrivaAvailable());
+		const put = await call("PUT", "/api/cite/settings", { engine: "hayagriva" });
+		expect(put.json.engine).toBe(isHayagrivaAvailable() ? "hayagriva" : "citeproc");
+		await call("PUT", "/api/cite/settings", { engine: "citeproc" });
+	});
+
 	test("settings toggle, validation, format/preview routing, per-request override, and 422 on no-bibliography style", async () => {
 		expect(isHayagrivaAvailable()).toBe(true);
 

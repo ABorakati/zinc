@@ -457,12 +457,15 @@ fn unescape_html(s: &str) -> String {
     // 1. Strip `<[^>]*>`
     let mut no_tags = String::with_capacity(s.len());
     let mut i = 0;
+    // Once no `>` exists after some point, none exists later: stop rescanning.
+    let mut no_gt = false;
     while i < s.len() {
-        if s.as_bytes()[i] == b'<'
-            && let Some(rel) = s[i + 1..].find('>')
-        {
-            i += 1 + rel + 1;
-            continue;
+        if !no_gt && s.as_bytes()[i] == b'<' {
+            if let Some(rel) = s[i + 1..].find('>') {
+                i += 1 + rel + 1;
+                continue;
+            }
+            no_gt = true;
         }
         let ch = s[i..].chars().next().unwrap();
         no_tags.push(ch);
@@ -473,7 +476,9 @@ fn unescape_html(s: &str) -> String {
     let mut j = 0;
     while j < no_tags.len() {
         if no_tags.as_bytes()[j] == b'&'
-            && let Some(semi_rel) = no_tags[j + 1..].find(';')
+            && let Some(semi_rel) = no_tags.as_bytes()[j + 1..(j + 34).min(no_tags.len())]
+                .iter()
+                .position(|&c| c == b';')
         {
             let entity_body = &no_tags[j + 1..j + 1 + semi_rel];
             if let Some(decoded) = decode_entity(entity_body) {

@@ -69,14 +69,39 @@ export async function withTrackingOff<T>(ctx: Word.RequestContext, act: () => Pr
 		}
 		if (stillOn) throw new Error(TRACKING_LOCKED_MESSAGE);
 	}
+	let result: T;
 	try {
-		return await act();
-	} finally {
-		if (isTrackingOn(was)) {
+		result = await act();
+	} catch (err) {
+		await restoreTracking(ctx, doc, was);
+		throw err;
+	}
+	await restoreTracking(ctx, doc, was);
+	return result;
+}
+
+export const TRACKING_RESTORE_WARNING = "Track Changes could not be restored";
+/** Last restore failure (cleared on success); surfaced as a warning without replacing the act()'s result or error. */
+export let lastTrackingRestoreWarning: string | null = null;
+export function takeTrackingRestoreWarning(): string | null {
+	const w = lastTrackingRestoreWarning;
+	lastTrackingRestoreWarning = null;
+	return w;
+}
+
+async function restoreTracking(ctx: Word.RequestContext, doc: any, was: unknown): Promise<void> {
+	if (!isTrackingOn(was)) return;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
 			doc.changeTrackingMode = was;
 			await ctx.sync();
+			return;
+		} catch {
+			/* retry once */
 		}
 	}
+	lastTrackingRestoreWarning = TRACKING_RESTORE_WARNING;
+	console.warn(TRACKING_RESTORE_WARNING);
 }
 
 // ---------------------------------------------------------------- OOXML inspection (never call getTrackedChanges)

@@ -279,7 +279,7 @@ namespace Zinc.LibreOffice
                 var env = await Program.Env();
                 await _web.EnsureCoreWebView2Async(env);
                 var core = _web.CoreWebView2;
-                core.Settings.AreDevToolsEnabled = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
+                core.Settings.AreDevToolsEnabled = TestHooksAllowed() && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.SetVirtualHostNameToFolderMapping("zn-sidebar.local", Program.Site, CoreWebView2HostResourceAccessKind.Allow);
@@ -301,7 +301,7 @@ namespace Zinc.LibreOffice
                     foreach (var m in msgs) Post(m);
                     Program.Write("{\"pane\":\"ready\"}");
                     // tests that run a whole LibreOffice (libreoffice/test/gui-check.ps1): a script to run in the page, then a picture
-                    var script = Environment.GetEnvironmentVariable("ZN_LO_PANE_EVAL");
+                    var script = TestHooksAllowed() ? Environment.GetEnvironmentVariable("ZN_LO_PANE_EVAL") : null;
                     if (!string.IsNullOrEmpty(script)) After(1500, () => { var _ = core.ExecuteScriptAsync(script); });
                     if (!string.IsNullOrEmpty(Program._shot)) After(string.IsNullOrEmpty(script) ? 2500 : 9000, () => Capture(Program._shot));
                 };
@@ -321,7 +321,27 @@ namespace Zinc.LibreOffice
 
         static void OpenExternal(string uri)
         {
-            try { if (uri.StartsWith("https://") || uri.StartsWith("http://")) System.Diagnostics.Process.Start(uri); } catch { }
+            try { if (IsSafeExternalUrl(uri)) System.Diagnostics.Process.Start(uri); } catch { }
+        }
+
+        // Mirrors validateExternalUrl in word/officejs: absolute http(s), at most 4096 chars, no whitespace or control characters.
+        static bool IsSafeExternalUrl(string raw)
+        {
+            if (raw == null || raw.Length == 0 || raw.Length > 4096) return false;
+            if (!(raw.StartsWith("https://", StringComparison.Ordinal) || raw.StartsWith("http://", StringComparison.Ordinal))) return false;
+            foreach (char c in raw) if (c <= 0x20 || c == 0x7f) return false;
+            Uri u;
+            return Uri.TryCreate(raw, UriKind.Absolute, out u) && (u.Scheme == "http" || u.Scheme == "https") && !string.IsNullOrEmpty(u.Host);
+        }
+
+        // ZN_DEVTOOLS and ZN_LO_PANE_EVAL only work in Debug builds, or in Release when ZN_TEST_HOOKS=1 is also set (gui-check.ps1 must set it).
+        static bool TestHooksAllowed()
+        {
+#if DEBUG
+            return true;
+#else
+            return Environment.GetEnvironmentVariable("ZN_TEST_HOOKS") == "1";
+#endif
         }
 
         static bool IsSidebarUri(string uri)

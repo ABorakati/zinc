@@ -68,11 +68,15 @@ fn write_child_html(out: &mut String, child: &ElemChild, mods: &[CiteItemMod<'_>
         ElemChild::Elem(e) => write_elem_html(out, e, mods),
         ElemChild::Markup(m) => push_html_escaped(out, m),
         ElemChild::Link { text, url } => {
-            out.push_str("<a href=\"");
-            push_html_attr_escaped(out, url);
-            out.push_str("\">");
-            write_formatted_html(out, text);
-            out.push_str("</a>");
+            if is_safe_link_scheme(url) {
+                out.push_str("<a href=\"");
+                push_html_attr_escaped(out, url);
+                out.push_str("\">");
+                write_formatted_html(out, text);
+                out.push_str("</a>");
+            } else {
+                write_formatted_html(out, text);
+            }
         }
         ElemChild::Transparent { .. } => {}
     }
@@ -221,6 +225,14 @@ fn push_html_escaped(out: &mut String, s: &str) {
             other => out.push(other),
         }
     }
+}
+
+/// Only http, https, ftp and mailto URLs become anchors; anything else renders as plain text.
+pub(crate) fn is_safe_link_scheme(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "ftp://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 fn push_html_attr_escaped(out: &mut String, s: &str) {

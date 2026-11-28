@@ -1,5 +1,6 @@
 //! Hayagriva driver, bounded style/locale cache, and Zinc JSON entry points.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -170,37 +171,54 @@ fn parse_locale_code(lang: &str) -> Option<LocaleCode> {
     }
 }
 
-fn parse_locator_label(label: Option<&str>) -> Locator {
+/// Map a CSL locator label to a Hayagriva `Locator`. Labels with no matching term become
+/// `Locator::Custom` (which renders no label of its own); the caller must then prepend the
+/// label text to the locator value so it is shown verbatim instead of being mislabelled
+/// as a page. Returns the locator plus whether it is custom.
+fn parse_locator_label(label: Option<&str>) -> (Locator, bool) {
     let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Locator::Page;
+        return (Locator::Page, false);
     };
     let lower = raw.to_ascii_lowercase();
-    if let Ok(loc) = Locator::from_str(&lower) {
-        return loc;
+    match map_locator_label(&lower) {
+        Some(l) => (l, false),
+        None => (Locator::Custom, true),
     }
-    match lower.as_str() {
+}
+
+fn map_locator_label(lower: &str) -> Option<Locator> {
+    if let Ok(loc) = Locator::from_str(lower) {
+        return Some(loc);
+    }
+    Some(match lower {
+        "article" | "art" | "art." => Locator::ArticleLocator,
+        "act" | "act." => Locator::Act,
+        "sc" | "sc." => Locator::Scene,
+        "r" | "r." => Locator::Rule,
+        "tit" | "tit." => Locator::Title,
+        "ts" => Locator::Timestamp,
         "p" | "p." | "pp" | "pp." | "pages" => Locator::Page,
-        "ch" | "ch." | "chap" | "chap." => Locator::Chapter,
-        "sec" | "sec." | "sect" | "sect." => Locator::Section,
-        "fig" | "fig." => Locator::Figure,
-        "vol" | "vol." => Locator::Volume,
-        "para" | "para." | "par" | "par." => Locator::Paragraph,
-        "l" | "l." | "ll" | "ll." => Locator::Line,
-        "v" | "v." | "vv" | "vv." => Locator::Verse,
-        "f" | "f." | "fol" | "fol." => Locator::Folio,
-        "iss" | "iss." | "no" | "no." => Locator::Issue,
-        "n" | "n." => Locator::Note,
-        "op" | "op." => Locator::Opus,
-        "pt" | "pt." => Locator::Part,
-        "sv" | "s.v." | "sub_verbo" => Locator::SubVerbo,
+        "ch" | "ch." | "chap" | "chap." | "chapters" => Locator::Chapter,
+        "sec" | "sec." | "sect" | "sect." | "sections" | "§" | "§§" => Locator::Section,
+        "fig" | "fig." | "figures" => Locator::Figure,
+        "vol" | "vol." | "volumes" => Locator::Volume,
+        "para" | "para." | "par" | "par." | "paragraphs" | "¶" | "¶¶" => Locator::Paragraph,
+        "l" | "l." | "ll" | "ll." | "lines" => Locator::Line,
+        "v" | "v." | "vv" | "vv." | "verses" => Locator::Verse,
+        "f" | "f." | "fol" | "fol." | "folios" => Locator::Folio,
+        "iss" | "iss." | "no" | "no." | "issues" => Locator::Issue,
+        "n" | "n." | "notes" => Locator::Note,
+        "op" | "op." | "opera" => Locator::Opus,
+        "pt" | "pt." | "parts" => Locator::Part,
+        "sv" | "s.v." | "sub_verbo" | "sub verbis" => Locator::SubVerbo,
         "tbl" | "tbl." => Locator::Table,
-        "bk" | "bk." => Locator::Book,
-        "col" | "col." => Locator::Column,
+        "bk" | "bk." | "books" => Locator::Book,
+        "col" | "col." | "columns" => Locator::Column,
         "app" | "app." => Locator::Appendix,
         "eq" | "eq." => Locator::Equation,
         "suppl" | "suppl." => Locator::Supplement,
-        _ => Locator::Page,
-    }
+        _ => return None,
+    })
 }
 
 // ---- 1. hayagriva_format_json -----------------------------------------------
@@ -568,29 +586,63 @@ pub fn format_doc(req: FormatDocRequest) -> CoreResult<FormatDocResponse> {
         None
     };
 
+    // Reject duplicate citation IDs: results are keyed by ID, so a duplicate would
+    // silently overwrite an earlier citation's output.
+    {
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(req.citations.len());
+        for c in &req.citations {
+            if !seen_ids.insert(c.citation_id.as_str()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "duplicate citationID: {}",
+                    c.citation_id
+                )));
+            }
+        }
+    }
+
+    // Locator values (with the label text prepended for custom labels) must outlive the driver.
+    let locator_args: Vec<Vec<Option<(Locator, Cow<'_, str>)>>> = req
+        .citations
+        .iter()
+        .map(|c| {
+            c.items
+                .iter()
+                .map(|ci| {
+                    let loc_str = ci
+                        .locator
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let (kind, custom) = parse_locator_label(ci.label.as_deref());
+                    if custom {
+                        let label = ci.label.as_deref().map(str::trim).unwrap_or_default();
+                        Some((kind, Cow::Owned(format!("{label} {loc_str}"))))
+                    } else {
+                        Some((kind, Cow::Borrowed(loc_str)))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
     let mut driver = BibliographyDriver::new();
     let mut sent: Vec<(&str, Vec<CiteItemMod<'_>>)> = Vec::new();
     let mut cited_ids: HashSet<&str> = HashSet::new();
+    let mut last_note: usize = 0;
 
-    for c in &req.citations {
+    for (c_idx, c) in req.citations.iter().enumerate() {
         let mut c_items: Vec<CitationItem<'_, Entry>> = Vec::new();
         let mut mods: Vec<CiteItemMod<'_>> = Vec::new();
 
-        for ci in &c.items {
+        for (i_idx, ci) in c.items.iter().enumerate() {
             let Some(entry) = entries.get(&ci.id) else {
                 continue;
             };
             cited_ids.insert(ci.id.as_str());
 
-            let locator = ci
-                .locator
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|loc_str| {
-                    let kind = parse_locator_label(ci.label.as_deref());
-                    SpecificLocator(kind, LocatorPayload::Str(loc_str))
-                });
+            let locator = locator_args[c_idx][i_idx]
+                .as_ref()
+                .map(|(kind, s)| SpecificLocator(kind.clone(),LocatorPayload::Str(s.as_ref())));
 
             let purpose = if ci.author_only {
                 Some(CitePurpose::Author)
@@ -610,8 +662,15 @@ pub fn format_doc(req: FormatDocRequest) -> CoreResult<FormatDocResponse> {
             continue;
         }
 
-        let note_number = if is_note && c.note_index > 0 {
-            Some(c.note_index)
+        // Note styles need a note number; assign a monotonic one when the caller gave none.
+        let note_number = if is_note {
+            let n = if c.note_index > 0 {
+                c.note_index
+            } else {
+                last_note + 1
+            };
+            last_note = last_note.max(n);
+            Some(n)
         } else {
             None
         };
@@ -634,6 +693,7 @@ pub fn format_doc(req: FormatDocRequest) -> CoreResult<FormatDocResponse> {
 
     // Add uncited items after all real citations so they never affect ibid/note numbering,
     // while still appearing in the bibliography.
+    let mut uncited_sent = 0usize;
     if req.want_bibliography && style.bibliography.is_some() {
         let mut seen_uncited: HashSet<&str> = HashSet::new();
         for id in &req.uncited {
@@ -641,6 +701,7 @@ pub fn format_doc(req: FormatDocRequest) -> CoreResult<FormatDocResponse> {
                 continue;
             }
             if let Some(entry) = entries.get(id) {
+                uncited_sent += 1;
                 driver.citation(CitationRequest::new(
                     vec![CitationItem::new(entry, None, None, true, None)],
                     &style,
@@ -657,6 +718,15 @@ pub fn format_doc(req: FormatDocRequest) -> CoreResult<FormatDocResponse> {
         locale_code,
         &locale_files,
     ));
+
+    // the uncited items went in as citations too, after the real ones, so they come back last and are not zipped
+    if rendered.citations.len() != sent.len() + uncited_sent {
+        return Err(CoreError::InvalidInput(format!(
+            "citation count mismatch: sent {} but rendered {}",
+            sent.len() + uncited_sent,
+            rendered.citations.len()
+        )));
+    }
 
     let mut citations_out: BTreeMap<String, String> = BTreeMap::new();
     for ((cid, mods), rc) in sent.iter().zip(rendered.citations.iter()) {
@@ -720,4 +790,37 @@ pub fn hayagriva_format_doc_json(req_json: &str) -> CoreResult<String> {
         .map_err(|e| CoreError::InvalidInput(format!("invalid format_doc request JSON: {e}")))?;
     let resp = format_doc(req)?;
     Ok(serde_json::to_string(&resp)?)
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    #[test]
+    fn locator_labels_map_or_go_custom() {
+        assert_eq!(parse_locator_label(None), (Locator::Page, false));
+        assert_eq!(parse_locator_label(Some("act")), (Locator::Act, false));
+        assert_eq!(parse_locator_label(Some("scene")), (Locator::Scene, false));
+        assert_eq!(parse_locator_label(Some("article")), (Locator::ArticleLocator, false));
+        assert_eq!(parse_locator_label(Some("sub verbo")), (Locator::SubVerbo, false));
+        assert_eq!(parse_locator_label(Some("clause")), (Locator::Custom, true));
+    }
+
+    #[test]
+    fn duplicate_citation_ids_rejected() {
+        let style = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../test/cite/fixtures/apa.csl"),
+        )
+        .unwrap();
+        let req = serde_json::json!({
+            "styleXml": style,
+            "citations": [
+                {"citationID": "a", "items": []},
+                {"citationID": "a", "items": []}
+            ]
+        });
+        let err = hayagriva_format_doc_json(&req.to_string()).unwrap_err();
+        assert!(format!("{err:?}").contains("duplicate citationID"));
+    }
 }

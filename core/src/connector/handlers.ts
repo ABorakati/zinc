@@ -17,6 +17,7 @@ import type { ParsedItem } from "../io/common";
 import { itemDoi } from "../references/ids";
 import { indexItem } from "../search";
 import { isExtensionOrigin, isIntegrationOrigin, isWebRequest } from "../zport/routes";
+import { fetchPublic } from "../translate/netguard";
 import { storeWebAttachment } from "./attachments";
 import { proxyFrom, toProper } from "./proxy";
 import { convertTags, saveTranslatedItem } from "./items";
@@ -28,7 +29,8 @@ export const CONNECTOR_API_VERSION = 3;
 
 /** Seams for tests (network and the Find Full Text engine). */
 export const deps = {
-	fetch: (url: string, init?: RequestInit): Promise<Response> => globalThis.fetch(url, init),
+	/** Public hosts only (every redirect hop is resolved, checked and pinned): the page URL comes from the extension's request. */
+	fetch: (url: string, init?: RequestInit): Promise<Response> => fetchPublic(url, init, 5),
 	/** Open-access full text for an item (what Zotero's OA/custom resolvers do): the new attachment's key, or null. */
 	findFullText: async (db: Database, itemKey: string): Promise<string | null> => {
 		const svc = fulltextService(db);
@@ -46,6 +48,36 @@ export const deps = {
 		await retrieveOne(db, attachmentKey);
 	},
 };
+
+/** Largest file body a connector upload (saveAttachment, saveStandaloneAttachment) may carry, and the largest fallback page. */
+export const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+const MAX_FALLBACK_PAGE_BYTES = 32 * 1024 * 1024;
+
+/** The request body as bytes, or null when it is over the cap (declared length first, then counted while it streams). */
+async function readBodyCapped(req: { headers: Headers; body: ReadableStream<Uint8Array> | null }, max: number): Promise<Uint8Array | null> {
+	if (Number(req.headers.get("content-length") ?? 0) > max) return null;
+	if (!req.body) return new Uint8Array();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	const reader = req.body.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.length;
+		if (total > max) {
+			void reader.cancel();
+			return null;
+		}
+		chunks.push(value);
+	}
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (const c of chunks) {
+		out.set(c, off);
+		off += c.length;
+	}
+	return out;
+}
 
 export interface Ctx {
 	db: Database;
@@ -208,12 +240,15 @@ export const saveItems: Handler = async (req, { db }) => {
 		const collectionKey = currentCollection(db);
 		session.update(db, targetIdFor(collectionKey));
 		session.proxy = proxyFrom(data.proxy); // URLs of this save are stored without the university proxy
-		for (const raw of data.items) {
-			if (!raw || typeof raw !== "object") continue;
-			const saved = saveTranslatedItem(db, raw as Record<string, unknown>, collectionKey, [], session.proxy);
-			session.addItem(db, saved.connectorId || saved.key, saved.key);
-			for (const [aid, key] of Object.entries(saved.attachments)) session.items.set(aid, key);
-		}
+		// all or nothing: a failure on the third item leaves no first two behind (saveTranslatedItem's own transaction nests as a savepoint)
+		db.transaction(() => {
+			for (const raw of data.items) {
+				if (!raw || typeof raw !== "object") continue;
+				const saved = saveTranslatedItem(db, raw as Record<string, unknown>, collectionKey, [], session.proxy);
+				session.addItem(db, saved.connectorId || saved.key, saved.key);
+				for (const [aid, key] of Object.entries(saved.attachments)) session.items.set(aid, key);
+			}
+		})();
 		bumpRev();
 		return reply(201, "application/json");
 	} catch (e) {
@@ -293,8 +328,11 @@ export const saveSingleFile: Handler = async (req, { db }) => {
 	if (!html.trim() && isPageUrl(db, parentKey, data.url)) {
 		// "If snapshotContent is empty, the save failed in the Connector and we fall back to saving in Zotero."
 		try {
-			const res = await deps.fetch(String(data.url), { headers: { "User-Agent": "zinc" } });
-			if (res.ok) html = await res.text();
+			const res = await deps.fetch(String(data.url), { headers: { "User-Agent": "zinc" }, signal: AbortSignal.timeout(45_000) });
+			if (res.ok) {
+				const bytes = await readBodyCapped(res, MAX_FALLBACK_PAGE_BYTES);
+				if (bytes) html = new TextDecoder().decode(bytes);
+			} else void res.body?.cancel();
 		} catch {
 			/* reported below */
 		}
@@ -322,7 +360,8 @@ export const saveAttachment: Handler = async (req, { db, url }) => {
 	if (s instanceof Response) return s;
 	const parentKey = s.getItem(meta.parentItemID);
 	if (!parentKey) return errorReply(400, "PARENT_ITEM_NOT_FOUND");
-	const bytes = new Uint8Array(await req.arrayBuffer());
+	const bytes = await readBodyCapped(req, MAX_UPLOAD_BYTES);
+	if (!bytes) return reply(413, "text/plain", "Attachment too large\n");
 	if (bytes.byteLength === 0) return reply(400, "text/plain", "Empty attachment\n");
 	try {
 		const key = storeWebAttachment(db, {
@@ -349,7 +388,11 @@ export const saveStandaloneAttachment: Handler = async (req, { db, url }) => {
 	if (session instanceof Response) return session;
 	const collectionKey = currentCollection(db);
 	session.update(db, targetIdFor(collectionKey));
-	const bytes = new Uint8Array(await req.arrayBuffer());
+	const bytes = await readBodyCapped(req, MAX_UPLOAD_BYTES);
+	if (!bytes) {
+		SessionManager.remove(session.id);
+		return reply(413, "text/plain", "Attachment too large\n");
+	}
 	if (bytes.byteLength === 0) {
 		SessionManager.remove(session.id);
 		return reply(400, "text/plain", "Empty attachment\n");

@@ -3,7 +3,7 @@
 
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { failure, type ZoteroWebClient } from "./client";
 import { userRef, type LibraryRef } from "./library";
@@ -74,6 +74,14 @@ interface Att {
 }
 
 const DOWNLOAD_WORKERS = 6;
+const HASH_WORKERS = 4;
+
+/** md5 of a file, read as a stream (never the whole file in memory). */
+async function md5OfFile(path: string): Promise<string> {
+	const h = new Bun.CryptoHasher("md5");
+	for await (const chunk of Bun.file(path).stream() as unknown as AsyncIterable<Uint8Array>) h.update(chunk);
+	return h.digest("hex");
+}
 
 /** Characters that cannot appear in a file name on Windows; also strips any directory part. */
 function safeName(name: string, fallback: string): string {
@@ -222,7 +230,7 @@ function setFileBase(db: Database, key: string, path: string, md5: string): void
 /** @param conflictCopy write the server's file here instead of over the attachment's file (a divergence is never overwritten) */
 export async function downloadOne(ctx: FilesContext, a: Att, conflictCopy?: string): Promise<number> {
 	const res = await ctx.client.request("GET", `${refOf(ctx).prefix}/items/${a.key}/file`, { redirect: ctx.fileRedirect ?? "manual" });
-	let bytes: Uint8Array;
+	let src: Response;
 	if (res.type === "opaqueredirect") {
 		await res.body?.cancel();
 		throw new Error(OPAQUE_REDIRECT_MESSAGE);
@@ -230,12 +238,14 @@ export async function downloadOne(ctx: FilesContext, a: Att, conflictCopy?: stri
 		const loc = res.headers.get("location");
 		await res.body?.cancel();
 		if (!loc) throw new Error("redirect without a location");
-		// the file host is not zotero.org's API: it never receives the API key
-		const file = await ctx.client.external(new URL(loc, ctx.client.base));
-		if (!file.ok) throw new Error(`file download answered ${file.status}`);
-		bytes = new Uint8Array(await file.arrayBuffer());
+		// the file host is not zotero.org's API: it never receives the API key (and must be a public https host)
+		src = await ctx.client.external(new URL(loc, ctx.client.base));
+		if (!src.ok) {
+			await src.body?.cancel();
+			throw new Error(`file download answered ${src.status}`);
+		}
 	} else if (res.ok) {
-		bytes = new Uint8Array(await res.arrayBuffer());
+		src = res;
 	} else {
 		throw await failure(res);
 	}
@@ -248,7 +258,50 @@ export async function downloadOne(ctx: FilesContext, a: Att, conflictCopy?: stri
 		writeFileSync(part, data);
 		renameSync(part, file);
 	};
-	if (a.snapshot && isZip(bytes)) {
+	// stream the body to <target>.part, hashing as it goes (the file is never held in memory, except a snapshot zip, which must be read)
+	const partPath = `${target}.part`;
+	const cleanPart = () => {
+		rmSync(partPath, { force: true });
+		try {
+			rmdirSync(dirname(partPath)); // only when it is empty: a failed first download leaves no folder behind
+		} catch {
+			// not empty / absent
+		}
+	};
+	const hash = createHash("md5");
+	let size = 0;
+	let magic: Uint8Array = new Uint8Array(0);
+	try {
+		mkdirSync(dirname(target), { recursive: true });
+		const sink = Bun.file(partPath).writer();
+		try {
+			if (src.body) {
+				for await (const chunk of src.body as unknown as AsyncIterable<Uint8Array>) {
+					if (magic.length < 4) magic = new Uint8Array([...magic, ...chunk.subarray(0, 4 - magic.length)]);
+					hash.update(chunk);
+					size += chunk.length;
+					sink.write(chunk);
+				}
+			}
+		} finally {
+			await sink.end();
+		}
+	} catch (err) {
+		cleanPart();
+		throw err;
+	}
+	const md5 = hash.digest("hex");
+	let bytes = new Uint8Array(0);
+	const snapshotZip = a.snapshot && size > 22 && magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04;
+	try {
+		if (snapshotZip) bytes = new Uint8Array(await Bun.file(partPath).arrayBuffer());
+		else if (a.md5 && md5 !== a.md5.toLowerCase()) throw new Error("downloaded file does not match its checksum");
+	} catch (err) {
+		cleanPart();
+		throw err;
+	}
+	if (snapshotZip) {
+		rmSync(partPath, { force: true });
 		// zotero.org stores a snapshot as a ZIP of the page and its resources. Zotero's item md5 describes the
 		// snapshot's main file, not the archive, so the zip is not checked against it: a complete, readable
 		// archive that contains the main file is the integrity test.
@@ -278,12 +331,10 @@ export async function downloadOne(ctx: FilesContext, a: Att, conflictCopy?: stri
 			put(target, alt.data);
 		}
 	} else {
-		const md5 = createHash("md5").update(bytes).digest("hex");
-		if (a.md5 && md5 !== a.md5.toLowerCase()) throw new Error("downloaded file does not match its checksum");
-		put(target, bytes);
+		renameSync(partPath, target);
 		if (!conflictCopy && !a.snapshot) setFileBase(ctx.db, a.key, target, md5);
 	}
-	if (conflictCopy) return bytes.length;
+	if (conflictCopy) return size;
 	// the attachment row is part of the item for sync: this local fact must not queue a push
 	ctx.db.transaction(() => {
 		ctx.db.run("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')");
@@ -293,7 +344,7 @@ export async function downloadOne(ctx: FilesContext, a: Att, conflictCopy?: stri
 			ctx.db.run("DELETE FROM sync_flags WHERE name = 'suppress'");
 		}
 	})();
-	return bytes.length;
+	return size;
 }
 
 /** Download every imported attachment whose file is missing locally. `job` is updated as it goes. */
@@ -430,16 +481,29 @@ export async function reconcileFiles(ctx: FilesContext, opts: { upload: boolean 
 	const todo = importedAttachments(db, refOf(ctx).id).filter(
 		(a) => a.linkMode === "imported_file" && a.md5 && a.path && existsSync(a.path),
 	);
+	// hash the files that changed since the last baseline: streamed, a few at a time, off the event loop's critical path
+	const hashed = new Map<string, string | Error>();
+	await pool(todo, HASH_WORKERS, async (a) => {
+		try {
+			const base = getFileBase(db, a.key);
+			const st = statSync(a.path!);
+			if (base && base.mtime === Math.floor(st.mtimeMs) && base.size === st.size) return;
+			hashed.set(a.key, await md5OfFile(a.path!));
+		} catch (err) {
+			hashed.set(a.key, err as Error);
+		}
+	});
 	for (const a of todo) {
 		try {
 			const path = a.path!;
 			const remote = a.md5!.toLowerCase();
 			const base = getFileBase(db, a.key);
-			const st = statSync(path);
+			const h = hashed.get(a.key);
+			if (h instanceof Error) throw h;
 			let local: string;
-			if (base && base.mtime === Math.floor(st.mtimeMs) && base.size === st.size) local = base.md5;
+			if (h === undefined && base) local = base.md5;
 			else {
-				local = createHash("md5").update(readFileSync(path)).digest("hex");
+				local = h!;
 				if (base && local === base.md5) setFileBase(db, a.key, path, local); // touched, not changed
 			}
 			if (local === remote) {

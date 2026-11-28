@@ -32,7 +32,8 @@ const FORMAT_OPTS = (Object.keys(FILE) as CiteFormat[]).map((k) => ({ value: k, 
 const LOCALE_OPTS = LOCALES.map(([value, label]) => ({ value, label }));
 const ENGINE_OPTS: { value: CiteEngine; label: string }[] = [
 	{ value: "citeproc", label: "citeproc-js (default)" },
-	{ value: "hayagriva", label: "Hayagriva (Rust, faster)" },
+	// Hayagriva 0.9 keeps only the start of a date range ("2019–2020" prints as 2019): opt-in until its Date type can hold a range
+	{ value: "hayagriva", label: "Hayagriva (Rust, faster; experimental)" },
 ];
 const QUICK_AS = [
 	{ value: "", label: "Citation style" },
@@ -226,12 +227,15 @@ export const openBibliography = (title: string, keys: string[] | (() => Promise<
 function CiteSettingsDialog(p: { itemKeys: string[]; close: () => void }): JSX.Element {
 	const [cur, setCur] = createSignal<CiteSettings["quickCopy"]>({ style: "vancouver", locale: "", mode: "bibliography", format: "html" });
 	const [engine, setEngine] = createSignal<CiteEngine>("citeproc");
+	/** false when the native addon has no Hayagriva engine: the option is hidden */
+	const [hayagrivaAvailable, setHayagrivaAvailable] = createSignal(true);
 	onMount(
 		() =>
 			void citeApi.settings().then(
 				(s) => {
 					setCur(s.quickCopy);
 					setEngine(s.engine ?? "citeproc");
+					setHayagrivaAvailable(s.hayagrivaAvailable !== false);
 				},
 				(e) => fail("Could not load citation settings", e),
 			),
@@ -268,7 +272,7 @@ function CiteSettingsDialog(p: { itemKeys: string[]; close: () => void }): JSX.E
 					<Select value={cur().locale} onChange={(locale) => setCur({ ...cur(), locale })} options={LOCALE_OPTS} />
 				</Field>
 				<Field label="Citation engine" style={{ width: 220, flexShrink: 0 }}>
-					<Select value={engine()} onChange={setEngine} options={ENGINE_OPTS} width={220} />
+					<Select value={engine()} onChange={setEngine} options={!hayagrivaAvailable() ? ENGINE_OPTS.filter((o) => o.value !== "hayagriva") : ENGINE_OPTS} width={220} />
 				</Field>
 			</div>
 			<Footer>

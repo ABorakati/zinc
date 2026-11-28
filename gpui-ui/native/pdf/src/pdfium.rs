@@ -300,14 +300,18 @@ unsafe impl Sync for PdfiumDoc {}
 impl PdfiumDoc {
     pub fn open(bytes: Arc<Vec<u8>>) -> Result<PdfiumDoc, String> {
         let api = api().map_err(str::to_string)?;
-        let _g = lock(None).unwrap();
-        let doc = unsafe { (api.load_mem)(bytes.as_ptr().cast(), bytes.len(), std::ptr::null()) };
-        if doc.is_null() {
-            return Err(format!("pdfium: cannot open the document (error {})", unsafe { (api.last_error)() }));
-        }
-        let n = unsafe { (api.page_count)(doc) }.max(0) as usize;
+        let (doc, n) = {
+            let _g = lock(None).unwrap();
+            let doc = unsafe { (api.load_mem)(bytes.as_ptr().cast(), bytes.len(), std::ptr::null()) };
+            if doc.is_null() {
+                return Err(format!("pdfium: cannot open the document (error {})", unsafe { (api.last_error)() }));
+            }
+            (doc, unsafe { (api.page_count)(doc) }.max(0) as usize)
+        };
         let mut dims = Vec::with_capacity(n);
         for i in 0..n {
+            // the process-wide lock is taken per page, not for the whole scan: a many-page open does not stall every other render
+            let _g = lock(None).unwrap();
             let mut s = SizeF::default();
             if unsafe { (api.page_size)(doc, i as c_int, &mut s) } == 0 || !(s.w > 0.0 && s.h > 0.0) {
                 s = SizeF { w: 612.0, h: 792.0 };
@@ -353,7 +357,11 @@ impl PdfiumDoc {
             }
         };
         let stride = rw as usize * 4;
-        let mut buf = vec![0u8; stride * rh as usize];
+        let mut buf: Vec<u8> = Vec::new();
+        if buf.try_reserve_exact(stride * rh as usize).is_err() {
+            return None; // out of memory: the page is not rendered by PDFium (the caller falls back) instead of aborting the process
+        }
+        buf.resize(stride * rh as usize, 0);
         unsafe {
             let bmp = (api.bitmap_create)(rw as c_int, rh as c_int, BGRA, buf.as_mut_ptr().cast(), stride as c_int);
             if bmp.is_null() {

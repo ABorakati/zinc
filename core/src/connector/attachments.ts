@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import { rmSync } from "node:fs";
 import { extname, join } from "node:path";
 import type { ItemDetail, ZoteroItemData } from "../api-types";
-import { addFile, guessContentType, safeFileName, storageRoot } from "../additems/files";
+import { addFile, guessContentType, safeFileName, storageRoot, withDeferredAfterImport } from "../additems/files";
 import { HttpError, nowIso, patchItem } from "../db";
 import { neutraliseExecutableName } from "../io/dangerous";
 import { indexItem } from "../search";
@@ -94,7 +94,7 @@ export function storeWebAttachment(db: Database, o: StoreOpts): string {
 	// imported_file row is left behind, and the file addFile stored is removed again.
 	let made: ItemDetail | undefined;
 	try {
-		return db.transaction(() => {
+		return withDeferredAfterImport(db, () => db.transaction(() => {
 			made = addFile(
 				db,
 				{
@@ -107,7 +107,7 @@ export function storeWebAttachment(db: Database, o: StoreOpts): string {
 				o.bytes,
 			);
 			return finishWebAttachment(db, made, o, name, contentType);
-		})();
+		})());
 	} catch (e) {
 		if (made) removeStoredFile(db, made);
 		throw e;

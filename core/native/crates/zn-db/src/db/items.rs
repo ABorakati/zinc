@@ -420,7 +420,8 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
             params.extend(qparams);
         } else {
             let trigram = has_quick_index(db)?;
-            for term in q.split_whitespace() {
+            // Cap terms so a pathological query cannot build an unbounded WHERE.
+            for term in q.split_whitespace().take(16) {
                 if trigram && term.chars().count() >= 3 {
                     where_parts.push(
                         "i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".into(),

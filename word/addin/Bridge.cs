@@ -87,7 +87,7 @@ namespace ZoteroNext.Word
                 case "app.openUrl":
                     {
                         var u = Json.Str(p, "url", "");
-                        if (!(u.StartsWith("https://") || u.StartsWith("http://"))) throw new ArgumentException("only http(s) links can be opened");
+                        if (!WebGuard.IsSafeExternalUrl(u)) throw new ArgumentException("only valid http(s) links can be opened");
                         System.Diagnostics.Process.Start(u);
                         return Json.Map("ok", true);
                     }

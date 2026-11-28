@@ -2217,9 +2217,15 @@ fn note_to_title(text: &str) -> String {
     // Replace </h\d|p|div> with self + \n, <br...> with ' ', strip tags, decode entities
     let mut with_breaks = String::with_capacity(s.len());
     let mut i = 0;
+    // Once no `>` exists after some point, none exists later: stop rescanning.
+    let mut no_gt = false;
     while i < s.len() {
-        if s.as_bytes()[i] == b'<' {
-            if let Some(gt_rel) = s[i..].find('>') {
+        if !no_gt && s.as_bytes()[i] == b'<' {
+            let found = s[i..].find('>');
+            if found.is_none() {
+                no_gt = true;
+            }
+            if let Some(gt_rel) = found {
                 let tag = &s[i..i + gt_rel + 1];
                 let inner = tag[1..tag.len() - 1].trim_matches(is_js_ws).to_ascii_lowercase();
                 if inner == "br" || inner.starts_with("br ") || inner == "br/" || inner.starts_with("br /") {

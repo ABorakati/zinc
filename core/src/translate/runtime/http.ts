@@ -120,6 +120,9 @@ function storeCookies(url: URL, res: Response): void {
 			const m = /^\s*domain\s*=\s*\.?(.+)$/i.exec(a);
 			if (m) domain = m[1]!.trim().toLowerCase();
 		}
+		// a Domain attribute must be the response host or a parent of it, never a bare TLD / public suffix (needs a dot)
+		const host = url.hostname.toLowerCase();
+		if (domain !== host && !(domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && host.endsWith("." + domain))) continue;
 		const bucket = jar.get(domain) ?? new Map<string, string>();
 		bucket.set(pair!.slice(0, eq).trim(), pair!.slice(eq + 1).trim());
 		jar.set(domain, bucket);

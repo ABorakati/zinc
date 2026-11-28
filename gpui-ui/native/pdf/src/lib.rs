@@ -118,6 +118,8 @@ use hayro::{RenderCache, RenderSettings, render_into};
 
 /// Largest rendered side in device pixels; bigger requests are scaled down (hayro's context is u16 anyway).
 const MAX_SIDE: f32 = 16384.0;
+/// Most pixels one full-page bitmap may have (64 Mi px = 256 MiB of BGRA): a wide-and-tall page at a high zoom is scaled down to it.
+const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // errors
@@ -715,7 +717,9 @@ fn to_bgra(buf: &mut [u8], look: u32, c0: u32, c1: u32) {
 fn clamp_scale(pw: f32, ph: f32, scale: f32) -> f32 {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let side = pw.max(ph) * scale;
-    if side > MAX_SIDE { scale * MAX_SIDE / side } else { scale }
+    let scale = if side > MAX_SIDE { scale * MAX_SIDE / side } else { scale };
+    let area = f64::from(pw.max(1.0)) * f64::from(ph.max(1.0)) * f64::from(scale) * f64::from(scale);
+    if area > MAX_PIXELS { (f64::from(scale) * (MAX_PIXELS / area).sqrt() * 0.999) as f32 } else { scale }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1458,6 +1462,26 @@ fn push_word_json(w: &Word, pw: f32, ph: f32, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_scale_bounds_the_side_and_the_total_pixels() {
+        // a normal request is left alone
+        assert_eq!(clamp_scale(612.0, 792.0, 2.0), 2.0);
+        // junk scales fall back to 1
+        assert_eq!(clamp_scale(612.0, 792.0, f32::NAN), 1.0);
+        // one long side is cut to MAX_SIDE
+        let s = clamp_scale(100.0, 1000.0, 1000.0);
+        assert!(1000.0 * s <= MAX_SIDE * 1.0001);
+        // a big square page at a big zoom: each side is under MAX_SIDE but the area would be 16384^2 = 256 Mpx
+        let s = clamp_scale(8000.0, 8000.0, 2.0);
+        let (w, h) = (f64::from(8000.0 * s), f64::from(8000.0 * s));
+        assert!(w * h <= MAX_PIXELS, "area {} over the cap", w * h);
+        assert!(w * h > MAX_PIXELS * 0.9, "scaled down by no more than needed");
+        // geometry applies it too
+        let req = RenderReq { page: 0, rot: 0, scale: 2.0, rx: 0, ry: 0, rw: 0, rh: 0, look: 0, c0: 0, c1: 0 };
+        let g = geometry(8000.0, 8000.0, &req);
+        assert!(u64::from(g.fw) * u64::from(g.fh) <= MAX_PIXELS as u64);
+    }
 
     fn shared() -> Shared {
         Shared {

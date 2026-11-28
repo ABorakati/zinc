@@ -391,7 +391,7 @@ function renderCited() {
 							class: "ghost",
 							onclick: () =>
 								void host
-									.call("app.openUrl", { url: "https://doi.org/" + it.doi })
+									.call("app.openUrl", { url: "https://doi.org/" + it.doi.split("/").map(encodeURIComponent).join("/") })
 									.catch((e) => toast(String(e.message ?? e), true)),
 						},
 						"DOI",

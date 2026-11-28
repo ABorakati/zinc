@@ -18,9 +18,12 @@ const apiFetch = (input, init) => (globalThis.znApiFetch || fetch)(input, init);
 
 const CONTENT_TYPES = { pdf: "application/pdf", epub: "application/epub+zip", snapshot: "text/html" };
 
+// Messages go to the embedding page's own origin only (as note-host does); a page with an opaque origin (file:, data:) sends nothing.
+const SELF_ORIGIN = location.origin && location.origin !== "null" ? location.origin : null;
+
 function postToParent(msg) {
 	try {
-		if (window.parent && window.parent !== window) window.parent.postMessage({ attachment, ...msg }, "*");
+		if (SELF_ORIGIN && window.parent && window.parent !== window) window.parent.postMessage({ attachment, ...msg }, SELF_ORIGIN);
 	} catch (e) {
 		/* ignore */
 	}

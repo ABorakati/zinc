@@ -265,7 +265,21 @@ fn parse_translator_file(canonical_dir: &Path, path: &Path, file_name: &str) -> 
 
 fn load_dir_cached(dir: &Path) -> Option<CachedDir> {
     let canonical_dir = fs::canonicalize(dir).ok()?;
-    let mtime = fs::metadata(&canonical_dir).ok()?.modified().ok();
+    // A directory mtime does not change when a file is edited in place, so use
+    // the newest mtime of the dir and its safe `.js` files as the cache key.
+    let mut mtime = fs::metadata(&canonical_dir).ok()?.modified().ok();
+    if let Ok(rd) = fs::read_dir(&canonical_dir) {
+        for entry in rd.flatten() {
+            if !is_safe_js_filename(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            if let Some(m) = entry.metadata().ok().and_then(|md| md.modified().ok())
+                && mtime.is_none_or(|cur| m > cur)
+            {
+                mtime = Some(m);
+            }
+        }
+    }
 
     if let Some(mt) = mtime
         && let Some(hit) = cache()

@@ -4,6 +4,7 @@ import { resultWriter } from "../format";
 import { readDocCursor, startCursorWatcher } from "./cursor";
 import { readDocSignature, scanDocFields } from "./fields";
 import { listOpenDocs, matchTargetDoc, readDocState, readPrefsXml, writePrefsXml } from "./prefs";
+import { takeTrackingRestoreWarning } from "./tracking";
 import {
 	CURSOR_DEBOUNCE_MS,
 	type DocHostOptions,
@@ -65,6 +66,8 @@ export function createDocMethods(ctx: HostContext, opts: DocHostOptions = {}): M
 					return await work(wctx, tracked);
 				} finally {
 					untrackAll(wctx, tracked);
+					const warning = takeTrackingRestoreWarning();
+					if (warning) ctx.emit("warning", { message: warning });
 				}
 			});
 		});

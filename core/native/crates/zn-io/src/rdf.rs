@@ -659,13 +659,13 @@ fn has_page_tag_pattern(t: &str) -> bool {
     for i in 0..b.len() {
         if i == 0 || !is_word(b[i - 1]) {
             let mut p = i;
-            let matched = if l[p..].starts_with("pages") {
+            let matched = if b[p..].starts_with(b"pages") {
                 p += 5;
                 true
-            } else if l[p..].starts_with("page") {
+            } else if b[p..].starts_with(b"page") {
                 p += 4;
                 true
-            } else if l[p..].starts_with("p.") {
+            } else if b[p..].starts_with(b"p.") {
                 p += 2;
                 true
             } else {
@@ -1234,4 +1234,16 @@ pub fn parse_zotero_rdf_json(xml: &str) -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+mod utf8_safety_tests {
+    use super::*;
+
+    #[test]
+    fn page_tag_pattern_non_ascii_does_not_panic() {
+        assert!(!has_page_tag_pattern("Zürich"));
+        assert!(!has_page_tag_pattern("医学"));
+        assert!(has_page_tag_pattern("医学 p. 12"));
+    }
 }

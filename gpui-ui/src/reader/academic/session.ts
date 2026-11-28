@@ -32,6 +32,8 @@ export function createSession(ctx: ReaderContext) {
 	let refStart: RefStart | null = null;
 	let started: Promise<void> | null = null;
 	let closed = false;
+	/** Stops a vision-model structure run (page by page) when the reader closes. */
+	const abort = new AbortController();
 
 	const ptCache = new Map<number, Promise<PagePt>>();
 	function pageText(i: number): Promise<PagePt> {
@@ -55,7 +57,7 @@ export function createSession(ctx: ReaderContext) {
 				const bytes = await ctx.pdfBytes();
 				doc = await loadStructure(ctx.attachmentKey, bytes, (pct) => {
 					if (struct().phase === "loading") setStruct({ phase: "loading", pct });
-				});
+				}, abort.signal);
 				if (closed) return;
 				setStruct({ phase: "ready", doc });
 			} catch (e) {
@@ -170,6 +172,7 @@ export function createSession(ctx: ReaderContext) {
 		setJumpOverride,
 		dispose() {
 			closed = true;
+			abort.abort();
 			cancelHide();
 			closeRegions(ctx.attachmentKey);
 		},

@@ -358,7 +358,7 @@ export class PluginManager {
 	 * Install or update from the bytes of a package, or from its path: a .zplugin (a zip), or a single-file plugin (a .wasm with the
 	 * package embedded in its `zinc:package` custom section, see wasm-package.ts). Both go through the same checks.
 	 */
-	async installPackage(source: Uint8Array | string, o: { approve?: ApproveFn } = {}): Promise<InstallResult> {
+	async installPackage(source: Uint8Array | string, o: { approve?: ApproveFn; expect?: { id: string; version?: string } } = {}): Promise<InstallResult> {
 		const bytes = typeof source === "string" ? new Uint8Array(await Bun.file(source).arrayBuffer()) : source;
 		let files: ZipFile[];
 		try {
@@ -393,7 +393,7 @@ export class PluginManager {
 		return this.installFiles(files, o);
 	}
 
-	private async installFiles(files: ZipFile[], o: { approve?: ApproveFn }): Promise<InstallResult> {
+	private async installFiles(files: ZipFile[], o: { approve?: ApproveFn; expect?: { id: string; version?: string } }): Promise<InstallResult> {
 		this.init();
 		const warnings: string[] = [];
 		const byName = new Map(files.map((f) => [f.name, f]));
@@ -410,6 +410,12 @@ export class PluginManager {
 		if (problems.length) throw new InstallError("invalid-manifest", "manifest.json is not valid", problems.slice(0, 12));
 		const manifest = raw as PluginManifest;
 		assertSafeId(manifest.id);
+		if (o.expect && (manifest.id !== o.expect.id || (o.expect.version !== undefined && manifest.version !== o.expect.version))) {
+			throw new InstallError("invalid-package", "the downloaded package is not the expected plugin version", [
+				`expected ${o.expect.id}${o.expect.version ? ` ${o.expect.version}` : ""}`,
+				`got ${manifest.id} ${manifest.version}`,
+			]);
+		}
 
 		const why = this.incompatibility(manifest);
 		if (why) throw new InstallError("incompatible", `${manifest.name} ${manifest.version} cannot be installed`, [why]);
@@ -447,7 +453,10 @@ export class PluginManager {
 		const d = declaredPermissions(manifest);
 		const required = requiredIds(d);
 		const seen = new Set(this.grants.get(id)?.seen ?? []);
-		const added = old ? required.filter((p) => !seen.has(p)) : required;
+		// An update that turns a permission that was optional (and not granted) into a required one is new too, although it was `seen`.
+		const oldRequired = new Set(old ? requiredIds(declaredPermissions(old.manifest)) : []);
+		const prevGranted = new Set(this.grants.get(id)?.granted ?? []);
+		const added = old ? required.filter((p) => !seen.has(p) || (!oldRequired.has(p) && !prevGranted.has(p))) : required;
 		const declaredAll = new Set([...required, ...optionalIds(d)]);
 		const granted = new Set((this.grants.get(id)?.granted ?? []).filter((p) => declaredAll.has(p)));
 		let pending: string[] | undefined;
@@ -472,6 +481,7 @@ export class PluginManager {
 		try {
 			for (const f of files) {
 				if (f.name.startsWith("transpiled/") || f.name === "manifest.json") continue;
+				if (/.cwasm$/i.test(f.name)) continue; // precompiled code is never taken from a package: Zinc builds its own
 				const target = join(stage, ...f.name.split("/"));
 				await mkdir(join(target, ".."), { recursive: true });
 				await Bun.write(target, f.data);

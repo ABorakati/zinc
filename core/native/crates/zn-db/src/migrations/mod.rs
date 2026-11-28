@@ -579,7 +579,7 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
 
 /// Brings the library database to `SCHEMA_HEAD`.
 pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreResult<MigrateResult> {
-    db.execute_batch("PRAGMA busy_timeout = 5000")?;
+    db.execute_batch("PRAGMA busy_timeout = 10000")?;
     let from = read_schema_version(db)?;
     if from > SCHEMA_HEAD {
         return Err(CoreError::InvalidInput(format!(

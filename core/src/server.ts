@@ -131,6 +131,8 @@ export function startServer(opts: ServerOptions) {
 		hostname: opts.hostname ?? "127.0.0.1",
 		// a PDF that OneDrive keeps online-only can take a while to arrive; the default 10 s cut it off
 		idleTimeout: 255,
+		// Bun's default is 128 MiB; the largest legitimate body is a file upload (extract indexes up to 300 MiB), so a bit above that
+		maxRequestBodySize: 512 * 1024 * 1024,
 		// anything the handlers did not catch: into the local log, then a plain 500
 		error(err) {
 			logError("core", err, "server");

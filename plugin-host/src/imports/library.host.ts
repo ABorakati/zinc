@@ -58,6 +58,25 @@ const WRITE = new Set([
 	"add-to-publications", "remove-from-publications", "create-collection", "update-collection", "create-saved-search", "update-saved-search",
 ]);
 const TRASH = new Set(["trash-items", "restore-items"]);
+/** Item-data keys that move an item in or out of the trash: gated by library.trash. */
+const TRASH_KEYS = new Set(["deleted", "deletedAt", "dateDeleted", "inTrash"]);
+/** Item-data keys that point an attachment at a file on disk: gated by library.files.paths. */
+const PATH_KEY = /^(path|filePath|filepath|attachmentPath|storedPath|relativePath|absolutePath|localPath|linkMode)$/i;
+
+/** Extra permissions a create-item / update-item payload needs beyond library.write. */
+export function itemPayloadPermissions(obj: unknown): { trash: boolean; paths: boolean } {
+	const out = { trash: false, paths: false };
+	const walk = (o: unknown, depth: number) => {
+		if (!o || typeof o !== "object" || depth > 4) return;
+		for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+			if (TRASH_KEYS.has(k)) out.trash = true;
+			if (PATH_KEY.test(k)) out.paths = true;
+			if (v && typeof v === "object") walk(v, depth + 1);
+		}
+	};
+	walk(obj, 0);
+	return out;
+}
 const ERASE = new Set(["erase-items", "erase-collection", "erase-saved-search"]);
 
 function applyError(index: number | undefined, tag: string, val?: string): WitError {
@@ -321,7 +340,10 @@ export default defineHandler({
 		async apply(ctx, changes: { tag: string; val: any }[], options: { skipNotify?: boolean } | undefined) {
 			const tags = new Set(changes.map((c) => c.tag));
 			try {
-				if ([...tags].some((t) => WRITE.has(t))) requirePermission(ctx, "library.write");
+				for (const t of tags) {
+						if (!WRITE.has(t) && !TRASH.has(t) && !ERASE.has(t)) throw witError("permission-denied", `unknown change: ${t}`);
+					}
+					if ([...tags].some((t) => WRITE.has(t))) requirePermission(ctx, "library.write");
 				if ([...tags].some((t) => TRASH.has(t))) requirePermission(ctx, "library.trash");
 				if ([...tags].some((t) => ERASE.has(t))) requirePermission(ctx, "library.erase");
 			} catch (e) {
@@ -329,6 +351,17 @@ export default defineHandler({
 				throw e;
 			}
 			const batch = changes.map((c, i) => toBatchChange(c, i));
+				try {
+					for (const b of batch) {
+						if (b.tag !== "create-item" && b.tag !== "update-item") continue;
+						const need = itemPayloadPermissions(b.tag === "create-item" ? b.val.data : b.val.patch);
+						if (need.trash) requirePermission(ctx, "library.trash");
+						if (need.paths) requirePermission(ctx, "library.files.paths");
+					}
+				} catch (e) {
+					if (e instanceof WitError) throw applyError(undefined, (e.payload as any).tag, (e.payload as any).val);
+					throw e;
+				}
 			let res: Response;
 			try {
 				res = await fetch(`${ctx.coreUrl}/api/batch`, {

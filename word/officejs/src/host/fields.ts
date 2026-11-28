@@ -192,6 +192,29 @@ function extractCidFromCode(code: string): string | null {
 	return m ? m[1]! : null;
 }
 
+/**
+ * For each anchor, the index of the first range in `sorted` (document order) that the anchor lies before; `sorted.length`
+ * when there is none. Binary search, one sync per round, all anchors in parallel.
+ */
+async function firstGroupAfter(ctx: Word.RequestContext, anchors: Word.Range[], sorted: Word.Range[]): Promise<number[]> {
+	const lo = anchors.map(() => 0);
+	const hi = anchors.map(() => sorted.length);
+	for (;;) {
+		const pending: { i: number; mid: number; cmp: any }[] = [];
+		for (let i = 0; i < anchors.length; i++) {
+			if (lo[i]! >= hi[i]!) continue;
+			const mid = (lo[i]! + hi[i]!) >> 1;
+			pending.push({ i, mid, cmp: anchors[i]!.compareLocationWith(sorted[mid]!) });
+		}
+		if (pending.length === 0) return lo;
+		await ctx.sync();
+		for (const p of pending) {
+			if (isBeforeRelation(p.cmp.value)) hi[p.i] = p.mid;
+			else lo[p.i] = p.mid + 1;
+		}
+	}
+}
+
 function isBeforeRelation(rel: unknown): boolean {
 	return rel === "Before" || rel === "AdjacentBefore" || rel === "OverlapsBefore" || rel === "ContainsStart";
 }
@@ -392,27 +415,31 @@ export async function scanDocFields(ctx: Word.RequestContext, checkTracked: bool
 
 	const noteGroupList = [...noteGroups.values()];
 	const mainAnchorRange = (c: Candidate): Word.Range => (c.wrapped ? c.parentCc.getRange("Whole") : c.raw.field.result);
-	const mainVsNote = new Map<string, any>();
-	if (mainLive.length > 0 && noteGroupList.length > 0) {
+	// Document order of main fields vs note groups, and fn vs en groups, by binary search over the (already ordered) groups of
+	// one story: O((M+E) log G) compares in about log G syncs, instead of every pair. Exposed as before/after relations.
+	const fnGroups = noteGroupList.filter((g) => g.story === "fn");
+	const enGroups = noteGroupList.filter((g) => g.story === "en");
+	const mainVsNote = new Map<string, { value: string }>();
+	for (const grp of [fnGroups, enGroups]) {
+		if (mainLive.length === 0 || grp.length === 0) continue;
+		const firstAfter = await firstGroupAfter(ctx, mainLive.map(mainAnchorRange), grp.map((g) => g.refRange));
 		for (let m = 0; m < mainLive.length; m++) {
-			const mr = mainAnchorRange(mainLive[m]!);
-			for (let g = 0; g < noteGroupList.length; g++) {
-				mainVsNote.set(`${m}|${g}`, mr.compareLocationWith(noteGroupList[g]!.refRange));
+			for (let j = 0; j < grp.length; j++) {
+				mainVsNote.set(`${m}|${noteGroupList.indexOf(grp[j]!)}`, { value: j >= firstAfter[m]! ? "Before" : "After" });
 			}
 		}
 	}
-	const fnVsEn = new Map<string, any>();
-	const fnGroups = noteGroupList.filter((g) => g.story === "fn");
-	const enGroups = noteGroupList.filter((g) => g.story === "en");
+	const fnVsEn = new Map<string, { value: string }>();
 	if (fnGroups.length > 0 && enGroups.length > 0) {
+		const firstAfter = await firstGroupAfter(ctx, fnGroups.map((g) => g.refRange), enGroups.map((g) => g.refRange));
 		for (let fi = 0; fi < fnGroups.length; fi++) {
 			for (let ei = 0; ei < enGroups.length; ei++) {
-				fnVsEn.set(`${fi}|${ei}`, fnGroups[fi]!.refRange.compareLocationWith(enGroups[ei]!.refRange));
+				fnVsEn.set(`${fi}|${ei}`, { value: ei >= firstAfter[fi]! ? "Before" : "After" });
 			}
 		}
 	}
 
-	if (adjChecks.length > 0 || mainVsNote.size > 0 || fnVsEn.size > 0) {
+	if (adjChecks.length > 0) {
 		await ctx.sync();
 	}
 

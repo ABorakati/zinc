@@ -281,6 +281,7 @@ describe("HTTP routes", () => {
 		expect(s0.json).toEqual({
 			quickCopy: { style: "vancouver", locale: "", mode: "bibliography", format: "html" },
 			engine: "citeproc",
+			hayagrivaAvailable: expect.any(Boolean),
 		});
 		const s1 = await call("PUT", "/api/cite/settings", { quickCopy: { style: "apa", mode: "citation" } });
 		expect(s1.json.quickCopy).toEqual({ style: "apa", locale: "", mode: "citation", format: "html" });

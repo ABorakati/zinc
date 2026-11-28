@@ -58,6 +58,20 @@ describe("library: permissions", () => {
 	});
 });
 
+describe("library: apply payload gating", () => {
+	const w = () => fakeCtx(core, manifestOf({ capabilities: ["library.read", "library.write"] }));
+	test("deleted in a patch needs library.trash; path fields need library.files.paths; unknown tags are denied", async () => {
+		const p1 = await failure(call(library, w(), "apply", [{ tag: "update-item", val: { key: "AAAAAAA1", patch: JSON.stringify({ deleted: true }) } }], {}));
+		expect(p1?.error).toEqual({ tag: "permission-denied", val: "library.trash" });
+		const p2 = await failure(call(library, w(), "apply", [{ tag: "update-item", val: { key: "ATT00002", patch: JSON.stringify({ path: "C:/x" }) } }], {}));
+		expect(p2?.error).toEqual({ tag: "permission-denied", val: "library.files.paths" });
+		const p3 = await failure(call(library, w(), "apply", [{ tag: "create-item", val: { data: JSON.stringify({ deleted: 1 }) } }], {}));
+		expect(p3?.error).toEqual({ tag: "permission-denied", val: "library.trash" });
+		const p4 = await failure(call(library, full(), "apply", [{ tag: "sneaky-new-change", val: {} }], {}));
+		expect(p4?.error?.tag).toBe("permission-denied");
+	});
+});
+
 describe("library: reading", () => {
 	test("list-libraries, new-keys, search conditions", async () => {
 		const libs = await call(library, reader(), "list-libraries");

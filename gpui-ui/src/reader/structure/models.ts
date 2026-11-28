@@ -1,7 +1,7 @@
 // Reading Mode ONNX model catalog, local storage, cross-platform hardware acceleration info, and opt-in downloader.
 // Models are NEVER downloaded automatically — only when the user explicitly clicks Download in Settings > Reader.
 import { createSignal } from "solid-js";
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dataDir } from "../../../../core/src/platform-dirs";
 import { nativeSlice } from "../../../../core/src/native";
@@ -17,6 +17,10 @@ export interface LayoutModelInfo {
 	approxMB: number;
 	bundled: boolean;
 	url?: string;
+	/** Lower-case hex SHA-256 of the file at `url` (the LFS oid). The download is rejected when the digest differs. */
+	sha256?: string;
+	/** Exact size in bytes of the file at `url`, when known. */
+	sizeBytes?: number;
 	filename?: string;
 	confThreshold?: number;
 }
@@ -37,7 +41,10 @@ export const LAYOUT_MODELS: readonly LayoutModelInfo[] = [
 		hint: "Fast vision layout detector for scanned PDFs, dense figures & multi-column layouts",
 		approxMB: 39,
 		bundled: false,
-		url: "https://huggingface.co/wybxc/DocLayout-YOLO-DocStructBench-onnx/resolve/main/doclayout_yolo_docstructbench_imgsz1024.onnx",
+		url: "https://huggingface.co/wybxc/DocLayout-YOLO-DocStructBench-onnx/resolve/ee7c3d744e5c47c58e267044ac825f95abe69653/doclayout_yolo_docstructbench_imgsz1024.onnx",
+		// pinned to an immutable HF commit; sha256 = LFS oid from the HF paths-info API for that commit
+		sha256: "fece9af02f618b603ff7921ccec6861d13e7e1f9830e091dfb7e8ad9311e5b21",
+		sizeBytes: 75324598,
 		filename: "doclayout_yolo_docstructbench_imgsz1024.onnx",
 		confThreshold: 0.25,
 	},
@@ -48,7 +55,9 @@ export const LAYOUT_MODELS: readonly LayoutModelInfo[] = [
 		hint: "IBM RT-DETRv2 layout model with 17 fine-grained academic classes",
 		approxMB: 165,
 		bundled: false,
-		url: "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/main/model.onnx",
+		url: "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/40bde044036bb181c130ddf6c51792187268748f/model.onnx",
+		sha256: "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a",
+		sizeBytes: 171220471,
 		filename: "model.onnx",
 		confThreshold: 0.35,
 	},
@@ -167,15 +176,18 @@ export async function downloadLayoutModel(id: LayoutEngineId): Promise<void> {
 		const total = Number(res.headers.get("content-length") ?? 0);
 		mkdirSync(dirname(dest), { recursive: true });
 
-		const chunks: Uint8Array[] = [];
 		let received = 0;
-		const reader = res.body?.getReader();
-		if (reader) {
+		const hasher = new Bun.CryptoHasher("sha256");
+		const sink = Bun.file(part).writer();
+		try {
+			const reader = res.body?.getReader();
+			if (!reader) throw new Error("Empty response body");
 			for (;;) {
 				const { done, value } = await reader.read();
 				if (done) break;
 				if (value) {
-					chunks.push(value);
+					hasher.update(value);
+					sink.write(value);
 					received += value.byteLength;
 					if (total > 0) {
 						const pct = Math.min(99, Math.round((received / total) * 100));
@@ -183,20 +195,18 @@ export async function downloadLayoutModel(id: LayoutEngineId): Promise<void> {
 					}
 				}
 			}
-		} else {
-			const buf = new Uint8Array(await res.arrayBuffer());
-			chunks.push(buf);
-			received = buf.byteLength;
+		} finally {
+			await sink.end();
 		}
 		if (received < 1024) throw new Error("Downloaded model file is unexpectedly small");
-
-		const merged = new Uint8Array(received);
-		let off = 0;
-		for (const c of chunks) {
-			merged.set(c, off);
-			off += c.byteLength;
+		if (info.sizeBytes !== undefined && received !== info.sizeBytes) {
+			throw new Error(`${info.shortLabel} download size mismatch (${received} != ${info.sizeBytes})`);
 		}
-		writeFileSync(part, merged);
+		// TODO: fill `sha256` for any model added without one; an unpinned model is accepted unverified.
+		if (info.sha256) {
+			const digest = hasher.digest("hex");
+			if (digest !== info.sha256.toLowerCase()) throw new Error(`${info.shortLabel} download failed integrity check (sha256 mismatch)`);
+		}
 		renameSync(part, dest);
 		setDlState((s) => ({ downloading: null, progressPct: 100, error: null, revision: s.revision + 1 }));
 	} catch (e) {
