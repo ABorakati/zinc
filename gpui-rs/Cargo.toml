@@ -40,6 +40,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 hayro = "0.8"
 rquickjs = { version = "0.9", features = ["array-buffer"] }
+# Unicode collation (CLDR data compiled in) for citeproc-js sorting on the desktop QuickJS engine.
+icu_collator = "2.1"
+icu_locale_core = "2.1"
 wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"
