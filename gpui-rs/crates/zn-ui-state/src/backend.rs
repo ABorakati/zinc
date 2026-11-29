@@ -465,6 +465,7 @@ impl AppState {
             let ph_arc = Arc::new(Mutex::new(ph));
             let mut svcs = ServicesManager::new();
             svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
+            #[cfg(not(target_arch = "wasm32"))]
             svcs.set_cite_runtime(Arc::clone(&cite_runtime));
             let connector_db = if is_demo { None } else { Some(db_path.clone()) };
             let _ = svcs.start_default(connector_db);
