@@ -58,7 +58,7 @@ flowchart LR
   host -->|"embeds zn-connector + zn-db"| db
 
   subgraph web["Browser WebAssembly edition (zn-gpui-web)"]
-    wui["Same gpui-rs UI + hayro + hayagriva via gpui_web + gpui_wgpu"]
+    wui["Same gpui-rs UI + hayro + citeproc-js (page JS engine, hayagriva fallback) via gpui_web + gpui_wgpu"]
     wdb[("@sqlite.org/sqlite-wasm")]
     wui --> wdb
   end
@@ -146,7 +146,7 @@ GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUB
 
 ## Browser WebAssembly edition (`zn-gpui-web`)
 
-`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, and the full desktop interface.
+`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva` (fallback), and the full desktop interface. Citations use `citeproc-js` in both editions: the web build ships `citeproc-web.js` (built by `build-wasm-app.*` from `citeproc_commonjs.js` plus the same glue file the desktop QuickJS worker uses, `zn-cite-runtime/js/citeproc_helpers.js`), `zn-cite-runtime` calls it through `wasm-bindgen`, and falls back to `hayagriva` per call if it is absent or throws.
 
 - As a standalone web page, it runs a read-only demo library.
 - Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges database queries to either the browser's OPFS SQLite library or the native messaging host.
