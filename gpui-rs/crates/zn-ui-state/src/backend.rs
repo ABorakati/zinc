@@ -465,6 +465,7 @@ impl AppState {
             let ph_arc = Arc::new(Mutex::new(ph));
             let mut svcs = ServicesManager::new();
             svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
+            svcs.set_cite_runtime(Arc::clone(&cite_runtime));
             let connector_db = if is_demo { None } else { Some(db_path.clone()) };
             let _ = svcs.start_default(connector_db);
             if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -991,7 +992,7 @@ impl AppState {
                     &db_path,
                     is_demo,
                     attachments_base_dir.as_deref(),
-                    cite_runtime,
+                    Arc::clone(&cite_runtime),
                 ));
                 let _ = ph.start_enabled_plugins();
                 let plugin_host = Arc::new(Mutex::new(ph));
@@ -999,6 +1000,7 @@ impl AppState {
                 services.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(
                     &plugin_host,
                 ))));
+                services.set_cite_runtime(Arc::clone(&cite_runtime));
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = services.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {

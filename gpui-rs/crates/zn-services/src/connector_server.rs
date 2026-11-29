@@ -2,8 +2,6 @@
 //! Better BibTeX JSON-RPC, MCP (`/mcp`), library API (`/api/items`), and UI reveal triggers.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::cell::OnceCell;
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
@@ -246,12 +244,16 @@ impl PluginToolProvider for PluginMcpProviderAdapter {
     }
 }
 
-/// Thread-safe UI selection, reveal, and plugin MCP bridge state shared between GPUI,
-/// the `23119` connector server, and the `23120` API server.
+/// Thread-safe UI selection, reveal, plugin MCP bridge and citation engine state shared between
+/// GPUI, the `23119` connector server, and the `23120` API server.
 pub struct UiSelectionState {
     inner: Mutex<UiSelectionSnapshot>,
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
+    /// One citation engine for both servers, normally the app's own (see
+    /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
+    #[cfg(not(target_arch = "wasm32"))]
+    cite_runtime: std::sync::OnceLock<Arc<CiteRuntime>>,
 }
 
 impl std::fmt::Debug for UiSelectionState {
@@ -276,6 +278,8 @@ impl Default for UiSelectionState {
             inner: Mutex::new(UiSelectionSnapshot::default()),
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            cite_runtime: std::sync::OnceLock::new(),
         }
     }
 }
@@ -292,6 +296,19 @@ impl UiSelectionState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = bridge;
+    }
+
+    /// Shares `runtime` (normally the app's own) with the HTTP servers' citation routes.
+    /// Returns `false` if the servers already built or received an engine; that one is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_cite_runtime(&self, runtime: Arc<CiteRuntime>) -> bool {
+        self.cite_runtime.set(runtime).is_ok()
+    }
+
+    /// The shared citation engine, built on first use when none was set.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cite_runtime(&self) -> &Arc<CiteRuntime> {
+        self.cite_runtime.get_or_init(|| Arc::new(CiteRuntime::new()))
     }
 
     /// Returns the currently registered plugin MCP bridge, if any.
@@ -762,6 +779,14 @@ impl crate::ServicesManager {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    /// Shares the app's citation engine with both local servers' `/api/cite/format`, so they
+    /// reuse its warm citeproc worker instead of each starting their own. Call before the
+    /// servers format their first citation; returns `false` if they already have an engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_cite_runtime(&self, runtime: Arc<CiteRuntime>) -> bool {
+        self.ui_selection.set_cite_runtime(runtime)
+    }
+
     /// Returns the currently registered [`PluginMcpBridge`], if any.
     pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
         self.ui_selection.plugin_mcp_bridge()
@@ -800,7 +825,6 @@ pub(super) fn run_server_loop(
         return;
     };
     let http_backend = UreqHttpBackend::web();
-    let cite_runtime: OnceCell<CiteRuntime> = OnceCell::new();
 
     while !stop.load(Ordering::Relaxed) {
         let request = match server.recv_timeout(Duration::from_millis(150)) {
@@ -821,7 +845,6 @@ pub(super) fn run_server_loop(
             &sessions,
             &events,
             &http_backend,
-            &cite_runtime,
             request,
         );
         if let Err(e) = response {
@@ -838,7 +861,6 @@ fn dispatch_http_request(
     sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     http_backend: &UreqHttpBackend,
-    cite_runtime: &OnceCell<CiteRuntime>,
     mut req: Request,
 ) -> std::io::Result<()> {
     let method = req.method().as_str().to_ascii_uppercase();
@@ -882,7 +904,6 @@ fn dispatch_http_request(
             sessions,
             events,
             http_backend,
-            cite_runtime,
             &api_req,
             raw_query.as_deref(),
         )
@@ -1069,7 +1090,6 @@ fn route_request(
     sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     http_backend: &UreqHttpBackend,
-    cite_runtime: &OnceCell<CiteRuntime>,
     req: &ApiRequest,
     raw_query: Option<&str>,
 ) -> ApiResponse {
@@ -1162,7 +1182,7 @@ fn route_request(
         }
     }
     if path == "/api/cite/format" && method == "POST" {
-        return handle_cite_format(db, cite_runtime, req);
+        return handle_cite_format(db, ui_selection.cite_runtime(), req);
     }
     if path == "/api/cite/search" && method == "GET" {
         return handle_cite_search(db, req);
@@ -1332,7 +1352,7 @@ fn style_entry_to_json(entry: zn_cite_runtime::StyleCatalogEntry) -> Value {
 
 fn handle_cite_format(
     db: &dyn SqlBackend,
-    cite_runtime: &OnceCell<CiteRuntime>,
+    cite_runtime: &CiteRuntime,
     req: &ApiRequest,
 ) -> ApiResponse {
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
@@ -1435,7 +1455,7 @@ fn handle_cite_format(
         }
     }
 
-    let rt = cite_runtime.get_or_init(CiteRuntime::new);
+    let rt = cite_runtime;
     match rt.format_items(engine, style, &resolved_items, format) {
         Ok(formatted) => {
             let engine_name = match formatted.engine_used {
