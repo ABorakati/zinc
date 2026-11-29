@@ -42,8 +42,15 @@ enum WorkerRequest {
         output_format: String,
         reply: Sender<Result<JsFormatOutput>>,
     },
+    /// Number of `CSL.Engine`s built so far (tests only).
+    #[cfg(test)]
+    EngineBuilds(Sender<u64>),
     Shutdown,
 }
+
+/// One small item formatted by [`CiteprocWorker::prewarm`]: building the engine is most of the
+/// cost, and the first cluster / bibliography pass warms the rest.
+const PREWARM_ITEMS_JSON: &str = r#"[{"id":"zn-prewarm","type":"article-journal","title":"Warm-up","author":[{"family":"Zinc","given":"A"}],"container-title":"Journal","issued":{"date-parts":[[2024]]}}]"#;
 
 /// Handle to a persistent warm QuickJS-NG thread hosting `citeproc-js` + an LRU cache of
 /// compiled `CSL.Engine` instances (cap 8).
@@ -141,6 +148,13 @@ impl CiteprocWorker {
                                     relieve_memory(&rt, &ctx, &mut baseline, false);
                                     let _ = reply.send(res);
                                 }
+                                #[cfg(test)]
+                                WorkerRequest::EngineBuilds(reply) => {
+                                    let n = ctx.with(|ctx| {
+                                        ctx.eval::<f64, _>("globalThis.__znEngineBuilds()").unwrap_or(-1.0)
+                                    });
+                                    let _ = reply.send(n as u64);
+                                }
                                 WorkerRequest::Shutdown => break,
                             }
                         }
@@ -196,6 +210,37 @@ impl CiteprocWorker {
         reply_rx
             .recv()
             .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+    }
+
+    /// Queue a warm-up for `style_xml` + `locale_xml` and return at once: the worker builds (and
+    /// caches) the `CSL.Engine` and formats one small item. Requests run in order on the worker,
+    /// so a format request sent after this reuses the warm engine. Cheap when already warm (a
+    /// cache hit); goes through the same out-of-memory handling as any request.
+    pub fn prewarm(&self, style_xml: &str, locale_xml: &str) -> Result<()> {
+        // Nobody waits for the answer: the worker ignores a dropped reply channel.
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        let guard = self
+            .tx
+            .lock()
+            .map_err(|_| anyhow!("citeproc worker channel mutex poisoned"))?;
+        guard
+            .send(WorkerRequest::FormatItems {
+                style_xml: style_xml.to_owned(),
+                locale_xml: locale_xml.to_owned(),
+                items_json: PREWARM_ITEMS_JSON.to_owned(),
+                mode: "both".to_owned(),
+                output_format: "text".to_owned(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("citeproc worker thread is no longer running"))
+    }
+
+    /// `CSL.Engine`s built so far; waits for every request queued before it.
+    #[cfg(test)]
+    pub fn engine_builds(&self) -> u64 {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx.lock().unwrap().send(WorkerRequest::EngineBuilds(reply_tx)).unwrap();
+        reply_rx.recv().unwrap()
     }
 
     pub fn format_document(
@@ -781,6 +826,26 @@ mod tests {
             assert_eq!(got.citations, [expected["citations"][0].as_str().unwrap()]);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_builds_the_engine_once_and_leaves_output_unchanged() {
+        let Some(path) = citeproc_path() else { return };
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        let items = golden["items"].to_string();
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        assert_eq!(w.engine_builds(), 0);
+        w.prewarm(APA, LOCALE).unwrap();
+        w.prewarm(APA, LOCALE).unwrap();
+        assert_eq!(w.engine_builds(), 1, "prewarm builds the engine; a second prewarm reuses it");
+        let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        assert_eq!(w.engine_builds(), 1, "format after prewarm must not rebuild the engine");
+        let exp = &golden["expected"]["apa/text/items"];
+        assert_eq!(got.citations, serde_json::from_value::<Vec<String>>(exp["citations"].clone()).unwrap());
+        assert_eq!(got.bibliography, exp["bibliography"].as_str().unwrap());
+        // The warm-up item leaves no trace in any later output.
+        assert_matches_golden(&w);
+        assert_eq!(w.engine_builds(), 2, "only vancouver is new");
     }
 
     /// Timing only: `cargo test -p zn-cite-runtime --lib cold_first_citation_timing -- --ignored --nocapture`
