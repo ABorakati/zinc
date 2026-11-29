@@ -1,0 +1,10 @@
+const { chromium } = require('playwright');
+const url = process.argv[2], out = process.argv[3];
+const b = await chromium.launch({args:['--enable-unsafe-webgpu','--use-angle=swiftshader','--enable-webgl','--ignore-gpu-blocklist']});
+const p = await b.newPage({viewport:{width:1280,height:800}});
+p.on('console', m=>console.log('[console]',m.type(),m.text().slice(0,200)));
+p.on('pageerror', e=>console.log('[pageerror]',e.message));
+await p.goto(url);
+await p.waitForTimeout(15000);
+await p.screenshot({path:out});
+await b.close();
