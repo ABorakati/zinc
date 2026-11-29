@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -251,6 +252,57 @@ impl CiteRuntime {
                 None => None,
             })
             .as_ref()
+    }
+
+    /// Warm up citeproc-js for `style_id` in the background so the next citation in that style is
+    /// fast: starts the worker if needed (loading the precompiled bytecode), then builds and
+    /// caches the `CSL.Engine` for the style and `locale` (`None`: the style's default locale,
+    /// which is what [`Self::format_items`] uses). Returns at once; safe to call again (an
+    /// already warm engine is reused). A format call that arrives mid-warm-up waits for the
+    /// worker and reuses the engine instead of building a second one. Logs and gives up on an
+    /// unknown style or a missing citeproc-js. No-op in the browser (the page's JS runs
+    /// citeproc-js there).
+    pub fn prewarm(self: &Arc<Self>, style_id: &str, locale: Option<&str>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.citeproc_path.is_none() {
+                return;
+            }
+            let this = Arc::clone(self);
+            let style_id = style_id.to_owned();
+            let locale = locale.map(str::to_owned);
+            let spawned = std::thread::Builder::new()
+                .name("zn-cite-prewarm".to_owned())
+                .spawn(move || {
+                    if let Err(err) = this.prewarm_blocking(&style_id, locale.as_deref()) {
+                        log::debug!("citeproc-js warm-up for '{style_id}' skipped: {err:#}");
+                    }
+                });
+            if let Err(err) = spawned {
+                log::debug!("could not start citeproc-js warm-up thread: {err}");
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (style_id, locale);
+        }
+    }
+
+    /// Start the worker (blocking) and queue the warm-up request (not waiting for it).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prewarm_blocking(&self, style_id: &str, locale: Option<&str>) -> Result<()> {
+        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let locale_xml = self.styles.locale_xml(locale.unwrap_or(&default_locale));
+        let worker = self
+            .citeproc_worker()
+            .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?;
+        worker.prewarm(&style_xml, locale_xml)
+    }
+
+    /// `CSL.Engine`s built by the worker so far (`None`: no worker); waits for queued requests.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn citeproc_engine_builds(&self) -> Option<u64> {
+        self.citeproc.get()?.as_ref().map(CiteprocWorker::engine_builds)
     }
 
     /// Returns `true` when citeproc-js is available: `citeproc_commonjs.js` found on disk for
@@ -1292,6 +1344,85 @@ mod tests {
                 assert_eq!(cites.len(), clusters.len());
                 assert!(!bib.is_empty());
             }
+        }
+    }
+
+    /// Warm-up racing real format calls: the worker starts once, the engine is built once, and
+    /// every call returns what a runtime that was never warmed returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_prewarm_and_format_build_one_engine_with_correct_output() {
+        let cold = CiteRuntime::new();
+        if !cold.citeproc_available() {
+            return;
+        }
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+        let expected = cold
+            .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+            .unwrap();
+        assert_eq!(expected.engine_used, CiteRuntimeEngine::CiteprocJs);
+
+        let runtime = Arc::new(CiteRuntime::new());
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let runtime = Arc::clone(&runtime);
+                let items = items.clone();
+                std::thread::spawn(move || {
+                    if i % 2 == 0 {
+                        runtime.prewarm("apa", None);
+                        runtime.prewarm("apa", None);
+                    }
+                    runtime
+                        .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                        .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            let got = h.join().unwrap();
+            assert_eq!(got.citation, expected.citation);
+            assert_eq!(got.bibliography, expected.bibliography);
+        }
+        // Prewarm requests are queued by their own threads; let any late one land.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(runtime.citeproc_engine_builds(), Some(1));
+    }
+
+    /// Timing only (`--release`): `cargo test --release -p zn-cite-runtime --lib
+    /// prewarm_latency -- --ignored --nocapture`
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn prewarm_latency() {
+        if !CiteRuntime::new().citeproc_available() {
+            return;
+        }
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+        let time_first = |runtime: &CiteRuntime| {
+            let t = Instant::now();
+            runtime
+                .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                .unwrap();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        for round in 0..3 {
+            let cold = time_first(&CiteRuntime::new());
+            let runtime = Arc::new(CiteRuntime::new());
+            let t = Instant::now();
+            runtime.prewarm("apa", None);
+            let call = t.elapsed().as_secs_f64() * 1e3;
+            while runtime.citeproc.get().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            while runtime.citeproc_engine_builds() != Some(1) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let warm_done = t.elapsed().as_secs_f64() * 1e3;
+            let warm = time_first(&runtime);
+            println!(
+                "round {round}: cold first citation {cold:.1} ms | prewarm() returned in {call:.2} ms, \
+                 warm-up finished after {warm_done:.1} ms | first citation after prewarm {warm:.1} ms"
+            );
         }
     }
 }

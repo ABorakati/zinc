@@ -360,6 +360,17 @@ fn main() {
             })
             .detach();
 
+            // Warm citeproc-js up for the default citation style once launch work has settled,
+            // so the first Copy Citation / Create Bibliography does not wait for it.
+            let state_warm = app_state.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                let _ = cx.update(|cx| state_warm.update(cx, |st, _| st.prewarm_citations()));
+            })
+            .detach();
+
             if !launch.demo && prev_crash.is_some() {
                 app_state.update(cx, |st, cx| {
                     st.toast(

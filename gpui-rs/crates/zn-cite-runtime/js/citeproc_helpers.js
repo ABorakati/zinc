@@ -9,6 +9,7 @@
 
     const ENGINE_CACHE_CAP = 8;
     const engineCache = new Map();
+    let engineBuilds = 0;
 
     function fnv1a(str) {
         let h = 2166136261;
@@ -60,6 +61,7 @@
         };
 
         holder.engine = new globalThis.CSL.Engine(sys, styleXml, locale, false);
+        engineBuilds++;
 
         if (engineCache.size >= ENGINE_CACHE_CAP) {
             const oldestKey = engineCache.keys().next().value;
@@ -108,6 +110,11 @@
     // Drop every cached CSL.Engine (used by the host under memory pressure).
     globalThis.__znClearEngines = function() {
         engineCache.clear();
+    };
+
+    // Number of CSL.Engine instances built so far (cache misses); used by tests.
+    globalThis.__znEngineBuilds = function() {
+        return engineBuilds;
     };
 
     globalThis.__znFormatItems = function(styleXml, localeXml, itemsJson, mode, outputFormat) {
