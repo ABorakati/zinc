@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Arabic and Hebrew text, and real bold and italic, in the browser edition and on Linux:** the bundled fonts now include Noto Sans Arabic and Noto Sans Hebrew, plus Bold and Italic faces for the interface fonts (they were drawn in regular weight). Clicking the empty space of a note editor now focuses it.
 - **Pure-Rust GPUI desktop app (`gpui-rs/`):** Zinc's desktop app now runs as a single pure-Rust binary (`zinc-gpui`) built directly on Zed's GPUI (`gpui` 1.30), linking the shared Rust core crates in-process with zero Bun or Node runtime. On a 12,454-item library, it reaches a usable library in 0.65 s (vs 16.3 s for Zotero 10) at 261 MB working set (194 MB private RAM, 4.1× lower than the earlier Bun AOT build).
 - **Pure-Rust PDF reader and sub-millisecond Reading View:** PDF rasterization, text extraction, and structured Reading View reflow now run in pure Rust on `hayro 0.8` without a PDFium binary (~15.9 ms per 2× HiDPI page, 0.46 ms Reading View reflow).
 - **Pure-Rust GPUI browser edition (`zn-gpui-web`):** the same Rust GPUI interface compiles to single-threaded WebAssembly (`gpui_web` + `gpui_wgpu`) backed by `@sqlite.org/sqlite-wasm` with IndexedDB persistence, bundled fonts/icons, in-memory `hayro` PDF rendering, and both standalone web and Chrome/Edge MV3 extension targets.

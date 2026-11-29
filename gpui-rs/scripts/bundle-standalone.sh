@@ -111,7 +111,7 @@ for svg in "$ICONS_SRC"/*.svg; do
 done
 echo "[bundle-standalone] Staged $ICON_COUNT icons from $ICONS_SRC"
 
-# 5. Copy the 8 Google Fonts variable TTFs
+# 5. Copy the Google Fonts TTFs (variable fonts, plus static Bold/Italic and Arabic/Hebrew faces)
 FONTS_SRC=""
 for candidate in \
   "${ZN_FONTS_DIR:-}" \
@@ -137,6 +137,24 @@ REQUIRED_FONTS=(
   "SourceSans3-Variable.ttf"
   "Literata-Variable.ttf"
   "Literata-Italic-Variable.ttf"
+  "Inter-Bold.ttf"
+  "Inter-Italic.ttf"
+  "Inter-BoldItalic.ttf"
+  "Manrope-Regular.ttf"
+  "Manrope-Bold.ttf"
+  "IBMPlexSans-Bold.ttf"
+  "IBMPlexSans-Italic.ttf"
+  "SourceSans3-Regular.ttf"
+  "SourceSans3-Bold.ttf"
+  "SourceSans3-Italic.ttf"
+  "SourceSerif4-Bold.ttf"
+  "SourceSerif4-Italic.ttf"
+  "Literata-Bold.ttf"
+  "Literata-Italic.ttf"
+  "NotoSansArabic-Regular.ttf"
+  "NotoSansArabic-Bold.ttf"
+  "NotoSansHebrew-Regular.ttf"
+  "NotoSansHebrew-Bold.ttf"
 )
 FONT_COUNT=0
 for font_name in "${REQUIRED_FONTS[@]}"; do
@@ -148,7 +166,7 @@ for font_name in "${REQUIRED_FONTS[@]}"; do
   cp "$src_path" "$VENDOR_DIR/fonts/$font_name"
   FONT_COUNT=$((FONT_COUNT + 1))
 done
-echo "[bundle-standalone] Staged $FONT_COUNT variable TTF fonts from $FONTS_SRC"
+echo "[bundle-standalone] Staged $FONT_COUNT TTF fonts from $FONTS_SRC"
 
 # 6. Copy citeproc_commonjs.js
 CITEPROC_SRC=""

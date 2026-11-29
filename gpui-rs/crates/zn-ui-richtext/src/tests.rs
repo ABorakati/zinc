@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Entity, IntoElement, EntityInputHandler, TestAppContext, VisualTestContext, WindowHandle, point, px, size};
+use gpui::{AppContext, Entity, Render, Window, Context, ParentElement, Styled, MouseButton, div, IntoElement, EntityInputHandler, TestAppContext, VisualTestContext, WindowHandle, point, px, size};
 use serde_json::json;
 use zn_richtext::model::{Block, Document};
 
@@ -131,4 +131,51 @@ fn drawing_lays_out_every_block(cx: &mut TestAppContext) {
     vcx.draw(point(px(0.), px(0.)), size(px(400.), px(300.)), move |_, _| view.into_element());
     let n = entity.read_with(&vcx, |ed, _| ed.cache.borrow().len());
     assert_eq!(n, 2);
+}
+
+/// Hosts the editor the way the note pane does: a plain fixed-height box with padding.
+struct Boxed(Entity<RichTextEditor>);
+
+impl Render for Boxed {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w_full().h(px(320.)).p(px(10.)).child(self.0.clone())
+    }
+}
+
+#[gpui::test]
+fn clicking_empty_space_focuses_the_editor_and_puts_the_caret_at_the_end(cx: &mut TestAppContext) {
+    let editor_cell: Rc<RefCell<Option<Entity<RichTextEditor>>>> = Rc::new(RefCell::new(None));
+    let cell = editor_cell.clone();
+    let (_boxed, vcx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| RichTextEditor::new(doc(&["first", "second"]), window, cx));
+        *cell.borrow_mut() = Some(editor.clone());
+        Boxed(editor)
+    });
+    let editor = editor_cell.borrow().clone().unwrap();
+    vcx.run_until_parked();
+    vcx.update(|window, cx| assert!(!editor.read(cx).focus.is_focused(window)));
+    // Well below both lines, but inside the 320px box.
+    vcx.simulate_click(point(px(60.), px(250.)), gpui::Modifiers::default());
+    vcx.update(|window, cx| assert!(editor.read(cx).focus.is_focused(window), "editor took focus"));
+    let (head, last_len) = editor.read_with(vcx, |ed, _| {
+        let last = ed.core.units().last().unwrap().id;
+        (ed.core.sel.head, ed.core.len_of(last))
+    });
+    assert_eq!(head.offset, last_len, "caret at the end of the last line");
+    let _ = MouseButton::Left;
+}
+
+#[gpui::test]
+fn clicking_an_empty_editor_below_its_first_line_focuses_it(cx: &mut TestAppContext) {
+    let editor_cell: Rc<RefCell<Option<Entity<RichTextEditor>>>> = Rc::new(RefCell::new(None));
+    let cell = editor_cell.clone();
+    let (_boxed, vcx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| RichTextEditor::new(doc(&[""]), window, cx));
+        *cell.borrow_mut() = Some(editor.clone());
+        Boxed(editor)
+    });
+    let editor = editor_cell.borrow().clone().unwrap();
+    vcx.run_until_parked();
+    vcx.simulate_click(point(px(150.), px(280.)), gpui::Modifiers::default());
+    vcx.update(|window, cx| assert!(editor.read(cx).focus.is_focused(window)));
 }

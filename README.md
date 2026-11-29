@@ -198,7 +198,7 @@ The same library in both programs: a copy of a real library with 12,454 top-leve
 - **Library ready**: time until the program's local data API answers a request for one top-level item (Zotero: `/api/users/0/items/top?limit=1`; Zinc: `/api/items?limit=1`). Zotero 10's API gave an error and then stopped answering when called before its start-up finished, so the first request is sent only after its main window shows the library.
 - **Memory**: working set (the memory the app holds in RAM) summed over the whole process tree after the library is open. Zinc runs its UI, SQLite database, HTTP/MCP services, PDF engine and Wasmtime host in one native Rust process (261 MB working set; 194 MB private bytes).
 - **Search**: repeated timed queries with full results read (`limit=25` for API requests; FTS5 full-text search across notes and extracted PDF text). These compare end-to-end query latency on the same 12,454-item library copy; Zotero and Zinc index slightly different fields and hit counts, so compare them as "one search request", not identical SQL work.
-- **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc's standalone `gpui-rs/dist/zinc/` folder with `zinc-gpui.exe`, 8 variable fonts and 233 Lucide SVG icons) and the library database file (`zotero.sqlite`; Zinc's SQLite library with FTS5 tables). They hold different things, so database sizes are not like-for-like.
+- **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc's standalone `gpui-rs/dist/zinc/` folder with `zinc-gpui.exe`, 26 font files (8 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew) and 233 Lucide SVG icons) and the library database file (`zotero.sqlite`; Zinc's SQLite library with FTS5 tables). They hold different things, so database sizes are not like-for-like.
 - **Isolation**: Zotero ran from a new profile (`-profile`, `-no-remote`) on a copy with sync, updates and background renaming off. Zinc ran on a read-only/throwaway copy with sync off and isolated settings folders. Neither real library was modified.
 
 ### Zinc on its own
@@ -220,7 +220,7 @@ Pure-Rust `zn-bench` (`--release`) measurements on the 12,454-item / 82-collecti
 | Full-document PDF search | 0.07 ms |
 | Browser WebAssembly bundle (`zn-gpui-web`, `--release`) | 30.7 MB raw / 10.4 MB gzip |
 
-Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 MB`). The browser WebAssembly bundle (`zn-gpui-web`) includes all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM, and the full desktop UI compiled from the same Rust codebase.
+Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 MB`). The browser WebAssembly bundle (`zn-gpui-web`) includes its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM, and the full desktop UI compiled from the same Rust codebase.
 
 *How measured:* run `cargo run --release -p zn-bench -- --db <path-to-library-COPY.sqlite> --exe target/release/zinc-gpui.exe` inside `gpui-rs/`. `zn-bench` refuses to touch a live library database and runs all benchmarks against an isolated copy.
 
@@ -289,7 +289,7 @@ An agent with a shell, such as Claude Code, can install Zinc on any of the three
 
 ### The browser edition
 
-Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `30.7 MB` raw / `10.4 MB` gzip WebAssembly bundle containing all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM and the full desktop UI. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
+Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `30.7 MB` raw / `10.4 MB` gzip WebAssembly bundle containing its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM and the full desktop UI. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
 
 ## First run
 

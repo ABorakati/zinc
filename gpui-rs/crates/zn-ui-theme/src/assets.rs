@@ -204,28 +204,68 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// Locate and register Zinc's bundled Google Fonts variable TTFs with GPUI's text system.
+/// Static faces generated from the variable fonts (plus Noto Sans Arabic and Hebrew), used everywhere.
+///
+/// GPUI's cosmic-text backend (Linux desktop and the browser) draws every glyph at the default
+/// instance of a variable font, ignoring weight and italic requests. These small static
+/// Latin-subset faces give Bold and Italic real glyphs there. The Arabic and Hebrew faces are the
+/// fallback for those scripts, which none of the Latin fonts cover.
+const STATIC_FONT_FILES: &[&str] = &[
+    "Inter-Bold.ttf",
+    "Inter-Italic.ttf",
+    "Inter-BoldItalic.ttf",
+    "Manrope-Regular.ttf",
+    "Manrope-Bold.ttf",
+    "IBMPlexSans-Bold.ttf",
+    "IBMPlexSans-Italic.ttf",
+    "SourceSans3-Regular.ttf",
+    "SourceSans3-Bold.ttf",
+    "SourceSans3-Italic.ttf",
+    "SourceSerif4-Bold.ttf",
+    "SourceSerif4-Italic.ttf",
+    "Literata-Bold.ttf",
+    "Literata-Italic.ttf",
+    "NotoSansArabic-Regular.ttf",
+    "NotoSansArabic-Bold.ttf",
+    "NotoSansHebrew-Regular.ttf",
+    "NotoSansHebrew-Bold.ttf",
+];
+
+/// Locate and register Zinc's bundled Google Fonts TTFs with GPUI's text system.
 pub fn register_bundled_fonts(cx: &mut App) {
     #[cfg(target_arch = "wasm32")]
     {
-        static INTER_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Variable.ttf");
-        static SERIF_TTF: &[u8] =
-            include_bytes!("../../../assets/fonts/SourceSerif4-Variable.ttf");
-        static LITERATA_TTF: &[u8] =
-            include_bytes!("../../../assets/fonts/Literata-Variable.ttf");
-        static MANROPE_TTF: &[u8] =
-            include_bytes!("../../../assets/fonts/Manrope-Variable.ttf");
-        static IBM_PLEX_TTF: &[u8] =
-            include_bytes!("../../../assets/fonts/IBMPlexSans-Variable.ttf");
-        static SOURCE_SANS_TTF: &[u8] =
-            include_bytes!("../../../assets/fonts/SourceSans3-Variable.ttf");
+        macro_rules! font {
+            ($name:literal) => {
+                Cow::Borrowed(include_bytes!(concat!("../../../assets/fonts/", $name)) as &'static [u8])
+            };
+        }
+        // The Manrope and Source Sans 3 variable files default to ExtraLight, which is all the
+        // browser can draw, so those two families use their static faces instead.
+        // Keep the static list in step with `STATIC_FONT_FILES`.
         let _ = cx.text_system().add_fonts(vec![
-            Cow::Borrowed(INTER_TTF),
-            Cow::Borrowed(SERIF_TTF),
-            Cow::Borrowed(LITERATA_TTF),
-            Cow::Borrowed(MANROPE_TTF),
-            Cow::Borrowed(IBM_PLEX_TTF),
-            Cow::Borrowed(SOURCE_SANS_TTF),
+            font!("Inter-Variable.ttf"),
+            font!("SourceSerif4-Variable.ttf"),
+            font!("Literata-Variable.ttf"),
+            font!("IBMPlexSans-Variable.ttf"),
+            font!("Inter-Bold.ttf"),
+            font!("Inter-Italic.ttf"),
+            font!("Inter-BoldItalic.ttf"),
+            font!("Manrope-Regular.ttf"),
+            font!("Manrope-Bold.ttf"),
+            font!("IBMPlexSans-Bold.ttf"),
+            font!("IBMPlexSans-Italic.ttf"),
+            font!("SourceSans3-Regular.ttf"),
+            font!("SourceSans3-Bold.ttf"),
+            font!("SourceSans3-Italic.ttf"),
+            font!("SourceSerif4-Bold.ttf"),
+            font!("SourceSerif4-Italic.ttf"),
+            font!("Literata-Bold.ttf"),
+            font!("Literata-Italic.ttf"),
+            font!("NotoSansArabic-Regular.ttf"),
+            font!("NotoSansArabic-Bold.ttf"),
+            font!("NotoSansHebrew-Regular.ttf"),
+            font!("NotoSansHebrew-Bold.ttf"),
         ]);
         return;
     }
@@ -234,7 +274,7 @@ pub fn register_bundled_fonts(cx: &mut App) {
     {
     let dirs = discover_font_dirs();
 
-    const FONT_FILES: &[&str] = &[
+    const VARIABLE_FONT_FILES: &[&str] = &[
         "Inter-Variable.ttf",
         "SourceSerif4-Variable.ttf",
         "SourceSerif4-Italic-Variable.ttf",
@@ -250,7 +290,7 @@ pub fn register_bundled_fonts(cx: &mut App) {
         if !dir.is_dir() {
             continue;
         }
-        for file in FONT_FILES {
+        for file in VARIABLE_FONT_FILES.iter().chain(STATIC_FONT_FILES) {
             let p = dir.join(file);
             if let Ok(bytes) = std::fs::read(&p) {
                 fonts.push(Cow::Owned(bytes));
@@ -311,6 +351,26 @@ mod tests {
             assert!(
                 v < ws,
                 "vendor/fonts (index {v}) must precede workspace assets/fonts (index {ws})"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_static_fonts_exist_and_are_valid_ttf() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        for name in STATIC_FONT_FILES {
+            let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(&bytes[..4], &[0, 1, 0, 0], "{name} is not a TrueType font");
+        }
+    }
+
+    #[test]
+    fn wasm_embedding_covers_every_static_font() {
+        let src = include_str!("assets.rs");
+        for name in STATIC_FONT_FILES {
+            assert!(
+                src.contains(&format!("font!(\"{name}\")")),
+                "{name} is not embedded for wasm32"
             );
         }
     }

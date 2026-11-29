@@ -81,7 +81,7 @@ foreach ($f in $IconFiles) {
 }
 Write-Host "[bundle-standalone] Staged $($IconFiles.Count) icons from $IconsSrc"
 
-# 5. Copy the 8 Google Fonts variable TTFs
+# 5. Copy the Google Fonts TTFs (variable fonts, plus static Bold/Italic and Arabic/Hebrew faces)
 $FontsDst = Join-Path $VendorDir "fonts"
 New-Item -ItemType Directory -Path $FontsDst -Force | Out-Null
 $FontsSrcCandidates = @(
@@ -102,7 +102,25 @@ $RequiredFonts = @(
     "IBMPlexSans-Variable.ttf",
     "SourceSans3-Variable.ttf",
     "Literata-Variable.ttf",
-    "Literata-Italic-Variable.ttf"
+    "Literata-Italic-Variable.ttf",
+    "Inter-Bold.ttf",
+    "Inter-Italic.ttf",
+    "Inter-BoldItalic.ttf",
+    "Manrope-Regular.ttf",
+    "Manrope-Bold.ttf",
+    "IBMPlexSans-Bold.ttf",
+    "IBMPlexSans-Italic.ttf",
+    "SourceSans3-Regular.ttf",
+    "SourceSans3-Bold.ttf",
+    "SourceSans3-Italic.ttf",
+    "SourceSerif4-Bold.ttf",
+    "SourceSerif4-Italic.ttf",
+    "Literata-Bold.ttf",
+    "Literata-Italic.ttf",
+    "NotoSansArabic-Regular.ttf",
+    "NotoSansArabic-Bold.ttf",
+    "NotoSansHebrew-Regular.ttf",
+    "NotoSansHebrew-Bold.ttf"
 )
 $StagedFonts = 0
 foreach ($fontName in $RequiredFonts) {
@@ -113,7 +131,7 @@ foreach ($fontName in $RequiredFonts) {
     Copy-Item -LiteralPath $srcPath -Destination (Join-Path $FontsDst $fontName) -Force
     $StagedFonts++
 }
-Write-Host "[bundle-standalone] Staged $StagedFonts variable TTF fonts from $FontsSrc"
+Write-Host "[bundle-standalone] Staged $StagedFonts TTF fonts from $FontsSrc"
 
 # 6. Copy citeproc_commonjs.js
 $CiteprocCandidates = @(

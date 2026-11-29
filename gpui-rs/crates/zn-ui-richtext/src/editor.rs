@@ -898,6 +898,18 @@ impl RichTextEditor {
             return Some((Pos::new(id, 0), false));
         }
         let ids: Vec<BlockId> = us.iter().filter(|u| u.text).map(|u| u.id).collect();
+        // Below everything that was drawn: the end of the document, not the nearest column of the
+        // last line.
+        if let Some(last) = us.last().filter(|u| u.text) {
+            let bottom = {
+                let cache = self.cache.borrow();
+                let bb = self.block_bounds.borrow();
+                cache.values().map(|l| l.bounds.bottom()).chain(bb.values().map(|b| b.bottom())).max()
+            };
+            if bottom.is_some_and(|b| p.y > b) {
+                return Some((Pos::new(last.id, self.core.len_of(last.id)), false));
+            }
+        }
         let (pos, at_row_end) = hit_test(&self.cache, p, &ids)?;
         Some((Pos::new(pos.block, pos.offset.min(self.core.len_of(pos.block))), at_row_end))
     }
@@ -1095,6 +1107,9 @@ impl RichTextEditor {
             .flex_1()
             .min_h_0()
             .w_full()
+            // Fill a fixed-height box too (`flex_1` only does so inside a flex parent), so a click
+            // on the empty space below the text lands on the editor and focuses it.
+            .h_full()
             .overflow_hidden();
         let root = on!(
             root,
