@@ -1,7 +1,7 @@
 //! Native QuickJS-NG Zotero Web Translator runtime (`translator_js`).
 //!
 //! Replaces the Bun `core/src/translate/` worker with an in-process, SSRF-guarded
-//! QuickJS-NG (`rquickjs` 0.9) sandbox featuring:
+//! QuickJS-NG (`rquickjs` 0.15) sandbox featuring:
 //! - Strict SSRF URL & DNS guard (`is_safe_public_url`) ported from `netguard.ts`
 //! - Lightweight HTML/XML DOM + CSS Selector + XPath shim in JS
 //! - Zotero web translator globals (`Zotero.Item`, `Zotero.Utilities` / `ZU`, `attr`, `text`,
@@ -46,7 +46,7 @@ const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed by the host bridge.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_REDIRECTS: usize = 5;
-/// Maximum number of QuickJS microtask/Promise jobs drained per phase.
+/// Maximum number of failing QuickJS microtask/Promise jobs recorded per drain phase.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_JOBS: usize = 10_000;
 /// User-Agent sent by the translator HTTP bridge.
@@ -964,24 +964,29 @@ pub fn run_web_translator_source(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
+    // `Ctx::drain_jobs` runs the queue until it is empty and stops at the first job that throws;
+    // calling it again continues with the rest. Each failed job is recorded and draining goes on,
+    // so items completed before an async rejection are kept. Runaway job chains are cut off by
+    // the interrupt handler (`TRANSLATOR_EXEC_TIMEOUT`), which makes every later job throw.
     for _ in 0..MAX_PENDING_JOBS {
         if !rt.is_job_pending() {
             break;
         }
-        match rt.execute_pending_job() {
-            Ok(true) => continue,
-            Ok(false) => break,
-            Err(_) => {
-                // Record the uncaught async exception into the session log rather than
-                // discarding any items already completed before the rejection.
-                let _ = ctx.with(|ctx| {
-                    let caught = ctx.catch();
-                    let msg = format!("{caught:?}");
-                    if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
-                        let _ = log_fn.call::<_, ()>((msg,));
-                    }
-                });
+        let done = ctx.with(|ctx| match ctx.drain_jobs() {
+            Ok(()) => true,
+            Err(err) => {
+                let msg = match err.into_value(&ctx) {
+                    Ok(caught) => format!("{caught:?}"),
+                    Err(e) => format!("{e}"),
+                };
+                if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
+                    let _ = log_fn.call::<_, ()>((msg,));
+                }
+                false
             }
+        });
+        if done {
+            break;
         }
     }
     Ok(())
@@ -3898,6 +3903,31 @@ mod bytecode_tests {
         let res = run(&dir, "t.js", TRANSLATOR);
         assert_eq!(res.items, from_source.items);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_do_web_items_complete_after_promise_jobs() {
+        const ASYNC_TRANSLATOR: &str = r#"
+        function detectWeb(doc, url) { return "journalArticle"; }
+        async function doWeb(doc, url) {
+            Promise.reject(new Error("ignored side rejection"));
+            for (var i = 0; i < 50; i++) { await Promise.resolve(i); }
+            var item = new Zotero.Item("journalArticle");
+            item.title = "async " + doc.title;
+            item.complete();
+        }
+        "#;
+        let res = run_web_translator_source(
+            ASYNC_TRANSLATOR,
+            "99999999-0000-4000-8000-000000000002",
+            "Async Test",
+            "https://bc.example/a",
+            HTML,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.items.len(), 1, "logs: {:?}", res.logs);
+        assert_eq!(res.items[0]["title"], "async hello");
     }
 
     #[test]

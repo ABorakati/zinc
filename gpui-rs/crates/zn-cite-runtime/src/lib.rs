@@ -1,7 +1,7 @@
 //! Unified native Citation Engine runtime for Zinc.
 //!
 //! Combines:
-//! - Default engine: `citeproc-js` running inside native QuickJS-NG (`rquickjs` 0.9) on a
+//! - Default engine: `citeproc-js` running inside native QuickJS-NG (`rquickjs` 0.15) on a
 //!   persistent warm background worker thread with LRU-cached `CSL.Engine` instances. In the
 //!   browser edition (`wasm32`) the same JS glue runs in the page's own JS engine instead
 //!   (see `web_citeproc`); the page must load `citeproc-web.js` before the wasm app starts.

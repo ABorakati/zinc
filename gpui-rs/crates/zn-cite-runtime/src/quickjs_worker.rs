@@ -1,4 +1,4 @@
-//! Persistent warm QuickJS-NG (`rquickjs` 0.9) background worker running `citeproc-js`.
+//! Persistent warm QuickJS-NG (`rquickjs` 0.15) background worker running `citeproc-js`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use crate::citeproc_js::{
     CITEPROC_HELPERS_JS, CITEPROC_WRAP_HEAD_JS, CITEPROC_WRAP_TAIL_JS, JsFormatOutput,
 };
 use anyhow::{Context as _, Result, anyhow};
+use rquickjs::module::{WriteOptions, WriteOptionsEndianness};
 use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, context::EvalOptions};
 
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -236,7 +237,7 @@ impl Drop for CiteprocWorker {
 }
 
 /// Compile a JavaScript bundle (such as `citeproc_commonjs.js`) into QuickJS-NG serialized
-/// module bytecode via `rquickjs::Module::declare` + `Module::write_le`.
+/// module bytecode (little-endian) via `rquickjs::Module::declare` + `Module::write`.
 pub fn compile_bytecode_cache(js_source: &str) -> Result<Vec<u8>> {
     let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
     rt.set_max_stack_size(QJS_MAX_STACK_BYTES);
@@ -257,9 +258,12 @@ pub fn compile_bytecode_cache(js_source: &str) -> Result<Vec<u8>> {
             .catch(&ctx)
             .map_err(|e| anyhow!("QuickJS Module::declare failed: {e}"))?;
         let bytes = module
-            .write_le()
+            .write(WriteOptions {
+                endianness: WriteOptionsEndianness::Little,
+                ..WriteOptions::default()
+            })
             .catch(&ctx)
-            .map_err(|e| anyhow!("QuickJS Module::write_le failed: {e}"))?;
+            .map_err(|e| anyhow!("QuickJS Module::write failed: {e}"))?;
         Ok(bytes)
     })
 }

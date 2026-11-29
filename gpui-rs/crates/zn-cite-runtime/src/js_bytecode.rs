@@ -26,7 +26,7 @@ const MAGIC: &[u8; 8] = b"ZNQJSBC2";
 const KEY_LEN: usize = 16;
 const HEADER_LEN: usize = 8 + KEY_LEN + 8 + 8;
 /// Keep in step with the `rquickjs` version in `gpui-rs/Cargo.toml`.
-const BINDING_ID: &str = "rquickjs-0.9";
+const BINDING_ID: &str = "rquickjs-0.15";
 const COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
 const COMPILE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
