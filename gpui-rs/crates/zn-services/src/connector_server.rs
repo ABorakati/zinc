@@ -1191,7 +1191,7 @@ fn route_request(
     if path == "/api/cite/document" || path.starts_with("/api/cite/document/") {
         if let Some(res) = crate::cite_document_api::handle_cite_document_api(
             db,
-            cite_runtime.get_or_init(CiteRuntime::new),
+            ui_selection.cite_runtime(),
             req,
         ) {
             return res;
