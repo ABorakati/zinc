@@ -236,6 +236,8 @@ pub enum CiteEngine {
     #[default]
     Citeproc,
     Hayagriva,
+    #[serde(rename = "citeproc-rs")]
+    CiteprocRs,
 }
 
 impl CiteEngine {
@@ -243,6 +245,7 @@ impl CiteEngine {
         match self {
             Self::Citeproc => "Standard",
             Self::Hayagriva => "Fast",
+            Self::CiteprocRs => "Native Rust",
         }
     }
 }

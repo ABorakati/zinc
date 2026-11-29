@@ -842,6 +842,7 @@ fn bench_citations(metrics: &mut Vec<BenchmarkMetric>) -> Result<()> {
     let engine_label = match cold_res.engine_used {
         CiteRuntimeEngine::CiteprocJs => "QuickJS-NG",
         CiteRuntimeEngine::Hayagriva => "Hayagriva fallback (citeproc_commonjs.js missing)",
+        CiteRuntimeEngine::CiteprocRs => "citeproc-rs (pure Rust)",
     };
     metrics.push(BenchmarkMetric {
         category: "Citations".into(),

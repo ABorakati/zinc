@@ -14,7 +14,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
     rgb,
 };
-use zn_cite_runtime::RepoStyleEntry;
+use zn_cite_runtime::{CiteRuntimeEngine, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview};
 use zn_ui_state::{
     ActiveDialog, AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction,
     QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
@@ -397,6 +397,9 @@ struct SettingsSnapshot {
     cite_engine: CiteEngine,
     cite_style: String,
     cite_preview_text: String,
+    cite_preview_citation: String,
+    cite_preview_comparison: Option<ThreeEnginePreview>,
+    cite_preview_compare_all: bool,
 
     reader_default_zoom: String,
     reader_appearance: String,
@@ -446,6 +449,9 @@ impl SettingsSnapshot {
             cite_engine: s.cite_engine,
             cite_style: s.cite_style.clone(),
             cite_preview_text: s.cite_preview_text.clone(),
+            cite_preview_citation: s.cite_preview_citation.clone(),
+            cite_preview_comparison: s.cite_preview_comparison.clone(),
+            cite_preview_compare_all: s.cite_preview_compare_all,
             reader_default_zoom: s.reader_default_zoom.clone(),
             reader_appearance: s.reader_appearance.clone(),
             reader_scroll_mode: s.reader_scroll_mode.clone(),
@@ -677,6 +683,9 @@ impl SettingsView {
         self.state.update(cx, |s, cx| {
             s.settings_query.clear();
             s.settings_section = id.as_str().to_owned();
+            if id == SectionId::Cite && s.cite_preview_comparison.is_none() {
+                s.refresh_cite_preview();
+            }
             cx.notify();
         });
         cx.notify();
@@ -3372,8 +3381,10 @@ impl SettingsView {
 
     fn render_cite_engine_cards(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
         let state_citeproc = self.state.clone();
+        let state_citeproc_rs = self.state.clone();
         let state_hayagriva = self.state.clone();
         let is_citeproc = snap.cite_engine == CiteEngine::Citeproc;
+        let is_citeproc_rs = snap.cite_engine == CiteEngine::CiteprocRs;
         let is_hayagriva = snap.cite_engine == CiteEngine::Hayagriva;
         let hover_border = with_alpha(theme.primary, 0.5);
 
@@ -3460,10 +3471,10 @@ impl SettingsView {
             .w_full()
             .child(make_card(
                 "settings-cite-engine-citeproc",
-                "Standard",
-                "Default · Full Zotero compatibility",
+                "Standard (citeproc-js)",
+                "Reference JS · QuickJS-NG",
                 BadgeTone::Primary,
-                "Recommended for everyday writing and exact Zotero citation formatting.",
+                "Reference citeproc-js engine running on QuickJS-NG for exact Zotero compatibility.",
                 is_citeproc,
                 Box::new(move |_window, cx| {
                     state_citeproc.update(cx, |s, cx| {
@@ -3475,11 +3486,27 @@ impl SettingsView {
                 }),
             ))
             .child(make_card(
-                "settings-cite-engine-hayagriva",
-                "Fast",
-                "Lightweight",
+                "settings-cite-engine-citeproc-rs",
+                "Native Rust (citeproc-rs)",
+                "Pure Rust · WASM-ready",
                 BadgeTone::Success,
-                "Optimized for very large libraries and rapid bibliography previews.",
+                "Pure-Rust port of citeproc-js — fast, full parity, and browser WASM-ready.",
+                is_citeproc_rs,
+                Box::new(move |_window, cx| {
+                    state_citeproc_rs.update(cx, |s, cx| {
+                        s.cite_engine = CiteEngine::CiteprocRs;
+                        s.refresh_cite_preview();
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(make_card(
+                "settings-cite-engine-hayagriva",
+                "Fast (Hayagriva)",
+                "Typst engine",
+                BadgeTone::Muted,
+                "Typst bibliography engine optimized for very large libraries and rapid previews.",
                 is_hayagriva,
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
@@ -4291,15 +4318,263 @@ impl SettingsView {
             .map(|s| s.title.as_str())
             .unwrap_or(snap.cite_style.as_str());
         let style_category = matched.map(|s| s.category.as_str()).unwrap_or("author-date");
-        let (in_text, sample_bibliography) = format_sample_citation(&norm_id, style_category);
-        let bibliography = if snap.cite_preview_text.trim().is_empty() {
-            sample_bibliography.to_owned()
+        let compare_all = snap.cite_preview_compare_all;
+        let state_toggle = self.state.clone();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(style_label.to_owned()),
+                    )
+                    .child(status_badge(
+                        match style_category {
+                            "numeric" => "Numeric",
+                            "note" => "Note",
+                            _ => "Author-Date",
+                        },
+                        match style_category {
+                            "numeric" => BadgeTone::Primary,
+                            "note" => BadgeTone::Warning,
+                            _ => BadgeTone::Muted,
+                        },
+                        theme,
+                    )),
+            )
+            .child(
+                button(
+                    "settings-cite-preview-mode-toggle",
+                    if compare_all {
+                        "3-Way Compare"
+                    } else {
+                        "Single Engine"
+                    },
+                    None,
+                    if compare_all {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    24.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state_toggle.update(cx, |s, cx| {
+                        s.cite_preview_compare_all = !s.cite_preview_compare_all;
+                        if s.cite_preview_comparison.is_none() {
+                            s.refresh_cite_preview();
+                        }
+                        cx.notify();
+                    });
+                }),
+            );
+
+        let citation_heading = if style_category == "note" {
+            "Footnote citation"
         } else {
-            snap.cite_preview_text.clone()
+            "In-text citation"
         };
-        let mode_label = match snap.cite_engine {
-            CiteEngine::Citeproc => "Standard",
-            CiteEngine::Hayagriva => "Fast",
+
+        let body: Div = if compare_all {
+            if let Some(cmp) = &snap.cite_preview_comparison {
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.))
+                    .w_full()
+                    .child(self.render_engine_preview_column(
+                        "settings-cite-compare-js",
+                        &cmp.citeproc_js,
+                        CiteEngine::Citeproc,
+                        snap.cite_engine == CiteEngine::Citeproc,
+                        citation_heading,
+                        theme,
+                    ))
+                    .child(self.render_engine_preview_column(
+                        "settings-cite-compare-hayagriva",
+                        &cmp.hayagriva,
+                        CiteEngine::Hayagriva,
+                        snap.cite_engine == CiteEngine::Hayagriva,
+                        citation_heading,
+                        theme,
+                    ))
+                    .child(self.render_engine_preview_column(
+                        "settings-cite-compare-rs",
+                        &cmp.citeproc_rs,
+                        CiteEngine::CiteprocRs,
+                        snap.cite_engine == CiteEngine::CiteprocRs,
+                        citation_heading,
+                        theme,
+                    ))
+            } else {
+                let state_run = self.state.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Compare citeproc-js, Hayagriva, and citeproc-rs side-by-side on this style."),
+                    )
+                    .child(
+                        button(
+                            "settings-cite-run-3way-preview",
+                            "Run Preview",
+                            None,
+                            ButtonVariant::Primary,
+                            26.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            state_run.update(cx, |s, cx| {
+                                s.refresh_cite_preview();
+                                cx.notify();
+                            });
+                        }),
+                    )
+            }
+        } else {
+            let active_out: Option<&EnginePreviewOutput> =
+                snap.cite_preview_comparison.as_ref().map(|cmp| match snap.cite_engine {
+                    CiteEngine::Citeproc => &cmp.citeproc_js,
+                    CiteEngine::Hayagriva => &cmp.hayagriva,
+                    CiteEngine::CiteprocRs => &cmp.citeproc_rs,
+                });
+            let (sample_in_text, sample_bibliography) =
+                format_sample_citation(&norm_id, style_category);
+
+            let (active_badge_text, active_badge_tone) = match snap.cite_engine {
+                CiteEngine::Citeproc => ("Standard (citeproc-js) · Live", BadgeTone::Primary),
+                CiteEngine::CiteprocRs => ("Native Rust (citeproc-rs) · Live", BadgeTone::Success),
+                CiteEngine::Hayagriva => ("Fast (Hayagriva) · Live", BadgeTone::Muted),
+            };
+
+            let mut single_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(status_badge(active_badge_text, active_badge_tone, theme));
+            if let Some(out) = active_out {
+                single_header = single_header.child(status_badge(
+                    format!("{} ms", out.elapsed_ms),
+                    BadgeTone::Muted,
+                    theme,
+                ));
+            }
+
+            let mut single = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.background)
+                .p(px(12.))
+                .child(single_header);
+
+            if let Some(err) = active_out.and_then(|o| o.error.as_deref()) {
+                single = single.child(
+                    div()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(with_alpha(theme.destructive, 0.35))
+                        .bg(with_alpha(theme.destructive, 0.08))
+                        .p(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.destructive)
+                        .child(err.to_owned()),
+                );
+            } else {
+                let citation_text = active_out
+                    .map(|o| o.citation.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let s = snap.cite_preview_citation.trim();
+                        if s.is_empty() { None } else { Some(s) }
+                    })
+                    .unwrap_or(sample_in_text);
+
+                let bibliography_text = active_out
+                    .map(|o| o.bibliography.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let s = snap.cite_preview_text.trim();
+                        if s.is_empty() { None } else { Some(s) }
+                    })
+                    .unwrap_or(sample_bibliography);
+
+                single = single
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child(citation_heading),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(citation_text.to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child("Bibliography entry"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.font_title.clone())
+                                    .text_size(px(13. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(bibliography_text.to_owned()),
+                            ),
+                    );
+            }
+
+            single
         };
 
         div()
@@ -4311,107 +4586,195 @@ impl SettingsView {
             .border_color(theme.border)
             .bg(theme.muted)
             .p(px(12.))
+            .child(header)
+            .child(body)
+    }
+
+    fn render_engine_preview_column(
+        &self,
+        id: &'static str,
+        out: &EnginePreviewOutput,
+        target_engine: CiteEngine,
+        is_active: bool,
+        citation_heading: &'static str,
+        theme: &ThemeTokens,
+    ) -> Div {
+        let state_use = self.state.clone();
+        let (parity_label, parity_tone) = if out.error.is_some() {
+            ("Error", BadgeTone::Error)
+        } else if out.engine == CiteRuntimeEngine::CiteprocJs {
+            ("Reference", BadgeTone::Primary)
+        } else {
+            match out.matches_js {
+                Some(true) => ("Matches JS", BadgeTone::Success),
+                Some(false) => ("Differs", BadgeTone::Warning),
+                None => ("Live", BadgeTone::Primary),
+            }
+        };
+
+        let use_btn_id: SharedString = format!("{id}-use").into();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .bg(theme.background)
+            .p(px(10.))
+            .when(is_active, |d| {
+                d.border_color(theme.primary).shadow(theme.sm_shadow())
+            })
+            .when(!is_active, |d| d.border_color(theme.border))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{style_label} · {mode_label}")),
-                    )
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .flex_none()
                             .items_center()
-                            .gap(px(6.))
-                            .child(status_badge(
-                                match style_category {
-                                    "numeric" => "Numeric",
-                                    "note" => "Note",
-                                    _ => "Author-Date",
-                                },
-                                match style_category {
-                                    "numeric" => BadgeTone::Primary,
-                                    "note" => BadgeTone::Warning,
-                                    _ => BadgeTone::Muted,
-                                },
-                                theme,
-                            ))
-                            .child(status_badge(
-                                match snap.cite_engine {
-                                    CiteEngine::Citeproc => "Standard · Live",
-                                    CiteEngine::Hayagriva => "Fast · Live",
-                                },
-                                match snap.cite_engine {
-                                    CiteEngine::Citeproc => BadgeTone::Primary,
-                                    CiteEngine::Hayagriva => BadgeTone::Success,
-                                },
-                                theme,
-                            )),
-                    ),
+                            .gap(px(5.))
+                            .min_w_0()
+                            .child(if is_active {
+                                icon("circle-check", 13., theme.primary).into_any_element()
+                            } else {
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(theme.border)
+                                    .flex_none()
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_active {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(out.label.clone()),
+                            ),
+                    )
+                    .child(if is_active {
+                        status_badge("Active", BadgeTone::Primary, theme).into_any_element()
+                    } else {
+                        button(
+                            use_btn_id,
+                            "Use",
+                            None,
+                            ButtonVariant::Outline,
+                            22.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            state_use.update(cx, |s, cx| {
+                                s.cite_engine = target_engine;
+                                s.refresh_cite_preview();
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                    }),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child(if style_category == "note" {
-                                "Footnote citation"
-                            } else {
-                                "In-text citation"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(if style_category == "note" {
-                                in_text.to_owned()
-                            } else {
-                                format!(
-                                    "Consistent reference management streamlines systematic reviews across large libraries {}.",
-                                    in_text
-                                )
-                            }),
-                    ),
-            )
-            .child(
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(status_badge(
+                        format!("{} ms", out.elapsed_ms),
+                        BadgeTone::Muted,
+                        theme,
+                    ))
+                    .child(status_badge(parity_label, parity_tone, theme)),
+            );
+
+        if let Some(err) = &out.error {
+            card = card.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child("Bibliography entry"),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme.font_title.clone())
-                            .text_size(px(13. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(bibliography),
-                    ),
-            )
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(with_alpha(theme.destructive, 0.35))
+                    .bg(with_alpha(theme.destructive, 0.08))
+                    .p(px(8.))
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.destructive)
+                    .child(err.clone()),
+            );
+        } else {
+            let citation_display = if out.citation.trim().is_empty() {
+                "—".to_owned()
+            } else {
+                out.citation.clone()
+            };
+            let bib_display = if out.bibliography.trim().is_empty() {
+                "No bibliography for this style.".to_owned()
+            } else {
+                out.bibliography.clone()
+            };
+            let bib_muted = out.bibliography.trim().is_empty();
+
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(citation_heading),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(citation_display),
+                        ),
+                )
+                .child(divider(theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Bibliography"),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.font_title.clone())
+                                .text_size(px(12. * theme.scale))
+                                .text_color(if bib_muted {
+                                    theme.muted_foreground
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(bib_display),
+                        ),
+                );
+        }
+
+        card
     }
 
     fn render_shortcuts_reference(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {

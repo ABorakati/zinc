@@ -65,6 +65,10 @@ impl ElapsedTimer {
     fn elapsed_ms(&self) -> f64 {
         self.0.elapsed().as_secs_f64() * 1000.0
     }
+
+    fn elapsed_millis_u64(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -79,6 +83,10 @@ impl ElapsedTimer {
     fn elapsed_ms(&self) -> f64 {
         0.0
     }
+
+    fn elapsed_millis_u64(&self) -> u64 {
+        0
+    }
 }
 
 /// Which citation formatting backend to use.
@@ -89,6 +97,8 @@ pub enum CiteRuntimeEngine {
     CiteprocJs,
     /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
     Hayagriva,
+    /// Pure-Rust port of `citeproc-js` (`citeproc-rs`), available on native and `wasm32`.
+    CiteprocRs,
 }
 
 /// Output representation for formatted citations and bibliographies.
@@ -115,6 +125,27 @@ pub struct FormattedCitation {
     pub citation: String,
     pub bibliography: String,
     pub elapsed_ms: f64,
+}
+
+/// Formatted preview output and telemetry for a single citation engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnginePreviewOutput {
+    pub engine: CiteRuntimeEngine,
+    pub label: String,
+    pub citation: String,
+    pub bibliography: String,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+    pub matches_js: Option<bool>,
+}
+
+/// Side-by-side preview output across all three citation engines for a single CSL style.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeEnginePreview {
+    pub style_id: String,
+    pub citeproc_js: EnginePreviewOutput,
+    pub hayagriva: EnginePreviewOutput,
+    pub citeproc_rs: EnginePreviewOutput,
 }
 
 /// Generate a Better BibTeX citation key for an item using `zn-bbt`.
@@ -302,6 +333,7 @@ impl CiteRuntime {
                 CiteRuntimeEngine::CiteprocJs if self.citeproc_available() => {
                     CiteRuntimeEngine::CiteprocJs
                 }
+                CiteRuntimeEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
                 _ => CiteRuntimeEngine::Hayagriva,
             };
             return Ok(FormattedCitation {
@@ -310,6 +342,16 @@ impl CiteRuntime {
                 bibliography: String::new(),
                 elapsed_ms: started.elapsed_ms(),
             });
+        }
+
+        if engine == CiteRuntimeEngine::CiteprocRs {
+            return self.format_items_citeproc_rs(
+                &style_xml,
+                &default_locale,
+                csl_items,
+                format,
+                started,
+            );
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -333,8 +375,6 @@ impl CiteRuntime {
                 });
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = engine;
 
         self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
     }
@@ -356,6 +396,16 @@ impl CiteRuntime {
             return Ok((Vec::new(), String::new()));
         }
 
+        if engine == CiteRuntimeEngine::CiteprocRs {
+            return self.format_document_citeproc_rs(
+                &style_xml,
+                &default_locale,
+                csl_items,
+                clusters,
+                format,
+            );
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         if engine == CiteRuntimeEngine::CiteprocJs {
             if let Some(worker) = self.citeproc_worker() {
@@ -372,8 +422,6 @@ impl CiteRuntime {
                 return Ok((out.citations, out.bibliography));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = engine;
 
         self.format_document_hayagriva(
             &style_xml,
@@ -384,9 +432,291 @@ impl CiteRuntime {
         )
     }
 
+    /// Run all three citation engines (`citeproc-js`, `Hayagriva`, `citeproc-rs`) in plain text
+    /// mode against `style_id` and `items`, measuring latency and computing parity against
+    /// `citeproc-js` whenever `citeproc-js` succeeds.
+    ///
+    /// Never panics: errors and unexpected panics are captured per engine in `error`.
+    pub fn preview_all_engines(&self, style_id: &str, items: &[Value]) -> ThreeEnginePreview {
+        let citeproc_js = self.run_single_engine_preview(
+            CiteRuntimeEngine::CiteprocJs,
+            "citeproc-js",
+            style_id,
+            items,
+        );
+        let mut hayagriva = self.run_single_engine_preview(
+            CiteRuntimeEngine::Hayagriva,
+            "Hayagriva",
+            style_id,
+            items,
+        );
+        let mut citeproc_rs = self.run_single_engine_preview(
+            CiteRuntimeEngine::CiteprocRs,
+            "citeproc-rs",
+            style_id,
+            items,
+        );
+
+        if citeproc_js.error.is_none() {
+            let js_cite_norm = normalize_preview_text(&citeproc_js.citation);
+            let js_bib_norm = normalize_preview_text(&citeproc_js.bibliography);
+
+            if hayagriva.error.is_none() {
+                hayagriva.matches_js = Some(
+                    normalize_preview_text(&hayagriva.citation) == js_cite_norm
+                        && normalize_preview_text(&hayagriva.bibliography) == js_bib_norm,
+                );
+            }
+            if citeproc_rs.error.is_none() {
+                citeproc_rs.matches_js = Some(
+                    normalize_preview_text(&citeproc_rs.citation) == js_cite_norm
+                        && normalize_preview_text(&citeproc_rs.bibliography) == js_bib_norm,
+                );
+            }
+        }
+
+        ThreeEnginePreview {
+            style_id: style_id.to_owned(),
+            citeproc_js,
+            hayagriva,
+            citeproc_rs,
+        }
+    }
+
+    fn run_single_engine_preview(
+        &self,
+        engine: CiteRuntimeEngine,
+        label: &str,
+        style_id: &str,
+        items: &[Value],
+    ) -> EnginePreviewOutput {
+        #[cfg(target_arch = "wasm32")]
+        if engine == CiteRuntimeEngine::CiteprocJs {
+            return EnginePreviewOutput {
+                engine,
+                label: label.to_owned(),
+                citation: String::new(),
+                bibliography: String::new(),
+                elapsed_ms: 0,
+                error: Some("Unavailable in browser WASM (QuickJS is native-only)".to_owned()),
+                matches_js: None,
+            };
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if engine == CiteRuntimeEngine::CiteprocJs && !self.citeproc_available() {
+            return EnginePreviewOutput {
+                engine,
+                label: label.to_owned(),
+                citation: String::new(),
+                bibliography: String::new(),
+                elapsed_ms: 0,
+                error: Some("citeproc-js bundle not found on disk".to_owned()),
+                matches_js: None,
+            };
+        }
+
+        let started = ElapsedTimer::start();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.format_items(engine, style_id, items, CiteOutputFormat::Text)
+        }));
+        let elapsed_ms = started.elapsed_millis_u64();
+
+        match outcome {
+            Ok(Ok(formatted)) => {
+                if engine == CiteRuntimeEngine::CiteprocJs
+                    && formatted.engine_used != CiteRuntimeEngine::CiteprocJs
+                {
+                    return EnginePreviewOutput {
+                        engine,
+                        label: label.to_owned(),
+                        citation: String::new(),
+                        bibliography: String::new(),
+                        elapsed_ms,
+                        error: Some("citeproc-js worker failed to initialize".to_owned()),
+                        matches_js: None,
+                    };
+                }
+                EnginePreviewOutput {
+                    engine,
+                    label: label.to_owned(),
+                    citation: formatted.citation.trim().to_owned(),
+                    bibliography: formatted.bibliography.trim().to_owned(),
+                    elapsed_ms,
+                    error: None,
+                    matches_js: None,
+                }
+            }
+            Ok(Err(err)) => EnginePreviewOutput {
+                engine,
+                label: label.to_owned(),
+                citation: String::new(),
+                bibliography: String::new(),
+                elapsed_ms,
+                error: Some(err.to_string()),
+                matches_js: None,
+            },
+            Err(payload) => EnginePreviewOutput {
+                engine,
+                label: label.to_owned(),
+                citation: String::new(),
+                bibliography: String::new(),
+                elapsed_ms,
+                error: Some(format!("engine panic: {}", panic_payload_message(payload))),
+                matches_js: None,
+            },
+        }
+    }
+
     /// Generate a Better BibTeX citekey for `item` using the default BBT formula.
     pub fn generate_citekey(&self, item: &Value) -> String {
         generate_bbt_citekey(item, None)
+    }
+
+    fn format_items_citeproc_rs(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        csl_items: Vec<Value>,
+        format: CiteOutputFormat,
+        started: ElapsedTimer,
+    ) -> Result<FormattedCitation> {
+        let locales = self.styles.all_locales_map();
+        let fmt_name = format.as_str().to_owned();
+
+        let cite_resp = citeproc::zinc_format_items(citeproc::ZincFormatRequest {
+            style_xml: style_xml.to_owned(),
+            locales: locales.clone(),
+            lang: lang.to_owned(),
+            items: csl_items.clone(),
+            mode: "citation".to_owned(),
+            formats: vec![fmt_name.clone()],
+        })
+        .map_err(|e| anyhow!("citeproc-rs citation formatting failed: {e}"))?;
+
+        let citation = match format {
+            CiteOutputFormat::Text => cite_resp.text.unwrap_or_default(),
+            CiteOutputFormat::Html => cite_resp.html.unwrap_or_default(),
+        };
+
+        let bib_result = citeproc::zinc_format_items(citeproc::ZincFormatRequest {
+            style_xml: style_xml.to_owned(),
+            locales,
+            lang: lang.to_owned(),
+            items: csl_items,
+            mode: "bibliography".to_owned(),
+            formats: vec![fmt_name],
+        });
+
+        let bibliography = match bib_result {
+            Ok(resp) => match format {
+                CiteOutputFormat::Text => resp.text.unwrap_or_default(),
+                CiteOutputFormat::Html => resp.html.unwrap_or_default(),
+            },
+            // Some note-only styles omit `<bibliography>`; return empty string rather than failing.
+            Err(citeproc::ZincError::NoBibliography(_)) => String::new(),
+            Err(e) => return Err(anyhow!("citeproc-rs bibliography formatting failed: {e}")),
+        };
+
+        Ok(FormattedCitation {
+            engine_used: CiteRuntimeEngine::CiteprocRs,
+            citation: citation.trim().to_owned(),
+            bibliography: bibliography.trim().to_owned(),
+            elapsed_ms: started.elapsed_ms(),
+        })
+    }
+
+    fn format_document_citeproc_rs(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        csl_items: Vec<Value>,
+        clusters: &[Vec<String>],
+        format: CiteOutputFormat,
+    ) -> Result<(Vec<String>, String)> {
+        let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
+        for (idx, mut item) in csl_items.into_iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("item_{idx}"));
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("id".to_owned(), Value::String(id.clone()));
+            }
+            items_map.insert(id, item);
+        }
+
+        let citations_input: Vec<citeproc::ZincDocCitationInput> = clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, ids)| citeproc::ZincDocCitationInput {
+                citation_id: format!("c{idx}"),
+                note_index: 0,
+                unsorted: false,
+                items: ids
+                    .iter()
+                    .map(|id| citeproc::ZincDocCitationItemInput {
+                        id: id.clone(),
+                        locator: None,
+                        label: None,
+                        prefix: None,
+                        suffix: None,
+                        suppress_author: false,
+                        author_only: false,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let resp = citeproc::zinc_format_doc(citeproc::ZincFormatDocRequest {
+            style_xml: style_xml.to_owned(),
+            locales: self.styles.all_locales_map(),
+            lang: lang.to_owned(),
+            citations: citations_input,
+            items: items_map,
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .map_err(|e| anyhow!("citeproc-rs document formatting failed: {e}"))?;
+
+        let formatted_clusters: Vec<String> = (0..clusters.len())
+            .map(|idx| {
+                let raw_html = resp
+                    .citations
+                    .get(&format!("c{idx}"))
+                    .cloned()
+                    .unwrap_or_default();
+                match format {
+                    CiteOutputFormat::Html => raw_html.trim().to_owned(),
+                    CiteOutputFormat::Text => html_to_plain_text(&raw_html),
+                }
+            })
+            .collect();
+
+        let bibliography = match resp.bibliography {
+            Some(bib) if !bib.entries.is_empty() => match format {
+                CiteOutputFormat::Html => {
+                    let mut body = String::from("<div class=\"csl-bib-body\">");
+                    for entry in &bib.entries {
+                        body.push_str("\n  ");
+                        body.push_str(&entry.html);
+                    }
+                    body.push_str("\n</div>");
+                    body
+                }
+                CiteOutputFormat::Text => bib
+                    .entries
+                    .iter()
+                    .map(|e| html_to_plain_text(&e.html))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            _ => String::new(),
+        };
+
+        Ok((formatted_clusters, bibliography))
     }
 
     fn format_items_hayagriva(
@@ -574,6 +904,21 @@ fn html_to_plain_text(html: &str) -> String {
         .replace("&nbsp;", " ");
 
     decoded.trim().to_owned()
+}
+
+/// Normalize whitespace for cross-engine parity comparisons in `preview_all_engines`.
+fn normalize_preview_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic".to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1184,5 +1529,134 @@ mod tests {
         assert!(download_and_install_repo_style("../evil").is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn citeproc_rs_formats_apa_and_vancouver_text_html_and_document() {
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+
+        let apa = runtime
+            .format_items(
+                CiteRuntimeEngine::CiteprocRs,
+                "apa",
+                &items,
+                CiteOutputFormat::Text,
+            )
+            .expect("citeproc-rs APA text formatting should succeed");
+        assert_eq!(apa.engine_used, CiteRuntimeEngine::CiteprocRs);
+        assert!(
+            apa.citation.contains("Smith") && apa.citation.contains("2020"),
+            "unexpected citeproc-rs APA citation: {}",
+            apa.citation
+        );
+        assert!(
+            apa.bibliography.contains("Smith") && apa.bibliography.contains("Schwartz"),
+            "unexpected citeproc-rs APA bibliography: {}",
+            apa.bibliography
+        );
+
+        let apa_html = runtime
+            .format_items(
+                CiteRuntimeEngine::CiteprocRs,
+                "apa",
+                &[sample_zotero_article()],
+                CiteOutputFormat::Html,
+            )
+            .expect("citeproc-rs APA HTML formatting should succeed");
+        assert_eq!(apa_html.engine_used, CiteRuntimeEngine::CiteprocRs);
+        assert!(
+            apa_html
+                .bibliography
+                .contains("<i>New England Journal of Medicine</i>"),
+            "expected italicized journal title in citeproc-rs APA HTML: {}",
+            apa_html.bibliography
+        );
+
+        let vancouver = runtime
+            .format_items(
+                CiteRuntimeEngine::CiteprocRs,
+                "vancouver",
+                &items,
+                CiteOutputFormat::Text,
+            )
+            .expect("citeproc-rs Vancouver formatting should succeed");
+        assert_eq!(vancouver.engine_used, CiteRuntimeEngine::CiteprocRs);
+        assert!(
+            vancouver.citation.contains('1') && vancouver.citation.contains('2'),
+            "unexpected citeproc-rs Vancouver citation: {}",
+            vancouver.citation
+        );
+        assert!(
+            vancouver.bibliography.contains("Smith"),
+            "unexpected citeproc-rs Vancouver bibliography: {}",
+            vancouver.bibliography
+        );
+
+        let clusters = vec![vec!["ART00001".to_owned()], vec!["BOOK0001".to_owned()]];
+        let (doc_cites, doc_bib) = runtime
+            .format_document(
+                CiteRuntimeEngine::CiteprocRs,
+                "vancouver",
+                &items,
+                &clusters,
+                CiteOutputFormat::Text,
+            )
+            .expect("citeproc-rs document formatting should succeed");
+        assert_eq!(doc_cites.len(), 2);
+        assert!(doc_cites[0].contains('1'), "cluster 0: {}", doc_cites[0]);
+        assert!(doc_cites[1].contains('2'), "cluster 1: {}", doc_cites[1]);
+        assert!(doc_bib.contains("Smith") && doc_bib.contains("Schwartz"));
+    }
+
+    #[test]
+    fn preview_all_engines_runs_apa_and_vancouver_with_parity_checks() {
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article()];
+
+        for style_id in ["apa", "vancouver"] {
+            let preview = runtime.preview_all_engines(style_id, &items);
+            assert_eq!(preview.style_id, style_id);
+
+            assert_eq!(preview.citeproc_js.engine, CiteRuntimeEngine::CiteprocJs);
+            assert_eq!(preview.hayagriva.engine, CiteRuntimeEngine::Hayagriva);
+            assert_eq!(preview.citeproc_rs.engine, CiteRuntimeEngine::CiteprocRs);
+
+            assert!(
+                preview.citeproc_js.error.is_none(),
+                "citeproc-js failed for {style_id}: {:?}",
+                preview.citeproc_js.error
+            );
+            assert!(
+                preview.hayagriva.error.is_none(),
+                "hayagriva failed for {style_id}: {:?}",
+                preview.hayagriva.error
+            );
+            assert!(
+                preview.citeproc_rs.error.is_none(),
+                "citeproc-rs failed for {style_id}: {:?}",
+                preview.citeproc_rs.error
+            );
+
+            assert!(
+                !preview.citeproc_js.citation.is_empty()
+                    && !preview.citeproc_js.bibliography.is_empty(),
+                "citeproc-js produced empty output for {style_id}"
+            );
+            assert!(
+                !preview.hayagriva.citation.is_empty()
+                    && !preview.hayagriva.bibliography.is_empty(),
+                "hayagriva produced empty output for {style_id}"
+            );
+            assert!(
+                !preview.citeproc_rs.citation.is_empty()
+                    && !preview.citeproc_rs.bibliography.is_empty(),
+                "citeproc-rs produced empty output for {style_id}"
+            );
+
+            assert_eq!(preview.citeproc_js.matches_js, None);
+            assert!(preview.hayagriva.matches_js.is_some());
+            assert!(preview.citeproc_rs.matches_js.is_some());
+        }
     }
 }
