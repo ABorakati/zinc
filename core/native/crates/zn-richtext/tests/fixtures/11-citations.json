@@ -1,0 +1,204 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "One "
+        },
+        {
+          "type": "citation",
+          "attrs": {
+            "nodeID": "NODE0001",
+            "version": 0,
+            "citation": {
+              "citationItems": [
+                {
+                  "uris": [
+                    "http://zotero.org/users/local/synth001/items/AAAA1111"
+                  ],
+                  "locator": "12",
+                  "label": "page"
+                }
+              ],
+              "properties": {}
+            }
+          }
+        },
+        {
+          "type": "text",
+          "text": " citation."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Multi "
+        },
+        {
+          "type": "citation",
+          "attrs": {
+            "nodeID": "NODE0002",
+            "version": 0,
+            "citation": {
+              "citationItems": [
+                {
+                  "uris": [
+                    "http://zotero.org/users/local/synth001/items/AAAA1111"
+                  ],
+                  "prefix": "see",
+                  "suffix": "and more"
+                },
+                {
+                  "uris": [
+                    "http://zotero.org/groups/12345/items/BBBB2222"
+                  ],
+                  "locator": "3-4",
+                  "label": "page",
+                  "suppress-author": true
+                }
+              ],
+              "properties": {
+                "noteIndex": 0
+              }
+            }
+          }
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Group item "
+        },
+        {
+          "type": "citation",
+          "attrs": {
+            "nodeID": "NODE0003",
+            "version": 0,
+            "citation": {
+              "citationItems": [
+                {
+                  "uris": [
+                    "http://zotero.org/users/local/synth001/items/CCCC3333"
+                  ]
+                }
+              ],
+              "properties": {
+                "formattedCitation": "(A Page)",
+                "plainCitation": "(A Page)"
+              }
+            }
+          }
+        },
+        {
+          "type": "text",
+          "text": " and "
+        },
+        {
+          "type": "citation",
+          "attrs": {
+            "nodeID": "NODE0004",
+            "version": 0,
+            "citation": {
+              "citationItems": [
+                {
+                  "uris": [
+                    "http://zotero.org/users/local/synth001/items/AAAA1111"
+                  ]
+                },
+                {
+                  "uris": [
+                    "http://zotero.org/users/local/synth001/items/CCCC3333"
+                  ]
+                }
+              ],
+              "properties": {}
+            }
+          },
+          "marks": [
+            {
+              "type": "strong"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "In a list "
+                },
+                {
+                  "type": "citation",
+                  "attrs": {
+                    "nodeID": "NODE0005",
+                    "version": 0,
+                    "citation": {
+                      "citationItems": [
+                        {
+                          "uris": [
+                            "http://zotero.org/groups/12345/items/BBBB2222"
+                          ],
+                          "locator": "7",
+                          "label": "chapter"
+                        }
+                      ],
+                      "properties": {}
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

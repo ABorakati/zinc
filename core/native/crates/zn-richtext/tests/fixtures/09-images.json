@@ -1,0 +1,88 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "image",
+          "attrs": {
+            "nodeID": "NODE0001",
+            "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+            "originalSrc": null,
+            "tempSrc": null,
+            "alt": "A figure",
+            "title": null,
+            "width": 300,
+            "height": 200,
+            "attachmentKey": "IMGKEY01",
+            "annotation": null
+          }
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Inline "
+        },
+        {
+          "type": "image",
+          "attrs": {
+            "nodeID": "NODE0002",
+            "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+            "originalSrc": null,
+            "tempSrc": null,
+            "alt": "",
+            "title": null,
+            "width": 16,
+            "height": 16,
+            "attachmentKey": "IMGKEY02",
+            "annotation": null
+          }
+        },
+        {
+          "type": "text",
+          "text": " image in text."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "image",
+          "attrs": {
+            "nodeID": "NODE0003",
+            "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+            "originalSrc": null,
+            "tempSrc": null,
+            "alt": "No size",
+            "title": null,
+            "width": null,
+            "height": null,
+            "attachmentKey": "IMGKEY03",
+            "annotation": null
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Before."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Sum"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Hidden body"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Text with custom "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "strong"
+            }
+          ],
+          "text": "inner"
+        },
+        {
+          "type": "text",
+          "text": " and font."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "After."
+        }
+      ]
+    }
+  ]
+}

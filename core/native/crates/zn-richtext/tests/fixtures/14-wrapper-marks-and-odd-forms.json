@@ -1,0 +1,344 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Marks on the annotation or maths node itself: "
+        },
+        {
+          "type": "highlight",
+          "attrs": {
+            "annotation": {
+              "annotationKey": "HL000001",
+              "color": "#ffd400",
+              "pageLabel": "3",
+              "position": {
+                "pageIndex": 2,
+                "rects": [
+                  [
+                    10.5,
+                    20.25,
+                    110,
+                    32
+                  ]
+                ]
+              }
+            }
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "bold highlight"
+            }
+          ],
+          "marks": [
+            {
+              "type": "strong"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "underline_annotation",
+          "attrs": {
+            "annotation": {
+              "annotationKey": "UL000002",
+              "color": "#ff6666",
+              "pageLabel": "4",
+              "position": {
+                "pageIndex": 3,
+                "rects": [
+                  [
+                    10.5,
+                    40.25,
+                    110,
+                    52
+                  ]
+                ]
+              },
+              "text": "italic underline"
+            }
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "italic underline"
+            }
+          ],
+          "marks": [
+            {
+              "type": "em"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " and "
+        },
+        {
+          "type": "math_inline",
+          "content": [
+            {
+              "type": "text",
+              "text": "x^2"
+            }
+          ],
+          "marks": [
+            {
+              "type": "strong"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "orderedList",
+      "attrs": {
+        "order": -2,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "negative start"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "next"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": {
+        "dir": null,
+        "indent": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "red"
+              }
+            }
+          ],
+          "text": "red"
+        },
+        {
+          "type": "text",
+          "text": " plain "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/",
+                "title": null
+              }
+            }
+          ],
+          "text": "linked"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "content": [
+        {
+          "type": "table_row",
+          "content": [
+            {
+              "type": "table_cell",
+              "attrs": {
+                "colspan": 1,
+                "rowspan": 1,
+                "colwidth": null,
+                "background": null
+              },
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "indent": null,
+                    "align": null,
+                    "dir": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "plain"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "table_header",
+              "attrs": {
+                "colspan": 1,
+                "rowspan": 1,
+                "colwidth": null,
+                "background": null
+              },
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "indent": null,
+                    "align": null,
+                    "dir": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "header in a body row"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "table_row",
+          "content": [
+            {
+              "type": "table_header",
+              "attrs": {
+                "colspan": 1,
+                "rowspan": 1,
+                "colwidth": null,
+                "background": null
+              },
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "indent": null,
+                    "align": null,
+                    "dir": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "header first"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "table_cell",
+              "attrs": {
+                "colspan": 1,
+                "rowspan": 1,
+                "colwidth": null,
+                "background": null
+              },
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "indent": null,
+                    "align": null,
+                    "dir": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "plain"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "highlight",
+          "attrs": {
+            "annotation": {
+              "annotationKey": "HL000003",
+              "color": "#5fb236",
+              "position": {
+                "pageIndex": 5,
+                "rects": [
+                  [
+                    1,
+                    2,
+                    3,
+                    4
+                  ]
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "text",
+          "text": "an annotation without text"
+        }
+      ]
+    }
+  ]
+}

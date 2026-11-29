@@ -1,0 +1,22 @@
+[package]
+name = "zn-richtext"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Rich text editing core for Zotero notes: document model, editing, undo, tables, and Zotero note-editor ProseMirror JSON (ported from Quiet.md's editor core, MIT)"
+
+[dependencies]
+# preserve_order (enabled workspace-wide): attrs objects (citation, annotation, image) are written back key for key, so the
+# saved data-citation / data-annotation attribute is byte-identical to the one that was read
+serde_json = { workspace = true }
+rustc-hash = "2"
+unicode-segmentation = "1"
+web-time = "1"
+
+[features]
+# `fuzz`: the random-edit generator (`zn_richtext::fuzz`) for the `pm_bridge` example
+fuzz = []
+
+[[example]]
+name = "pm_bridge"
+required-features = ["fuzz"]

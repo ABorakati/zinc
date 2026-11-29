@@ -1,0 +1,214 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "H"
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "subsup",
+              "attrs": {
+                "type": "sub"
+              }
+            }
+          ],
+          "text": "2"
+        },
+        {
+          "type": "text",
+          "text": "O and E = mc"
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "subsup",
+              "attrs": {
+                "type": "sup"
+              }
+            }
+          ],
+          "text": "2"
+        },
+        {
+          "type": "text",
+          "text": " and x"
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "subsup",
+              "attrs": {
+                "type": "sub"
+              }
+            }
+          ],
+          "text": "i"
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "subsup",
+              "attrs": {
+                "type": "sup"
+              }
+            }
+          ],
+          "text": "2"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "rgb(255, 32, 32)"
+              }
+            }
+          ],
+          "text": "hex red"
+        },
+        {
+          "type": "text",
+          "text": " "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "rgb(10, 120, 200)"
+              }
+            }
+          ],
+          "text": "rgb blue"
+        },
+        {
+          "type": "text",
+          "text": " "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "rgb(0, 170, 0)"
+              }
+            }
+          ],
+          "text": "short hex"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "backgroundColor",
+              "attrs": {
+                "color": "rgb(255, 212, 0)"
+              }
+            }
+          ],
+          "text": "hex yellow"
+        },
+        {
+          "type": "text",
+          "text": " "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "backgroundColor",
+              "attrs": {
+                "color": "rgb(200, 230, 255)"
+              }
+            }
+          ],
+          "text": "rgb sky"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "rgb(255, 255, 255)"
+              }
+            },
+            {
+              "type": "backgroundColor",
+              "attrs": {
+                "color": "rgb(18, 52, 86)"
+              }
+            }
+          ],
+          "text": "white on navy"
+        },
+        {
+          "type": "text",
+          "text": " "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "strong"
+            },
+            {
+              "type": "textColor",
+              "attrs": {
+                "color": "rgb(176, 0, 32)"
+              }
+            }
+          ],
+          "text": "bold red"
+        }
+      ]
+    }
+  ]
+}

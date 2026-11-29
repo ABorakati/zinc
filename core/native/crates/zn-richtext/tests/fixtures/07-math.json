@@ -1,0 +1,77 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Inline "
+        },
+        {
+          "type": "math_inline",
+          "content": [
+            {
+              "type": "text",
+              "text": "x^2 + y^2 = z^2"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " maths in text, and "
+        },
+        {
+          "type": "math_inline",
+          "content": [
+            {
+              "type": "text",
+              "text": "\\frac{a}{b}"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "math_display",
+      "content": [
+        {
+          "type": "text",
+          "text": "\\int_0^1 f(x)\\,dx = F(1) - F(0)"
+        }
+      ]
+    },
+    {
+      "type": "math_display",
+      "content": [
+        {
+          "type": "text",
+          "text": "\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "After maths."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,161 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "A "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/path?q=1&r=2#frag",
+                "title": null
+              }
+            }
+          ],
+          "text": "link"
+        },
+        {
+          "type": "text",
+          "text": ", a "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/",
+                "title": "With title"
+              }
+            }
+          ],
+          "text": "titled link"
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "zotero://select/library/items/AAAA1111",
+                "title": null
+              }
+            }
+          ],
+          "text": "zotero link"
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "strong"
+            },
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/b",
+                "title": null
+              }
+            }
+          ],
+          "text": "bold link"
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/b",
+                "title": null
+              }
+            }
+          ],
+          "text": " and "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "em"
+            },
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.org/b",
+                "title": null
+              }
+            }
+          ],
+          "text": "italic"
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "marks": [
+                    {
+                      "type": "link",
+                      "attrs": {
+                        "href": "https://example.org/li",
+                        "title": null
+                      }
+                    }
+                  ],
+                  "text": "in a list"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

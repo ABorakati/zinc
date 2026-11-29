@@ -1,0 +1,423 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "one"
+                }
+              ]
+            },
+            {
+              "type": "bulletList",
+              "attrs": {
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "listItem",
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "attrs": {
+                        "indent": null,
+                        "align": null,
+                        "dir": null
+                      },
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "nested a"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "bulletList",
+                      "attrs": {
+                        "dir": null
+                      },
+                      "content": [
+                        {
+                          "type": "listItem",
+                          "content": [
+                            {
+                              "type": "paragraph",
+                              "attrs": {
+                                "indent": null,
+                                "align": null,
+                                "dir": null
+                              },
+                              "content": [
+                                {
+                                  "type": "text",
+                                  "text": "deep"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "listItem",
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "attrs": {
+                        "indent": null,
+                        "align": null,
+                        "dir": null
+                      },
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "nested b"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "two"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "orderedList",
+      "attrs": {
+        "order": 3,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "three"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "four"
+                }
+              ]
+            },
+            {
+              "type": "orderedList",
+              "attrs": {
+                "order": 1,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "listItem",
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "attrs": {
+                        "indent": null,
+                        "align": null,
+                        "dir": null
+                      },
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "four-one"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "orderedList",
+      "attrs": {
+        "order": 1,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "default order"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "item with two blocks"
+                }
+              ]
+            },
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "second paragraph"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "item with quote"
+                }
+              ]
+            },
+            {
+              "type": "blockquote",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "indent": null,
+                    "align": null,
+                    "dir": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "inside"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "bullet"
+                }
+              ]
+            },
+            {
+              "type": "orderedList",
+              "attrs": {
+                "order": 1,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "listItem",
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "attrs": {
+                        "indent": null,
+                        "align": null,
+                        "dir": null
+                      },
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "ordered inside bullet"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": {
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "marks": [
+                    {
+                      "type": "strong"
+                    }
+                  ],
+                  "text": "bold"
+                },
+                {
+                  "type": "text",
+                  "text": " and "
+                },
+                {
+                  "type": "text",
+                  "marks": [
+                    {
+                      "type": "em"
+                    }
+                  ],
+                  "text": "italic"
+                },
+                {
+                  "type": "text",
+                  "text": " item"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

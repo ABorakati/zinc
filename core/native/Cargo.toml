@@ -16,6 +16,7 @@ members = [
     "crates/zn-pdf-annot",
     "crates/zn-plugin-sup",
     "crates/zn-notes",
+    "crates/zn-richtext",
     "crates/zn-onnx",
     "crates/zn-core",
     "crates/zn-core-napi",

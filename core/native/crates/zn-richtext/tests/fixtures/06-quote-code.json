@@ -1,0 +1,129 @@
+{
+  "type": "doc",
+  "content": [
+    {
+      "type": "blockquote",
+      "content": [
+        {
+          "type": "paragraph",
+          "attrs": {
+            "indent": null,
+            "align": null,
+            "dir": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Quoted first."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "indent": null,
+            "align": null,
+            "dir": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Quoted second with "
+            },
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "strong"
+                }
+              ],
+              "text": "bold"
+            },
+            {
+              "type": "text",
+              "text": "."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "blockquote",
+      "content": [
+        {
+          "type": "paragraph",
+          "attrs": {
+            "indent": null,
+            "align": null,
+            "dir": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Outer"
+            }
+          ]
+        },
+        {
+          "type": "blockquote",
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "indent": null,
+                "align": null,
+                "dir": null
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Nested quote"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": {
+        "dir": null,
+        "indent": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "function f() {\n\treturn 1;\n}"
+        }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": {
+        "dir": null,
+        "indent": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "\tleading tab and <tags> & entities\n\nblank line above"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "attrs": {
+        "indent": null,
+        "align": null,
+        "dir": null
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Paragraph after."
+        }
+      ]
+    }
+  ]
+}
