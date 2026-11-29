@@ -13,3 +13,7 @@ zn-db.workspace = true
 zn-notes.workspace = true
 zn-richtext.workspace = true
 zn-ui-richtext = { path = "../zn-ui-richtext" }
+
+[features]
+# Accessors used only by the headless UI tests in `zn-ui-tests`.
+test-support = []

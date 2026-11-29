@@ -4,6 +4,8 @@ mod note_toolbar;
 pub mod plugin_view;
 pub mod rich_note;
 mod sections;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 mod util;
 mod views;
 

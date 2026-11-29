@@ -31,3 +31,7 @@ zn-ui-webview = { path = "../zn-ui-webview" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-services = { path = "../zn-services" }
+zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
+zn-ui-richtext = { path = "../zn-ui-richtext" }
+zn-richtext.workspace = true
+gpui = { workspace = true, features = ["test-support"] }

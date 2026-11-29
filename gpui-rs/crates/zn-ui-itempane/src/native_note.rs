@@ -47,6 +47,9 @@ pub(crate) struct NativeNote {
     pub pending_link: Option<bool>,
     /// The editor asked for the link field (Ctrl/Cmd+K); opened on the next render, which has a window.
     pub pending_link_open: bool,
+    /// Tests only: treat the next note as unreadable (`parse_note` accepts every input we know of).
+    #[cfg(any(test, feature = "test-support"))]
+    pub force_parse_error: bool,
 }
 
 impl ItemPaneView {
@@ -102,7 +105,14 @@ impl ItemPaneView {
         };
 
         let html = self.load_note_html(&key, cx);
-        match parse_note(&html) {
+        let parsed = parse_note(&html);
+        #[cfg(any(test, feature = "test-support"))]
+        let parsed = if self.native.force_parse_error {
+            Err(zn_richtext::pm::Error("forced for tests".to_owned()))
+        } else {
+            parsed
+        };
+        match parsed {
             Ok((doc, meta)) => {
                 let labels = citation_labels(&doc, &meta);
                 let editor = cx.new(|cx| {
