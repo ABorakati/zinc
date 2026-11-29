@@ -452,6 +452,18 @@ fn write_table(t: &Table) -> Vec<Value> {
             }
         }
     }
+    // The width `read_table` settled on for each column (the last cell with a non-zero entry wins). Cells of a column can disagree
+    // in a note (prosemirror-tables only repairs some of that); while the column still has that width, each cell keeps its own entry.
+    let mut chosen: Vec<Option<f32>> = vec![None; t.ncols()];
+    for (c, cell) in t.rows.iter().flat_map(|row| row.iter().enumerate()).filter(|(_, c)| !c.is_covered()) {
+        if let Some(w) = cell.attrs.as_ref().and_then(|a| a["colwidth"].as_array()) {
+            for (k, w) in w.iter().enumerate() {
+                if let (Some(s), Some(w)) = (chosen.get_mut(c + k), w.as_f64().filter(|w| *w != 0.0)) {
+                    *s = Some(w as f32);
+                }
+            }
+        }
+    }
     let mut rows = vec![];
     for (r, row) in t.rows.iter().enumerate() {
         let mut cells = vec![];
@@ -470,6 +482,7 @@ fn write_table(t: &Table) -> Vec<Value> {
                 .filter_map(|(i, k)| t.col_widths.get(k).map(|w| (i, k, w)))
                 .map(|(i, k, w)| match &read {
                     Some(r) if r.get(i).and_then(|v| v.as_f64()).is_none_or(|v| v == 0.0) => 0.into(),
+                    Some(r) if chosen[k] == Some(*w) => r[i].clone(),
                     Some(_) => num(*w),
                     None if cell.attrs.is_none() && sized[k] => num(*w),
                     None => 0.into(),

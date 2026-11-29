@@ -237,3 +237,17 @@ fn a_list_turned_into_another_kind_writes_only_that_kinds_attrs() {
         "{out:#}"
     );
 }
+
+/// `<table><td data-colwidth="7"></td><tr>...<th data-colwidth="120">` in one column: Zotero keeps each cell's own width, the model
+/// holds one width per column, and a round trip used to give both cells the last one.
+#[test]
+fn cells_of_one_column_with_different_widths_keep_their_own() {
+    let cell = |w: u32| {
+        json!({ "type": "table_cell", "attrs": { "colspan": 1, "rowspan": 1, "colwidth": [w], "background": null }, "content": [para(vec![json!({ "type": "text", "text": "x" })])] })
+    };
+    let d = doc(vec![json!({ "type": "table", "content": [
+        json!({ "type": "table_row", "content": [cell(7)] }),
+        json!({ "type": "table_row", "content": [cell(120)] }),
+    ] })]);
+    assert_stable(d);
+}

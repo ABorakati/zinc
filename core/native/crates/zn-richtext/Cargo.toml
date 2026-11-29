@@ -12,6 +12,10 @@ serde_json = { workspace = true }
 rustc-hash = "2"
 unicode-segmentation = "1"
 web-time = "1"
+# a spec-compliant HTML5 tokenizer and tree builder (the algorithm Gecko and parse5 follow, with the full named-entity table); wasm-safe
+html5ever = "0.29"
+markup5ever = "0.14"
+unicode-normalization = { workspace = true }
 
 [features]
 # `fuzz`: the random-edit generator (`zn_richtext::fuzz`) for the `pm_bridge` example

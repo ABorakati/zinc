@@ -5,5 +5,6 @@ pub mod commands;
 pub mod editor;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
+pub mod html;
 pub mod model;
 pub mod pm;
