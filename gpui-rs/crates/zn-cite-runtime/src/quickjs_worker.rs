@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
+use crate::collation::{self, QUICKJS_INTL_SHIM_JS};
 use crate::js_bytecode;
 use crate::citeproc_js::{
     CITEPROC_HELPERS_JS, CITEPROC_WRAP_HEAD_JS, CITEPROC_WRAP_TAIL_JS, JsFormatOutput,
@@ -280,6 +281,9 @@ fn bytecode_key(citeproc_source: &str) -> String {
         CITEPROC_WRAP_HEAD_JS.as_bytes(),
         CITEPROC_WRAP_TAIL_JS.as_bytes(),
         CITEPROC_HELPERS_JS.as_bytes(),
+        // Not part of the bytecode (it runs first, on every start), but citeproc-js behaves
+        // differently with it, so a change to it must not reuse old cache files.
+        QUICKJS_INTL_SHIM_JS.as_bytes(),
     ])
 }
 
@@ -355,6 +359,12 @@ fn init_quickjs_context(
         )
         .catch(&ctx)
         .map_err(|e| anyhow!("QuickJS shim init failed: {e}"))?;
+
+        // Unicode collation (ICU4X) behind localeCompare / Intl.Collator, so citeproc-js sorts
+        // bibliographies as Zotero does.
+        collation::install(&ctx)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("installing the collation shim failed: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
 
@@ -736,6 +746,40 @@ mod tests {
         let w = CiteprocWorker::spawn_with_bytecode(&path, Some(qbc), None).unwrap();
         assert!(!w.loaded_from_cache());
         assert_matches_golden(&w);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Bibliography and citation sort order must match citeproc-js on a real ICU engine (oracle
+    /// recorded by `js/citeproc_collation.test.ts` under Bun), from source and from bytecode.
+    #[test]
+    fn collation_matches_icu_oracle() {
+        let Some(path) = citeproc_path() else { return };
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../js/citeproc_collation_golden.json")).unwrap();
+        let items = golden["items"].to_string();
+        let expected = &golden["expected"];
+        let dir = temp_cache("collation");
+        let source = CiteprocWorker::spawn_with_cache(&path, Some(dir.clone())).unwrap();
+        wait_for_cache(&dir, &key_for(&path));
+        let cached = CiteprocWorker::spawn_with_cache(&path, Some(dir.clone())).unwrap();
+        assert!(cached.loaded_from_cache());
+        for worker in [&source, &cached] {
+            let got = worker.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+            let order: Vec<&str> = got
+                .bibliography
+                .lines()
+                .map(|l| l.split(',').next().unwrap_or(""))
+                .collect();
+            let want: Vec<&str> = golden["order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(order, want, "bibliography order");
+            assert_eq!(got.bibliography, expected["bibliography"].as_str().unwrap());
+            assert_eq!(got.citations, [expected["citations"][0].as_str().unwrap()]);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

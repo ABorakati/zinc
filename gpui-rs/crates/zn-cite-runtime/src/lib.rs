@@ -10,6 +10,8 @@
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod collation;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod js_bytecode;
 pub mod citeproc_js;
 pub mod csl_convert;
