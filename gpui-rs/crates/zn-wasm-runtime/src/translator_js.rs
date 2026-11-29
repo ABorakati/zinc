@@ -899,9 +899,7 @@ pub fn precompile_vendor_js(vendor_dir: &Path) -> Result<String> {
     let mut summary = String::new();
     let citeproc = vendor_dir.join("citeproc_commonjs.js");
     if citeproc.is_file() {
-        let out = js_bytecode::shipped_path(&citeproc);
-        let n = zn_cite_runtime::compile_citeproc_bytecode_file(&citeproc, &out)?;
-        summary.push_str(&format!("citeproc: {} ({n} bytes)\n", out.display()));
+        summary.push_str(&zn_cite_runtime::precompile_citeproc_files(&citeproc)?);
     }
     let translators = vendor_dir.join("translators");
     if translators.is_dir() {

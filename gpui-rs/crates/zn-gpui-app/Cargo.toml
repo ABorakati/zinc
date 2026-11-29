@@ -13,8 +13,10 @@ name = "zinc-gpui"
 path = "src/main.rs"
 
 [features]
-default = ["hot-reload"]
+default = ["hot-reload", "v8"]
 hot-reload = ["zn-ui-theme/hot-reload"]
+# citeproc-js on V8 on desktop (much faster than QuickJS; adds ~45 MB). Without it, QuickJS.
+v8 = ["zn-cite-runtime/v8"]
 
 [dependencies]
 gpui.workspace = true
@@ -33,6 +35,7 @@ zn-ui-settings = { path = "../zn-ui-settings" }
 gpui_platform.workspace = true
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-mcp.workspace = true
+zn-cite-runtime = { path = "../zn-cite-runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
