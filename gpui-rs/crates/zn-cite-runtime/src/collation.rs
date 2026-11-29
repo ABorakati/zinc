@@ -18,7 +18,8 @@ use icu_collator::{CollatorBorrowed, CollatorPreferences};
 use icu_locale_core::Locale;
 use rquickjs::{Ctx, Function};
 
-/// Installs `localeCompare` / `Intl.Collator` on top of the native collator (QuickJS only).
+/// Installs `localeCompare` / `Intl.Collator` on top of the native collator (QuickJS, and V8,
+/// which is built without ICU data).
 pub(crate) const QUICKJS_INTL_SHIM_JS: &str = include_str!("../js/quickjs_intl_shim.js");
 
 /// Collators created so far on this thread; JS refers to them by index.
@@ -26,6 +27,8 @@ pub(crate) const QUICKJS_INTL_SHIM_JS: &str = include_str!("../js/quickjs_intl_s
 struct Registry {
     collators: Vec<CollatorBorrowed<'static>>,
     by_spec: HashMap<String, i32>,
+    /// Spec keys in the order they were first requested (ids follow this order).
+    order: Vec<String>,
 }
 
 thread_local! {
@@ -33,15 +36,15 @@ thread_local! {
 }
 
 /// Options as ECMA-402 names them, already defaulted by the JS shim.
-struct Spec<'a> {
-    locale: &'a str,
+pub(crate) struct Spec<'a> {
+    pub(crate) locale: &'a str,
     /// `base`, `accent`, `case` or `variant`.
-    sensitivity: &'a str,
+    pub(crate) sensitivity: &'a str,
     /// `true`, `false`, or empty for "as the locale says" (`-u-kn`).
-    numeric: &'a str,
-    ignore_punctuation: bool,
+    pub(crate) numeric: &'a str,
+    pub(crate) ignore_punctuation: bool,
     /// `upper`, `lower`, `false`, or empty for "as the locale says" (`-u-kf`).
-    case_first: &'a str,
+    pub(crate) case_first: &'a str,
 }
 
 fn build(spec: &Spec<'_>) -> Result<CollatorBorrowed<'static>> {
@@ -84,11 +87,15 @@ fn build(spec: &Spec<'_>) -> Result<CollatorBorrowed<'static>> {
 }
 
 /// Index of the collator for `spec`, creating it on first use; `-1` for an invalid locale.
-fn collator_id(spec: &Spec<'_>) -> i32 {
+pub(crate) fn collator_id(spec: &Spec<'_>) -> i32 {
     let key = format!(
         "{}\0{}\0{}\0{}\0{}",
         spec.locale, spec.sensitivity, spec.numeric, spec.ignore_punctuation, spec.case_first
     );
+    collator_id_for_key(spec, key)
+}
+
+fn collator_id_for_key(spec: &Spec<'_>, key: String) -> i32 {
     REGISTRY.with(|reg| {
         let mut reg = reg.borrow_mut();
         if let Some(&id) = reg.by_spec.get(&key) {
@@ -104,12 +111,47 @@ fn collator_id(spec: &Spec<'_>) -> i32 {
                 -1
             }
         };
+        reg.order.push(key.clone());
         reg.by_spec.insert(key, id);
         id
     })
 }
 
-fn compare(id: i32, a: &str, b: &str) -> i32 {
+/// Spec keys of every collator requested on this thread, in id order. A V8 startup snapshot
+/// keeps the ids its JavaScript saw; [`restore_keys`] recreates the same ids in a new process.
+#[cfg_attr(not(feature = "v8"), allow(dead_code))]
+pub(crate) fn registry_keys() -> Vec<String> {
+    REGISTRY.with(|reg| reg.borrow().order.clone())
+}
+
+/// Recreate the collators named by `keys` (from [`registry_keys`]) so they get the same ids.
+/// Collators this thread already has must be a prefix of `keys` (or `keys` a prefix of them);
+/// otherwise the ids cannot match and `false` is returned with nothing changed.
+#[cfg_attr(not(feature = "v8"), allow(dead_code))]
+pub(crate) fn restore_keys(keys: &[String]) -> bool {
+    let existing = registry_keys();
+    let common = existing.len().min(keys.len());
+    if existing[..common] != keys[..common] {
+        return false;
+    }
+    for key in &keys[common..] {
+        let parts: Vec<&str> = key.split('\0').collect();
+        let [locale, sensitivity, numeric, ignore, case_first] = parts[..] else {
+            return false;
+        };
+        let spec = Spec {
+            locale,
+            sensitivity,
+            numeric,
+            ignore_punctuation: ignore == "true",
+            case_first,
+        };
+        collator_id_for_key(&spec, key.clone());
+    }
+    true
+}
+
+pub(crate) fn compare(id: i32, a: &str, b: &str) -> i32 {
     REGISTRY.with(|reg| {
         let reg = reg.borrow();
         let ordering = match usize::try_from(id).ok().and_then(|i| reg.collators.get(i)) {

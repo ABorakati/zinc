@@ -5,8 +5,8 @@
 //! forms and disambiguation included).
 //!
 //! Backends, chosen when a session is opened:
-//! - `citeproc-js` on the desktop QuickJS worker (`cite_session_qjs`) or the browser page's JS
-//!   engine (`cite_session_web`), both running `js/citeproc_session.js`;
+//! - `citeproc-js` on the desktop V8 or QuickJS worker (`cite_session_v8` / `cite_session_qjs`)
+//!   or the browser page's JS engine (`cite_session_web`), all running `js/citeproc_session.js`;
 //! - otherwise (Hayagriva, citeproc-js missing, or an old page script without session support) a
 //!   session kept here in Rust that re-formats the whole document with
 //!   [`CiteRuntime::format_document`] and returns the difference, so callers see one API.
@@ -316,7 +316,7 @@ fn js_session_call(rt: &CiteRuntime, op: &str, args: &Value) -> Option<Result<St
     #[cfg(not(target_arch = "wasm32"))]
     {
         let worker = rt.citeproc_worker()?;
-        Some(crate::cite_session_qjs::call(worker, op, args.to_string()))
+        Some(worker.session_call(op, args.to_string()))
     }
     #[cfg(target_arch = "wasm32")]
     {

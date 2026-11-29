@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
+    CiteCluster, CiteJsBackend, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
     CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate, ClusterRef, session_error_kind,
 };
 
@@ -303,181 +303,195 @@ fn run_random(
     (ops, rebuilt_total)
 }
 
-fn runtime() -> Option<CiteRuntime> {
-    let rt = CiteRuntime::new();
-    if !rt.citeproc_available() {
+/// One runtime per JavaScript engine built in (V8 with the `v8` feature, and QuickJS); empty
+/// when citeproc-js is missing.
+fn runtimes() -> Vec<CiteRuntime> {
+    if !CiteRuntime::new().citeproc_available() {
         eprintln!("citeproc_commonjs.js not found; skipping (run `bun install` in core/)");
-        return None;
+        return Vec::new();
     }
-    Some(rt)
+    CiteJsBackend::built_in()
+        .into_iter()
+        .map(|backend| {
+            let rt = CiteRuntime::with_js_backend(backend);
+            assert_eq!(rt.js_backend_in_use(), Some(backend), "engine did not start");
+            eprintln!("-- {backend:?}");
+            rt
+        })
+        .collect()
 }
 
 #[test]
 fn session_matches_full_format_document_for_random_edits() {
-    let Some(rt) = runtime() else { return };
-    let seeds: Vec<u32> = match std::env::var("ZN_SESSION_SEEDS") {
-        Ok(n) => (1..=n.parse().unwrap()).collect(),
-        Err(_) => vec![3, 11],
-    };
-    for (name, xml) in STYLES {
-        let (ops, rebuilt) = run_random(&rt, name, xml, &seeds, 30, false);
-        println!(
-            "{name}: {ops} random operations matched format_document ({rebuilt} took a full pass)"
-        );
+    for rt in runtimes() {
+        let seeds: Vec<u32> = match std::env::var("ZN_SESSION_SEEDS") {
+            Ok(n) => (1..=n.parse().unwrap()).collect(),
+            Err(_) => vec![3, 11],
+        };
+        for (name, xml) in STYLES {
+            let (ops, rebuilt) = run_random(&rt, name, xml, &seeds, 30, false);
+            println!(
+                "{name}: {ops} random operations matched format_document ({rebuilt} took a full pass)"
+            );
+        }
     }
 }
 
 #[test]
 fn session_matches_full_format_with_locators() {
-    let Some(rt) = runtime() else { return };
-    for (name, xml) in [
-        ("oscola", OSCOLA),
-        ("chicago-note", CHICAGO_NOTE),
-        ("ieee", IEEE),
-    ] {
-        run_random(&rt, name, xml, &[5], 25, true);
+    for rt in runtimes() {
+        for (name, xml) in [
+            ("oscola", OSCOLA),
+            ("chicago-note", CHICAGO_NOTE),
+            ("ieee", IEEE),
+        ] {
+            run_random(&rt, name, xml, &[5], 25, true);
+        }
     }
 }
 
 #[test]
 fn missing_stale_and_item_updates() {
-    let Some(rt) = runtime() else { return };
-    let key = CiteSessionKey::new("doc-x", "apa", None, CiteOutputFormat::Text);
-    let c = CiteCluster::from_ids("a", &["IT1".to_owned()]);
-    let err = rt
-        .session_update_citation(&key, &c, &[], &[], &[], false)
-        .unwrap_err();
-    assert_eq!(
-        session_error_kind(&err),
-        Some(CiteSessionErrorKind::Missing)
-    );
+    for rt in runtimes() {
+        let key = CiteSessionKey::new("doc-x", "apa", None, CiteOutputFormat::Text);
+        let c = CiteCluster::from_ids("a", &["IT1".to_owned()]);
+        let err = rt
+            .session_update_citation(&key, &c, &[], &[], &[], false)
+            .unwrap_err();
+        assert_eq!(
+            session_error_kind(&err),
+            Some(CiteSessionErrorKind::Missing)
+        );
 
-    let mut items = make_items(4);
-    let out = rt
-        .session_open(
-            &key,
-            CiteRuntimeEngine::CiteprocJs,
-            &items,
-            &[c.clone()],
-            &[],
-            true,
-        )
-        .unwrap();
-    assert_eq!(out.citations.as_ref().unwrap().len(), 1);
-    assert!(out.bibliography.unwrap().contains("Study number 1"));
+        let mut items = make_items(4);
+        let out = rt
+            .session_open(
+                &key,
+                CiteRuntimeEngine::CiteprocJs,
+                &items,
+                &[c.clone()],
+                &[],
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.citations.as_ref().unwrap().len(), 1);
+        assert!(out.bibliography.unwrap().contains("Study number 1"));
 
-    // A new cluster citing an item the session has not seen, sent along with the update.
-    let extra = json!({ "id": "NEW1", "type": "book", "title": "Brand new", "author": [{ "family": "Zed", "given": "Q" }], "issued": { "date-parts": [[2001]] } });
-    let c2 = CiteCluster {
-        id: "b".into(),
-        items: vec![CiteClusterItem {
-            id: "NEW1".into(),
+        // A new cluster citing an item the session has not seen, sent along with the update.
+        let extra = json!({ "id": "NEW1", "type": "book", "title": "Brand new", "author": [{ "family": "Zed", "given": "Q" }], "issued": { "date-parts": [[2001]] } });
+        let c2 = CiteCluster {
+            id: "b".into(),
+            items: vec![CiteClusterItem {
+                id: "NEW1".into(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let out = rt
-        .session_update_citation(&key, &c2, &[("a".into(), 0)], &[], &[extra], false)
-        .unwrap();
-    assert!(
-        out.changes
-            .iter()
-            .any(|ch| ch.id == "b" && ch.text.contains("Zed")),
-        "{out:?}"
-    );
+        };
+        let out = rt
+            .session_update_citation(&key, &c2, &[("a".into(), 0)], &[], &[extra], false)
+            .unwrap();
+        assert!(
+            out.changes
+                .iter()
+                .any(|ch| ch.id == "b" && ch.text.contains("Zed")),
+            "{out:?}"
+        );
 
-    // Item data edited in the library.
-    items[1]["author"] = json!([{ "family": "Renamed", "given": "R" }]);
-    let out = rt.session_update_items(&key, &items[1..2], false).unwrap();
-    assert_eq!(out.changes.len(), 1);
-    assert!(out.changes[0].text.contains("Renamed"));
+        // Item data edited in the library.
+        items[1]["author"] = json!([{ "family": "Renamed", "given": "R" }]);
+        let out = rt.session_update_items(&key, &items[1..2], false).unwrap();
+        assert_eq!(out.changes.len(), 1);
+        assert!(out.changes[0].text.contains("Renamed"));
 
-    // Context naming an unknown citation: stale, and the session is dropped.
-    let err = rt
-        .session_update_citation(&key, &c, &[("nope".into(), 0)], &[], &[], false)
-        .unwrap_err();
-    assert_eq!(session_error_kind(&err), Some(CiteSessionErrorKind::Stale));
-    let err = rt.session_bibliography(&key).unwrap_err();
-    assert_eq!(
-        session_error_kind(&err),
-        Some(CiteSessionErrorKind::Missing)
-    );
+        // Context naming an unknown citation: stale, and the session is dropped.
+        let err = rt
+            .session_update_citation(&key, &c, &[("nope".into(), 0)], &[], &[], false)
+            .unwrap_err();
+        assert_eq!(session_error_kind(&err), Some(CiteSessionErrorKind::Stale));
+        let err = rt.session_bibliography(&key).unwrap_err();
+        assert_eq!(
+            session_error_kind(&err),
+            Some(CiteSessionErrorKind::Missing)
+        );
+    }
 }
 
 #[test]
 fn sessions_are_evicted_least_recently_used() {
-    let Some(rt) = runtime() else { return };
-    let items = make_items(3);
-    let c = CiteCluster::from_ids("a", &["IT0".to_owned()]);
-    // IEEE: a small engine, so only the count cap applies (APA sessions are also capped by memory)
-    let keys: Vec<CiteSessionKey> = (0..6)
-        .map(|i| CiteSessionKey::new(&format!("lru{i}"), IEEE, None, CiteOutputFormat::Text))
-        .collect();
-    for k in &keys {
-        rt.session_open(
-            k,
-            CiteRuntimeEngine::CiteprocJs,
-            &items,
-            &[c.clone()],
-            &[],
-            false,
-        )
-        .unwrap();
-    }
-    for k in &keys[..2] {
-        let err = rt.session_bibliography(k).unwrap_err();
-        assert_eq!(
-            session_error_kind(&err),
-            Some(CiteSessionErrorKind::Missing),
-            "{k:?}"
-        );
-    }
-    for k in &keys[2..] {
-        assert!(
-            rt.session_bibliography(k).is_ok(),
-            "{} should still be open",
-            k.doc_id
-        );
+    for rt in runtimes() {
+        let items = make_items(3);
+        let c = CiteCluster::from_ids("a", &["IT0".to_owned()]);
+        // IEEE: a small engine, so only the count cap applies (APA sessions are also capped by memory)
+        let keys: Vec<CiteSessionKey> = (0..6)
+            .map(|i| CiteSessionKey::new(&format!("lru{i}"), IEEE, None, CiteOutputFormat::Text))
+            .collect();
+        for k in &keys {
+            rt.session_open(
+                k,
+                CiteRuntimeEngine::CiteprocJs,
+                &items,
+                &[c.clone()],
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        for k in &keys[..2] {
+            let err = rt.session_bibliography(k).unwrap_err();
+            assert_eq!(
+                session_error_kind(&err),
+                Some(CiteSessionErrorKind::Missing),
+                "{k:?}"
+            );
+        }
+        for k in &keys[2..] {
+            assert!(
+                rt.session_bibliography(k).is_ok(),
+                "{} should still be open",
+                k.doc_id
+            );
+        }
     }
 }
 
 #[test]
 fn large_sessions_are_evicted_by_memory_keeping_the_newest() {
-    let Some(rt) = runtime() else { return };
-    let (items, clusters) = bench_doc(20);
-    // ~150 MB per APA engine: four do not fit the session budget
-    let keys: Vec<CiteSessionKey> = (0..4)
-        .map(|i| CiteSessionKey::new(&format!("mem{i}"), APA, None, CiteOutputFormat::Text))
-        .collect();
-    for k in &keys {
-        rt.session_open(
-            k,
-            CiteRuntimeEngine::CiteprocJs,
-            &items,
-            &clusters,
-            &[],
-            false,
-        )
-        .unwrap();
+    for rt in runtimes() {
+        let (items, clusters) = bench_doc(20);
+        // ~150 MB per APA engine: four do not fit the session budget
+        let keys: Vec<CiteSessionKey> = (0..4)
+            .map(|i| CiteSessionKey::new(&format!("mem{i}"), APA, None, CiteOutputFormat::Text))
+            .collect();
+        for k in &keys {
+            rt.session_open(
+                k,
+                CiteRuntimeEngine::CiteprocJs,
+                &items,
+                &clusters,
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        let open: Vec<bool> = keys
+            .iter()
+            .map(|k| rt.session_bibliography(k).is_ok())
+            .collect();
+        assert!(open[3], "the newest session is kept: {open:?}");
+        assert!(!open[0], "the oldest session is dropped: {open:?}");
+        // an evicted document re-opens and keeps working
+        let out = rt
+            .session_open(
+                &keys[0],
+                CiteRuntimeEngine::CiteprocJs,
+                &items,
+                &clusters,
+                &[],
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.citations.unwrap().len(), clusters.len());
     }
-    let open: Vec<bool> = keys
-        .iter()
-        .map(|k| rt.session_bibliography(k).is_ok())
-        .collect();
-    assert!(open[3], "the newest session is kept: {open:?}");
-    assert!(!open[0], "the oldest session is dropped: {open:?}");
-    // an evicted document re-opens and keeps working
-    let out = rt
-        .session_open(
-            &keys[0],
-            CiteRuntimeEngine::CiteprocJs,
-            &items,
-            &clusters,
-            &[],
-            false,
-        )
-        .unwrap();
-    assert_eq!(out.citations.unwrap().len(), clusters.len());
 }
 
 #[test]
@@ -577,28 +591,19 @@ fn median_ms(runs: usize, mut f: impl FnMut()) -> f64 {
 #[test]
 #[ignore]
 fn session_timing() {
-    let Some(rt) = runtime() else { return };
-    for (name, xml) in [("apa", APA), ("ieee", IEEE), ("chicago-note", CHICAGO_NOTE)] {
-        let note = is_note(xml);
-        for n in [50usize, 200] {
-            let (items, mut clusters) = bench_doc(n);
-            for (i, c) in clusters.iter_mut().enumerate() {
-                c.note_index = note.then_some(i as u32 + 1);
-            }
-            let ids: Vec<Vec<String>> = clusters
-                .iter()
-                .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
-                .collect();
-            // warm the engine cache
-            rt.format_document(
-                CiteRuntimeEngine::CiteprocJs,
-                xml,
-                &items,
-                &ids,
-                CiteOutputFormat::Html,
-            )
-            .unwrap();
-            let full = median_ms(3, || {
+    for rt in runtimes() {
+        for (name, xml) in [("apa", APA), ("ieee", IEEE), ("chicago-note", CHICAGO_NOTE)] {
+            let note = is_note(xml);
+            for n in [50usize, 200] {
+                let (items, mut clusters) = bench_doc(n);
+                for (i, c) in clusters.iter_mut().enumerate() {
+                    c.note_index = note.then_some(i as u32 + 1);
+                }
+                let ids: Vec<Vec<String>> = clusters
+                    .iter()
+                    .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
+                    .collect();
+                // warm the engine cache
                 rt.format_document(
                     CiteRuntimeEngine::CiteprocJs,
                     xml,
@@ -607,102 +612,112 @@ fn session_timing() {
                     CiteOutputFormat::Html,
                 )
                 .unwrap();
-            });
-            let key = CiteSessionKey::new(
-                &format!("bench-{name}-{n}"),
-                xml,
-                None,
-                CiteOutputFormat::Html,
-            );
-            let t = Instant::now();
-            rt.session_open(
-                &key,
-                CiteRuntimeEngine::CiteprocJs,
-                &items,
-                &clusters,
-                &[],
-                false,
-            )
-            .unwrap();
-            let open = t.elapsed().as_secs_f64() * 1e3;
-            let ctx = |cl: &[CiteCluster]| -> Vec<ClusterRef> {
-                cl.iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.id.clone(), if note { i as u32 + 1 } else { 0 }))
-                    .collect()
-            };
-            // edit the middle cluster's locator (the most common update: same items)
-            let mid = n / 2;
-            let mut k = 0;
-            let mut rebuilt = 0;
-            let edit = median_ms(7, || {
-                k += 1;
-                let mut c = clusters[mid].clone();
-                c.items[0].locator = Some(k.to_string());
-                let cx = ctx(&clusters);
-                let out = rt
-                    .session_update_citation(&key, &c, &cx[..mid], &cx[mid + 1..], &[], false)
+                let full = median_ms(3, || {
+                    rt.format_document(
+                        CiteRuntimeEngine::CiteprocJs,
+                        xml,
+                        &items,
+                        &ids,
+                        CiteOutputFormat::Html,
+                    )
                     .unwrap();
-                rebuilt += out.rebuilt as usize;
-            });
-            // append a new citation of an already-cited item at the end (typing forwards)
-            let mut appended = 0;
-            let append = median_ms(7, || {
-                appended += 1;
-                let c = CiteCluster {
-                    id: format!("app{appended}"),
-                    items: vec![CiteClusterItem {
-                        id: format!("B{}", appended % 60),
-                        ..Default::default()
-                    }],
-                    note_index: note.then_some((n + appended) as u32),
-                    unsorted: false,
-                };
-                let cx = rt.session_citations(&key).unwrap();
-                let pre: Vec<ClusterRef> = cx
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (id, _))| (id.clone(), if note { i as u32 + 1 } else { 0 }))
-                    .collect();
-                let out = rt
-                    .session_update_citation(&key, &c, &pre, &[], &[], false)
-                    .unwrap();
-                rebuilt += out.rebuilt as usize;
-            });
-            // insert in the middle (renumbers following notes in note styles / numbers in numeric)
-            let mut inserted = 0;
-            let insert = median_ms(5, || {
-                inserted += 1;
-                let cx = rt.session_citations(&key).unwrap();
-                let at = cx.len() / 2;
-                let mut c = CiteCluster::from_ids(
-                    format!("ins{inserted}"),
-                    &[format!("B{}", inserted % 60)],
+                });
+                let key = CiteSessionKey::new(
+                    &format!("bench-{name}-{n}"),
+                    xml,
+                    None,
+                    CiteOutputFormat::Html,
                 );
-                c.note_index = note.then_some(at as u32 + 1);
-                let all: Vec<ClusterRef> = cx
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (id, _))| {
-                        (
-                            id.clone(),
-                            if note {
-                                (i + (i >= at) as usize) as u32 + 1
-                            } else {
-                                0
-                            },
-                        )
-                    })
-                    .collect();
-                let out = rt
-                    .session_update_citation(&key, &c, &all[..at], &all[at..], &[], false)
-                    .unwrap();
-                rebuilt += out.rebuilt as usize;
-            });
-            println!(
-                "{name:>12} n={n:>3}: full format_document {full:>8.1} ms | session open {open:>8.1} ms | edit middle {edit:>7.1} ms | append {append:>7.1} ms | insert middle {insert:>8.1} ms | full passes {rebuilt}/19"
-            );
-            rt.session_close(&key);
+                let t = Instant::now();
+                rt.session_open(
+                    &key,
+                    CiteRuntimeEngine::CiteprocJs,
+                    &items,
+                    &clusters,
+                    &[],
+                    false,
+                )
+                .unwrap();
+                let open = t.elapsed().as_secs_f64() * 1e3;
+                let ctx = |cl: &[CiteCluster]| -> Vec<ClusterRef> {
+                    cl.iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.id.clone(), if note { i as u32 + 1 } else { 0 }))
+                        .collect()
+                };
+                // edit the middle cluster's locator (the most common update: same items)
+                let mid = n / 2;
+                let mut k = 0;
+                let mut rebuilt = 0;
+                let edit = median_ms(7, || {
+                    k += 1;
+                    let mut c = clusters[mid].clone();
+                    c.items[0].locator = Some(k.to_string());
+                    let cx = ctx(&clusters);
+                    let out = rt
+                        .session_update_citation(&key, &c, &cx[..mid], &cx[mid + 1..], &[], false)
+                        .unwrap();
+                    rebuilt += out.rebuilt as usize;
+                });
+                // append a new citation of an already-cited item at the end (typing forwards)
+                let mut appended = 0;
+                let append = median_ms(7, || {
+                    appended += 1;
+                    let c = CiteCluster {
+                        id: format!("app{appended}"),
+                        items: vec![CiteClusterItem {
+                            id: format!("B{}", appended % 60),
+                            ..Default::default()
+                        }],
+                        note_index: note.then_some((n + appended) as u32),
+                        unsorted: false,
+                    };
+                    let cx = rt.session_citations(&key).unwrap();
+                    let pre: Vec<ClusterRef> = cx
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (id, _))| (id.clone(), if note { i as u32 + 1 } else { 0 }))
+                        .collect();
+                    let out = rt
+                        .session_update_citation(&key, &c, &pre, &[], &[], false)
+                        .unwrap();
+                    rebuilt += out.rebuilt as usize;
+                });
+                // insert in the middle (renumbers following notes in note styles / numbers in numeric)
+                let mut inserted = 0;
+                let insert = median_ms(5, || {
+                    inserted += 1;
+                    let cx = rt.session_citations(&key).unwrap();
+                    let at = cx.len() / 2;
+                    let mut c = CiteCluster::from_ids(
+                        format!("ins{inserted}"),
+                        &[format!("B{}", inserted % 60)],
+                    );
+                    c.note_index = note.then_some(at as u32 + 1);
+                    let all: Vec<ClusterRef> = cx
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (id, _))| {
+                            (
+                                id.clone(),
+                                if note {
+                                    (i + (i >= at) as usize) as u32 + 1
+                                } else {
+                                    0
+                                },
+                            )
+                        })
+                        .collect();
+                    let out = rt
+                        .session_update_citation(&key, &c, &all[..at], &all[at..], &[], false)
+                        .unwrap();
+                    rebuilt += out.rebuilt as usize;
+                });
+                println!(
+                    "{name:>12} n={n:>3}: full format_document {full:>8.1} ms | session open {open:>8.1} ms | edit middle {edit:>7.1} ms | append {append:>7.1} ms | insert middle {insert:>8.1} ms | full passes {rebuilt}/19"
+                );
+                rt.session_close(&key);
+            }
         }
     }
 }

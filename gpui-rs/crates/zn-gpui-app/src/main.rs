@@ -133,7 +133,8 @@ fn build_titlebar_options() -> TitlebarOptions {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
-    // to QuickJS bytecode and exit. Runs before logging, windowing and any library access.
+    // to QuickJS bytecode (plus a V8 startup snapshot of citeproc-js when built with V8) and
+    // exit. Runs before logging, windowing and any library access.
     {
         let mut args = std::env::args().skip(1);
         if args.next().as_deref() == Some("--precompile-js") {
