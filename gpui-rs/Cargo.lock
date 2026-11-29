@@ -9256,6 +9256,7 @@ dependencies = [
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
  "log",
+ "zn-mcp",
  "zn-ui-chrome",
  "zn-ui-itempane",
  "zn-ui-list",

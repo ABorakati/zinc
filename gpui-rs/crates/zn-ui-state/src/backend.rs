@@ -4241,8 +4241,10 @@ pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
     None
 }
 
+/// The library the app opens when no `--db` is given: `ZN_DB`, else `library.sqlite` in the
+/// user config dir. The path may not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
-fn default_user_db_path() -> Option<PathBuf> {
+pub fn default_user_db_path() -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_DB") {
         let trimmed = env.trim();
         if !trimmed.is_empty() {

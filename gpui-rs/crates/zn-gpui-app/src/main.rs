@@ -153,6 +153,36 @@ fn main() {
             }
         }
     }
+    // MCP over stdio: AI apps that launch a command (rather than connect to a URL) start
+    // `zinc-gpui --mcp-stdio [library.sqlite]`. Serves the library on stdin/stdout without a
+    // window, so it works while Zinc is closed, and exits when the AI app closes the pipe.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--mcp-stdio") {
+            let path = match (args.next(), args.next()) {
+                (Some(p), None) => std::path::PathBuf::from(p),
+                (None, None) => match zn_ui_state::default_user_db_path() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("zinc-gpui --mcp-stdio: no library found; pass its path");
+                        std::process::exit(2);
+                    }
+                },
+                _ => {
+                    eprintln!("usage: zinc-gpui --mcp-stdio [library.sqlite]");
+                    std::process::exit(2);
+                }
+            };
+            // stdout carries the protocol, so nothing else may print there.
+            match zn_mcp::mcp::stdio::run_stdio_db(&path.to_string_lossy()) {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("zinc-gpui --mcp-stdio: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");
