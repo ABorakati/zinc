@@ -578,6 +578,9 @@ pub struct PersistedPrefs {
     pub visible_columns: Vec<String>,
     #[serde(default = "default_column_widths")]
     pub column_widths: HashMap<String, f32>,
+    /// Experimental: edit notes directly with formatting buttons (off by default).
+    #[serde(default)]
+    pub native_note_editor: bool,
 }
 
 impl Default for PersistedPrefs {
@@ -613,6 +616,7 @@ impl Default for PersistedPrefs {
             show_card_actions: true,
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),
+            native_note_editor: false,
         }
     }
 }

@@ -11,3 +11,5 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-db.workspace = true
 zn-notes.workspace = true
+zn-richtext.workspace = true
+zn-ui-richtext = { path = "../zn-ui-richtext" }

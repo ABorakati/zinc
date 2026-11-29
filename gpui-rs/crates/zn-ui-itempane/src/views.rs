@@ -11,6 +11,7 @@ use zn_ui_theme::{
 
 use crate::rich_note::{parse_note_source, parse_zotero_note_html, render_rich_note_blocks};
 use crate::util::{collection_path, data_str, first_note_title};
+use crate::note_toolbar::render_note_toolbar;
 use crate::{ItemPaneView, NoteColorPanel, NoteFormatAction, NoteViewMode};
 
 const HIGHLIGHT_SWATCHES: &[(&str, &str)] = &[
@@ -68,6 +69,13 @@ pub fn render_note_editor_box(
     let is_editing = view.is_note_editing();
     let is_split = view_mode == NoteViewMode::Split;
     let color_panel = view.note_color_panel;
+    // "Edit notes natively": two modes only (View / Edit), and the rich editor replaces the source box.
+    let native_mode = view.native_setting_on(cx);
+    let native_editor = if native_mode && is_editing && view.native_editing(note_key) {
+        view.native.editor.clone()
+    } else {
+        None
+    };
 
     let key_for_rich = note_key.to_owned();
     let key_for_split = note_key.to_owned();
@@ -127,7 +135,7 @@ pub fn render_note_editor_box(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child("Rich"),
+                        .child(if native_mode { "View" } else { "Rich" }),
                 ),
         )
         .child(
@@ -151,7 +159,7 @@ pub fn render_note_editor_box(
                     );
                 }))
                 .child(icon(
-                    "columns-2",
+                    if native_mode { "pencil" } else { "columns-2" },
                     11.,
                     if is_split {
                         theme.foreground
@@ -168,10 +176,10 @@ pub fn render_note_editor_box(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child("Split"),
+                        .child(if native_mode { "Edit" } else { "Split" }),
                 ),
         )
-        .child(
+        .when(!native_mode, |toggle| toggle.child(
             div()
                 .id(SharedString::from(format!("ip-note-mode-source-{note_key}")))
                 .flex()
@@ -213,7 +221,7 @@ pub fn render_note_editor_box(
                         .whitespace_nowrap()
                         .child("Source"),
                 ),
-        );
+        ));
 
     let save_btn = if is_editing {
         Some(
@@ -297,7 +305,11 @@ pub fn render_note_editor_box(
         .when_some(close_btn, |bar, el| bar.child(el));
 
     // Full Quiet Paper rich formatting toolbar (Split & Source modes)
-    let fmt_bar = if is_editing {
+    let fmt_bar = if native_mode && is_editing {
+        native_editor
+            .as_ref()
+            .map(|_| render_note_toolbar(view, note_key, theme, cx))
+    } else if is_editing {
         const FMT_BTNS: &[(&str, &str, &str, NoteFormatAction)] = &[
             ("h1", "H1", "heading-1", NoteFormatAction::H1),
             ("h2", "H2", "heading-2", NoteFormatAction::H2),
@@ -531,7 +543,14 @@ pub fn render_note_editor_box(
         None
     };
 
-    let content = if is_editing {
+    let content = if let Some(editor) = native_editor {
+        // The editor scrolls itself, so it gets a fixed-height box rather than a scroller.
+        div()
+            .w_full()
+            .h(px(320.))
+            .p(px(10.))
+            .child(editor)
+    } else if is_editing {
         let live_src = view.note_input.read(cx).text().to_owned();
         let mut edit_col = div()
             .flex()

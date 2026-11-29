@@ -1,0 +1,374 @@
+//! Built-in rich note editor wiring (experimental setting "Edit notes natively").
+//!
+//! When the setting is on and a note is opened for editing, `ItemPaneView` shows a
+//! `RichTextEditor` plus the formatting toolbar instead of the Markdown source input. The note's
+//! Zotero HTML is parsed on open and written back with `serialize_note` using the note's own
+//! metadata, so what Zotero stores around the body round-trips unchanged.
+//!
+//! Saving goes through `AppState::patch_item_field(note_key, "note", html)`, the same call the
+//! Markdown editor uses. Changes are saved ~800 ms after the last edit and always saved when the
+//! note is closed, switched to View, or another item is selected.
+
+use std::time::Duration;
+
+use gpui::{AppContext, AsyncApp, Context, Entity, Focusable, Subscription, WeakEntity, Window};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use zn_richtext::html::{NoteMeta, citation_label, parse_note, serialize_note};
+use zn_richtext::model::{Block, BlockKind, Document, InlineKind};
+use zn_ui_richtext::{RichTextEditor, RichTextEvent};
+use zn_ui_state::ToastKind;
+use zn_ui_theme::TextInputEvent;
+
+use crate::ItemPaneView;
+use crate::note_toolbar::{NotePanel, cited_item_key, normalize_link_target};
+use crate::util::open_external_url;
+
+/// How long after the last edit the note is saved.
+pub(crate) const NATIVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
+#[derive(Default)]
+pub(crate) struct NativeNote {
+    pub editor: Option<Entity<RichTextEditor>>,
+    /// The note the editor currently holds.
+    pub note_key: Option<String>,
+    /// Zotero's wrapper details for that note, kept so saving writes them back unchanged.
+    pub meta: Option<NoteMeta>,
+    /// Last selection state reported by the editor (drives the toolbar's pressed buttons).
+    pub sel: Value,
+    pub dirty: bool,
+    /// Bumped on every edit; a pending timer only saves if no newer edit arrived.
+    pub save_gen: u64,
+    /// A note that could not be read by the rich editor (it falls back to Markdown source).
+    pub failed: Option<String>,
+    pub subs: Vec<Subscription>,
+    /// Link field finished while no window was at hand: `Some(true)` apply, `Some(false)` cancel.
+    pub pending_link: Option<bool>,
+    /// The editor asked for the link field (Ctrl/Cmd+K); opened on the next render, which has a window.
+    pub pending_link_open: bool,
+}
+
+impl ItemPaneView {
+    pub(crate) fn native_setting_on(&self, cx: &Context<Self>) -> bool {
+        self.state.read(cx).native_note_editor
+    }
+
+    /// True when the open note is being edited with the rich editor (so the toolbar and editor show).
+    pub(crate) fn native_editing(&self, note_key: &str) -> bool {
+        self.native.editor.is_some() && self.native.note_key.as_deref() == Some(note_key)
+    }
+
+    /// True when edit mode for this note should use the rich editor (even before it has been built).
+    pub(crate) fn native_wanted(&self, cx: &Context<Self>) -> bool {
+        self.is_note_editing()
+            && self.native_setting_on(cx)
+            && self
+                .open_note_key
+                .as_deref()
+                .is_some_and(|k| self.native.failed.as_deref() != Some(k))
+    }
+
+    /// Create or drop the rich editor so it matches the open note. Runs at the top of every render.
+    pub(crate) fn ensure_native_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.native.pending_link_open)
+            && self.native.editor.is_some()
+            && self.native_panel != NotePanel::Link
+        {
+            self.toggle_native_panel(NotePanel::Link, window, cx);
+        }
+        if let Some(apply) = self.native.pending_link.take() {
+            if apply {
+                self.apply_native_link(window, cx);
+            } else {
+                self.native_panel = NotePanel::None;
+                if let Some(ed) = self.native.editor.clone() {
+                    let fh = ed.focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+            }
+        }
+        let want = if self.native_wanted(cx) {
+            self.open_note_key.clone()
+        } else {
+            None
+        };
+        if want == self.native.note_key && (want.is_none() || self.native.editor.is_some()) {
+            return;
+        }
+        self.drop_native_editor(cx);
+        let Some(key) = want else {
+            return;
+        };
+
+        let html = self.load_note_html(&key, cx);
+        match parse_note(&html) {
+            Ok((doc, meta)) => {
+                let labels = citation_labels(&doc, &meta);
+                let editor = cx.new(|cx| {
+                    let mut ed = RichTextEditor::new(doc, window, cx);
+                    ed.set_placeholder("Start writing…", cx);
+                    ed.set_citation_labels(labels, cx);
+                    ed
+                });
+                let sub = cx.subscribe_in(&editor, window, Self::on_native_event);
+                self.native.sel = editor.read(cx).selection_state();
+                self.native.subs.push(sub);
+                self.native.meta = Some(meta);
+                self.native.note_key = Some(key);
+                self.native.dirty = false;
+                let fh = editor.focus_handle(cx);
+                self.native.editor = Some(editor);
+                window.focus(&fh, cx);
+            }
+            Err(_) => {
+                // Keep today's Markdown editor for notes the rich editor cannot read.
+                let src = Self::note_editable_source(&html);
+                self.native.failed = Some(key.clone());
+                self.sync_note_input_text(&key, &src, cx);
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened as text",
+                        Some("This note has content the rich editor cannot show yet.".to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    /// Save pending edits, then release the editor.
+    pub(crate) fn drop_native_editor(&mut self, cx: &mut Context<Self>) {
+        self.flush_native_note(cx);
+        self.native.editor = None;
+        self.native.note_key = None;
+        self.native.meta = None;
+        self.native.sel = Value::Null;
+        self.native.dirty = false;
+        self.native.subs.clear();
+        self.native_panel = NotePanel::None;
+    }
+
+    fn on_native_event(
+        &mut self,
+        _editor: &Entity<RichTextEditor>,
+        event: &RichTextEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RichTextEvent::Changed => {
+                self.native.dirty = true;
+                self.native.save_gen = self.native.save_gen.wrapping_add(1);
+                self.schedule_native_save(cx);
+                cx.notify();
+            }
+            RichTextEvent::SelectionChanged(v) => {
+                self.native.sel = v.clone();
+                cx.notify();
+            }
+            RichTextEvent::LinkRequested => {
+                // Ctrl/Cmd+K inside the editor: show the link field.
+                self.native.pending_link_open = true;
+                cx.notify();
+            }
+            RichTextEvent::LinkClicked(url) => self.open_note_link(url, cx),
+            RichTextEvent::CitationClicked(attrs) => self.open_cited_item(attrs, cx),
+        }
+    }
+
+    fn schedule_native_save(&mut self, cx: &mut Context<Self>) {
+        let generation = self.native.save_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(NATIVE_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.native.save_gen == generation {
+                    view.flush_native_note(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Write the rich editor's content to the library if it has unsaved edits.
+    /// Returns true when something was written.
+    pub(crate) fn flush_native_note(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.native.dirty {
+            return false;
+        }
+        let (Some(editor), Some(key), Some(meta)) = (
+            self.native.editor.clone(),
+            self.native.note_key.clone(),
+            self.native.meta.as_ref(),
+        ) else {
+            return false;
+        };
+        let html = serialize_note(editor.read(cx).document(), meta);
+        self.native.dirty = false;
+        if html == self.load_note_html(&key, cx) {
+            return false;
+        }
+        self.state.update(cx, |s, cx| {
+            s.patch_item_field(&key, "note", Value::String(html), cx);
+        });
+        true
+    }
+
+    /// Run an editor command from the toolbar, then hand focus back to the editor.
+    pub(crate) fn native_command(
+        &mut self,
+        name: &str,
+        args: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.native.editor.clone() else {
+            return;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.run_command(name, &args, window, cx);
+        });
+        self.native.sel = editor.read(cx).selection_state();
+        let fh = editor.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_native_panel(
+        &mut self,
+        panel: NotePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_panel == panel {
+            self.native_panel = NotePanel::None;
+            if let Some(ed) = self.native.editor.clone() {
+                let fh = ed.focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        } else {
+            self.native_panel = panel;
+            if panel == NotePanel::Link {
+                let current = self.native.sel["marks"]["link"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                self.link_input.update(cx, |inp, cx| inp.set_text(current, cx));
+                let fh = self.link_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_native_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.link_input.read(cx).text().to_owned();
+        self.native_panel = NotePanel::None;
+        if let Some(href) = normalize_link_target(&raw) {
+            self.native_command("setLink", json!({ "href": href }), window, cx);
+        } else if let Some(ed) = self.native.editor.clone() {
+            let fh = ed.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_link_input_event(
+        &mut self,
+        _input: Entity<zn_ui_theme::ZnTextInput>,
+        event: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // The window is needed to move focus, so the next render picks this up.
+        match event {
+            TextInputEvent::Submit(_) => self.native.pending_link = Some(true),
+            TextInputEvent::Cancel => self.native.pending_link = Some(false),
+            TextInputEvent::Changed(_) => return,
+        }
+        cx.notify();
+    }
+
+    fn open_note_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        match open_external_url(url) {
+            Ok(()) => self.state.update(cx, |s, cx| {
+                s.toast("Opened link", Some(url.to_owned()), ToastKind::Info, cx);
+            }),
+            Err(err) => self.state.update(cx, |s, cx| {
+                s.toast("Could not open link", Some(err), ToastKind::Error, cx);
+            }),
+        }
+    }
+
+    /// A click on a citation selects the cited item in the library.
+    fn open_cited_item(&mut self, attrs: &Value, cx: &mut Context<Self>) {
+        let Some(key) = cited_item_key(attrs) else {
+            self.state.update(cx, |s, cx| {
+                s.toast("This citation has no linked item", None, ToastKind::Info, cx);
+            });
+            return;
+        };
+        self.state.update(cx, |s, cx| {
+            let exists = zn_db::db::items::get_item_detail(s.db(), &key)
+                .ok()
+                .flatten()
+                .is_some();
+            if !exists {
+                s.toast(
+                    "Cited item not found in this library",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+                return;
+            }
+            let index = s.items.iter().position(|i| i.key == key).unwrap_or(0);
+            s.select_item(key, index, false, false, cx);
+        });
+    }
+}
+
+/// Chip text for every citation in the note, keyed by the citation's `nodeID`.
+pub(crate) fn citation_labels(doc: &Document, meta: &NoteMeta) -> HashMap<String, String> {
+    fn walk(blocks: &[Block], meta: &NoteMeta, out: &mut HashMap<String, String>) {
+        for b in blocks {
+            for (_, marks) in b.text.spans() {
+                if let Some(InlineKind::Citation(attrs)) = &marks.inline {
+                    if let Some(id) = attrs["nodeID"].as_str() {
+                        out.insert(id.to_owned(), citation_label(attrs, meta));
+                    }
+                }
+            }
+            if let BlockKind::Table(t) = &b.kind {
+                for cell in t.rows.iter().flatten() {
+                    walk(&cell.blocks, meta, out);
+                }
+            }
+            walk(&b.children, meta, out);
+        }
+    }
+    let mut out = HashMap::new();
+    walk(&doc.blocks, meta, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_round_trips_and_labels_citations() {
+        let html = "<div data-schema-version=\"10\"><p>Hello <strong>world</strong></p></div>";
+        let (doc, meta) = parse_note(html).expect("parse");
+        let out = serialize_note(&doc, &meta);
+        assert!(out.contains("<strong>world</strong>"), "{out}");
+        assert!(out.contains("data-schema-version"), "{out}");
+        assert!(citation_labels(&doc, &meta).is_empty());
+    }
+
+    #[test]
+    fn empty_note_parses() {
+        let (doc, meta) = parse_note("").expect("parse empty");
+        assert_eq!(serialize_note(&doc, &meta), "");
+    }
+}

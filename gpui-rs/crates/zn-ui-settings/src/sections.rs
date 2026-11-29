@@ -166,10 +166,10 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
     },
     SectionMeta {
         id: SectionId::Experimental,
-        label: "Developer Tools",
+        label: "Experimental",
         icon: "flask-conical",
-        description: "Optional developer diagnostics and built-in capabilities overview.",
-        keywords: &["developer", "experimental", "diagnostics", "capabilities", "preview"],
+        description: "Early previews of new features, plus developer diagnostics and a built-in capabilities overview.",
+        keywords: &["developer", "experimental", "diagnostics", "capabilities", "preview", "notes", "editor"],
     },
 ];
 
@@ -678,6 +678,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Verify library",
         description: Some("Check library file integrity and refresh item, collection, and tag counts."),
         keywords: &["verify", "library", "integrity", "check", "maintenance", "repair"],
+    },
+    // ---- Early previews
+    SettingMeta {
+        id: "experimental.native_note_editor",
+        section: SectionId::Experimental,
+        group: Some("Early Previews"),
+        label: "Edit notes natively",
+        description: Some("Write notes directly with a formatting toolbar (bold, lists, links, colors) instead of Markdown text. Your notes stay compatible with Zotero."),
+        keywords: &["notes", "editor", "rich text", "formatting", "toolbar", "wysiwyg", "markdown", "experimental"],
     },
     // ---- Developer Tools
     SettingMeta {

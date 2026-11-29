@@ -406,6 +406,7 @@ struct SettingsSnapshot {
 
     auto_attach_pdfs: bool,
     auto_tag: bool,
+    native_note_editor: bool,
     openurl_resolver: String,
     sync_status: SyncState,
     plugins: Vec<InstalledPluginInfo>,
@@ -453,6 +454,7 @@ impl SettingsSnapshot {
             reader_open_reading_view: s.reader_open_reading_view,
             auto_attach_pdfs: s.auto_attach_pdfs,
             auto_tag: s.auto_tag,
+            native_note_editor: s.native_note_editor,
             openurl_resolver: s.openurl_resolver.clone(),
             sync_status: s.sync_status.clone(),
             plugins: s.plugins.plugins.clone(),
@@ -3124,6 +3126,18 @@ impl SettingsView {
             }
 
             // ======================== DEVELOPER TOOLS ========================
+            "experimental.native_note_editor" => {
+                let ctrl = toggle_switch("settings-native-note-editor", snap.native_note_editor, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.native_note_editor = !s.native_note_editor;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "experimental.hot_reload" => {
                 let ctrl = status_badge("Active", BadgeTone::Success, theme)
                     .into_any_element();

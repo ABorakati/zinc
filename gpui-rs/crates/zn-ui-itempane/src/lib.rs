@@ -1,4 +1,6 @@
 mod header;
+mod native_note;
+mod note_toolbar;
 pub mod plugin_view;
 pub mod rich_note;
 mod sections;
@@ -16,6 +18,7 @@ use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_relat
 use zn_ui_state::{AppState, MenuAction, ToastKind};
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
+use crate::note_toolbar::NotePanel;
 use crate::header::{render_header, render_section_tabs, section_index};
 use crate::rich_note::{is_rich_zotero_html, parse_note_source, serialize_zotero_note_html};
 use crate::sections::{
@@ -86,6 +89,10 @@ pub struct ItemPaneView {
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
     pub(crate) bulk_collection_picker_open: bool,
+    /// Built-in rich editor state (only used when "Edit notes natively" is on); see `native_note.rs`.
+    pub(crate) native: native_note::NativeNote,
+    pub(crate) native_panel: NotePanel,
+    pub(crate) link_input: Entity<ZnTextInput>,
     active_edit: Option<(String, String, String)>,
     last_item_key: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -125,6 +132,13 @@ impl ItemPaneView {
                 .with_font_size(12.0)
         });
 
+        let link_input = cx.new(|cx| {
+            ZnTextInput::new("Paste or type a web address…", cx)
+                .with_transparent_bg()
+                .with_font_size(12.0)
+        });
+        let sub_link = cx.subscribe(&link_input, Self::on_link_input_event);
+
         let sub_state = cx.observe(&state, Self::on_state_changed);
         let sub_field = cx.subscribe(&field_input, Self::on_field_input_event);
         let sub_tag = cx.subscribe(&tag_input, Self::on_tag_input_event);
@@ -155,6 +169,9 @@ impl ItemPaneView {
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
             bulk_collection_picker_open: false,
+            native: native_note::NativeNote::default(),
+            native_panel: NotePanel::None,
+            link_input,
             active_edit: None,
             last_item_key: initial_key,
             _subscriptions: vec![
@@ -166,6 +183,7 @@ impl ItemPaneView {
                 sub_att_title,
                 sub_rel,
                 sub_bulk_tag,
+                sub_link,
             ],
         }
     }
@@ -195,6 +213,8 @@ impl ItemPaneView {
                     _ => None,
                 }
             });
+            // Save the rich editor's pending edits before the pane moves to another item.
+            self.drop_native_editor(cx);
             self.last_item_key = cur_key;
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
@@ -679,6 +699,14 @@ impl ItemPaneView {
             })
         });
         if let Some(nk) = target_key {
+            if self.native_editing(&nk) {
+                self.flush_native_note(cx);
+                self.state.update(cx, |s, cx| {
+                    s.editing_note_key = None;
+                    s.toast("Note saved", None, ToastKind::Success, cx);
+                });
+                return;
+            }
             let source = self.note_input.read(cx).text().to_owned();
             let blocks = parse_note_source(&source);
             let html = serialize_zotero_note_html(&blocks);
@@ -992,9 +1020,10 @@ impl ItemPaneView {
 
     fn render_inner(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.ensure_native_editor(window, cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let (multi_count, detail_opt) = {
             let s = self.state.read(cx);
