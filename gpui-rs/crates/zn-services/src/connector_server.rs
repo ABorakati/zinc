@@ -1167,6 +1167,16 @@ fn route_request(
     if path == "/api/cite/search" && method == "GET" {
         return handle_cite_search(db, req);
     }
+    // Whole-document formatting and per-document sessions (`cite_document_api`).
+    if path == "/api/cite/document" || path.starts_with("/api/cite/document/") {
+        if let Some(res) = crate::cite_document_api::handle_cite_document_api(
+            db,
+            cite_runtime.get_or_init(CiteRuntime::new),
+            req,
+        ) {
+            return res;
+        }
+    }
 
     // 6. Library metadata, libraries, items, index, by-uri, searches, references, files/websync status
     if path == "/api/library" && method == "GET" {
