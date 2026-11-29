@@ -45,6 +45,9 @@ enum WorkerRequest {
     /// Number of `CSL.Engine`s built so far (tests only).
     #[cfg(test)]
     EngineBuilds(Sender<u64>),
+    /// Run a closure on the worker thread with its runtime and context (document citation
+    /// sessions, `cite_session_qjs`). The closure sends its own reply.
+    Run(Box<dyn FnOnce(&Runtime, &Context) + Send>),
     Shutdown,
 }
 
@@ -155,6 +158,8 @@ impl CiteprocWorker {
                                     });
                                     let _ = reply.send(n as u64);
                                 }
+                                // The job manages memory itself (measuring the heap is costly).
+                                WorkerRequest::Run(job) => job(&rt, &ctx),
                                 WorkerRequest::Shutdown => break,
                             }
                         }
@@ -271,6 +276,31 @@ impl CiteprocWorker {
         reply_rx
             .recv()
             .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+    }
+}
+
+impl CiteprocWorker {
+    /// Run `f` on the worker thread (which owns the QuickJS runtime) and wait for its result.
+    pub(crate) fn run<R, F>(&self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Runtime, &Context) -> R + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| anyhow!("citeproc worker channel mutex poisoned"))?;
+            guard
+                .send(WorkerRequest::Run(Box::new(move |rt, ctx| {
+                    let _ = reply_tx.send(f(rt, ctx));
+                })))
+                .map_err(|_| anyhow!("citeproc worker thread is no longer running"))?;
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))
     }
 }
 

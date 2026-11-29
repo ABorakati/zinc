@@ -2,14 +2,16 @@
 // citations. Whatever it does, its result must be what format() (a new engine, every citation in order) gives for the same
 // document: this replays random edit sequences and compares the two after every edit.
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CslFormatter, type DocCitation, type FormatResult, type StyleSource } from "../../src/cite/docformat";
 import type { CslItem } from "../../src/cite/docfields";
 
 const FIX = join(import.meta.dir, "fixtures");
+// ieee, chicago-note (17th ed., notes) and oscola (ibid.) live with the app's citation runtime tests
+const MORE = join(import.meta.dir, "../../../gpui-rs/crates/zn-cite-runtime/tests/fixtures");
 const src: StyleSource = {
-	styleXml: async (id) => readFileSync(join(FIX, `${id}.csl`), "utf8"),
+	styleXml: async (id) => readFileSync(join(existsSync(join(FIX, `${id}.csl`)) ? FIX : MORE, `${id}.csl`), "utf8"),
 	localeXml: async (l) => (l === "en-US" ? readFileSync(join(FIX, "locales-en-US.xml"), "utf8") : null),
 };
 
@@ -56,10 +58,13 @@ function compare(a: FormatResult, b: FormatResult): string[] {
 }
 
 describe("CslFormatter.formatDocument (kept engine) gives format()'s result", () => {
-	// APA keeps its engine (author-date); Vancouver is numbered, so it is rebuilt on every call and must still match
+	// every style class keeps its engine; edits citeproc cannot apply incrementally take a full pass (needsFullPass)
 	for (const [style, steps] of [
 		["apa", 70],
 		["vancouver", 120],
+		["ieee", 120],
+		["chicago-note", 40],
+		["oscola", 60],
 	] as const) {
 		test(`${style}: ${steps} random edits`, async () => {
 			const kept = await CslFormatter.create(src, style, "en-US");
@@ -102,6 +107,9 @@ describe("CslFormatter.formatDocument (kept engine) gives format()'s result", ()
 					for (let k = 0; k < 3; k++) doc.splice(Math.floor(r() * doc.length), 0, newCitation());
 				} // several inserts
 				// else: unchanged refresh
+				// note styles: one citation per footnote, numbered in document order (an insert renumbers the rest)
+				const note = kept.style.xclass === "note";
+				doc.forEach((c, i) => (c.noteIndex = note ? i + 1 : 0));
 				const a = kept.formatDocument(
 					doc.map((c) => ({ ...c })),
 					items,
@@ -117,6 +125,6 @@ describe("CslFormatter.formatDocument (kept engine) gives format()'s result", ()
 				for (const d of compare(a, b)) failures.push(`step ${step}: ${d}`);
 			}
 			expect(failures.slice(0, 10)).toEqual([]);
-		}, 120_000);
+		}, 600_000);
 	}
 });

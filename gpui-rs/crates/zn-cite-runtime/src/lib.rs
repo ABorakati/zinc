@@ -14,6 +14,11 @@ mod collation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod js_bytecode;
 pub mod citeproc_js;
+pub mod cite_session;
+#[cfg(not(target_arch = "wasm32"))]
+mod cite_session_qjs;
+#[cfg(target_arch = "wasm32")]
+mod cite_session_web;
 pub mod csl_convert;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs_worker;
@@ -36,6 +41,10 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use cite_session::{
+    CiteCluster, CiteClusterItem, CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate,
+    ClusterChange, ClusterRef, session_error_kind,
+};
 pub use csl_convert::zotero_item_to_csl_json;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
@@ -198,6 +207,8 @@ pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
 /// Thread-safe (`Send + Sync`) native citation runtime, cheap to wrap in `Arc<CiteRuntime>`.
 pub struct CiteRuntime {
     styles: StyleRegistry,
+    /// Open document citation sessions (`cite_session`).
+    sessions: cite_session::SessionRegistry,
     #[cfg(not(target_arch = "wasm32"))]
     citeproc_path: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -227,13 +238,17 @@ impl CiteRuntime {
 
             Self {
                 styles,
+                sessions: Default::default(),
                 citeproc_path,
                 citeproc: OnceLock::new(),
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self { styles }
+            Self {
+                styles,
+                sessions: Default::default(),
+            }
         }
     }
 

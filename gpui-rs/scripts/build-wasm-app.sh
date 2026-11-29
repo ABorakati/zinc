@@ -166,9 +166,11 @@ for asset in index.html bootstrap.js extension-bridge.js; do
 done
 
 # citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
-# module/require and installs __znFormatItems / __znFormatDocument). Same text as the desktop.
+# module/require and installs __znFormatItems / __znFormatDocument, plus __znSession for
+# per-document sessions). Same text as the desktop.
 cat "$CITEPROC_JS_DIR/citeproc_wrap_head.js" "$CITEPROC_SRC" \
   "$CITEPROC_JS_DIR/citeproc_wrap_tail.js" "$CITEPROC_JS_DIR/citeproc_helpers.js" \
+  "$CITEPROC_JS_DIR/citeproc_session.js" \
   > "$OUT_DIR/citeproc-web.js"
 echo "[build-wasm-app] Staged citeproc-web.js ($(wc -c < "$OUT_DIR/citeproc-web.js" | tr -d '[:space:]') bytes)"
 

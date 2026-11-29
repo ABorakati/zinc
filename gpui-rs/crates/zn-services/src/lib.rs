@@ -8,6 +8,8 @@
 //! - Open-access PDF resolver & landing-page scraper (`fulltext_finder`).
 //! - Duplicate detection & merging (`duplicates_service`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cite_document_api;
 pub mod connector_server;
 pub mod db_watcher;
 pub mod duplicates_service;

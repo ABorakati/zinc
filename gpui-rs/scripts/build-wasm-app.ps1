@@ -92,13 +92,15 @@ foreach ($asset in @("index.html", "bootstrap.js", "extension-bridge.js")) {
 }
 
 # citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
-# module/require and installs __znFormatItems / __znFormatDocument). Same text as the desktop.
+# module/require and installs __znFormatItems / __znFormatDocument, plus __znSession for
+# per-document sessions). Same text as the desktop.
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $citeprocWeb = (
     [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_head.js")) +
     [System.IO.File]::ReadAllText($CiteprocSrc) +
     [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_tail.js")) +
-    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_helpers.js"))
+    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_helpers.js")) +
+    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_session.js"))
 )
 $citeprocWebPath = Join-Path $OutDir "citeproc-web.js"
 [System.IO.File]::WriteAllText($citeprocWebPath, $citeprocWeb, $utf8)
