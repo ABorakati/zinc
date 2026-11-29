@@ -1,0 +1,17 @@
+[package]
+name = "zn-ui-richtext"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "WYSIWYG note editor view for Zinc (GPUI view over zn-richtext; ported from Quiet.md's editor view, MIT)"
+
+[dependencies]
+gpui.workspace = true
+serde_json.workspace = true
+log.workspace = true
+web-time = "1"
+zn-ui-theme = { path = "../zn-ui-theme" }
+zn-richtext.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

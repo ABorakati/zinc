@@ -9,6 +9,7 @@ members = [
     "crates/zn-ui-chrome",
     "crates/zn-ui-list",
     "crates/zn-ui-itempane",
+    "crates/zn-ui-richtext",
     "crates/zn-ui-reader",
     "crates/zn-ui-webview",
     "crates/zn-ui-settings",
@@ -52,6 +53,7 @@ zn-db = { path = "../core/native/crates/zn-db" }
 zn-search = { path = "../core/native/crates/zn-search" }
 zn-ops = { path = "../core/native/crates/zn-ops" }
 zn-notes = { path = "../core/native/crates/zn-notes" }
+zn-richtext = { path = "../core/native/crates/zn-richtext" }
 zn-pdf = { path = "../core/native/crates/zn-pdf" }
 zn-pdf-annot = { path = "../core/native/crates/zn-pdf-annot" }
 zn-cite = { path = "../core/native/crates/zn-cite" }
