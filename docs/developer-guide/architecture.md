@@ -24,7 +24,7 @@ flowchart LR
     end
     subgraph rt["gpui-rs runtime & service crates"]
       svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
-      cite["zn-cite-runtime : Hayagriva CSL + QuickJS citeproc-js fallback"]
+      cite["zn-cite-runtime : citeproc-js on QuickJS (default) + Hayagriva"]
       wasm["zn-wasm-runtime : Wasmtime 50 plugins + QuickJS translators"]
     end
     app --- state
@@ -99,7 +99,7 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
 | `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero Connector & BBT server (port 23119), zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
-| `zn-cite-runtime` | Dual-engine CSL formatting: pure-Rust `hayagriva` fast path (~5.5 ms warm APA 7th) with embedded QuickJS-NG (`rquickjs`) `citeproc-js` fallback for arbitrary custom CSL XML styles |
+| `zn-cite-runtime` | Dual-engine CSL formatting: `citeproc-js` (Zotero's engine) on a warm embedded QuickJS-NG (`rquickjs`) worker is the default (`CiteRuntimeEngine::CiteprocJs`); pure-Rust `hayagriva` (~5.5 ms warm APA 7th) is used on `wasm32`, when `citeproc_commonjs.js` is not found next to the executable, or when chosen in Settings |
 | `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
 | `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM |

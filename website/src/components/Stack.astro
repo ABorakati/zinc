@@ -19,7 +19,7 @@ const layers: { title: string; parts: Part[] }[] = [
 		title: "Your library and papers",
 		parts: [
 			{ name: "SQLite", role: "The library is one Zotero-format SQLite file on disk, or SQLite WebAssembly with IndexedDB / OPFS in the browser.", logo: L("siSqlite") },
-			{ name: "hayro & Hayagriva", role: "Pure-Rust PDF rendering (hayro), text extraction, reflowed Reading View, and CSL 1.0.2 citation formatting (hayagriva, with embedded QuickJS citeproc-js fallback).", icon: "file-text" },
+			{ name: "hayro & citeproc-js", role: "Pure-Rust PDF rendering (hayro), text extraction and reflowed Reading View. Citations come from citeproc-js, the CSL engine Zotero uses, in an embedded QuickJS runtime; the browser edition uses the pure-Rust Hayagriva engine.", icon: "file-text" },
 			{ name: "Zotero's translators", role: "Zotero's own translators for web saving, import and export, plus native Rust importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
 		],
 	},

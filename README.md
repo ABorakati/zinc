@@ -93,7 +93,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 - **The pure-Rust app** is `gpui-rs/`. It is a Cargo workspace built directly on [Zed's GPUI](https://www.gpui.rs) (`gpui` 1.30), with no Bun or Node runtime required at runtime. The same Rust UI codebase compiles to a native desktop executable (`zn-gpui-app` -> `zinc-gpui`) and to the browser WebAssembly edition (`zn-gpui-web` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`).
 - **The shared Rust core** is `core/native/`. Its crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`) are linked directly into `zinc-gpui` with zero-copy in-process calls, while `zn-services` serves the local HTTP API, MCP endpoint, Zotero Connector port, and background sync.
-- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.8` rasterizes PDFs and extracts text/structure (no PDFium DLL); pure-Rust `hayagriva` formats standard CSL styles in milliseconds with an embedded QuickJS-NG (`rquickjs`) `citeproc-js` fallback for any custom CSL style and Zotero web translators; and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
+- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.8` rasterizes PDFs and extracts text/structure (no PDFium DLL); citations and bibliographies come from `citeproc-js`, the CSL engine Zotero itself uses, running in an embedded QuickJS-NG runtime (`rquickjs`) that also runs the Zotero web translators, with the pure-Rust `hayagriva` engine used in the browser edition (where QuickJS is not available) and selectable in Settings; and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
 - **Legacy frontend**: `gpui-ui/` is the earlier Bun/SolidJS/GPUIX desktop frontend, kept in the repository alongside the TypeScript `core/` reference implementation and test suites.
 
 ## Features
@@ -130,7 +130,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 ### Getting references in and out
 
 - **Zotero's translators, built in**: add a paper from its web address, and import or export any format a Zotero translator handles. RIS, BibTeX, CSL JSON, EndNote XML, PubMed, Zotero RDF and MODS also have faster importers of their own.
-- **Citations in any style**: Zinc formats a reference in APA 7th in about 5 ms, and takes any CSL style file, including your journal's own.
+- **Citations in any style**: citations and bibliographies come from citeproc-js, the same engine Zotero uses, so they match what Zotero produces. Any CSL style file works, including your journal's own.
 
 ### Better BibTeX
 
@@ -212,7 +212,7 @@ Zinc's own benchmark tool, on the same library copy, plus the browser edition:
 | Memory: Zinc's own / total in use (median) | 194 MB private (190 to 196 MB) / 261 MB working set (259 to 264 MB) |
 | Show the first 200 items | 8.0 ms |
 | Group by year (62 buckets) | 70.0 ms |
-| Format one citation, APA 7th (warm) | 5.5 ms (146 ms APA, 40 ms Vancouver through the fallback engine for less common styles) |
+| Format a short reference list (warm) | citeproc-js, the default: 146 ms APA, 40 ms Vancouver. Hayagriva, used by the browser edition: 5.5 ms APA |
 | Open a 3-page PDF and read out its words | 4.0 ms |
 | Draw one PDF page for a high-resolution screen (1224×1584) | 15.9 ms |
 | Reflow a paper for the reading view | 0.46 ms (5 to 6 s in Zinc's earlier JavaScript build) |
@@ -246,7 +246,7 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Google Docs | ✅ | ❌ | Zotero 10 handles Google Docs through the browser connector (the install has the integration code); not tested end to end, so unverified. Not planned for Zinc. |
 | Browser connector | ✅ | ✅ | Works with the official connector on port 23119, or with the native-messaging fork, which also opens your library in a browser tab where you can edit it. |
 | Translators, import and export | ✅ | ✅ | Zotero's own translators, plus faster built-in importers for common formats. |
-| Citation styles | ✅ | ✅ | Any CSL style. Common styles format a reference in about 5 ms. |
+| Citation styles | ✅ | ✅ | Any CSL style, formatted by citeproc-js as in Zotero. The browser edition uses the Hayagriva engine instead. |
 | Drag citations into other apps | ✅ | ✅ | Drop items on Word, a browser or an email to insert the Quick Copy text; Shift gives a citation instead of a bibliography entry. Windows only in Zinc. |
 | Institutional access for PDFs | ✅ | ✅ | Zotero 10 uses library proxy settings. Zinc adds a sign-in window for OpenAthens, Shibboleth and library proxies, and keeps the session between runs. |
 | Better BibTeX | ⚠️ | ✅ | In Zotero it is a third-party plugin. Zotero 10 has a Citation Key field, but no key formulas, pinned keys or auto-export were found in its own files. Built in here: keys, exports, auto-export, endpoints. |
@@ -393,7 +393,7 @@ Zinc stands on other people's work.
 - **[Zotero](https://www.zotero.org)**: the data model and schema, the translators and translation framework, the connector protocol, and the web reader and note editor. Zotero is a project of the Corporation for Digital Scholarship.
 - **[Zed](https://zed.dev) GPUI** (`gpui-unofficial`, `gpui_web`, `gpui_wgpu`): the pure-Rust GPU UI framework powering both the desktop app and the WebAssembly browser edition.
 - **[hayro](https://github.com/LaurenzV/hayro)**: pure-Rust PDF parsing, text extraction and 2× HiDPI page rendering.
-- **[hayagriva](https://github.com/typst/hayagriva)** and **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (via **[rquickjs](https://github.com/DelSkayn/rquickjs)** / QuickJS-NG): CSL citation formatting and Zotero translator execution.
+- **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (via **[rquickjs](https://github.com/DelSkayn/rquickjs)** / QuickJS-NG) and **[hayagriva](https://github.com/typst/hayagriva)**: CSL citation formatting (citeproc-js by default, hayagriva in the browser edition) and Zotero translator execution.
 - **[Wasmtime](https://wasmtime.dev)**: WebAssembly component runtime powering sandboxed `zinc:plugin@0.1.0` plugins.
 - **[wry](https://github.com/tauri-apps/wry)** and **[rusqlite](https://github.com/rusqlite/rusqlite)**: native OS web views and embedded SQLite with FTS5.
 - **[Better BibTeX](https://retorque.re/zotero-better-bibtex/)** and **[ZotMoov](https://github.com/wileyyugioh/zotmoov)**: the concepts behind citation keys, auto-export and file moving.
