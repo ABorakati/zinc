@@ -2,8 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::collation::{self, QUICKJS_INTL_SHIM_JS};
@@ -12,6 +13,7 @@ use crate::citeproc_js::{
     CITEPROC_HELPERS_JS, CITEPROC_WRAP_HEAD_JS, CITEPROC_WRAP_TAIL_JS, JsFormatOutput,
 };
 use anyhow::{Context as _, Result, anyhow};
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::module::{WriteOptions, WriteOptionsEndianness};
 use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, context::EvalOptions};
 
@@ -22,8 +24,116 @@ const QJS_MAX_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// the second call ("out of memory in regexp execution"). `relieve_memory` collects once garbage
 /// builds up; the limit leaves headroom for a few cached styles plus one very long document.
 const QJS_MEMORY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
-const GC_GARBAGE_TRIGGER_BYTES: i64 = 128 * 1024 * 1024;
-const EVICT_ENGINES_ABOVE_BYTES: i64 = 512 * 1024 * 1024;
+
+/// When the worker collects garbage and drops its cached engines (see [`relieve_memory`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemoryPolicy {
+    /// Collect once the heap has grown this much past the size left by the previous collection.
+    pub gc_garbage_trigger: i64,
+    /// After a collection, drop the cached engines if the heap is still above this.
+    pub evict_engines_above: i64,
+}
+
+impl Default for MemoryPolicy {
+    /// In [`HeapMeter`] bytes, which run ~1.3x QuickJS's `memory_used_size` estimate (measured:
+    /// one APA engine is ~150 MB by that estimate, ~195 MB by the meter): the same three cached
+    /// APA engines fit before eviction as when these were 128 / 512 MB of `memory_used_size`.
+    fn default() -> Self {
+        Self {
+            gc_garbage_trigger: 160 * 1024 * 1024,
+            evict_engines_above: 640 * 1024 * 1024,
+        }
+    }
+}
+
+/// Bytes the worker's QuickJS runtime currently holds from its allocator, kept up to date by
+/// [`CountingAllocator`]. Reading it is one atomic load, where `Runtime::memory_usage` walks the
+/// whole heap (~250 ms at 300 MB), so the worker checks it after every request. It counts what
+/// the runtime's 1 GiB limit counts (QuickJS's own `malloc_size`), plus its small-block arenas'
+/// unused space.
+#[derive(Clone, Default)]
+pub(crate) struct HeapMeter(Arc<AtomicUsize>);
+
+impl HeapMeter {
+    pub fn bytes(&self) -> i64 {
+        self.0.load(Ordering::Relaxed) as i64
+    }
+}
+
+/// Rust's global allocator (via rquickjs' `RustAllocator`) plus a running byte count.
+struct CountingAllocator(HeapMeter);
+
+// SAFETY: every call is forwarded to `RustAllocator`, which upholds the `Allocator` contract;
+// the wrapper only reads sizes of blocks that allocator returned.
+unsafe impl Allocator for CountingAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        let p = RustAllocator.alloc(size);
+        if !p.is_null() {
+            // SAFETY: `p` was just returned by `RustAllocator`.
+            self.0.0.fetch_add(unsafe { RustAllocator::usable_size(p) }, Ordering::Relaxed);
+        }
+        p
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        let p = RustAllocator.calloc(count, size);
+        if !p.is_null() {
+            // SAFETY: `p` was just returned by `RustAllocator`.
+            self.0.0.fetch_add(unsafe { RustAllocator::usable_size(p) }, Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        // SAFETY: the caller passes a live block from this allocator.
+        unsafe {
+            self.0.0.fetch_sub(RustAllocator::usable_size(ptr), Ordering::Relaxed);
+            RustAllocator.dealloc(ptr);
+        }
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller passes a live block from this allocator.
+        unsafe {
+            let old = RustAllocator::usable_size(ptr);
+            let p = RustAllocator.realloc(ptr, new_size);
+            if !p.is_null() {
+                // On failure the old block is untouched and stays counted.
+                self.0.0.fetch_sub(old, Ordering::Relaxed);
+                self.0.0.fetch_add(RustAllocator::usable_size(p), Ordering::Relaxed);
+            }
+            p
+        }
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        // SAFETY: forwarded contract.
+        unsafe { RustAllocator::usable_size(ptr) }
+    }
+}
+
+/// The worker's heap bookkeeping: the byte meter, the size left by the last collection, and the
+/// policy. Shared by plain format requests and document sessions (`cite_session_qjs`).
+pub(crate) struct Heap {
+    meter: HeapMeter,
+    baseline: i64,
+    policy: MemoryPolicy,
+}
+
+impl Heap {
+    /// Bytes held by the runtime right now (one atomic load).
+    pub fn used(&self) -> i64 {
+        self.meter.bytes()
+    }
+
+    /// Run a full collection and remember the size it leaves.
+    pub fn collect(&mut self, rt: &Runtime) {
+        rt.run_gc();
+        self.baseline = self.used();
+    }
+}
+
+type WorkerJob = Box<dyn FnOnce(&Runtime, &Context, &mut Heap) + Send>;
 
 enum WorkerRequest {
     FormatItems {
@@ -45,9 +155,9 @@ enum WorkerRequest {
     /// Number of `CSL.Engine`s built so far (tests only).
     #[cfg(test)]
     EngineBuilds(Sender<u64>),
-    /// Run a closure on the worker thread with its runtime and context (document citation
-    /// sessions, `cite_session_qjs`). The closure sends its own reply.
-    Run(Box<dyn FnOnce(&Runtime, &Context) + Send>),
+    /// Run a closure on the worker thread with its runtime, context and heap bookkeeping
+    /// (document citation sessions, `cite_session_qjs`). The closure sends its own reply.
+    Run(WorkerJob),
     Shutdown,
 }
 
@@ -85,6 +195,16 @@ impl CiteprocWorker {
         shipped: Option<PathBuf>,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::spawn_with_policy(citeproc_js_path, shipped, cache_dir, MemoryPolicy::default())
+    }
+
+    /// Spawn with an explicit [`MemoryPolicy`] (tests use tiny thresholds).
+    pub(crate) fn spawn_with_policy(
+        citeproc_js_path: &Path,
+        shipped: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        policy: MemoryPolicy,
+    ) -> Result<Self> {
         let citeproc_source = fs::read_to_string(citeproc_js_path).with_context(|| {
             format!(
                 "failed to read citeproc-js bundle at {}",
@@ -105,9 +225,10 @@ impl CiteprocWorker {
                     cache_dir.as_deref(),
                 );
                 match runtime_init {
-                    Ok((rt, ctx, from_cache)) => {
+                    Ok((rt, ctx, meter, from_cache)) => {
                         let _ = init_tx.send(Ok(from_cache));
-                        let mut baseline: i64 = rt.memory_usage().memory_used_size;
+                        let baseline = meter.bytes();
+                        let mut heap = Heap { meter, baseline, policy };
                         while let Ok(req) = rx.recv() {
                             match req {
                                 WorkerRequest::FormatItems {
@@ -125,10 +246,10 @@ impl CiteprocWorker {
                                     );
                                     if is_out_of_memory(&res) {
                                         // Heap exhausted: drop cached engines, collect, retry once.
-                                        relieve_memory(&rt, &ctx, &mut baseline, true);
+                                        relieve_memory(&rt, &ctx, &mut heap, true);
                                         res = call_zn_format_items(&ctx, args.0, args.1, args.2, args.3, args.4);
                                     }
-                                    relieve_memory(&rt, &ctx, &mut baseline, false);
+                                    relieve_memory(&rt, &ctx, &mut heap, false);
                                     let _ = reply.send(res);
                                 }
                                 WorkerRequest::FormatDocument {
@@ -145,10 +266,10 @@ impl CiteprocWorker {
                                         args.3.clone(), args.4.clone(),
                                     );
                                     if is_out_of_memory(&res) {
-                                        relieve_memory(&rt, &ctx, &mut baseline, true);
+                                        relieve_memory(&rt, &ctx, &mut heap, true);
                                         res = call_zn_format_document(&ctx, args.0, args.1, args.2, args.3, args.4);
                                     }
-                                    relieve_memory(&rt, &ctx, &mut baseline, false);
+                                    relieve_memory(&rt, &ctx, &mut heap, false);
                                     let _ = reply.send(res);
                                 }
                                 #[cfg(test)]
@@ -158,8 +279,12 @@ impl CiteprocWorker {
                                     });
                                     let _ = reply.send(n as u64);
                                 }
-                                // The job manages memory itself (measuring the heap is costly).
-                                WorkerRequest::Run(job) => job(&rt, &ctx),
+                                WorkerRequest::Run(job) => {
+                                    // The job handles its own out-of-memory retry and session
+                                    // budget; the shared collection / eviction runs after it.
+                                    job(&rt, &ctx, &mut heap);
+                                    relieve_memory(&rt, &ctx, &mut heap, false);
+                                }
                                 WorkerRequest::Shutdown => break,
                             }
                         }
@@ -284,7 +409,7 @@ impl CiteprocWorker {
     pub(crate) fn run<R, F>(&self, f: F) -> Result<R>
     where
         R: Send + 'static,
-        F: FnOnce(&Runtime, &Context) -> R + Send + 'static,
+        F: FnOnce(&Runtime, &Context, &mut Heap) -> R + Send + 'static,
     {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
@@ -293,8 +418,8 @@ impl CiteprocWorker {
                 .lock()
                 .map_err(|_| anyhow!("citeproc worker channel mutex poisoned"))?;
             guard
-                .send(WorkerRequest::Run(Box::new(move |rt, ctx| {
-                    let _ = reply_tx.send(f(rt, ctx));
+                .send(WorkerRequest::Run(Box::new(move |rt, ctx, heap| {
+                    let _ = reply_tx.send(f(rt, ctx, heap));
                 })))
                 .map_err(|_| anyhow!("citeproc worker thread is no longer running"))?;
         }
@@ -375,19 +500,21 @@ pub fn compile_citeproc_bytecode_file(citeproc_js_path: &Path, out: &Path) -> Re
     let key = bytecode_key(&source);
     js_bytecode::write_file_atomic(out, &key, &bytes)
         .with_context(|| format!("failed to write {}", out.display()))?;
-    let (_rt, ctx) = new_context()?;
+    let (_rt, ctx, _meter) = new_context()?;
     let payload = js_bytecode::read_valid(out, &key)
         .ok_or_else(|| anyhow!("written bytecode failed validation"))?;
     load_bytecode(&ctx, &payload)?;
     Ok(payload.len())
 }
 
-fn new_context() -> Result<(Runtime, Context)> {
-    let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
+fn new_context() -> Result<(Runtime, Context, HeapMeter)> {
+    let meter = HeapMeter::default();
+    let rt = Runtime::new_with_alloc(CountingAllocator(meter.clone()))
+        .map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
     rt.set_max_stack_size(QJS_MAX_STACK_BYTES);
     rt.set_memory_limit(QJS_MEMORY_LIMIT_BYTES);
     let ctx = Context::full(&rt).map_err(|e| anyhow!("QuickJS Context::full failed: {e}"))?;
-    Ok((rt, ctx))
+    Ok((rt, ctx, meter))
 }
 
 /// Evaluate bytecode (defines `globalThis.CSL` and the `__zn*` helpers) and sanity-check it.
@@ -412,8 +539,8 @@ fn init_quickjs_context(
     citeproc_source: &str,
     shipped: Option<&Path>,
     cache_dir: Option<&Path>,
-) -> Result<(Runtime, Context, bool)> {
-    let (rt, ctx) = new_context()?;
+) -> Result<(Runtime, Context, HeapMeter, bool)> {
+    let (rt, ctx, meter) = new_context()?;
 
     ctx.with(|ctx| {
         let mut opts = EvalOptions::default();
@@ -454,7 +581,7 @@ fn init_quickjs_context(
         match loaded {
             Ok(()) => {
                 log::debug!("citeproc-js loaded from bytecode {}", path.display());
-                return Ok((rt, ctx, true));
+                return Ok((rt, ctx, meter, true));
             }
             Err(err) => log::debug!("citeproc-js bytecode {} not used: {err}", path.display()),
         }
@@ -516,35 +643,32 @@ fn init_quickjs_context(
             });
     }
 
-    Ok((rt, ctx, false))
+    Ok((rt, ctx, meter, false))
 }
 
 fn is_out_of_memory(res: &Result<JsFormatOutput>) -> bool {
     matches!(res, Err(e) if format!("{e:#}").contains("out of memory"))
 }
 
-/// Keep the QuickJS heap healthy between requests. One cached `CSL.Engine` (style + locale) is
-/// ~150 MB live and every request leaves reference-cycle garbage behind, so once the heap has grown
-/// `GC_GARBAGE_TRIGGER_BYTES` past the size left by the previous collection we collect (~0.3 s,
-/// so not after every request). If the live heap is still above `EVICT_ENGINES_ABOVE_BYTES`
-/// (many styles cached) the cached engines are dropped too. `force_evict` is the out-of-memory
-/// retry path.
-fn relieve_memory(rt: &Runtime, ctx: &Context, baseline: &mut i64, force_evict: bool) {
-    let before = rt.memory_usage().memory_used_size;
-    if !force_evict && before < *baseline + GC_GARBAGE_TRIGGER_BYTES {
+/// Keep the QuickJS heap healthy between requests; runs after every request (the check is one
+/// atomic load, see [`HeapMeter`]). One cached `CSL.Engine` (style + locale) is ~150 MB live and
+/// every request leaves reference-cycle garbage behind, so once the heap has grown
+/// `gc_garbage_trigger` past the size left by the previous collection we collect (~0.3 s, so not
+/// after every request). If the heap is still above `evict_engines_above` (many styles cached)
+/// the cached engines are dropped too. `force_evict` is the out-of-memory retry path.
+fn relieve_memory(rt: &Runtime, ctx: &Context, heap: &mut Heap, force_evict: bool) {
+    let before = heap.used();
+    if !force_evict && before < heap.baseline + heap.policy.gc_garbage_trigger {
         return;
     }
-    rt.run_gc();
-    let mut after = rt.memory_usage().memory_used_size;
-    if force_evict || after > EVICT_ENGINES_ABOVE_BYTES {
+    heap.collect(rt);
+    if force_evict || heap.used() > heap.policy.evict_engines_above {
         ctx.with(|ctx| {
             let _ = ctx.eval::<(), _>("globalThis.__znClearEngines && globalThis.__znClearEngines()");
         });
-        rt.run_gc();
-        after = rt.memory_usage().memory_used_size;
+        heap.collect(rt);
     }
-    *baseline = after;
-    log::debug!("citeproc heap: {before} -> {after} bytes (evict={force_evict})");
+    log::debug!("citeproc heap: {before} -> {} bytes (evict={force_evict})", heap.used());
 }
 
 fn call_zn_format_items(
@@ -878,6 +1002,137 @@ mod tests {
         assert_eq!(w.engine_builds(), 2, "only vancouver is new");
     }
 
+    const IEEE: &str = include_str!("../tests/fixtures/ieee.csl");
+    const CHICAGO_NOTE: &str = include_str!("../tests/fixtures/chicago-note.csl");
+
+    fn all_outputs(w: &CiteprocWorker, items: &str, clusters: &str) -> Vec<(String, Vec<String>, String)> {
+        let mut out = Vec::new();
+        for (name, xml) in [("apa", APA), ("vancouver", VANCOUVER), ("ieee", IEEE), ("chicago-note", CHICAGO_NOTE)] {
+            for fmt in ["text", "html"] {
+                let a = w.format_items(xml, LOCALE, items, "both", fmt).unwrap();
+                out.push((format!("{name}/{fmt}/items"), a.citations, a.bibliography));
+                let d = w.format_document(xml, LOCALE, items, clusters, fmt).unwrap();
+                out.push((format!("{name}/{fmt}/document"), d.citations, d.bibliography));
+            }
+        }
+        out
+    }
+
+    fn eval_on_worker(w: &CiteprocWorker, js: &'static str) -> bool {
+        w.run(move |_, ctx, _| ctx.with(|ctx| ctx.eval::<bool, _>(js).unwrap())).unwrap()
+    }
+
+    /// The macro index in `citeproc_helpers.js` changes speed only: every style formats exactly
+    /// as with citeproc-js's own tree walk, from source and from bytecode.
+    #[test]
+    fn macro_index_leaves_output_identical() {
+        let Some(path) = citeproc_path() else { return };
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        let mut items: Vec<serde_json::Value> = golden["items"].as_array().unwrap().clone();
+        items.extend(serde_json::from_str::<Vec<serde_json::Value>>(&synthetic_items(8)).unwrap());
+        let ids: Vec<String> = items.iter().map(|i| i["id"].as_str().unwrap().to_owned()).collect();
+        let clusters = serde_json::json!([
+            [ids[0]], [ids[1], ids[0]], [ids[0]], [ids[2], ids[3], ids[4]], [ids[2]],
+            [ids[5]], [ids[6], ids[7]], [ids[1]], [ids[8], ids[9]], [ids[9]],
+        ]);
+        let (items, clusters) = (serde_json::to_string(&items).unwrap(), clusters.to_string());
+
+        let dir = temp_cache("macro-index");
+        fs::create_dir_all(&dir).unwrap();
+        let qbc = dir.join("citeproc_commonjs.qbc");
+        compile_citeproc_bytecode_file(&path, &qbc).unwrap();
+        for shipped in [None, Some(qbc)] {
+            let w = CiteprocWorker::spawn_with_bytecode(&path, shipped.clone(), None).unwrap();
+            assert_eq!(w.loaded_from_cache(), shipped.is_some());
+            assert!(eval_on_worker(
+                &w,
+                "typeof CSL.XmlJSON.prototype.getNodesByName.__znUnindexed === 'function'"
+            ));
+            let indexed = all_outputs(&w, &items, &clusters);
+            assert!(eval_on_worker(
+                &w,
+                "CSL.XmlJSON.prototype.getNodesByName = CSL.XmlJSON.prototype.getNodesByName.__znUnindexed; \
+                 __znClearEngines(); true"
+            ));
+            let walked = all_outputs(&w, &items, &clusters);
+            assert_eq!(indexed.len(), walked.len());
+            for (a, b) in indexed.iter().zip(&walked) {
+                assert_eq!(a, b, "{} differs with the macro index", a.0);
+                assert!(!a.1.is_empty() && !a.2.is_empty(), "{} formatted nothing", a.0);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The counting allocator tracks what QuickJS itself counts against the memory limit.
+    #[test]
+    fn heap_meter_tracks_quickjs_malloc_size() {
+        let Some(path) = citeproc_path() else { return };
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        let items = golden["items"].to_string();
+        let measure = || {
+            w.run(|rt, _, heap| {
+                let u = rt.memory_usage();
+                (heap.used(), u.malloc_size, u.memory_used_size)
+            })
+            .unwrap()
+        };
+        let (empty, _, _) = measure();
+        w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        let (used, malloc_size, memory_used) = measure();
+        println!("meter {empty} -> {used} bytes; QuickJS malloc_size {malloc_size}, memory_used_size {memory_used}");
+        assert!(used > empty + 50 * 1024 * 1024, "an APA engine is tens of MB: {empty} -> {used}");
+        assert!(used >= malloc_size, "meter {used} < malloc_size {malloc_size}");
+        assert!(used < malloc_size + malloc_size / 4, "meter {used} far above malloc_size {malloc_size}");
+    }
+
+    /// Collection and engine eviction still run, now driven by the cheap meter, after format
+    /// requests and after session jobs alike.
+    #[test]
+    fn memory_policy_evicts_cached_engines() {
+        let Some(path) = citeproc_path() else { return };
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        let items = golden["items"].to_string();
+
+        // Default policy: one APA engine stays cached across requests.
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        for _ in 0..3 {
+            w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        }
+        assert_eq!(w.engine_builds(), 1);
+
+        // Any heap is "too big": every request collects and drops the cached engines.
+        let tiny = MemoryPolicy { gc_garbage_trigger: 0, evict_engines_above: 0 };
+        let w = CiteprocWorker::spawn_with_policy(&path, None, None, tiny).unwrap();
+        let exp = &golden["expected"]["apa/text/items"];
+        for n in 1..=3 {
+            let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+            assert_eq!(got.bibliography, exp["bibliography"].as_str().unwrap());
+            assert_eq!(w.engine_builds(), n, "engine evicted after each request");
+        }
+        let doc_clusters = golden["clusters"].to_string();
+        w.format_document(APA, LOCALE, &items, &doc_clusters, "text").unwrap();
+        assert_eq!(w.engine_builds(), 4);
+        let before = w.run(|_, _, heap| heap.used()).unwrap();
+        assert!(before < 100 * 1024 * 1024, "engines were freed: {before} bytes");
+
+        // A job on the worker (as document sessions run) is followed by the same check.
+        let js_items = items.clone();
+        w.run(move |_, ctx, _| {
+            ctx.with(|ctx| {
+                let f: Function = ctx.globals().get("__znFormatItems").unwrap();
+                let _: String = f
+                    .call((APA, LOCALE, js_items, "both", "text"))
+                    .unwrap();
+            })
+        })
+        .unwrap();
+        assert_eq!(w.engine_builds(), 5);
+        w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        assert_eq!(w.engine_builds(), 6, "the job's engine was evicted after it");
+    }
+
     /// Timing only: `cargo test -p zn-cite-runtime --lib cold_first_citation_timing -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -908,5 +1163,61 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `n` distinct journal articles, CSL-JSON.
+    fn synthetic_items(n: usize) -> String {
+        let items: Vec<serde_json::Value> = (0..n)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("ITEM{i:04}"),
+                    "type": "article-journal",
+                    "title": format!("Outcomes of procedure {i} in a cohort study"),
+                    "author": [
+                        {"family": format!("Author{}", (i * 7919) % 97), "given": "Jane"},
+                        {"family": "Jones", "given": "Alan B"},
+                    ],
+                    "container-title": "Journal of Studies",
+                    "volume": (i % 40 + 1).to_string(),
+                    "page": format!("{}-{}", i * 10 + 1, i * 10 + 9),
+                    "issued": {"date-parts": [[1990 + (i % 30) as i64]]},
+                    "DOI": format!("10.1000/item{i}"),
+                })
+            })
+            .collect();
+        serde_json::to_string(&items).unwrap()
+    }
+
+    /// Timing only (`--release`): first APA citation from source (no bytecode), warm 3-item APA,
+    /// 50-item APA bibliography.
+    /// `cargo test --release -p zn-cite-runtime --lib apa_request_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn apa_request_timing() {
+        let Some(path) = citeproc_path() else { return };
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let one = synthetic_items(1);
+        let three = synthetic_items(3);
+        let fifty = synthetic_items(50);
+        let t = Instant::now();
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        w.format_items(APA, LOCALE, &one, "citation", "text").unwrap();
+        println!("first APA citation (spawn from source + engine build): {:.0} ms", ms(t));
+        let mut warm = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            w.format_items(APA, LOCALE, &three, "both", "text").unwrap();
+            warm.push(ms(t));
+        }
+        warm.sort_by(f64::total_cmp);
+        println!("warm 3-item APA: median {:.1} ms, max {:.1} ms", warm[10], warm[19]);
+        let mut big = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            w.format_items(APA, LOCALE, &fifty, "bibliography", "text").unwrap();
+            big.push(ms(t));
+        }
+        big.sort_by(f64::total_cmp);
+        println!("50-item APA bibliography: median {:.0} ms, max {:.0} ms", big[2], big[4]);
     }
 }

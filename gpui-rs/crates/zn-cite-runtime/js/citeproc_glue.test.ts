@@ -125,4 +125,35 @@ describe.skipIf(!citeprocPath)("citeproc-js browser glue", () => {
 		const golden = JSON.parse(read(goldenPath));
 		expect(result).toEqual(golden.expected);
 	});
+
+	test("the macro index changes nothing: same output as citeproc-js's own tree walk", () => {
+		const proto = (glue.CSL as any).XmlJSON.prototype;
+		const indexed = proto.getNodesByName;
+		expect(typeof indexed.__znUnindexed).toBe("function");
+		const locale = read(join(fixtures, "locales-en-US.xml"));
+		const styles = [
+			read(join(fixtures, "apa.csl")),
+			read(join(fixtures, "vancouver.csl")),
+			read(join(here, "../tests/fixtures/ieee.csl")),
+			read(join(here, "../tests/fixtures/chicago-note.csl")),
+		];
+		const formatAll = () =>
+			styles.flatMap((xml) =>
+				["text", "html"].flatMap((fmt) => [
+					glue.__znFormatItems(xml, locale, JSON.stringify(items), "both", fmt),
+					glue.__znFormatDocument(xml, locale, JSON.stringify(items), JSON.stringify(clusters), fmt),
+				]),
+			);
+		const g = globalThis as any;
+		g.__znClearEngines();
+		const withIndex = formatAll();
+		try {
+			proto.getNodesByName = indexed.__znUnindexed;
+			g.__znClearEngines();
+			expect(formatAll()).toEqual(withIndex);
+		} finally {
+			proto.getNodesByName = indexed;
+			g.__znClearEngines();
+		}
+	});
 });

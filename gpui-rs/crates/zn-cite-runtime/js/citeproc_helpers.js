@@ -7,6 +7,38 @@
         throw new Error("CSL.Engine was not initialized by citeproc_commonjs.js");
     }
 
+    // citeproc-js looks up every <macro name="..."> it expands with getNodesByName, which walks the
+    // whole style tree each time (~7,900 walks to build APA). Index the macros of a parsed style
+    // once, on its first lookup. Lookups the index does not cover (other node names, a node other
+    // than the style root, a name the style lacks) use the original walk.
+    const xmlJson = globalThis.CSL.XmlJSON && globalThis.CSL.XmlJSON.prototype;
+    if (xmlJson && !xmlJson.getNodesByName.__znUnindexed) {
+        const unindexed = xmlJson.getNodesByName;
+        const macroIndex = new WeakMap(); // style root -> Map(macro name -> [nodes])
+        const indexed = function(myjson, name, nameattrval, ret) {
+            if (name !== "macro" || !nameattrval || ret || !myjson || myjson !== this.dataObj) {
+                return unindexed.call(this, myjson, name, nameattrval, ret);
+            }
+            let byName = macroIndex.get(myjson);
+            if (!byName) {
+                byName = new Map();
+                const all = unindexed.call(this, myjson, "macro");
+                for (let i = 0; i < all.length; i++) {
+                    const key = all[i].attrs && all[i].attrs.name;
+                    if (!byName.has(key)) {
+                        byName.set(key, []);
+                    }
+                    byName.get(key).push(all[i]);
+                }
+                macroIndex.set(myjson, byName);
+            }
+            const hit = byName.get(nameattrval);
+            return hit ? hit.slice() : unindexed.call(this, myjson, name, nameattrval);
+        };
+        indexed.__znUnindexed = unindexed;
+        xmlJson.getNodesByName = indexed;
+    }
+
     const ENGINE_CACHE_CAP = 8;
     const engineCache = new Map();
     let engineBuilds = 0;

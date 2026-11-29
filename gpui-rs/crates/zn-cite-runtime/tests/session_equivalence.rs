@@ -445,7 +445,7 @@ fn sessions_are_evicted_least_recently_used() {
 fn large_sessions_are_evicted_by_memory_keeping_the_newest() {
     let Some(rt) = runtime() else { return };
     let (items, clusters) = bench_doc(20);
-    // ~150 MB per APA engine: four do not fit the session budget
+    // ~195 MB (allocator bytes) per APA engine: four do not fit the session budget
     let keys: Vec<CiteSessionKey> = (0..4)
         .map(|i| CiteSessionKey::new(&format!("mem{i}"), APA, None, CiteOutputFormat::Text))
         .collect();

@@ -15,7 +15,8 @@ zn-bbt.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
-rquickjs.workspace = true
+# `allocator`: the citeproc worker counts its heap bytes (cheap memory checks).
+rquickjs = { workspace = true, features = ["allocator"] }
 icu_collator.workspace = true
 icu_locale_core.workspace = true
 

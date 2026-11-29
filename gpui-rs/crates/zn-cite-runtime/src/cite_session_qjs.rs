@@ -5,24 +5,26 @@ use anyhow::{Result, anyhow};
 use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
 
 use crate::cite_session::CITEPROC_SESSION_JS;
-use crate::quickjs_worker::CiteprocWorker;
+use crate::quickjs_worker::{CiteprocWorker, Heap};
 
-/// Heap budget for document sessions: above it (after a collection) the least recently used
-/// sessions are dropped, newest kept, until the heap fits. One `CSL.Engine` costs ~150 MB for
-/// APA, ~57 MB for Chicago notes, ~2 MB for IEEE; the worker's own limit is 1 GiB and it clears
-/// its style cache (and with it all but one session) above 512 MB.
-const SESSION_MEMORY_BUDGET_BYTES: i64 = 400 * 1024 * 1024;
+/// Heap budget for document sessions, in the worker's `HeapMeter` bytes (real allocator bytes,
+/// ~1.3x QuickJS's `memory_used_size` estimate): above it (after a collection) the least recently
+/// used sessions are dropped, newest kept, until the heap fits. Measured per session: ~195 MB for
+/// APA, ~250 MB for Chicago notes (two Chicago sessions must fit), a few MB for IEEE. The worker's
+/// own limit is 1 GiB and above the same 640 MB it clears its style cache (and with it all but one
+/// session). Checked after every operation, since the check is one atomic load.
+const SESSION_MEMORY_BUDGET_BYTES: i64 = 640 * 1024 * 1024;
 
 pub(crate) fn call(worker: &CiteprocWorker, op: &str, args_json: String) -> Result<String> {
     let op = op.to_owned();
-    worker.run(move |rt, ctx| {
+    worker.run(move |rt, ctx, heap| {
         let mut res = run_op(ctx, &op, &args_json);
         if matches!(&res, Err(e) if format!("{e:#}").contains("out of memory")) {
             // Heap exhausted: drop every session and cached engine, collect, and retry an open
             // (other operations need their session, which is gone now).
             evict_sessions(ctx, 0);
             clear_engines(ctx);
-            rt.run_gc();
+            heap.collect(rt);
             res = if op == "open" {
                 run_op(ctx, &op, &args_json)
             } else {
@@ -31,11 +33,9 @@ pub(crate) fn call(worker: &CiteprocWorker, op: &str, args_json: String) -> Resu
                 ))
             };
         }
-        // Measuring the heap walks all of it (~0.25 s at 300 MB), so it is done only where
-        // memory grows by whole engines: opening a session. QuickJS collects edit garbage itself.
-        if op == "open" {
-            relieve(rt, ctx);
-        }
+        // The heap check is one atomic load (the worker's counting allocator), so it runs after
+        // every operation; the worker's shared collection / engine eviction runs after this.
+        relieve(rt, ctx, heap);
         res
     })?
 }
@@ -88,22 +88,22 @@ fn session_count(ctx: &Context) -> usize {
         .unwrap_or(0) as usize
 }
 
-fn relieve(rt: &Runtime, ctx: &Context) {
-    let used = || rt.memory_usage().memory_used_size;
-    if used() <= SESSION_MEMORY_BUDGET_BYTES {
+fn relieve(rt: &Runtime, ctx: &Context, heap: &mut Heap) {
+    // With one session left there is nothing to drop (and no reason to collect on every edit).
+    if heap.used() <= SESSION_MEMORY_BUDGET_BYTES || session_count(ctx) <= 1 {
         return;
     }
-    rt.run_gc();
-    while used() > SESSION_MEMORY_BUDGET_BYTES {
+    heap.collect(rt);
+    while heap.used() > SESSION_MEMORY_BUDGET_BYTES {
         let n = session_count(ctx);
         if n <= 1 {
             break;
         }
         log::debug!(
             "citeproc heap {} bytes over the session budget: dropping the oldest of {n} document sessions",
-            used()
+            heap.used()
         );
         evict_sessions(ctx, n - 1);
-        rt.run_gc();
+        heap.collect(rt);
     }
 }
