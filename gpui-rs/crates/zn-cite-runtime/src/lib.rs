@@ -2,15 +2,22 @@
 //!
 //! Combines:
 //! - Default engine: `citeproc-js` running inside native QuickJS-NG (`rquickjs` 0.9) on a
-//!   persistent warm background worker thread with LRU-cached `CSL.Engine` instances.
+//!   persistent warm background worker thread with LRU-cached `CSL.Engine` instances. In the
+//!   browser edition (`wasm32`) the same JS glue runs in the page's own JS engine instead
+//!   (see `web_citeproc`); the page must load `citeproc-web.js` before the wasm app starts.
 //! - Secondary engine: `zn-cite` (pure-Rust Hayagriva CSL 1.0.2 processor), also used as a
-//!   graceful fallback if `citeproc_commonjs.js` is absent on disk.
+//!   graceful fallback if `citeproc_commonjs.js` is absent (on disk, or in the page).
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod js_bytecode;
+pub mod citeproc_js;
 pub mod csl_convert;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs_worker;
 mod styles;
+#[cfg(target_arch = "wasm32")]
+mod web_citeproc;
 
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,7 +35,7 @@ use serde_json::Value;
 
 pub use csl_convert::zotero_item_to_csl_json;
 #[cfg(not(target_arch = "wasm32"))]
-pub use quickjs_worker::compile_bytecode_cache;
+pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
     ZOTERO_STYLES_INDEX_URL, download_and_install_repo_style, fetch_or_load_repo_index,
@@ -81,10 +88,21 @@ impl ElapsedTimer {
     }
 }
 
+/// Log (once per page) that a browser citeproc-js call failed and Hayagriva took over.
+#[cfg(target_arch = "wasm32")]
+fn log_web_fallback_once(err: &anyhow::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log::warn!("citeproc-js failed in the browser ({err}); falling back to Hayagriva");
+    }
+}
+
 /// Which citation formatting backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CiteRuntimeEngine {
-    /// `citeproc-js` running on a persistent warm QuickJS-NG worker thread (default).
+    /// `citeproc-js`: a persistent warm QuickJS-NG worker thread on desktop, the page's own JS
+    /// engine in the browser (default).
     #[default]
     CiteprocJs,
     /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
@@ -235,7 +253,8 @@ impl CiteRuntime {
             .as_ref()
     }
 
-    /// Returns `true` when `citeproc_commonjs.js` is available for QuickJS-NG formatting.
+    /// Returns `true` when citeproc-js is available: `citeproc_commonjs.js` found on disk for
+    /// QuickJS-NG (desktop), or the page's `citeproc-web.js` glue present (browser).
     pub fn citeproc_available(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -243,7 +262,7 @@ impl CiteRuntime {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            false
+            web_citeproc::glue_present()
         }
     }
 
@@ -334,7 +353,27 @@ impl CiteRuntime {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = engine;
+        if engine == CiteRuntimeEngine::CiteprocJs && web_citeproc::glue_present() {
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            match web_citeproc::format_items(
+                &style_xml,
+                locale_xml,
+                &items_json,
+                "both",
+                format.as_str(),
+            ) {
+                Ok(out) => {
+                    return Ok(FormattedCitation {
+                        engine_used: CiteRuntimeEngine::CiteprocJs,
+                        citation: out.citations.into_iter().next().unwrap_or_default(),
+                        bibliography: out.bibliography,
+                        elapsed_ms: started.elapsed_ms(),
+                    });
+                }
+                Err(err) => log_web_fallback_once(&err),
+            }
+        }
 
         self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
     }
@@ -373,7 +412,21 @@ impl CiteRuntime {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = engine;
+        if engine == CiteRuntimeEngine::CiteprocJs && web_citeproc::glue_present() {
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            let clusters_json = serde_json::to_string(clusters)?;
+            match web_citeproc::format_document(
+                &style_xml,
+                locale_xml,
+                &items_json,
+                &clusters_json,
+                format.as_str(),
+            ) {
+                Ok(out) => return Ok((out.citations, out.bibliography)),
+                Err(err) => log_web_fallback_once(&err),
+            }
+        }
 
         self.format_document_hayagriva(
             &style_xml,
@@ -1184,5 +1237,61 @@ mod tests {
         assert!(download_and_install_repo_style("../evil").is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Regression: a long document (50 items, many clusters) formatted repeatedly used to exhaust
+    /// the QuickJS heap limit and throw `citeproc-js error: null`.
+    #[test]
+    fn citeproc_js_survives_repeated_50_item_documents() {
+        let runtime = CiteRuntime::new();
+        if !runtime.citeproc_available() {
+            return;
+        }
+        let items: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({
+                    "key": format!("LONG{i:04}"),
+                    "itemType": if i % 5 == 0 { "book" } else { "journalArticle" },
+                    "title": format!(
+                        "A long and realistic title about subject number {i}: methods, results and open questions in the field"
+                    ),
+                    "creators": [
+                        { "creatorType": "author", "firstName": format!("Given{i}"), "lastName": format!("Family{i}") },
+                        { "creatorType": "author", "firstName": "Alan B", "lastName": format!("Coauthor{}", i * 7) },
+                        { "creatorType": "author", "firstName": "Chris", "lastName": format!("Third{}", i * 3) }
+                    ],
+                    "publicationTitle": format!("Journal of Studies Volume {}", i % 11),
+                    "publisher": "Example Press",
+                    "volume": format!("{}", 10 + i),
+                    "issue": format!("{}", 1 + i % 4),
+                    "pages": format!("{}-{}", 100 + i, 120 + i),
+                    "date": format!("{}-0{}-1{}", 1990 + (i % 33), 1 + i % 9, i % 9),
+                    "DOI": format!("10.1000/long.{i}"),
+                    "url": format!("https://example.org/articles/{i}")
+                })
+            })
+            .collect();
+        let ids: Vec<String> = items
+            .iter()
+            .map(|v| v["key"].as_str().unwrap().to_owned())
+            .collect();
+        let clusters: Vec<Vec<String>> = (0..120)
+            .map(|c| vec![ids[c % 50].clone(), ids[(c * 7 + 3) % 50].clone()])
+            .collect();
+
+        for round in 0..3 {
+            for style in ["apa"] {
+                let out = runtime
+                    .format_items(CiteRuntimeEngine::CiteprocJs, style, &items, CiteOutputFormat::Html)
+                    .unwrap_or_else(|e| panic!("format_items {style} round {round}: {e}"));
+                assert_eq!(out.engine_used, CiteRuntimeEngine::CiteprocJs);
+                assert!(out.bibliography.contains("Family49") || out.bibliography.contains("Family0"));
+                let (cites, bib) = runtime
+                    .format_document(CiteRuntimeEngine::CiteprocJs, style, &items, &clusters, CiteOutputFormat::Html)
+                    .unwrap_or_else(|e| panic!("format_document {style} round {round}: {e}"));
+                assert_eq!(cites.len(), clusters.len());
+                assert!(!bib.is_empty());
+            }
+        }
     }
 }

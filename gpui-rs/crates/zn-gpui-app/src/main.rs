@@ -132,6 +132,27 @@ fn build_titlebar_options() -> TitlebarOptions {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
+    // to QuickJS bytecode and exit. Runs before logging, windowing and any library access.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--precompile-js") {
+            let (Some(dir), None) = (args.next(), args.next()) else {
+                eprintln!("usage: zinc-gpui --precompile-js <vendor-dir>");
+                std::process::exit(2);
+            };
+            match zn_wasm_runtime::precompile_vendor_js(std::path::Path::new(&dir)) {
+                Ok(summary) => {
+                    print!("{summary}");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("precompile-js failed: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");

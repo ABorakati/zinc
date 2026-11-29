@@ -226,6 +226,20 @@ pub fn user_styles_dir() -> PathBuf {
     app_config_dir().join("styles")
 }
 
+/// Folder for first-use QuickJS bytecode caches (app cache area, never the library folder).
+/// `ZN_JS_CACHE_DIR` overrides it; set it to `off`, `0` or empty to disable the cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn js_bytecode_cache_dir() -> Option<PathBuf> {
+    if let Ok(custom) = env::var("ZN_JS_CACHE_DIR") {
+        let t = custom.trim();
+        return match t {
+            "" | "off" | "0" => None,
+            _ => Some(PathBuf::from(t)),
+        };
+    }
+    Some(app_config_dir().join("cache"))
+}
+
 fn is_valid_repo_style_id(id: &str) -> bool {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -1310,7 +1324,6 @@ impl StyleRegistry {
         bail!("unknown CSL style '{style_id}'")
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn locale_xml(&self, lang: &str) -> &str {
         self.locales
             .get(lang)

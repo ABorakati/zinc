@@ -160,6 +160,18 @@ if (Test-Path -LiteralPath $TranslatorsSrc -PathType Container) {
 }
 Write-Host "[bundle-standalone] Staged $StagedTranslators translators"
 
+# 8b. Precompile shipped JavaScript (citeproc-js + translators) to QuickJS bytecode with the
+#     freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
+#     here on the packaging machine, never checked in. A failure means the binary is broken.
+Write-Host "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
+& (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir
+if ($LASTEXITCODE -ne 0) {
+    throw "'zinc-gpui.exe --precompile-js' failed (exit code $LASTEXITCODE); the built binary cannot precompile its JavaScript. Refusing to package."
+}
+if (-not (Test-Path -LiteralPath (Join-Path $VendorDir "citeproc_commonjs.qbc") -PathType Leaf)) {
+    throw "vendor\citeproc_commonjs.qbc was not produced."
+}
+
 # 9. Copy window icon (icon.ico)
 $IconIcoCandidates = @(
     (Join-Path $GpuiRsRoot "assets\icon.ico"),

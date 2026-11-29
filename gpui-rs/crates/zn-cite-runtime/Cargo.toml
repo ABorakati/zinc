@@ -16,3 +16,7 @@ zn-bbt.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
 rquickjs.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true

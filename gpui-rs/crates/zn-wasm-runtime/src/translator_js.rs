@@ -21,6 +21,12 @@ use anyhow::Context as _;
 use anyhow::{Result, anyhow};
 #[cfg(not(target_arch = "wasm32"))]
 use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_cite_runtime::js_bytecode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -514,6 +520,31 @@ pub fn run_web_translator_source(
     html: &str,
     allow_network: bool,
 ) -> Result<JsTranslatorResult> {
+    run_web_translator_source_at(
+        source,
+        translator_id,
+        translator_label,
+        url,
+        html,
+        allow_network,
+        None,
+    )
+}
+
+/// Like [`run_web_translator_source`], for a translator read from `js_path`. The sandbox prelude
+/// and the translator body are loaded from QuickJS bytecode when a matching file exists (shipped
+/// `<file>.qbc` next to the translator, then the app cache folder); otherwise from source, after
+/// which the cache is written in the background. Bytecode never makes a run fail.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_web_translator_source_at(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    allow_network: bool,
+    js_path: Option<&Path>,
+) -> Result<JsTranslatorResult> {
     let code_body = strip_translator_header(source);
 
     let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
@@ -563,9 +594,15 @@ pub fn run_web_translator_source(
         opts.global = true;
         opts.strict = false;
 
-        ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
+        let prelude_ok = !bytecode_disabled_for_test()
+            && prelude_bytecode(js_path)
+            .map(|bc| js_bytecode::eval_global_bytecode(&ctx, bc).is_ok())
+            .unwrap_or(false);
+        if !prelude_ok {
+            ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, opts)
+                .catch(&ctx)
+                .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
+        }
 
         // Initialize the page document and translator metadata inside JS.
         let init_fn: Function = globals
@@ -583,12 +620,18 @@ pub fn run_web_translator_source(
             .map_err(|e| anyhow!("__znInitSession failed: {e}"))?;
 
         // Evaluate the translator's own JS source in the global scope.
-        let mut trans_opts = EvalOptions::default();
-        trans_opts.global = true;
-        trans_opts.strict = false;
-        ctx.eval_with_options::<(), _>(code_body, trans_opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("translator '{translator_label}' evaluation failed: {e}"))?;
+        let body_ok = match js_path {
+            Some(path) => load_translator_bytecode(&ctx, path, translator_id, code_body),
+            None => false,
+        };
+        if !body_ok {
+            let mut trans_opts = EvalOptions::default();
+            trans_opts.global = true;
+            trans_opts.strict = false;
+            ctx.eval_with_options::<(), _>(code_body, trans_opts)
+                .catch(&ctx)
+                .map_err(|e| anyhow!("translator '{translator_label}' evaluation failed: {e}"))?;
+        }
 
         Ok(())
     })?;
@@ -675,6 +718,232 @@ pub fn run_web_translator_source(
         items: raw.items,
         logs,
     })
+}
+
+// ============================================================================
+// QuickJS bytecode for the sandbox prelude and translators (see `js_bytecode`)
+// ============================================================================
+
+/// Test hook: number of translator bodies loaded from bytecode.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static BODY_BYTECODE_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static DISABLE_PRELUDE_BYTECODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bytecode_disabled_for_test() -> bool {
+    #[cfg(test)]
+    {
+        DISABLE_PRELUDE_BYTECODE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// File name of the shipped prelude bytecode inside the translators folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub const PRELUDE_BYTECODE_FILE: &str = "_prelude.qbc";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prelude_key() -> String {
+    js_bytecode::cache_key(&[ZOTERO_SANDBOX_PRELUDE_JS.as_bytes()])
+}
+
+/// Bytecode for [`ZOTERO_SANDBOX_PRELUDE_JS`], resolved once per process: shipped
+/// `_prelude.qbc` beside the translator, then the cache folder, then compiled in-process (and
+/// cached). `None` means "use the source".
+#[cfg(not(target_arch = "wasm32"))]
+fn prelude_bytecode(js_path: Option<&Path>) -> Option<&'static Vec<u8>> {
+    static PRELUDE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    PRELUDE
+        .get_or_init(|| {
+            let key = prelude_key();
+            if let Some(dir) = js_path.and_then(Path::parent) {
+                if let Some(bc) = js_bytecode::read_valid(&dir.join(PRELUDE_BYTECODE_FILE), &key) {
+                    return Some(bc);
+                }
+            }
+            let cache_file = js_bytecode::cache_dir()
+                .map(|d| d.join(format!("translator-prelude-{key}.qbc")));
+            if let Some(bc) = cache_file
+                .as_deref()
+                .and_then(|f| js_bytecode::read_valid(f, &key))
+            {
+                return Some(bc);
+            }
+            let bc =
+                js_bytecode::compile_global_script(ZOTERO_SANDBOX_PRELUDE_JS, "zotero_prelude.js")
+                    .ok()?;
+            if let Some(file) = cache_file {
+                let _ = js_bytecode::write_file_atomic(&file, &key, &bc);
+            }
+            Some(bc)
+        })
+        .as_ref()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn translator_key(body: &str) -> String {
+    js_bytecode::cache_key(&[body.as_bytes()])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn translator_cache_file(translator_id: &str) -> Option<PathBuf> {
+    js_bytecode::cache_dir().map(|d| {
+        let h = js_bytecode::fnv1a64(&[translator_id.as_bytes()]);
+        d.join(format!("translator-{h:016x}.qbc"))
+    })
+}
+
+/// Evaluate the translator body from shipped or cached bytecode. Returns `false` (nothing run,
+/// caller evaluates the source) when no matching bytecode exists or QuickJS rejects it; in that
+/// case a cache refresh is started in the background.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_translator_bytecode(
+    ctx: &rquickjs::Ctx<'_>,
+    js_path: &Path,
+    translator_id: &str,
+    body: &str,
+) -> bool {
+    let key = translator_key(body);
+    let cache_file = translator_cache_file(translator_id);
+    let candidates = std::iter::once(js_bytecode::shipped_path(js_path)).chain(cache_file.clone());
+    for path in candidates {
+        if let Some(bytes) = js_bytecode::read_valid(&path, &key) {
+            if js_bytecode::eval_global_bytecode(ctx, &bytes).is_ok() {
+                #[cfg(test)]
+                BODY_BYTECODE_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return true;
+            }
+        }
+    }
+    if let Some(file) = cache_file {
+        let body = body.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("zn-translator-bytecode".to_owned())
+            .spawn(move || {
+                if let Ok(bc) = js_bytecode::compile_global_script(&body, "translator.js") {
+                    let _ = js_bytecode::write_file_atomic(&file, &translator_key(&body), &bc);
+                }
+            });
+    }
+    false
+}
+
+/// Result of [`precompile_translators`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default, Clone)]
+pub struct PrecompileReport {
+    pub compiled: usize,
+    pub failed: Vec<String>,
+    pub bytes: u64,
+}
+
+/// Packaging step: write `_prelude.qbc` and one `<name>.qbc` per `*.js` translator in `dir`.
+/// Translators that do not compile are listed in `failed` (they still run from source).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn precompile_translators(dir: &Path) -> Result<PrecompileReport> {
+    let prelude = js_bytecode::compile_global_script(ZOTERO_SANDBOX_PRELUDE_JS, "zotero_prelude.js")?;
+    js_bytecode::write_file_atomic(&dir.join(PRELUDE_BYTECODE_FILE), &prelude_key(), &prelude)
+        .with_context(|| format!("failed to write prelude bytecode in {}", dir.display()))?;
+    let mut report = PrecompileReport {
+        compiled: 1,
+        bytes: prelude.len() as u64,
+        ..Default::default()
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read {}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("js"))
+        .collect();
+    files.sort();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+    let chunk = files.len().div_ceil(threads.max(1)).max(1);
+    let results: Vec<(PathBuf, Result<u64>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|path| (path.clone(), compile_one_translator(path)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for (path, res) in results {
+        match res {
+            Ok(n) => {
+                report.compiled += 1;
+                report.bytes += n;
+            }
+            Err(err) => report.failed.push(format!("{}: {err}", path.display())),
+        }
+    }
+    Ok(report)
+}
+
+/// Packaging entry point (`zinc-gpui --precompile-js <vendor-dir>`): precompile every JavaScript
+/// file the desktop app ships under `vendor_dir` (`citeproc_commonjs.js`, `translators/*.js`)
+/// to keyed `.qbc` bytecode next to it. Errors out when a present file cannot be compiled
+/// (broken binary); individual translators that fail are reported and left on the source path.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn precompile_vendor_js(vendor_dir: &Path) -> Result<String> {
+    let mut summary = String::new();
+    let citeproc = vendor_dir.join("citeproc_commonjs.js");
+    if citeproc.is_file() {
+        let out = js_bytecode::shipped_path(&citeproc);
+        let n = zn_cite_runtime::compile_citeproc_bytecode_file(&citeproc, &out)?;
+        summary.push_str(&format!("citeproc: {} ({n} bytes)\n", out.display()));
+    }
+    let translators = vendor_dir.join("translators");
+    if translators.is_dir() {
+        let report = precompile_translators(&translators)?;
+        summary.push_str(&format!(
+            "translators: {} compiled, {} failed, {} bytes\n",
+            report.compiled,
+            report.failed.len(),
+            report.bytes
+        ));
+        for f in &report.failed {
+            summary.push_str(&format!("  not precompiled: {f}\n"));
+        }
+    }
+    if summary.is_empty() {
+        anyhow::bail!("nothing to precompile in {}", vendor_dir.display());
+    }
+    Ok(summary)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_one_translator(path: &Path) -> Result<u64> {
+    let source = std::fs::read_to_string(path)?;
+    let body = strip_translator_header(&source);
+    let bc = js_bytecode::compile_global_script(body, "translator.js")?;
+    let out = js_bytecode::shipped_path(path);
+    js_bytecode::write_file_atomic(&out, &translator_key(body), &bc)?;
+    Ok(bc.len() as u64)
+}
+
+/// WebAssembly counterpart for [`run_web_translator_source_at`] (the path is ignored).
+#[cfg(target_arch = "wasm32")]
+pub fn run_web_translator_source_at(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    allow_network: bool,
+    _js_path: Option<&std::path::Path>,
+) -> Result<JsTranslatorResult> {
+    run_web_translator_source(source, translator_id, translator_label, url, html, allow_network)
 }
 
 /// WebAssembly counterpart for [`run_web_translator_source`].
@@ -3539,3 +3808,139 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 })(globalThis);
 "####;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod bytecode_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    const TRANSLATOR: &str = r#"{
+        "translatorID": "99999999-0000-4000-8000-000000000001",
+        "label": "Bytecode Test", "creator": "t", "target": "^https://bc\\.example/",
+        "minVersion": "5.0", "maxVersion": "", "priority": 100, "inRepository": false,
+        "translatorType": 4, "lastUpdated": "2025-01-01 00:00:00"
+    }
+    var counter = 0;
+    let lexical = "lex";
+    function helper(s) { counter++; return s.toUpperCase() + lexical; }
+    function detectWeb(doc, url) { return "journalArticle"; }
+    function doWeb(doc, url) {
+        var item = new Zotero.Item("journalArticle");
+        item.title = helper(doc.title || "none") + counter;
+        item.complete();
+    }
+    "#;
+    const HTML: &str = "<html><head><title>hello</title></head><body></body></html>";
+
+    fn run(dir: &Path, name: &str, src: &str) -> JsTranslatorResult {
+        run_web_translator_source_at(
+            src,
+            "99999999-0000-4000-8000-000000000001",
+            "Bytecode Test",
+            "https://bc.example/a",
+            HTML,
+            false,
+            Some(&dir.join(name)),
+        )
+        .unwrap()
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zn-tr-bc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn shipped_bytecode_keeps_global_script_semantics_and_falls_back_safely() {
+        // No cache folder: only shipped bytecode matters in this test.
+        // SAFETY: tests in this module share one process; the variable is set before any run.
+        unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
+        let dir = temp("ship");
+        std::fs::write(dir.join("t.js"), TRANSLATOR).unwrap();
+
+        let from_source = run(&dir, "t.js", TRANSLATOR);
+        assert_eq!(from_source.items[0]["title"], "HELLOlex1");
+
+        let report = precompile_translators(&dir).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(dir.join("t.qbc").is_file() && dir.join(PRELUDE_BYTECODE_FILE).is_file());
+
+        let before = BODY_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let from_bc = run(&dir, "t.js", TRANSLATOR);
+        assert!(BODY_BYTECODE_LOADS.load(Ordering::SeqCst) > before, "bytecode not used");
+        assert_eq!(from_bc.items, from_source.items);
+        assert_eq!(from_bc.detected_type, from_source.detected_type);
+
+        // Corrupt shipped file: source is used, result identical.
+        let qbc = dir.join("t.qbc");
+        let mut bytes = std::fs::read(&qbc).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&qbc, &bytes).unwrap();
+        let before = BODY_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let corrupt = run(&dir, "t.js", TRANSLATOR);
+        assert_eq!(BODY_BYTECODE_LOADS.load(Ordering::SeqCst), before);
+        assert_eq!(corrupt.items, from_source.items);
+
+        // Translator edited after packaging (key mismatch): stale bytecode ignored.
+        precompile_translators(&dir).unwrap();
+        let edited = TRANSLATOR.replace("lex", "LEX");
+        let before = BODY_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let res = run(&dir, "t.js", &edited);
+        assert_eq!(BODY_BYTECODE_LOADS.load(Ordering::SeqCst), before);
+        assert_eq!(res.items[0]["title"], "HELLOLEX1");
+
+        // Rejected-by-QuickJS payload with valid header: still falls back.
+        let key = translator_key(strip_translator_header(TRANSLATOR));
+        js_bytecode::write_file_atomic(&qbc, &key, &[0xabu8; 2048]).unwrap();
+        let res = run(&dir, "t.js", TRANSLATOR);
+        assert_eq!(res.items, from_source.items);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precompile_vendor_js_reports_missing_inputs() {
+        let dir = temp("empty");
+        assert!(precompile_vendor_js(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Timing only: `cargo test --release -p zn-wasm-runtime --lib translator_run_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn translator_run_timing() {
+        unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
+        let dir = temp("timing");
+        std::fs::write(dir.join("t.js"), TRANSLATOR).unwrap();
+        let avg = |label: &str, n: usize| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                run(&dir, "t.js", TRANSLATOR);
+            }
+            println!("{label}: {:.2} ms/run over {n}", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        };
+        run(&dir, "t.js", TRANSLATOR); // warm file cache
+        avg("source (prelude compiled once in-process)", 30);
+        precompile_translators(&dir).unwrap();
+        avg("shipped bytecode (prelude + body)", 30);
+        // Pre-change behaviour: prelude and body both parsed from source on every run.
+        let t = std::time::Instant::now();
+        for _ in 0..30 {
+            DISABLE_PRELUDE_BYTECODE.store(true, Ordering::SeqCst);
+            run_web_translator_source(
+                TRANSLATOR,
+                "99999999-0000-4000-8000-000000000001",
+                "Bytecode Test",
+                "https://bc.example/a",
+                HTML,
+                false,
+            )
+            .unwrap();
+            DISABLE_PRELUDE_BYTECODE.store(false, Ordering::SeqCst);
+        }
+        println!("all-source baseline: {:.2} ms/run", t.elapsed().as_secs_f64() * 1e3 / 30.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

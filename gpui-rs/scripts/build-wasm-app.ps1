@@ -26,6 +26,17 @@ $WebCrateDir = Join-Path $GpuiRsRoot "crates\zn-gpui-web"
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $GpuiRsRoot "dist\$Target"
 }
+$CiteprocJsDir = Join-Path $GpuiRsRoot "crates\zn-cite-runtime\js"
+
+# citeproc-js ships with the web build (found the same way as the desktop bundle). Fail early.
+$CiteprocCandidates = @(
+    $env:ZN_CITEPROC_JS,
+    (Join-Path $RepoRoot "core\node_modules\citeproc\citeproc_commonjs.js")
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
+$CiteprocSrc = $CiteprocCandidates | Select-Object -First 1
+if (-not $CiteprocSrc) {
+    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or run 'bun install' in core/)."
+}
 $PkgDir = Join-Path $OutDir "pkg"
 $SqliteOutDir = Join-Path $OutDir "sqlite"
 
@@ -79,6 +90,19 @@ foreach ($asset in @("index.html", "bootstrap.js", "extension-bridge.js")) {
     $srcAsset = Join-Path $WebCrateDir $asset
     Copy-Item -LiteralPath $srcAsset -Destination (Join-Path $OutDir $asset) -Force
 }
+
+# citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
+# module/require and installs __znFormatItems / __znFormatDocument). Same text as the desktop.
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$citeprocWeb = (
+    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_head.js")) +
+    [System.IO.File]::ReadAllText($CiteprocSrc) +
+    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_tail.js")) +
+    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_helpers.js"))
+)
+$citeprocWebPath = Join-Path $OutDir "citeproc-web.js"
+[System.IO.File]::WriteAllText($citeprocWebPath, $citeprocWeb, $utf8)
+Write-Host "[build-wasm-app] Staged citeproc-web.js ($((Get-Item -LiteralPath $citeprocWebPath).Length) bytes)"
 
 if ($Target -eq "extension") {
     Copy-Item -LiteralPath (Join-Path $WebCrateDir "index.html") -Destination (Join-Path $OutDir "library.html") -Force

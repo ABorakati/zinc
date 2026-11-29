@@ -31,6 +31,7 @@ zn-ui-settings = { path = "../zn-ui-settings" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true
+zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }

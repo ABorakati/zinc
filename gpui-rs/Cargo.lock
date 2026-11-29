@@ -9130,11 +9130,13 @@ name = "zn-cite-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "js-sys",
  "log",
  "rquickjs",
  "serde",
  "serde_json",
  "ureq",
+ "wasm-bindgen",
  "zn-base",
  "zn-bbt",
  "zn-cite",
@@ -9204,6 +9206,7 @@ dependencies = [
  "zn-ui-state",
  "zn-ui-theme",
  "zn-ui-webview",
+ "zn-wasm-runtime",
 ]
 
 [[package]]

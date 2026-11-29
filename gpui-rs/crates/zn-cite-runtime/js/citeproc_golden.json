@@ -1,0 +1,124 @@
+{
+  "items": [
+    {
+      "id": "ART00001",
+      "type": "article-journal",
+      "title": "Enhanced recovery after surgery in liver transplantation",
+      "author": [
+        {
+          "family": "Smith",
+          "given": "Jane"
+        },
+        {
+          "family": "Jones",
+          "given": "Alan B"
+        }
+      ],
+      "container-title": "New England Journal of Medicine",
+      "volume": "382",
+      "issue": "5",
+      "page": "123-130",
+      "issued": {
+        "date-parts": [
+          [
+            2020,
+            3,
+            15
+          ]
+        ]
+      },
+      "DOI": "10.1000/xyz123"
+    },
+    {
+      "id": "BOOK0001",
+      "type": "book",
+      "title": "Principles of Surgery",
+      "author": [
+        {
+          "family": "Schwartz",
+          "given": "Seymour"
+        }
+      ],
+      "publisher": "McGraw-Hill",
+      "publisher-place": "New York",
+      "issued": {
+        "date-parts": [
+          [
+            2019
+          ]
+        ]
+      },
+      "edition": "11"
+    }
+  ],
+  "clusters": [
+    [
+      "ART00001"
+    ],
+    [
+      "BOOK0001",
+      "ART00001"
+    ],
+    [
+      "ART00001"
+    ]
+  ],
+  "expected": {
+    "apa/text/items": {
+      "citations": [
+        "(Schwartz, 2019; Smith & Jones, 2020)"
+      ],
+      "bibliography": "Schwartz, S. (2019). Principles of Surgery (11th ed.). McGraw-Hill.\nSmith, J., & Jones, A. B. (2020). Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine, 382(5), 123–130. https://doi.org/10.1000/xyz123"
+    },
+    "apa/text/document": {
+      "citations": [
+        "(Smith & Jones, 2020)",
+        "(Schwartz, 2019; Smith & Jones, 2020)",
+        "(Smith & Jones, 2020)"
+      ],
+      "bibliography": "Schwartz, S. (2019). Principles of Surgery (11th ed.). McGraw-Hill.\nSmith, J., & Jones, A. B. (2020). Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine, 382(5), 123–130. https://doi.org/10.1000/xyz123"
+    },
+    "apa/html/items": {
+      "citations": [
+        "(Schwartz, 2019; Smith &#38; Jones, 2020)"
+      ],
+      "bibliography": "<div class=\"csl-bib-body\">\n  <div class=\"csl-entry\">Schwartz, S. (2019). <i>Principles of Surgery</i> (11th ed.). McGraw-Hill.</div>\n  <div class=\"csl-entry\">Smith, J., &#38; Jones, A. B. (2020). Enhanced recovery after surgery in liver transplantation. <i>New England Journal of Medicine</i>, <i>382</i>(5), 123–130. https://doi.org/10.1000/xyz123</div>\n</div>"
+    },
+    "apa/html/document": {
+      "citations": [
+        "(Smith &#38; Jones, 2020)",
+        "(Schwartz, 2019; Smith &#38; Jones, 2020)",
+        "(Smith &#38; Jones, 2020)"
+      ],
+      "bibliography": "<div class=\"csl-bib-body\">\n  <div class=\"csl-entry\">Schwartz, S. (2019). <i>Principles of Surgery</i> (11th ed.). McGraw-Hill.</div>\n  <div class=\"csl-entry\">Smith, J., &#38; Jones, A. B. (2020). Enhanced recovery after surgery in liver transplantation. <i>New England Journal of Medicine</i>, <i>382</i>(5), 123–130. https://doi.org/10.1000/xyz123</div>\n</div>"
+    },
+    "vancouver/text/items": {
+      "citations": [
+        "(1,2)"
+      ],
+      "bibliography": "1. Smith J, Jones AB. Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine. 2020 Mar 15;382(5):123–30. doi:10.1000/xyz123\n2. Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019."
+    },
+    "vancouver/text/document": {
+      "citations": [
+        "(1)",
+        "(1,2)",
+        "(1)"
+      ],
+      "bibliography": "1. Smith J, Jones AB. Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine. 2020 Mar 15;382(5):123–30. doi:10.1000/xyz123\n2. Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019."
+    },
+    "vancouver/html/items": {
+      "citations": [
+        "(1,2)"
+      ],
+      "bibliography": "<div class=\"csl-bib-body\">\n  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Smith J, Jones AB. Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine. 2020 Mar 15;382(5):123–30. doi:10.1000/xyz123</div>\n  </div>\n  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2.</div><div class=\"csl-right-inline\">Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019.</div>\n  </div>\n</div>"
+    },
+    "vancouver/html/document": {
+      "citations": [
+        "(1)",
+        "(1,2)",
+        "(1)"
+      ],
+      "bibliography": "<div class=\"csl-bib-body\">\n  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Smith J, Jones AB. Enhanced recovery after surgery in liver transplantation. New England Journal of Medicine. 2020 Mar 15;382(5):123–30. doi:10.1000/xyz123</div>\n  </div>\n  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2.</div><div class=\"csl-right-inline\">Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019.</div>\n  </div>\n</div>"
+    }
+  }
+}
