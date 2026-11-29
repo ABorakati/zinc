@@ -35,6 +35,9 @@ pub(crate) struct NativeNote {
     pub note_key: Option<String>,
     /// Zotero's wrapper details for that note, kept so saving writes them back unchanged.
     pub meta: Option<NoteMeta>,
+    /// The stored note HTML the editor's content came from (or was last saved as). While the note
+    /// is only being viewed, a different stored value means it changed elsewhere and is reloaded.
+    pub loaded_html: String,
     /// Last selection state reported by the editor (drives the toolbar's pressed buttons).
     pub sel: Value,
     pub dirty: bool,
@@ -42,6 +45,8 @@ pub(crate) struct NativeNote {
     pub save_gen: u64,
     /// A note that could not be read by the rich editor (it falls back to Markdown source).
     pub failed: Option<String>,
+    /// The failure was met in View, so the "Opened as text" notice is still owed when Edit starts.
+    pub failed_notice_due: bool,
     pub subs: Vec<Subscription>,
     /// Link field finished while no window was at hand: `Some(true)` apply, `Some(false)` cancel.
     pub pending_link: Option<bool>,
@@ -62,14 +67,26 @@ impl ItemPaneView {
         self.native.editor.is_some() && self.native.note_key.as_deref() == Some(note_key)
     }
 
-    /// True when edit mode for this note should use the rich editor (even before it has been built).
-    pub(crate) fn native_wanted(&self, cx: &Context<Self>) -> bool {
-        self.is_note_editing()
-            && self.native_setting_on(cx)
-            && self
-                .open_note_key
-                .as_deref()
-                .is_some_and(|k| self.native.failed.as_deref() != Some(k))
+    /// The note shown in the pane: the one opened in the Notes section, or the selected note itself.
+    fn native_target_key(&self, cx: &Context<Self>) -> Option<String> {
+        self.open_note_key.clone().or_else(|| {
+            let s = self.state.read(cx);
+            s.selected_detail.as_ref().and_then(|d| {
+                (d.data.get("itemType").and_then(Value::as_str) == Some("note"))
+                    .then(|| d.data.get("key").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            })
+        })
+    }
+
+    /// The note that should be shown with the rich editor (read-only in View, editable in Edit),
+    /// even before the editor has been built.
+    pub(crate) fn native_wanted_key(&self, cx: &Context<Self>) -> Option<String> {
+        if !self.native_setting_on(cx) {
+            return None;
+        }
+        self.native_target_key(cx)
+            .filter(|k| self.native.failed.as_deref() != Some(k.as_str()))
     }
 
     /// Create or drop the rich editor so it matches the open note. Runs at the top of every render.
@@ -91,13 +108,44 @@ impl ItemPaneView {
                 }
             }
         }
-        let want = if self.native_wanted(cx) {
-            self.open_note_key.clone()
-        } else {
-            None
-        };
+        let want = self.native_wanted_key(cx);
+        let editing = self.is_note_editing();
+        if editing && self.native.failed_notice_due && self.native.failed.is_some() {
+            self.native.failed_notice_due = false;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Opened as text",
+                    Some("This note has content the rich editor cannot show yet.".to_owned()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
         if want == self.native.note_key && (want.is_none() || self.native.editor.is_some()) {
-            return;
+            // Same note: View and Edit share one editor, so only the read-only switch changes.
+            if let (Some(key), Some(ed)) = (want.as_deref(), self.native.editor.clone()) {
+                if !editing && !self.native.dirty && self.load_note_html(key, cx) != self.native.loaded_html {
+                    // Changed elsewhere (sync, plugin) while only being viewed: show the new text.
+                } else {
+                    if ed.read(cx).read_only == editing {
+                        let placeholder = if editing { "Start writing…" } else { "This note is empty." };
+                        ed.update(cx, |ed, cx| {
+                            ed.set_read_only(!editing, cx);
+                            ed.set_placeholder(placeholder, cx);
+                        });
+                        if editing {
+                            let fh = ed.focus_handle(cx);
+                            window.focus(&fh, cx);
+                        } else {
+                            self.native_panel = NotePanel::None;
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
         }
         self.drop_native_editor(cx);
         let Some(key) = want else {
@@ -117,8 +165,9 @@ impl ItemPaneView {
                 let labels = citation_labels(&doc, &meta);
                 let editor = cx.new(|cx| {
                     let mut ed = RichTextEditor::new(doc, window, cx);
-                    ed.set_placeholder("Start writing…", cx);
+                    ed.set_placeholder(if editing { "Start writing…" } else { "This note is empty." }, cx);
                     ed.set_citation_labels(labels, cx);
+                    ed.set_read_only(!editing, cx);
                     ed
                 });
                 let sub = cx.subscribe_in(&editor, window, Self::on_native_event);
@@ -126,24 +175,32 @@ impl ItemPaneView {
                 self.native.subs.push(sub);
                 self.native.meta = Some(meta);
                 self.native.note_key = Some(key);
+                self.native.loaded_html = html;
                 self.native.dirty = false;
                 let fh = editor.focus_handle(cx);
                 self.native.editor = Some(editor);
-                window.focus(&fh, cx);
+                if editing {
+                    window.focus(&fh, cx);
+                }
             }
             Err(_) => {
                 // Keep today's Markdown editor for notes the rich editor cannot read.
                 let src = Self::note_editable_source(&html);
                 self.native.failed = Some(key.clone());
-                self.sync_note_input_text(&key, &src, cx);
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened as text",
-                        Some("This note has content the rich editor cannot show yet.".to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
+                // In View the old read-only renderer shows the note; the text editor is for Edit.
+                if editing {
+                    self.sync_note_input_text(&key, &src, cx);
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Opened as text",
+                            Some("This note has content the rich editor cannot show yet.".to_owned()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    });
+                } else {
+                    self.native.failed_notice_due = true;
+                }
             }
         }
     }
@@ -154,6 +211,7 @@ impl ItemPaneView {
         self.native.editor = None;
         self.native.note_key = None;
         self.native.meta = None;
+        self.native.loaded_html.clear();
         self.native.sel = Value::Null;
         self.native.dirty = false;
         self.native.subs.clear();
@@ -219,6 +277,7 @@ impl ItemPaneView {
         if html == self.load_note_html(&key, cx) {
             return false;
         }
+        self.native.loaded_html = html.clone();
         self.state.update(cx, |s, cx| {
             s.patch_item_field(&key, "note", Value::String(html), cx);
         });

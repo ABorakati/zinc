@@ -419,7 +419,7 @@ fn save_and_close_flush_pending_edits(cx: &mut TestAppContext) {
     r.type_text(" closed");
     r.click_close();
     assert!(r.stored(0).contains("hello saved closed"), "{}", r.stored(0));
-    assert!(!r.has_native_editor());
+    assert!(r.with_editor(|ed, _| ed.read_only), "back in View the editor is read-only");
 }
 
 // 8. A note the rich editor cannot read opens as text.
@@ -428,9 +428,12 @@ fn unreadable_note_opens_as_text(cx: &mut TestAppContext) {
     // `parse_note` accepts every input we tried (scripts, broken tables, bad JSON attributes), so the
     // failure is forced through a test-only switch on the pane.
     let bad = wrap("<p>cannot be shown</p>");
-    let mut r = rig(cx, true, &[bad.clone()]);
+    let mut r = rig(cx, true, &[bad.clone(), wrap("<p>other</p>")]);
     let v = r.view.clone();
     r.cx.update(|_, cx| v.update(cx, |v, _| v.test_force_parse_error(true)));
+    r.select(1);
+    r.select(0);
+    assert!(r.toast_titles().is_empty(), "View falls back quietly");
     r.edit(0);
     assert!(!r.has_native_editor());
     assert!(r.cx.read(|cx| r.view.read(cx).test_native_failed()));
@@ -445,8 +448,7 @@ fn unreadable_note_opens_as_text(cx: &mut TestAppContext) {
 fn read_only_view_refuses_commands_and_saves_nothing(cx: &mut TestAppContext) {
     let html = wrap("<p>do not touch</p>");
     let mut r = rig(cx, true, &[html.clone()]);
-    r.edit(0);
-    r.with_editor(|ed, cx| ed.set_read_only(true, cx));
+    assert!(r.with_editor(|ed, _| ed.read_only));
     r.select_word(0, "touch");
     let ed = r.editor();
     for cmd in ["toggleBold", "toggleItalic", "setBlock", "toggleBulletList", "undo"] {
@@ -480,4 +482,81 @@ fn rtl_paragraph_round_trips_and_accepts_arabic(cx: &mut TestAppContext) {
     assert!(saved.contains("<p dir=\"rtl\">مرحبا بالعالم جديد</p>"), "{saved}");
     assert!(saved.contains("<p>Left to right</p>"), "{saved}");
     assert!(parse_note(&saved).is_ok());
+}
+
+// 11. View shows the same editor, read-only, built from the parsed note.
+#[gpui::test]
+fn view_uses_the_read_only_editor_with_the_parsed_document(cx: &mut TestAppContext) {
+    let html = wrap("<p>H<sub>2</sub>O and x<sup>2</sup></p><ul><li><p>item text</p></li></ul>");
+    let mut r = rig(cx, true, &[html.clone()]);
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_editing()), "starts in View");
+    assert!(r.has_native_editor(), "View builds the rich editor");
+    let (expected, meta) = parse_note(&html).expect("parse");
+    assert!(r.with_editor(|ed, _| ed.read_only));
+    assert_eq!(r.with_editor(|ed, _| ed.document().plain_text()), expected.plain_text());
+    assert_eq!(r.with_editor(|ed, _| serialize_note(ed.document(), &meta)), serialize_note(&expected, &meta));
+    let ed = r.editor();
+    for cmd in ["toggleBold", "toggleSubscript", "setBlock", "toggleBulletList", "undo"] {
+        let ok = r.cx.update(|window, cx| ed.update(cx, |ed, cx| ed.run_command(cmd, &json!({ "type": "heading1" }), window, cx)));
+        assert!(!ok, "{cmd} must be refused in View");
+    }
+    r.type_text("nope");
+    r.wait_for_save();
+    assert_eq!(r.stored(0), html);
+    assert!(r.toast_titles().iter().all(|t| t != "Opened as text"));
+}
+
+// 12. View -> Edit -> View keeps one editor and its content.
+#[gpui::test]
+fn view_edit_view_keeps_the_same_editor(cx: &mut TestAppContext) {
+    let html = wrap("<p>first</p><p>second</p>");
+    let mut r = rig(cx, true, &[html.clone()]);
+    let view_ed = r.editor();
+    r.edit(0);
+    assert_eq!(r.editor(), view_ed, "Edit reuses the View editor");
+    assert!(!r.with_editor(|ed, _| ed.read_only));
+    r.caret_end(1);
+    r.type_text(" words");
+    r.click_save();
+    assert_eq!(r.editor(), view_ed, "back in View, still the same editor");
+    assert!(r.with_editor(|ed, _| ed.read_only));
+    assert_eq!(r.with_editor(|ed, _| ed.document().plain_text()), "first\nsecond words");
+    assert!(r.stored(0).contains("<p>second words</p>"), "{}", r.stored(0));
+    r.edit(0);
+    assert_eq!(r.editor(), view_ed);
+}
+
+// 13. A link clicked in View reaches the pane (the same event Edit uses).
+#[gpui::test]
+fn link_click_in_view_emits_link_clicked(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true, &[wrap("<p>see <a href=\"https://example.org/x\">here</a></p>")]);
+    let ed = r.editor();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let log = seen.clone();
+    let _sub = r.cx.update(|_, cx| {
+        cx.subscribe(&ed, move |_, ev: &RichTextEvent, _| {
+            if let RichTextEvent::LinkClicked(u) = ev {
+                log.borrow_mut().push(u.clone());
+            }
+        })
+    });
+    let before = r.toast_titles().len();
+    r.cx.update(|_, cx| ed.update(cx, |_, cx| cx.emit(RichTextEvent::LinkClicked("https://example.org/x".into()))));
+    r.settle(0);
+    assert_eq!(*seen.borrow(), vec!["https://example.org/x".to_owned()]);
+    let titles = r.toast_titles();
+    assert!(titles.len() > before, "the pane handled the click: {titles:?}");
+}
+
+// 14. A note that fails to parse is still shown in View (old renderer), with no empty view.
+#[gpui::test]
+fn unreadable_note_in_view_falls_back_to_the_old_renderer(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true, &[wrap("<p>cannot be shown</p>"), wrap("<p>other</p>")]);
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, _| v.test_force_parse_error(true)));
+    r.select(1);
+    r.select(0);
+    assert!(!r.has_native_editor());
+    assert!(r.cx.read(|cx| r.view.read(cx).test_native_failed()));
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_editing()));
 }

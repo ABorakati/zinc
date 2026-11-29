@@ -71,7 +71,7 @@ pub fn render_note_editor_box(
     let color_panel = view.note_color_panel;
     // "Edit notes natively": two modes only (View / Edit), and the rich editor replaces the source box.
     let native_mode = view.native_setting_on(cx);
-    let native_editor = if native_mode && is_editing && view.native_editing(note_key) {
+    let native_editor = if native_mode && view.native_editing(note_key) {
         view.native.editor.clone()
     } else {
         None
