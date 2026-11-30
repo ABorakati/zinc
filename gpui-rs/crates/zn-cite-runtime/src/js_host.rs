@@ -162,15 +162,29 @@ impl CiteprocHost {
         }
     }
 
+    /// Change the per-request time limit (tests).
+    #[cfg(test)]
+    pub fn set_timeout_for_test(&self, timeout: Duration) {
+        match self {
+            Self::QuickJs(w) => w.set_timeout_for_test(timeout),
+            #[cfg(feature = "v8")]
+            Self::V8(w) => w.set_timeout_for_test(timeout),
+        }
+    }
+
     /// Evaluate a global script on the worker (tests).
     #[cfg(test)]
     pub fn eval_for_test(&self, js: &'static str) -> Result<()> {
         match self {
-            Self::QuickJs(w) => w.run(move |_, ctx, _| {
-                ctx.with(|ctx| {
+            Self::QuickJs(w) => w.run(move |_, ctx, heap| {
+                let res = ctx.with(|ctx| {
                     ctx.eval::<(), _>(js)
                         .map_err(|e| anyhow::anyhow!("test script failed: {e}"))
-                })
+                });
+                if heap.take_timeout() {
+                    return Err(crate::worker_health::EngineFailure::timed_out(heap.timeout()));
+                }
+                res
             })?,
             #[cfg(feature = "v8")]
             Self::V8(w) => w.run(move |e| e.eval(js, "test.js"))?,

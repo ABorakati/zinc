@@ -851,6 +851,8 @@ impl V8Worker {
                         break;
                     }
                     dirty = true;
+                    // V8 may act on a stop lazily; none may carry over into this request.
+                    engine.isolate.cancel_terminate_execution();
                     thread_health.begin();
                     // A panic fails only this request (its reply channel is dropped, so the
                     // caller gets an error); the worker keeps serving.
@@ -888,6 +890,12 @@ impl V8Worker {
     /// Whether the worker still serves requests.
     pub fn is_alive(&self) -> bool {
         self.health.is_alive()
+    }
+
+    /// Change the per-request time limit (tests).
+    #[cfg(test)]
+    pub fn set_timeout_for_test(&self, timeout: Duration) {
+        self.health.set_timeout(timeout);
     }
 
     /// Stop the worker thread and wait until it has exited (tests: a dead worker).
@@ -1403,18 +1411,22 @@ mod tests {
     #[test]
     fn runaway_request_is_stopped_and_next_request_works() {
         let Some(path) = citeproc_path() else { return };
-        // Generous: the first APA citation builds the engine (seconds in a loaded debug run).
-        let limit = Duration::from_secs(8);
+        // Legitimate requests get a limit no machine reaches (the first APA citation builds the
+        // engine: seconds in a loaded debug run, and again after each stop clears the cache);
+        // the runaway ones a short limit.
+        let generous = Duration::from_secs(120);
+        let limit = Duration::from_secs(3);
         let w = V8Worker::spawn_with(
             &path,
             V8Options {
-                timeout: limit,
+                timeout: generous,
                 ..V8Options::default()
             },
         )
         .unwrap();
         let items = golden_items();
         let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        w.set_timeout_for_test(limit);
 
         let t = Instant::now();
         let err = w.run(|e| e.eval("for (;;) {}", "loop.js")).unwrap().unwrap_err();
@@ -1423,7 +1435,7 @@ mod tests {
             Some(worker_health::FailureKind::TimedOut),
             "{err:#}"
         );
-        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+        assert!(t.elapsed() < generous / 2, "{:?}", t.elapsed());
 
         w.run(|e| {
             e.eval(
@@ -1441,10 +1453,11 @@ mod tests {
             Some(worker_health::FailureKind::TimedOut),
             "{err:#}"
         );
-        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+        assert!(t.elapsed() < generous / 2, "{:?}", t.elapsed());
         w.run(|e| e.eval("globalThis.__znFormatItems = globalThis.__saved;", "restore.js"))
             .unwrap()
             .unwrap();
+        w.set_timeout_for_test(generous);
 
         let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
         assert_eq!(got.bibliography, want.bibliography);

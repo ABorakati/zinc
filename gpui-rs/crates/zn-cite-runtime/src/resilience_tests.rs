@@ -27,9 +27,11 @@ fn items() -> Vec<Value> {
     ]
 }
 
-/// A runtime on `backend` with citeproc-js on disk (`None`: citeproc-js not installed here).
+/// A runtime on `backend` with citeproc-js on disk (`None`: citeproc-js not installed here),
+/// with a time limit no legitimate request reaches on a slow machine.
 fn runtime(backend: CiteJsBackend) -> Option<CiteRuntime> {
-    let rt = CiteRuntime::with_js_backend(backend);
+    let mut rt = CiteRuntime::with_js_backend(backend);
+    rt.js_timeout = GENEROUS;
     rt.citeproc_path.is_some().then_some(rt)
 }
 
@@ -58,43 +60,52 @@ fn dead_worker_is_replaced_for_formatting_and_sessions() {
     for backend in CiteJsBackend::built_in() {
         let Some(rt) = runtime(backend) else { return };
         let first = cite(&rt);
-        assert_eq!(first.engine_used, CiteRuntimeEngine::CiteprocJs);
+        assert_eq!(first.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
         let open = rt
             .session_open(&key("doc"), CiteRuntimeEngine::CiteprocJs, &items(), &clusters(), &[], true)
             .unwrap();
-        assert_eq!(open.engine_used, CiteRuntimeEngine::CiteprocJs);
+        assert_eq!(open.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
 
         let old = rt.live_citeproc_worker().unwrap();
         old.shut_down_for_test();
-        assert!(!old.is_alive());
+        assert!(!old.is_alive(), "{backend:?}");
         drop(old);
-        assert!(rt.citeproc_available(), "a stopped worker is restarted on demand");
+        assert!(rt.citeproc_available(), "{backend:?}: a stopped worker is restarted on demand");
 
         // The session lived in the old worker: the caller is told to re-open it.
         let err = rt
             .session_update_items(&key("doc"), &items(), false)
             .unwrap_err();
-        assert_eq!(session_error_kind(&err), Some(CiteSessionErrorKind::Missing), "{err:#}");
+        assert_eq!(
+            session_error_kind(&err),
+            Some(CiteSessionErrorKind::Missing),
+            "{backend:?}: {err:#}"
+        );
 
         let again = cite(&rt);
         assert_eq!(again.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
-        assert_eq!(again.citation, first.citation);
-        assert_eq!(again.bibliography, first.bibliography);
+        assert_eq!(again.citation, first.citation, "{backend:?}");
+        assert_eq!(again.bibliography, first.bibliography, "{backend:?}");
         let reopened = rt
             .session_open(&key("doc"), CiteRuntimeEngine::CiteprocJs, &items(), &clusters(), &[], true)
             .unwrap();
-        assert_eq!(reopened.engine_used, CiteRuntimeEngine::CiteprocJs);
-        assert_eq!(reopened.citations, open.citations);
+        assert_eq!(reopened.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
+        assert_eq!(reopened.citations, open.citations, "{backend:?}");
     }
 }
+
+/// Time limits for the tests: legitimate requests (an engine build takes seconds in a loaded
+/// debug run, and a stopped request clears the engine cache, so the next one builds again) get
+/// a limit no machine reaches; runaway requests a short one.
+const GENEROUS: Duration = Duration::from_secs(120);
+const SHORT: Duration = Duration::from_secs(3);
 
 #[test]
 fn runaway_engine_falls_back_to_hayagriva_and_recovers() {
     for backend in CiteJsBackend::built_in() {
-        let Some(mut rt) = runtime(backend) else { return };
-        rt.js_timeout = Duration::from_secs(8);
+        let Some(rt) = runtime(backend) else { return };
         let first = cite(&rt);
-        assert_eq!(first.engine_used, CiteRuntimeEngine::CiteprocJs);
+        assert_eq!(first.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
         let host = rt.live_citeproc_worker().unwrap();
         host.eval_for_test(
             "globalThis.__saved = [globalThis.__znFormatItems, globalThis.__znSession]; \
@@ -102,33 +113,66 @@ fn runaway_engine_falls_back_to_hayagriva_and_recovers() {
              globalThis.__znSession = function() { for (;;) {} };",
         )
         .unwrap();
+        host.set_timeout_for_test(SHORT);
 
         let t = Instant::now();
         let out = cite(&rt);
         assert_eq!(out.engine_used, CiteRuntimeEngine::Hayagriva, "{backend:?}");
-        assert!(out.bibliography.contains("Smith"), "{}", out.bibliography);
-        assert!(t.elapsed() < Duration::from_secs(25), "{:?}", t.elapsed());
+        assert!(out.bibliography.contains("Smith"), "{backend:?}: {}", out.bibliography);
+        assert!(t.elapsed() < GENEROUS / 2, "{backend:?}: {:?}", t.elapsed());
 
         // A document session falls back to a Rust-side session on Hayagriva.
         let t = Instant::now();
         let open = rt
             .session_open(&key("doc"), CiteRuntimeEngine::CiteprocJs, &items(), &clusters(), &[], true)
             .unwrap();
-        assert_eq!(open.engine_used, CiteRuntimeEngine::Hayagriva);
-        assert_eq!(open.citation_count, 2);
-        assert!(t.elapsed() < Duration::from_secs(25), "{:?}", t.elapsed());
+        assert_eq!(open.engine_used, CiteRuntimeEngine::Hayagriva, "{backend:?}");
+        assert_eq!(open.citation_count, 2, "{backend:?}");
+        assert!(t.elapsed() < GENEROUS / 2, "{backend:?}: {:?}", t.elapsed());
         let up = rt.session_update_items(&key("doc"), &items(), true).unwrap();
-        assert_eq!(up.engine_used, CiteRuntimeEngine::Hayagriva);
+        assert_eq!(up.engine_used, CiteRuntimeEngine::Hayagriva, "{backend:?}");
 
-        assert!(host.is_alive(), "a stopped request leaves the worker running");
+        assert!(host.is_alive(), "{backend:?}: a stopped request leaves the worker running");
+        host.set_timeout_for_test(GENEROUS);
         host.eval_for_test(
             "globalThis.__znFormatItems = globalThis.__saved[0]; \
              globalThis.__znSession = globalThis.__saved[1];",
         )
         .unwrap();
+        // No stop from the runaway requests reaches these (each rebuilds the cleared engine).
+        for _ in 0..2 {
+            let again = cite(&rt);
+            assert_eq!(again.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
+            assert_eq!(again.bibliography, first.bibliography, "{backend:?}");
+        }
+        assert!(Arc::ptr_eq(&host, &rt.live_citeproc_worker().unwrap()), "{backend:?}: same worker");
+    }
+}
+
+/// Requests right after a stopped one are never cut off by that stop (V8 acts on a stop
+/// lazily; the worker cancels any left over before each request).
+#[test]
+fn a_stop_never_reaches_the_next_request() {
+    for backend in CiteJsBackend::built_in() {
+        let Some(rt) = runtime(backend) else { return };
+        let first = cite(&rt);
+        assert_eq!(first.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
+        let host = rt.live_citeproc_worker().unwrap();
+        host.set_timeout_for_test(Duration::from_secs(1));
+        for round in 0..3 {
+            let err = host.eval_for_test("for (;;) {}").unwrap_err();
+            assert_eq!(
+                worker_health::engine_failure(&err),
+                Some(worker_health::FailureKind::TimedOut),
+                "{backend:?} round {round}: {err:#}"
+            );
+            // Short work that finishes well inside the limit, right after the stop.
+            host.eval_for_test("globalThis.__n = 0; for (let i = 0; i < 1e5; i++) globalThis.__n += i;")
+                .unwrap_or_else(|e| panic!("{backend:?} round {round}: {e:#}"));
+        }
+        host.set_timeout_for_test(GENEROUS);
         let again = cite(&rt);
-        assert_eq!(again.engine_used, CiteRuntimeEngine::CiteprocJs);
-        assert_eq!(again.bibliography, first.bibliography);
+        assert_eq!(again.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
     }
 }
 
@@ -146,7 +190,7 @@ fn citeproc_js_style_errors_are_reported_not_hidden() {
         let err = rt
             .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items(), CiteOutputFormat::Text)
             .unwrap_err();
-        assert!(format!("{err:#}").contains("this style is broken"), "{err:#}");
+        assert!(format!("{err:#}").contains("this style is broken"), "{backend:?}: {err:#}");
         host.eval_for_test("globalThis.__znFormatItems = globalThis.__saved;").unwrap();
     }
 }
@@ -160,14 +204,14 @@ fn failed_worker_start_is_retried() {
     fs::create_dir_all(&dir).unwrap();
     let late = dir.join("citeproc_commonjs.js");
     rt.citeproc_path = Some(late.clone());
-    rt.spawn_retry_after = Duration::from_millis(300);
+    rt.spawn_retry_after = Duration::from_secs(2);
 
     let out = cite(&rt);
     assert_eq!(out.engine_used, CiteRuntimeEngine::Hayagriva);
     assert!(!rt.citeproc_available(), "just failed to start");
 
     fs::copy(&real, &late).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(2200));
     assert!(rt.citeproc_available());
     assert_eq!(cite(&rt).engine_used, CiteRuntimeEngine::CiteprocJs);
     let _ = fs::remove_dir_all(&dir);
@@ -188,19 +232,20 @@ fn one_off_documents_leave_open_sessions_alone() {
             let u = rt
                 .session_open(&key(d), CiteRuntimeEngine::CiteprocJs, &items(), &clusters(), &[], true)
                 .unwrap();
-            assert_eq!(u.engine_used, CiteRuntimeEngine::CiteprocJs);
+            assert_eq!(u.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
             opened.push(u);
         }
         for d in &docs {
-            rt.session_bibliography(&key(d)).expect("all documents are open");
+            rt.session_bibliography(&key(d))
+                .unwrap_or_else(|e| panic!("{backend:?}: {d} is not open: {e:#}"));
         }
         for _ in 0..3 {
             let once = rt
                 .format_document_once(&key(""), CiteRuntimeEngine::CiteprocJs, &items(), &clusters(), &[], true)
                 .unwrap();
-            assert_eq!(once.engine_used, CiteRuntimeEngine::CiteprocJs);
-            assert_eq!(once.citations, opened[0].citations);
-            assert_eq!(once.bibliography, opened[0].bibliography);
+            assert_eq!(once.engine_used, CiteRuntimeEngine::CiteprocJs, "{backend:?}");
+            assert_eq!(once.citations, opened[0].citations, "{backend:?}");
+            assert_eq!(once.bibliography, opened[0].bibliography, "{backend:?}");
         }
         for d in &docs {
             rt.session_update_items(&key(d), &items(), false)

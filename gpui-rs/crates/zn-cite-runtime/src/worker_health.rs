@@ -24,6 +24,9 @@ const REPLY_POLL: Duration = Duration::from_millis(200);
 /// After a request was stopped, the worker may run a little clean-up script; if that runs
 /// past this too, it is stopped again (and so on).
 const STOP_AGAIN_AFTER: Duration = Duration::from_secs(2);
+/// How long a caller whose reply channel closed waits for a stopping worker thread to finish
+/// exiting, to tell a clean exit ([`FailureKind::Stopped`]) from a crashed request.
+const EXIT_SETTLE: Duration = Duration::from_millis(250);
 /// A request still running this long past its limit was not stopped by the engine: the worker
 /// is given up (well after several stops had their chance).
 const WEDGED_AFTER_EXTRA: Duration = Duration::from_secs(5);
@@ -114,8 +117,9 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
-#[derive(Default)]
 struct Slot {
+    /// Time limit for one request.
+    timeout: Duration,
     /// When the running request started (`None`: idle).
     started: Option<Instant>,
     /// How often the running request was stopped (its time limit fired).
@@ -130,9 +134,9 @@ struct Slot {
 
 impl Slot {
     /// When the running request is (next) due to be stopped.
-    fn due(&self, timeout: Duration) -> Option<Instant> {
+    fn due(&self) -> Option<Instant> {
         self.started
-            .map(|t| t + timeout + STOP_AGAIN_AFTER * self.fires)
+            .map(|t| t + self.timeout + STOP_AGAIN_AFTER * self.fires)
     }
 }
 
@@ -141,16 +145,21 @@ pub(crate) struct WorkerHealth {
     slot: Mutex<Slot>,
     changed: Condvar,
     alive: AtomicBool,
-    timeout: Duration,
 }
 
 impl WorkerHealth {
     pub fn new(timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
-            slot: Mutex::new(Slot::default()),
+            slot: Mutex::new(Slot {
+                timeout,
+                started: None,
+                fires: 0,
+                pending: false,
+                reported: false,
+                stopped: false,
+            }),
             changed: Condvar::new(),
             alive: AtomicBool::new(true),
-            timeout,
         })
     }
 
@@ -159,7 +168,14 @@ impl WorkerHealth {
     }
 
     pub fn timeout(&self) -> Duration {
-        self.timeout
+        self.lock().timeout
+    }
+
+    /// Change the time limit (applies to the running request too).
+    #[cfg(test)]
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.lock().timeout = timeout;
+        self.changed.notify_all();
     }
 
     /// Whether the worker still serves requests (its thread runs and it is not wedged).
@@ -218,7 +234,7 @@ impl WorkerHealth {
     /// script; the next one stops clean-up code that runs too long).
     pub fn check_deadline(&self) -> bool {
         let mut s = self.lock();
-        match s.due(self.timeout) {
+        match s.due() {
             Some(due) if Instant::now() >= due => {
                 s.fires += 1;
                 true
@@ -229,8 +245,9 @@ impl WorkerHealth {
 
     /// The running request is far past its limit: the engine failed to stop it.
     fn wedged(&self) -> bool {
-        let limit = self.timeout * 2 + WEDGED_AFTER_EXTRA;
-        self.lock().started.is_some_and(|t| t.elapsed() > limit)
+        let s = self.lock();
+        let limit = s.timeout * 2 + WEDGED_AFTER_EXTRA;
+        s.started.is_some_and(|t| t.elapsed() > limit)
     }
 
     /// Caller side: wait for the reply to a request sent to this worker. Returns an
@@ -240,6 +257,14 @@ impl WorkerHealth {
             match rx.recv_timeout(REPLY_POLL) {
                 Ok(v) => return Ok(v),
                 Err(RecvTimeoutError::Disconnected) => {
+                    // A thread that is exiting may drop the reply before it is marked dead:
+                    // give it a moment, so a clean exit is not reported as a crash. A request
+                    // that panicked leaves the worker running and lands here after the wait.
+                    let s = self.lock();
+                    let _settled = self
+                        .changed
+                        .wait_timeout_while(s, EXIT_SETTLE, |s| !s.stopped && self.is_alive())
+                        .unwrap_or_else(|e| e.into_inner());
                     return Err(if self.is_alive() {
                         EngineFailure::new(
                             FailureKind::Crashed,
@@ -258,7 +283,7 @@ impl WorkerHealth {
                         self.mark_dead();
                         log::error!(
                             "citeproc-js worker did not stop a request {:.0} s past its time limit; starting a new one",
-                            self.timeout.as_secs_f64()
+                            self.timeout().as_secs_f64()
                         );
                         return Err(EngineFailure::new(
                             FailureKind::Wedged,
@@ -287,17 +312,21 @@ impl WorkerHealth {
                     if s.stopped {
                         return;
                     }
-                    match s.due(health.timeout) {
+                    match s.due() {
                         Some(deadline) => {
                             let now = Instant::now();
                             if now >= deadline {
-                                // Under the lock: `end` cannot run in between, so the stop
-                                // always lands on (or right after) this request, and `end`
-                                // reports it so the worker clears it.
+                                // Decided and applied under the lock, for the request running
+                                // now (`due` was just read for it): `end` cannot run in between.
+                                // V8 may act on the stop lazily, so the worker cancels any stop
+                                // after a stopped request and before every request (see
+                                // `v8_worker`): a stop can never reach a later request.
                                 s.fires += 1;
                                 s.pending = true;
                                 stop();
                             } else {
+                                // Woken early by a new request or limit: the loop recomputes
+                                // the deadline from the current state.
                                 s = health
                                     .changed
                                     .wait_timeout(s, deadline - now)
