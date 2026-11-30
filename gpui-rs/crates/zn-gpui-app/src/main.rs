@@ -162,8 +162,9 @@ fn main() {
         if args.next().as_deref() == Some("--mcp-stdio") {
             let path = match (args.next(), args.next()) {
                 (Some(p), None) => std::path::PathBuf::from(p),
-                (None, None) => match zn_ui_state::default_user_db_path() {
-                    Some(p) => p,
+                // The library the app itself would open (`ZN_DB`, then its data and config folders).
+                (None, None) => match resolve_default_db_path(None, false) {
+                    Some(p) => std::path::PathBuf::from(p),
                     None => {
                         eprintln!("zinc-gpui --mcp-stdio: no library found; pass its path");
                         std::process::exit(2);
