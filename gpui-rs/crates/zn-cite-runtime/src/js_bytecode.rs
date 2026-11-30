@@ -182,6 +182,44 @@ pub fn compile_global_script(source: &str, name: &str) -> Result<Vec<u8>> {
 
 /// Evaluate bytecode produced by [`compile_global_script`] as a global script in `ctx`.
 /// Bytes are copied by QuickJS, so `bytes` need not outlive the call.
+/// How [`eval_global_bytecode_split`] failed.
+pub enum BytecodeEvalError {
+    /// QuickJS would not load the bytes; nothing ran, so the caller can use the source instead.
+    Rejected(anyhow::Error),
+    /// The bytecode loaded and ran, and the script threw; running the source would run it twice.
+    Threw(anyhow::Error),
+}
+
+/// Like [`eval_global_bytecode`], telling "not loadable" apart from "ran and threw".
+pub fn eval_global_bytecode_split(
+    ctx: &Ctx<'_>,
+    bytes: &[u8],
+) -> std::result::Result<(), BytecodeEvalError> {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: as in `eval_global_bytecode`.
+    let obj = unsafe {
+        qjs::JS_ReadObject(
+            raw,
+            bytes.as_ptr(),
+            bytes.len() as _,
+            qjs::JS_READ_OBJ_BYTECODE as i32,
+        )
+    };
+    if unsafe { qjs::JS_VALUE_GET_TAG(obj) } == qjs::JS_TAG_EXCEPTION {
+        let _ = unsafe { Value::from_raw(ctx.clone(), obj) };
+        return Err(BytecodeEvalError::Rejected(anyhow!(
+            "QuickJS rejected bytecode: {:?}",
+            ctx.catch()
+        )));
+    }
+    let res = unsafe { qjs::JS_EvalFunction(raw, obj) };
+    let val = unsafe { Value::from_raw(ctx.clone(), res) };
+    if val.is_exception() {
+        return Err(BytecodeEvalError::Threw(anyhow!("{:?}", ctx.catch())));
+    }
+    Ok(())
+}
+
 pub fn eval_global_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<()> {
     let raw = ctx.as_raw().as_ptr();
     // SAFETY: bytes passed our header/key/checksum check; QuickJS validates its own bytecode

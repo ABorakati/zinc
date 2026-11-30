@@ -275,6 +275,13 @@ impl Default for CiteRuntime {
     }
 }
 
+/// Runs a citeproc-rs call, turning a panic inside it (for example a style whose macros call
+/// each other in a loop) into an error, so a bad style cannot take the app down.
+fn guard_citeproc_rs<T>(f: impl FnOnce() -> T) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| anyhow!("citeproc-rs could not format with this style (it stopped unexpectedly)"))
+}
+
 impl CiteRuntime {
     /// Initialize the citation runtime, discovering `citeproc_commonjs.js`, CSL styles, and
     /// locales. The QuickJS-NG `citeproc-js` worker thread starts lazily on first citation call
@@ -784,14 +791,14 @@ impl CiteRuntime {
         let locales = self.styles.all_locales_map();
         let fmt_name = format.as_str().to_owned();
 
-        let cite_resp = citeproc::zinc_format_items(citeproc::ZincFormatRequest {
+        let cite_resp = guard_citeproc_rs(|| citeproc::zinc_format_items(citeproc::ZincFormatRequest {
             style_xml: style_xml.to_owned(),
             locales: locales.clone(),
             lang: lang.to_owned(),
             items: csl_items.clone(),
             mode: "citation".to_owned(),
             formats: vec![fmt_name.clone()],
-        })
+        }))?
         .map_err(|e| anyhow!("citeproc-rs citation formatting failed: {e}"))?;
 
         let citation = match format {
@@ -799,14 +806,14 @@ impl CiteRuntime {
             CiteOutputFormat::Html => cite_resp.html.unwrap_or_default(),
         };
 
-        let bib_result = citeproc::zinc_format_items(citeproc::ZincFormatRequest {
+        let bib_result = guard_citeproc_rs(|| citeproc::zinc_format_items(citeproc::ZincFormatRequest {
             style_xml: style_xml.to_owned(),
             locales,
             lang: lang.to_owned(),
             items: csl_items,
             mode: "bibliography".to_owned(),
             formats: vec![fmt_name],
-        });
+        }))?;
 
         let bibliography = match bib_result {
             Ok(resp) => match format {
@@ -870,7 +877,7 @@ impl CiteRuntime {
             })
             .collect();
 
-        let resp = citeproc::zinc_format_doc(citeproc::ZincFormatDocRequest {
+        let resp = guard_citeproc_rs(|| citeproc::zinc_format_doc(citeproc::ZincFormatDocRequest {
             style_xml: style_xml.to_owned(),
             locales: self.styles.all_locales_map(),
             lang: lang.to_owned(),
@@ -878,7 +885,7 @@ impl CiteRuntime {
             items: items_map,
             uncited: Vec::new(),
             want_bibliography: true,
-        })
+        }))?
         .map_err(|e| anyhow!("citeproc-rs document formatting failed: {e}"))?;
 
         let formatted_clusters: Vec<String> = (0..clusters.len())

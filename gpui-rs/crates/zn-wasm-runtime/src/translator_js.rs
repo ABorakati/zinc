@@ -1144,6 +1144,7 @@ struct WarmRuntimeLease {
 #[cfg(not(target_arch = "wasm32"))]
 impl WarmRuntimeLease {
     fn acquire(opts: &TranslatorRunOptions) -> Result<Self> {
+        DRAIN_TAINTED.with(|t| t.set(false));
         let vendor_hint = opts.catalog.as_ref().and_then(|c| c.source_dir());
         let want_vendor = crate::translator_vendor::vendor_core_bundle_js(vendor_hint).is_some();
 
@@ -1215,7 +1216,8 @@ impl Drop for WarmRuntimeLease {
             *g = None;
         }
 
-        if !self.healthy || runtime.run_count >= MAX_RUNS_PER_WARM_RUNTIME {
+        let tainted = DRAIN_TAINTED.with(|t| t.replace(false));
+        if !self.healthy || tainted || runtime.run_count >= MAX_RUNS_PER_WARM_RUNTIME {
             return;
         }
 
@@ -1483,7 +1485,9 @@ fn load_translator_code_in_ctx(
     source_path: Option<&Path>,
 ) -> Result<()> {
     if let Some(path) = source_path {
-        if load_translator_bytecode(ctx, path, translator_id, code_body) {
+        if load_translator_bytecode(ctx, path, translator_id, code_body)
+            .map_err(|e| anyhow!("{err_prefix}: {e}"))?
+        {
             return Ok(());
         }
     }
@@ -1541,7 +1545,9 @@ pub fn run_web_translator_source(
     html: &str,
     allow_network: bool,
 ) -> Result<JsTranslatorResult> {
-    run_web_translator_source_at(source, translator_id, translator_label, url, html, allow_network, None)
+    let mut opts = TranslatorRunOptions::default();
+    opts.allow_network = allow_network;
+    run_web_translator_with_options(source, translator_id, translator_label, url, html, opts)
 }
 
 /// Like [`run_web_translator_source`], for a translator read from `js_path`: the sandbox prelude
@@ -2043,26 +2049,45 @@ pub fn run_search_translator_source(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Set when draining a run's promise jobs failed (a timeout, out of memory, an uncaught
+    /// async error) or left jobs queued. The run keeps what it completed, but its runtime is not
+    /// put back in the warm pool, where those jobs could run against the next translator.
+    static DRAIN_TAINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
+    // `Ctx::drain_jobs` runs the queue until it is empty and stops at the first job that throws;
+    // calling it again continues with the rest. Each failed job is recorded and draining goes on,
+    // so items completed before an async rejection are kept. Runaway job chains are cut off by
+    // the interrupt handler (`TRANSLATOR_EXEC_TIMEOUT`), which makes every later job throw.
     for _ in 0..MAX_PENDING_JOBS {
         if !rt.is_job_pending() {
             break;
         }
-        match rt.execute_pending_job() {
-            Ok(true) => continue,
-            Ok(false) => break,
-            Err(_) => {
-                // Record the uncaught async exception into the session log rather than
-                // discarding any items already completed before the rejection.
-                let _ = ctx.with(|ctx| {
-                    let caught = ctx.catch();
-                    let msg = format!("{caught:?}");
-                    if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
-                        let _ = log_fn.call::<_, ()>((msg,));
-                    }
-                });
+        let done = ctx.with(|ctx| match ctx.drain_jobs() {
+            Ok(()) => true,
+            Err(err) => {
+                let msg = match err.into_value(&ctx) {
+                    Ok(caught) => format!("{caught:?}"),
+                    Err(e) => format!("{e}"),
+                };
+                if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
+                    let _ = log_fn.call::<_, ()>((msg,));
+                }
+                false
             }
+        });
+        if !done {
+            DRAIN_TAINTED.with(|t| t.set(true));
         }
+        if done {
+            break;
+        }
+    }
+    if rt.is_job_pending() {
+        DRAIN_TAINTED.with(|t| t.set(true));
     }
     Ok(())
 }
@@ -2178,16 +2203,22 @@ fn load_translator_bytecode(
     js_path: &Path,
     translator_id: &str,
     body: &str,
-) -> bool {
+) -> Result<bool> {
     let key = translator_key(body);
     let cache_file = translator_cache_file(translator_id);
     let candidates = std::iter::once(js_bytecode::shipped_path(js_path)).chain(cache_file.clone());
     for path in candidates {
         if let Some(bytes) = js_bytecode::read_valid(&path, &key) {
-            if js_bytecode::eval_global_bytecode(ctx, &bytes).is_ok() {
-                #[cfg(test)]
-                BODY_BYTECODE_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return true;
+            match js_bytecode::eval_global_bytecode_split(ctx, &bytes) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    BODY_BYTECODE_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(true);
+                }
+                // The translator's own top-level code ran and threw: report it, as the source
+                // path would, rather than run it again from the next file or the source.
+                Err(js_bytecode::BytecodeEvalError::Threw(e)) => return Err(e),
+                Err(js_bytecode::BytecodeEvalError::Rejected(_)) => {}
             }
         }
     }
@@ -2195,6 +2226,9 @@ fn load_translator_bytecode(
         let body = body.to_owned();
         let _ = std::thread::Builder::new()
             .name("zn-translator-bytecode".to_owned())
+            // QuickJS compiles with a stack limit of its own; give it room so a deeply nested
+            // translator fails with a JS error instead of overflowing this thread.
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 if let Ok(bc) =
                     js_bytecode::compile_global_script(&scoped_translator_script(&body), "translator.js")
@@ -2203,7 +2237,7 @@ fn load_translator_bytecode(
                 }
             });
     }
-    false
+    Ok(false)
 }
 
 /// Result of [`precompile_translators`].

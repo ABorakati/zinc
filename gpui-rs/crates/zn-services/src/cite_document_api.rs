@@ -142,6 +142,7 @@ fn engine(body: &Value) -> CiteRuntimeEngine {
         .as_deref()
     {
         Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
+        Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
         _ => CiteRuntimeEngine::CiteprocJs,
     }
 }
@@ -241,6 +242,7 @@ fn update_json(u: &CiteSessionUpdate) -> Value {
         let engine = match u.engine_used {
             CiteRuntimeEngine::CiteprocJs => "citeproc-js",
             CiteRuntimeEngine::Hayagriva => "hayagriva",
+            CiteRuntimeEngine::CiteprocRs => "citeproc-rs",
         };
         m.insert("engine".to_owned(), Value::String(engine.to_owned()));
     }
