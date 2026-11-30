@@ -65,6 +65,14 @@ pub trait PluginToolProvider {
 static GLOBAL_PROVIDER: RwLock<Option<Arc<dyn PluginToolProvider + Send + Sync>>> =
     RwLock::new(None);
 
+/// Serialises the tests that set the process-wide provider or count the tools it adds to,
+/// which would otherwise race when the test harness runs them on parallel threads.
+#[cfg(test)]
+pub(crate) fn global_provider_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Register or clear the process-wide plugin tool provider (HTTP transport).
 pub fn set_plugin_tool_provider(provider: Option<Arc<dyn PluginToolProvider + Send + Sync>>) {
     let mut guard = GLOBAL_PROVIDER.write().unwrap_or_else(|e| e.into_inner());
@@ -1145,6 +1153,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn list_and_call_with_failing_provider() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let bad = FakeProvider {
             sources: sample_sources(),

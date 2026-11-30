@@ -81,6 +81,7 @@ mod tests {
 
     #[test]
     fn stdio_loop_handles_init_notification_tools_and_malformed_lines() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let mut item = Map::new();
         item.insert("itemType".into(), json!("journalArticle"));

@@ -368,6 +368,7 @@ mod tests {
 
     #[test]
     fn initialize_tools_list_and_call() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let init = handle_mcp(
             &db,
@@ -419,6 +420,7 @@ mod tests {
 
     #[test]
     fn rejects_foreign_and_cross_origin_requests() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let ping = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" });
 
@@ -475,6 +477,7 @@ mod tests {
 
     #[test]
     fn global_plugin_provider_appears_and_clears() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
         struct GlobalProv;
         impl PluginToolProvider for GlobalProv {
             fn list(&self) -> CoreResult<Vec<PluginToolSource>> {
