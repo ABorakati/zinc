@@ -5,6 +5,7 @@
 use anyhow::{Result, anyhow};
 
 use crate::v8_worker::{V8Engine, V8Worker, is_out_of_memory};
+use crate::worker_health::{FailureKind, engine_failure};
 
 /// Heap budget for document sessions: above it (after a collection) the least recently used
 /// sessions are dropped, newest kept. Measured on V8 (live heap after a full collection): one
@@ -17,6 +18,12 @@ pub(crate) fn call(worker: &V8Worker, op: &str, args_json: String) -> Result<Str
     let op = op.to_owned();
     worker.run(move |engine| {
         let mut res = engine.call("__znSession", &[&op, &args_json]);
+        if matches!(&res, Err(e) if engine_failure(e) == Some(FailureKind::TimedOut)) {
+            // Stopped mid-operation (the script could not clean up): drop the session, so the
+            // next request re-opens it from scratch.
+            let _ = engine.call("__znSession", &["close", &args_json]);
+            return res;
+        }
         if matches!(&res, Err(e) if is_out_of_memory(e)) {
             // Heap exhausted: drop every session and cached engine, collect, and retry an open
             // (other operations need their session, which is gone now).

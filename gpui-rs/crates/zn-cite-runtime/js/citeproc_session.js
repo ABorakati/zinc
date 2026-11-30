@@ -304,44 +304,61 @@
         });
     }
 
+    // A session for open/once, formatted with a full pass. `old`: the session previously under
+    // the key, whose engine is reused when style, locale and format match.
+    function buildSession(a, old) {
+        if (typeof a.styleXml !== "string" || typeof a.localeXml !== "string") {
+            throw codeError("ZN_SESSION_BAD", "styleXml and localeXml are required");
+        }
+        const fmt = a.format === "html" ? "html" : "text";
+        const reuse = old && old.styleXml === a.styleXml && old.localeXml === a.localeXml
+            && old.fmt === fmt;
+        const s = reuse ? old : {
+            styleXml: a.styleXml,
+            localeXml: a.localeXml,
+            fmt,
+            engine: null,
+        };
+        s.items = Object.create(null);
+        mergeItems(s, a.items);
+        s.clusters = new Map();
+        s.order = [];
+        const raw = Array.isArray(a.clusters) ? a.clusters : [];
+        for (let i = 0; i < raw.length; i++) {
+            const c = normCluster(raw[i], "c" + i);
+            if (s.clusters.has(c.id)) throw codeError("ZN_SESSION_BAD", "duplicate citation id " + c.id);
+            s.clusters.set(c.id, c);
+            s.order.push(c.id);
+        }
+        s.uncited = Array.isArray(a.uncited) ? a.uncited.map(String) : [];
+        if (!s.engine) s.engine = newEngine(s);
+        s.isNote = !!(s.engine.opt && s.engine.opt.xclass === "note");
+        s.numbered = /citation-number/.test(s.styleXml);
+        fullPass(s);
+        return s;
+    }
+
     const ops = {
         // {key, styleXml, localeXml, format, items, clusters, uncited?, cap?, wantBibliography?}
         open(a) {
-            if (typeof a.styleXml !== "string" || typeof a.localeXml !== "string") {
-                throw codeError("ZN_SESSION_BAD", "styleXml and localeXml are required");
-            }
             if (Number.isFinite(a.cap) && a.cap >= 1) sessionCap = Math.floor(a.cap);
             const old = sessions.get(a.key);
-            const reuse = old && old.styleXml === a.styleXml && old.localeXml === a.localeXml
-                && old.fmt === (a.format === "html" ? "html" : "text");
-            const s = reuse ? old : {
-                styleXml: a.styleXml,
-                localeXml: a.localeXml,
-                fmt: a.format === "html" ? "html" : "text",
-                engine: null,
-            };
-            s.items = Object.create(null);
-            mergeItems(s, a.items);
-            s.clusters = new Map();
-            s.order = [];
-            const raw = Array.isArray(a.clusters) ? a.clusters : [];
-            for (let i = 0; i < raw.length; i++) {
-                const c = normCluster(raw[i], "c" + i);
-                if (s.clusters.has(c.id)) throw codeError("ZN_SESSION_BAD", "duplicate citation id " + c.id);
-                s.clusters.set(c.id, c);
-                s.order.push(c.id);
-            }
-            s.uncited = Array.isArray(a.uncited) ? a.uncited.map(String) : [];
             sessions.delete(a.key);
-            if (!s.engine) s.engine = newEngine(s);
-            s.isNote = !!(s.engine.opt && s.engine.opt.xclass === "note");
-            s.numbered = /citation-number/.test(s.styleXml);
-            fullPass(s);
+            const s = buildSession(a, old);
             sessions.set(a.key, s);
             evictOver(sessionCap);
             const out = diff(s, new Map(), []);
             out.citations = s.order.map(cid => textOf(s, cid));
-            out.reused = !!reuse;
+            out.reused = s.engine === (old && old.engine);
+            return finish(s, out, a);
+        },
+
+        // Same arguments as open: format the whole document without keeping a session (one-off
+        // requests), so no open session is evicted for it.
+        once(a) {
+            const s = buildSession(a, null);
+            const out = diff(s, new Map(), []);
+            out.citations = s.order.map(cid => textOf(s, cid));
             return finish(s, out, a);
         },
 

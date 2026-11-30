@@ -6,6 +6,7 @@ use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions}
 
 use crate::cite_session::CITEPROC_SESSION_JS;
 use crate::quickjs_worker::{CiteprocWorker, Heap};
+use crate::worker_health::EngineFailure;
 
 /// Heap budget for document sessions, in the worker's `HeapMeter` bytes (real allocator bytes,
 /// ~1.3x QuickJS's `memory_used_size` estimate): above it (after a collection) the least recently
@@ -19,6 +20,12 @@ pub(crate) fn call(worker: &CiteprocWorker, op: &str, args_json: String) -> Resu
     let op = op.to_owned();
     worker.run(move |rt, ctx, heap| {
         let mut res = run_op(ctx, &op, &args_json);
+        if heap.take_timeout() {
+            // Stopped mid-operation (the script could not clean up): drop the session, so the
+            // next request re-opens it from scratch.
+            let _ = run_op(ctx, "close", &args_json);
+            return Err(EngineFailure::timed_out(heap.timeout()));
+        }
         if matches!(&res, Err(e) if format!("{e:#}").contains("out of memory")) {
             // Heap exhausted: drop every session and cached engine, collect, and retry an open
             // (other operations need their session, which is gone now).

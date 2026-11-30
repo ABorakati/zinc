@@ -275,19 +275,14 @@ fn full(db: &dyn SqlBackend, rt: &CiteRuntime, body: &Value) -> ApiResponse {
         .unwrap_or_default();
     let items = collect_items(db, body);
     let doc = str_field(body, "docId");
-    let key = session_key(body, doc.unwrap_or("\u{0}one-off"));
+    let key = session_key(body, doc.unwrap_or(""));
     let started = std::time::Instant::now();
-    let res = rt.session_open(
-        &key,
-        engine(body),
-        &items,
-        &clusters,
-        &uncited,
-        want_bib(body, true),
-    );
-    if doc.is_none() {
-        rt.session_close(&key);
-    }
+    let (engine, want) = (engine(body), want_bib(body, true));
+    // Without docId nothing is kept, and no open document session is evicted for it.
+    let res = match doc {
+        Some(_) => rt.session_open(&key, engine, &items, &clusters, &uncited, want),
+        None => rt.format_document_once(&key, engine, &items, &clusters, &uncited, want),
+    };
     match res {
         Ok(u) => {
             let mut v = update_json(&u);
@@ -545,5 +540,48 @@ mod tests {
             json!({ "cluster": { "id": "x", "items": [] } }),
         );
         assert_eq!(st, 400, "docId is required");
+    }
+
+    /// Requests without docId format the document without opening a session, so they never
+    /// evict the documents that are open (the session cap is 4).
+    #[test]
+    fn one_off_documents_do_not_evict_open_sessions() {
+        let db = library();
+        let rt = CiteRuntime::new();
+        let doc = |i: usize| json!({ "docId": format!("doc{i}"), "style": "ieee", "format": "text" });
+        let with = |base: Value, extra: Value| {
+            let mut v = base;
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let cap = zn_cite_runtime::cite_session::DEFAULT_SESSION_CAP;
+        for i in 0..cap {
+            let (st, out) = post(
+                &db,
+                &rt,
+                "/api/cite/document",
+                with(doc(i), json!({ "itemKeys": ["AAAA1111", "BBBB2222"], "clusters": [["AAAA1111"], ["BBBB2222"]] })),
+            );
+            assert_eq!(st, 200, "{out}");
+            assert_eq!(out["session"], true);
+        }
+        for _ in 0..3 {
+            let (st, one) = post(
+                &db,
+                &rt,
+                "/api/cite/document",
+                json!({ "style": "ieee", "format": "text", "itemKeys": ["CCCC3333"], "clusters": [["CCCC3333"]] }),
+            );
+            assert_eq!(st, 200, "{one}");
+            assert_eq!(one["session"], false);
+            assert_eq!(one["citations"].as_array().unwrap().len(), 1);
+        }
+        for i in 0..cap {
+            let (st, bib) = post(&db, &rt, "/api/cite/document/bibliography", doc(i));
+            assert_eq!(st, 200, "doc{i} was evicted: {bib}");
+            assert!(bib["bibliography"].as_str().unwrap().contains("Jones"), "{bib}");
+        }
     }
 }

@@ -18,13 +18,16 @@
 //! re-opens the session with the whole document.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, zotero_item_to_csl_json};
+use crate::{
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, citeproc_failure_falls_back,
+    zotero_item_to_csl_json,
+};
 
 /// Session glue shared by the QuickJS worker and the browser page (after `citeproc_helpers.js`).
 pub const CITEPROC_SESSION_JS: &str = include_str!("../js/citeproc_session.js");
@@ -246,8 +249,19 @@ struct FullSession {
 enum Backend {
     /// Lives in the JS engine (QuickJS worker or browser page).
     Js,
-    Full(Box<FullSession>),
+    /// Kept here. The mutex serializes operations on one document: each holds it across its
+    /// whole format pass, so concurrent edits apply one after the other instead of the later
+    /// write-back dropping the earlier edit.
+    Full(Arc<Mutex<FullSession>>),
 }
+
+fn lock_full(s: &Mutex<FullSession>) -> MutexGuard<'_, FullSession> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Key used by [`CiteRuntime::format_document_once`] (`__znSession` needs one; nothing is
+/// stored under it).
+const ONCE_KEY: &str = "\u{0}once";
 
 #[derive(Default)]
 struct Registry {
@@ -301,22 +315,14 @@ impl SessionRegistry {
     fn remove(&self, key: &str) -> Option<Backend> {
         self.with(|r| r.entries.remove(key).map(|(b, _)| b))
     }
-
-    fn put_full(&self, key: &str, s: FullSession) {
-        self.with(|r| {
-            if let Some((b, _)) = r.entries.get_mut(key) {
-                *b = Backend::Full(Box::new(s));
-            }
-        });
-    }
 }
 
 /// Which JS host can run `__znSession`, if any.
 fn js_session_call(rt: &CiteRuntime, op: &str, args: &Value) -> Option<Result<String>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let worker = rt.citeproc_worker()?;
-        Some(worker.session_call(op, args.to_string()))
+        let args = args.to_string();
+        rt.with_citeproc(|worker| worker.session_call(op, args.clone()))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -347,6 +353,58 @@ impl CiteRuntime {
     ) -> Result<CiteSessionUpdate> {
         let skey = key.as_string();
         self.sessions.remove(&skey);
+        let (out, backend) = self.open_document(
+            &skey,
+            key,
+            engine,
+            items,
+            clusters,
+            uncited,
+            want_bibliography,
+            "open",
+        )?;
+        self.sessions.insert(skey, backend);
+        Ok(out)
+    }
+
+    /// Format a whole document once, as [`Self::session_open`] does, without keeping a session
+    /// (`key.doc_id` is ignored). Open sessions are left alone: nothing is evicted.
+    pub fn format_document_once(
+        &self,
+        key: &CiteSessionKey,
+        engine: CiteRuntimeEngine,
+        items: &[Value],
+        clusters: &[CiteCluster],
+        uncited: &[String],
+        want_bibliography: bool,
+    ) -> Result<CiteSessionUpdate> {
+        self.open_document(
+            ONCE_KEY,
+            key,
+            engine,
+            items,
+            clusters,
+            uncited,
+            want_bibliography,
+            "once",
+        )
+        .map(|(out, _)| out)
+    }
+
+    /// Format every cluster of a document: on the JS engine with session operation `op`
+    /// (`open` keeps the session there, `once` does not), else as a Rust-side session.
+    #[allow(clippy::too_many_arguments)]
+    fn open_document(
+        &self,
+        skey: &str,
+        key: &CiteSessionKey,
+        mut engine: CiteRuntimeEngine,
+        items: &[Value],
+        clusters: &[CiteCluster],
+        uncited: &[String],
+        want_bibliography: bool,
+        op: &str,
+    ) -> Result<(CiteSessionUpdate, Backend)> {
         if engine == CiteRuntimeEngine::CiteprocJs {
             let (style_xml, default_locale) = self.styles.resolve_style(&key.style_id)?;
             let locale = key.locale.clone().unwrap_or(default_locale);
@@ -362,14 +420,27 @@ impl CiteRuntime {
                 "cap": DEFAULT_SESSION_CAP,
                 "wantBibliography": want_bibliography,
             });
-            if let Some(res) = js_session_call(self, "open", &args) {
+            if let Some(res) = js_session_call(self, op, &args) {
                 match res.and_then(|raw| parse_out(&raw)) {
                     Ok(out) => {
-                        self.sessions.insert(skey, Backend::Js);
-                        return Ok(out.into_update(CiteRuntimeEngine::CiteprocJs));
+                        return Ok((out.into_update(CiteRuntimeEngine::CiteprocJs), Backend::Js));
                     }
-                    Err(err) if session_error_kind(&err) == Some(CiteSessionErrorKind::Bad) => {
+                    // A page script from before `once` existed answers "unknown session
+                    // operation" (ZN_SESSION_BAD): format in Rust instead.
+                    Err(err)
+                        if session_error_kind(&err) == Some(CiteSessionErrorKind::Bad)
+                            && !format!("{err:#}").contains("unknown session operation") =>
+                    {
                         return Err(err);
+                    }
+                    Err(err) if citeproc_failure_falls_back(&err) => {
+                        // The engine failed (not the style): asking it again for every edit
+                        // would fail the same way, so this document uses Hayagriva until it is
+                        // re-opened.
+                        log::warn!(
+                            "citeproc-js could not format the document ({err:#}); using Hayagriva for it instead"
+                        );
+                        engine = CiteRuntimeEngine::Hayagriva;
                     }
                     Err(err) => {
                         log::warn!(
@@ -401,8 +472,7 @@ impl CiteRuntime {
                 .map(|c| s.texts.get(&c.id).cloned().unwrap_or_default())
                 .collect(),
         );
-        self.sessions.insert(skey, Backend::Full(Box::new(s)));
-        Ok(out)
+        Ok((out, Backend::Full(Arc::new(Mutex::new(s)))))
     }
 
     /// Insert, edit or move one cluster. `pre` / `post` are the clusters before and after it
@@ -432,7 +502,9 @@ impl CiteRuntime {
                 });
                 self.js_op(&skey, "update", &args)
             }
-            Backend::Full(mut s) => {
+            Backend::Full(shared) => {
+                let mut guard = lock_full(&shared);
+                let mut s = guard.clone();
                 let known: HashSet<&str> = s.clusters.iter().map(|c| c.id.as_str()).collect();
                 for (id, _) in pre.iter().chain(post) {
                     if !known.contains(id.as_str()) {
@@ -465,7 +537,7 @@ impl CiteRuntime {
                 s.clusters = order;
                 merge_items(&mut s.items, items);
                 let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
-                self.sessions.put_full(&skey, *s);
+                *guard = s;
                 Ok(out)
             }
         }
@@ -491,7 +563,9 @@ impl CiteRuntime {
                 });
                 self.js_op(&skey, "remove", &args)
             }
-            Backend::Full(mut s) => {
+            Backend::Full(shared) => {
+                let mut guard = lock_full(&shared);
+                let mut s = guard.clone();
                 let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 let old = std::mem::take(&mut s.clusters);
                 let (next, removed) = match order {
@@ -519,7 +593,7 @@ impl CiteRuntime {
                 };
                 s.clusters = next;
                 let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
-                self.sessions.put_full(&skey, *s);
+                *guard = s;
                 Ok(out)
             }
         }
@@ -540,10 +614,12 @@ impl CiteRuntime {
                     json!({ "key": skey, "items": csl, "wantBibliography": want_bibliography });
                 self.js_op(&skey, "updateItems", &args)
             }
-            Backend::Full(mut s) => {
+            Backend::Full(shared) => {
+                let mut guard = lock_full(&shared);
+                let mut s = guard.clone();
                 merge_items(&mut s.items, items);
                 let out = self.full_session_pass(key, &mut s, Vec::new(), want_bibliography)?;
-                self.sessions.put_full(&skey, *s);
+                *guard = s;
                 Ok(out)
             }
         }
@@ -557,7 +633,7 @@ impl CiteRuntime {
                 let out = self.js_op(&skey, "bibliography", &json!({ "key": skey }))?;
                 Ok(out.bibliography.unwrap_or_default())
             }
-            Backend::Full(s) => Ok(s.bibliography.clone()),
+            Backend::Full(s) => Ok(lock_full(&s).bibliography.clone()),
         }
     }
 
@@ -573,12 +649,13 @@ impl CiteRuntime {
                 }
                 let raw = js_session_call(self, "citations", &json!({ "key": skey }))
                     .ok_or_else(missing)?
-                    .inspect_err(|e| self.forget_if_gone(&skey, e))?;
+                    .map_err(|e| self.session_failed(&skey, e))?;
                 let out: Out = serde_json::from_str(&raw)?;
                 Ok(out.ids.into_iter().zip(out.citations).collect())
             }
-            Backend::Full(s) => Ok(s
-                .clusters
+            Backend::Full(s) => {
+                let s = lock_full(&s);
+                Ok(s.clusters
                 .iter()
                 .map(|c| {
                     (
@@ -586,7 +663,8 @@ impl CiteRuntime {
                         s.texts.get(&c.id).cloned().unwrap_or_default(),
                     )
                 })
-                .collect()),
+                .collect())
+            }
         }
     }
 
@@ -595,6 +673,12 @@ impl CiteRuntime {
         let skey = key.as_string();
         match self.sessions.remove(&skey) {
             Some(Backend::Js) => {
+                // Only a running engine holds the session (a restarted one starts empty).
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(worker) = self.live_citeproc_worker() {
+                    let _ = worker.session_call("close", json!({ "key": skey }).to_string());
+                }
+                #[cfg(target_arch = "wasm32")]
                 let _ = js_session_call(self, "close", &json!({ "key": skey }));
                 true
             }
@@ -606,15 +690,22 @@ impl CiteRuntime {
     fn js_op(&self, skey: &str, op: &str, args: &Value) -> Result<CiteSessionUpdate> {
         let raw = js_session_call(self, op, args)
             .ok_or_else(missing)?
-            .inspect_err(|e| self.forget_if_gone(skey, e))?;
+            .map_err(|e| self.session_failed(skey, e))?;
         Ok(parse_out(&raw)?.into_update(CiteRuntimeEngine::CiteprocJs))
     }
 
-    /// The JS side drops a session on any failure except a malformed request.
-    fn forget_if_gone(&self, skey: &str, err: &anyhow::Error) {
-        if session_error_kind(err) != Some(CiteSessionErrorKind::Bad) {
+    /// The JS side drops a session on any failure except a malformed request. When the engine
+    /// itself failed (worker restarted, request stopped by the time limit, ...), the session is
+    /// gone too: report it missing so the caller re-opens the document, which falls back to
+    /// Hayagriva if the engine keeps failing.
+    fn session_failed(&self, skey: &str, err: anyhow::Error) -> anyhow::Error {
+        if session_error_kind(&err) != Some(CiteSessionErrorKind::Bad) {
             self.sessions.remove(skey);
         }
+        if session_error_kind(&err).is_none() && citeproc_failure_falls_back(&err) {
+            return anyhow!("ZN_SESSION_MISSING: the citation engine was restarted ({err:#})");
+        }
+        err
     }
 
     fn full_session_pass(
@@ -629,8 +720,13 @@ impl CiteRuntime {
             .iter()
             .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
             .collect();
-        let (texts, bibliography) =
-            self.format_document(s.engine, &key.style_id, &s.items, &id_lists, key.format)?;
+        let (texts, bibliography, engine_used) = self.format_document_with_engine(
+            s.engine,
+            &key.style_id,
+            &s.items,
+            &id_lists,
+            key.format,
+        )?;
         let mut changes = Vec::new();
         let mut next = HashMap::with_capacity(texts.len());
         for (index, (c, text)) in s.clusters.iter().zip(texts).enumerate() {
@@ -645,13 +741,6 @@ impl CiteRuntime {
         }
         s.texts = next;
         s.bibliography = bibliography;
-        let engine_used = match s.engine {
-            CiteRuntimeEngine::CiteprocJs if self.citeproc_available() => {
-                CiteRuntimeEngine::CiteprocJs
-            }
-            CiteRuntimeEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
-            _ => CiteRuntimeEngine::Hayagriva,
-        };
         Ok(CiteSessionUpdate {
             engine_used,
             changes,
