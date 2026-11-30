@@ -84,6 +84,22 @@ WEB_CRATE_DIR="$GPUI_RS_ROOT/crates/zn-gpui-web"
 if [ -z "$OUT_DIR" ]; then
   OUT_DIR="$GPUI_RS_ROOT/dist/$TARGET"
 fi
+CITEPROC_JS_DIR="$GPUI_RS_ROOT/crates/zn-cite-runtime/js"
+
+# citeproc-js ships with the web build (found the same way as the desktop bundle). Fail early.
+CITEPROC_SRC=""
+for candidate in \
+  "${ZN_CITEPROC_JS:-}" \
+  "$REPO_ROOT/core/node_modules/citeproc/citeproc_commonjs.js"; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+    CITEPROC_SRC="$candidate"
+    break
+  fi
+done
+if [ -z "$CITEPROC_SRC" ]; then
+  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or run 'bun install' in core/)." >&2
+  exit 1
+fi
 PKG_DIR="$OUT_DIR/pkg"
 SQLITE_OUT_DIR="$OUT_DIR/sqlite"
 
@@ -148,6 +164,15 @@ done
 for asset in index.html bootstrap.js extension-bridge.js; do
   cp "$WEB_CRATE_DIR/$asset" "$OUT_DIR/$asset"
 done
+
+# citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
+# module/require and installs __znFormatItems / __znFormatDocument, plus __znSession for
+# per-document sessions). Same text as the desktop.
+cat "$CITEPROC_JS_DIR/citeproc_wrap_head.js" "$CITEPROC_SRC" \
+  "$CITEPROC_JS_DIR/citeproc_wrap_tail.js" "$CITEPROC_JS_DIR/citeproc_helpers.js" \
+  "$CITEPROC_JS_DIR/citeproc_session.js" \
+  > "$OUT_DIR/citeproc-web.js"
+echo "[build-wasm-app] Staged citeproc-web.js ($(wc -c < "$OUT_DIR/citeproc-web.js" | tr -d '[:space:]') bytes)"
 
 if [ "$TARGET" = "extension" ]; then
   cp "$WEB_CRATE_DIR/index.html" "$OUT_DIR/library.html"

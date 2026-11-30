@@ -24,7 +24,7 @@ flowchart LR
     end
     subgraph rt["gpui-rs runtime & service crates"]
       svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
-      cite["zn-cite-runtime : Hayagriva CSL + QuickJS citeproc-js fallback"]
+      cite["zn-cite-runtime : citeproc-js on QuickJS (default) + Hayagriva"]
       wasm["zn-wasm-runtime : Wasmtime 50 plugins + QuickJS translators"]
     end
     app --- state
@@ -58,7 +58,7 @@ flowchart LR
   host -->|"embeds zn-connector + zn-db"| db
 
   subgraph web["Browser WebAssembly edition (zn-gpui-web)"]
-    wui["Same gpui-rs UI + hayro + hayagriva via gpui_web + gpui_wgpu"]
+    wui["Same gpui-rs UI + hayro + citeproc-js (page JS engine, hayagriva fallback) via gpui_web + gpui_wgpu"]
     wdb[("@sqlite.org/sqlite-wasm")]
     wui --> wdb
   end
@@ -99,7 +99,7 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
 | `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero Connector & BBT server (port 23119), zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
-| `zn-cite-runtime` | Dual-engine CSL formatting: pure-Rust `hayagriva` fast path (~5.5 ms warm APA 7th) with embedded QuickJS-NG (`rquickjs`) `citeproc-js` fallback for arbitrary custom CSL XML styles |
+| `zn-cite-runtime` | Dual-engine CSL formatting: `citeproc-js` (Zotero's engine) on a warm embedded QuickJS-NG (`rquickjs`) worker is the default (`CiteRuntimeEngine::CiteprocJs`); on `wasm32` the same glue runs `citeproc-js` on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`); pure-Rust `hayagriva` (~5.5 ms warm APA 7th) is the fallback when citeproc is missing or fails, or when chosen in Settings. Shipped JS is precompiled to keyed QuickJS bytecode at packaging (`zinc-gpui --precompile-js`) |
 | `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
 | `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM |
@@ -146,7 +146,7 @@ GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUB
 
 ## Browser WebAssembly edition (`zn-gpui-web`)
 
-`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, and the full desktop interface.
+`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva` (fallback), and the full desktop interface. Citations use `citeproc-js` in both editions: the web build ships `citeproc-web.js` (built by `build-wasm-app.*` from `citeproc_commonjs.js` plus the same glue file the desktop QuickJS worker uses, `zn-cite-runtime/js/citeproc_helpers.js`), `zn-cite-runtime` calls it through `wasm-bindgen`, and falls back to `hayagriva` per call if it is absent or throws.
 
 - As a standalone web page, it runs a read-only demo library.
 - Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges database queries to either the browser's OPFS SQLite library or the native messaging host.

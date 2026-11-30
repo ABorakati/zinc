@@ -40,7 +40,12 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 hayro = "0.8"
-rquickjs = { version = "0.9", features = ["array-buffer"] }
+rquickjs = { version = "0.15", features = ["array-buffer"] }
+# Unicode collation (CLDR data compiled in) for citeproc-js sorting on the desktop QuickJS engine.
+icu_collator = "2.1"
+icu_locale_core = "2.1"
+# V8 (rusty_v8, prebuilt static library) for citeproc-js on desktop; see zn-cite-runtime `v8`.
+v8 = { version = "150.4.0", default-features = false, features = ["use_custom_libcxx"] }
 wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"

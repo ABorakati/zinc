@@ -24,10 +24,10 @@ claude mcp add --transport http zotero-next-http --scope user http://127.0.0.1:2
 **stdio** (works with the app closed; it opens the library file directly, and the database's write-ahead logging lets it coexist with the running app):
 
 ```
-claude mcp add zotero-next --scope user -- bun <repo>/core/scripts/mcp-stdio.ts --db <path-to>/library.sqlite
+claude mcp add zotero-next --scope user -- <path-to>/zinc-gpui --mcp-stdio
 ```
 
-Replace `<repo>` with your checkout of the Zinc source and `<path-to>/library.sqlite` with your library file (by default the file listed under [Folders](first-run.md#folders); **Settings > Files and folders > Library location** shows the real path). Use the full path to `bun` if it is not on your `PATH`. Register only one of the two under a given name.
+Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Tools added by plugins are only available over HTTP, while the app is running. Register only one of the two under a given name.
 
 The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers and rejects any request with a browser `Origin` that is not its own, as a guard against DNS rebinding. Non-browser clients send no `Origin` and are fine. There is no token on this server, so anything on your computer that can reach port 23120 can use it.
 

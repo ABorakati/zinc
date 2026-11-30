@@ -1,0 +1,3 @@
+
+    globalThis.CSL = module.exports;
+})();

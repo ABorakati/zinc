@@ -21,10 +21,10 @@ Everything in the screenshots on this page comes from a demo library of well-kno
 
 ## Why Zinc
 
-- **A name of its own.** The project was called Zotero Next. Zotero is a trademark of the Corporation for Digital Scholarship, so the app needed a name that is not Zotero's.
-- **Zn.** Zn is the chemical symbol for zinc, and ZN was already the project's short name. It still is, in its settings and environment variables.
-- **Zinc keeps iron from rusting.** It is the metal used to galvanise iron. The entire application is written in Rust on GPUI, and its job is to keep your library in good shape.
-- **It keeps the Z.** The name still sits next to Zotero.
+- **A name of its own.** The project started as Zotero Next. Zotero is a trademark of the Corporation for Digital Scholarship, so the app needed a name of its own.
+- **Zn.** Zn is the chemical symbol for zinc, and ZN was already the project's short name. You will still see it in settings.
+- **Zinc keeps iron from rusting.** Galvanised steel has a coat of zinc. This Zinc is written in the Rust programming language, and its job is to keep your library in good shape.
+- **It keeps the Z**, so it still sits next to Zotero in an alphabetical list.
 
 ## What is different
 
@@ -55,20 +55,20 @@ Start-up is nearly 3 times faster to a window and 25 times faster to a usable li
 
 ### Works with the app closed
 
-- **Save references from Chrome or Edge.** The browser connector fork talks to a small pure-Rust native host, so pages, PDFs and references are saved straight into your library with the app closed. They sync the next time it runs. A popup under the toolbar button picks the collection, removes or cancels a save, and opens the item in the app.
-- **Browse your library in a browser tab.** The connector opens the same pure-Rust GPUI interface, compiled to WebAssembly, on your library through the same host. You can search it and change items, collections, tags and notes there. PDFs open there with `hayro`, and annotations made there are saved. EPUBs and web snapshots open in Zotero's reader in a new tab. The host refuses sync, integration and anything that acts on the computer or names a local file.
-- **Cite in Word.** The Word add-in reads your library file directly and read-only. Searching, inserting citations and building a bibliography work with the app closed. The app starts only if you click **Open in Zinc** on a cited item, and that opens the item's PDF, EPUB or snapshot in Zinc's reader, or selects the item in the list when it has no file.
-- **Ask an agent.** The library's MCP server also runs over stdio against the library file with the app closed.
+- **Save references from Chrome or Edge.** Click the Zinc button on a journal page and the paper, its PDF and its details go into your library, even when Zinc is not running. A small popup under the button lets you pick the collection, undo the save or open the paper. Zinc syncs what you saved the next time you start it.
+- **Browse your library in a browser tab.** Right-click the same button to open your whole library in a tab. You can search it, edit items, collections, tags and notes, and read PDFs and add highlights. It is the same app, running in the browser. EPUBs and saved web pages open in a new tab. To keep your computer safe, the tab cannot sync, start other programs or open files on your disk.
+- **Cite in Word.** The Word add-in reads your library itself, so you can search it, insert citations and build the bibliography without starting Zinc. Zinc opens only when you click **Open in Zinc** on a citation, to show you the paper.
+- **Ask an AI assistant.** An assistant such as Claude can search and read your library with Zinc closed.
 
 ### Built-in MCP for AI agents
 
-The library has an MCP server in the core, with no plug-in to install. An agent such as Claude Code can search metadata, notes and PDF full text, read items and annotations, organise collections and tags, and format bibliographies in any CSL style. The Word add-in has its own MCP server, so an agent can also read and edit the citations in an open document. Neither server is reachable from other computers. See [MCP for AI agents](#mcp-for-ai-agents). No MCP server was found in the Zotero 10 install.
+Zinc has a built-in connection for AI assistants (an MCP server), so there is nothing extra to install. Connect Claude Code or another assistant and ask it to find papers, read your notes, highlights and PDFs, sort items into collections, add tags, or format a reference list in any style. The Word add-in has its own connection, so an assistant can also check and fix the citations in the document you have open. Both accept connections only from your own computer. Setup is in [MCP for AI agents](#mcp-for-ai-agents). Zotero 10 has nothing like it built in.
 
 ### Still your Zotero library
 
-It imports your Zotero data folder (read only), keeps in step with a local Zotero or with zotero.org, runs Zotero's own translators, and works with the official Zotero Connector. Better BibTeX-style citation keys and auto-export, and ZotMoov-style file storage, are built in.
+Zinc copies your Zotero data folder without changing it, then keeps in step with a local Zotero or with your zotero.org account. You can switch between the two apps, or use both. It saves from journal sites with Zotero's own translators and works with the official Zotero Connector. Citation keys with automatic `.bib` export (as in Better BibTeX) and your own attachment folder (as in ZotMoov) come built in, so you need neither plugin.
 
-It is not a full replacement yet: existing Zotero XPI plugins must be ported to Zinc's sandboxed WebAssembly plugin format, there is no LibreOffice or Google Docs integration, and on Linux and macOS there is no Word add-in or closed-app connector yet. The [feature comparison](#feature-comparison-with-zotero-10) lists every difference.
+Zinc cannot replace Zotero for everyone yet. Zotero plugins have to be rewritten before they run in Zinc, there is no LibreOffice or Google Docs support, and on Linux and macOS the Word add-in and saving with the app closed are still missing. The [feature comparison](#feature-comparison-with-zotero-10) lists every difference.
 
 ## Contents
 
@@ -93,7 +93,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 - **The pure-Rust app** is `gpui-rs/`. It is a Cargo workspace built directly on [Zed's GPUI](https://www.gpui.rs) (`gpui` 1.30), with no Bun or Node runtime required at runtime. The same Rust UI codebase compiles to a native desktop executable (`zn-gpui-app` -> `zinc-gpui`) and to the browser WebAssembly edition (`zn-gpui-web` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`).
 - **The shared Rust core** is `core/native/`. Its crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`) are linked directly into `zinc-gpui` with zero-copy in-process calls, while `zn-services` serves the local HTTP API, MCP endpoint, Zotero Connector port, and background sync.
-- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.8` rasterizes PDFs and extracts text/structure (no PDFium DLL); pure-Rust `hayagriva` formats standard CSL styles in milliseconds with an embedded QuickJS-NG (`rquickjs`) `citeproc-js` fallback for any custom CSL style and Zotero web translators; and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
+- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.8` rasterizes PDFs and extracts text/structure (no PDFium DLL); citations and bibliographies come from `citeproc-js`, the CSL engine Zotero itself uses, running in an embedded QuickJS-NG runtime (`rquickjs`) that also runs the Zotero web translators, in the browser edition citeproc-js runs on the page's own JavaScript engine, and the pure-Rust `hayagriva` engine is the fallback, selectable in Settings; and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
 - **Legacy frontend**: `gpui-ui/` is the earlier Bun/SolidJS/GPUIX desktop frontend, kept in the repository alongside the TypeScript `core/` reference implementation and test suites.
 
 ## Features
@@ -107,19 +107,19 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 ### PDF reader
 
-- A pure-Rust native reader on `hayro 0.8` (no PDFium binary required): fit-width, fit-page, spreads, rotate, full-document search, thumbnails and outline, dark and sepia page tints, and printing.
+- Fit to width or page, two-page spreads, rotation, search across the whole document, thumbnails and outline, dark and sepia page tints, and printing.
 - **Annotations**: highlight, underline, note, ink, image and eraser, with colours, tags and comments. They are stored in the library, so they sync.
 - **Hover a citation** such as `[3]` or "Vaswani et al., 2017" to see the reference: title, details and abstract, with **Add to library** (or **Open in library**) and a full-text lookup. Click to pin the card.
 - **Hover "Figure 2" or "Table 3"** to see the figure itself, its caption and its page, with **Go to figure**.
 - **Hover an entry in the bibliography** to see where the paper cites it, with the surrounding sentences.
 - **Side panels** for the paper's **References** (the resolved bibliography, with a filter), **Figures & Tables** (thumbnails; click to jump) and **Supplementary** files, next to Outline, Thumbnails and Annotations.
-- **Reading view**: a pure-Rust reflowed article layout built from the PDF in under a millisecond (`0.46 ms`), with your own font (Source Serif 4, Literata, the system font, or any font installed on the computer), size, spacing, width and theme. Each font and theme button previews itself. Figures and tables stay in place as cards, and citations and figure mentions are links, with **Back** to return.
+- **Reading view**: the paper reflowed into one column in under a millisecond, in your own font (Source Serif 4, Literata, the system font, or any font installed on the computer), size, spacing, width and theme. Each font and theme button previews itself. Figures and tables stay in place as cards, and citations and figure mentions are links, with **Back** to return.
 - Page tools: delete and rotate pages.
 
 ### Notes and web
 
 - A rich note editor (child notes and standalone notes), and "add note from annotations".
-- Web tabs for saved snapshots and EPUB books (via `wry` native web views, created lazily on demand).
+- Saved web pages and EPUB books open in tabs.
 
 ### Sync and storage
 
@@ -129,8 +129,8 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 ### Getting references in and out
 
-- **Zotero's translators, built in**: add from a URL, import and export in any format a Zotero translator handles (executed in an embedded QuickJS-NG runtime). RIS, BibTeX, CSL JSON, EndNote XML, PubMed, Zotero RDF and MODS also have fast native Rust importers.
-- **Fast citation engine**: pure-Rust `hayagriva` formats standard CSL styles in milliseconds (5.5 ms warm APA 7th), with an embedded QuickJS-NG `citeproc-js` fallback for any custom CSL XML style.
+- **Zotero's translators, built in**: add a paper from its web address, and import or export any format a Zotero translator handles. RIS, BibTeX, CSL JSON, EndNote XML, PubMed, Zotero RDF and MODS also have faster importers of their own.
+- **Citations in any style**: citations and bibliographies come from citeproc-js, the same engine Zotero uses, so they match what Zotero produces. Any CSL style file works, including your journal's own.
 
 ### Better BibTeX
 
@@ -153,10 +153,10 @@ Built in, no plugin to install:
 
 ### Around the app
 
-- **Sandboxed WebAssembly plugins**: embedded Wasmtime host (`zinc:plugin@0.1.0`) with **Install Plugin…** (`.znplugin`, `.zip`, or plugin folder), toggle switches, and two-step **Uninstall** directly in Settings > Plugins and the Plugin Manager modal.
+- **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it.
 - **Word add-in** with a sidebar and its own MCP server.
-- **Browser connector**: the Zotero connector port (23119), or a native-messaging fork of the connector backed by a pure-Rust host (`zn-connector-host`) that works even when the app is closed, with a save popup and your library in a browser tab.
-- **MCP server** in the core, so AI agents can search and manage the library.
+- **Browser connector**: the official Zotero Connector works while Zinc is open, and the Zinc Connector also saves with the app closed, with a save popup and your library in a browser tab.
+- **A connection for AI assistants** (MCP), so an assistant can search and organise your library.
 - A per-user **Windows installer** with **signed auto-update**, an **AppImage** and tarball for Linux, a **disk image** for macOS, crash logging and versioned database migrations.
 
 ## Screenshots
@@ -174,11 +174,11 @@ The sidebar in the first screenshot shows coloured collections with icons, a pin
 
 ## Benchmarks
 
-Start-up, memory, search, citation and PDF speed, measured on one Windows 11 x64 machine. Numbers move from run to run on a busy machine (the ranges below show by how much), so read them as a guide, not a promise.
+How long Zinc takes to open, search and show a PDF, and how much memory it uses, timed on one Windows 11 computer. Times vary between runs on a busy machine, and the ranges show by how much, so treat them as a guide.
 
 ### Zinc against Zotero 10
 
-The same library in both programs: a copy of a real library with 12,454 top-level items (82 collections, 36,051 tags; ~28.5k rows counting attachments and notes). Zotero is the installed **Zotero 10.0.7** (Windows x64) on a copy of its own data folder; Zinc is the pure-Rust `gpui-rs` `--release` build (`zinc-gpui.exe`) on a copy of the same library. Three runs of each, the app closed between runs, results shown as **median (range)**.
+Both apps opened a copy of the same real library: 12,454 papers in 82 collections, with 36,051 tags (about 28,500 entries counting attachments and notes). Zotero is **Zotero 10.0.7** as installed on Windows; Zinc is its release build. Each test ran three times with the app closed in between, and the table shows the **middle result (range)**.
 
 | Measure | Zotero 10.0.7 | Zinc |
 | --- | --- | --- |
@@ -188,7 +188,7 @@ The same library in both programs: a copy of a real library with 12,454 top-leve
 | Processes | 3 | 1 |
 | Search through the local API, common word (3.4k to 5.1k hits) | 1872 ms (1823 to 1890) | 106 ms (95 to 372) |
 | Search through the local API, specific term (77 to 550 hits) | 1957 ms (1940 to 1967) | 2 ms (2 to 15) |
-| Search through the local API, FTS5 full-text (543 hits) | 2036 ms (1926 to 2043) | 37 ms (36 to 63) |
+| Search through the local API, full text of notes and PDFs (543 hits) | 2036 ms (1926 to 2043) | 37 ms (36 to 63) |
 | Program folder | 241 MB | 62 MB |
 | Library database | 175 MB | 399 MB |
 
@@ -203,24 +203,24 @@ The same library in both programs: a copy of a real library with 12,454 top-leve
 
 ### Zinc on its own
 
-Pure-Rust `zn-bench` (`--release`) measurements on the 12,454-item / 82-collection / 36,051-tag library copy, plus the release WebAssembly build (`zn-gpui-web`):
+Zinc's own benchmark tool, on the same library copy, plus the browser edition:
 
 | Measure | Result |
 | --- | --- |
-| Standalone executable (`zinc-gpui.exe`) | 53.0 MB (program folder ~62 MB with fonts and icons) |
+| Program file (`zinc-gpui.exe`) | 53.0 MB (program folder ~62 MB with fonts and icons) |
 | Window on screen (cold / warm median) | 698 ms cold / 630 ms warm (range 609 to 698 ms) |
-| Private RAM / Working set (median) | 194 MB private (190 to 196 MB) / 261 MB working set (259 to 264 MB) |
-| Initial 200-item page load | 8.0 ms |
+| Memory: Zinc's own / total in use (median) | 194 MB private (190 to 196 MB) / 261 MB working set (259 to 264 MB) |
+| Show the first 200 items | 8.0 ms |
 | Group by year (62 buckets) | 70.0 ms |
-| Citation format, pure-Rust Hayagriva APA 7th (warm) | 5.5 ms (QuickJS `citeproc-js` fallback: 146 ms APA / 40 ms Vancouver) |
-| PDF open + word extract (`hayro 0.8`, 3 pages) | 4.0 ms |
-| PDF page rasterize at 2× HiDPI (`1224×1584`, `hayro 0.8`) | 15.9 ms |
-| Reading View structured reflow (pure Rust) | 0.46 ms (down from 5 to 6 s with the JS document worker) |
-| Refs / figures / citations analysis | 1.1 ms |
+| Format a short reference list (warm) | citeproc-js, the default: 146 ms APA, 40 ms Vancouver. Hayagriva, the fallback: 5.5 ms APA |
+| Open a 3-page PDF and read out its words | 4.0 ms |
+| Draw one PDF page for a high-resolution screen (1224×1584) | 15.9 ms |
+| Reflow a paper for the reading view | 0.46 ms (5 to 6 s in Zinc's earlier JavaScript build) |
+| Find a paper's references, figures and citations | 1.1 ms |
 | Full-document PDF search | 0.07 ms |
-| Browser WebAssembly bundle (`zn-gpui-web`, `--release`) | 30.7 MB raw / 10.4 MB gzip |
+| Browser edition download | 30.7 MB raw / 10.4 MB gzip |
 
-Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 MB`). The browser WebAssembly bundle (`zn-gpui-web`) includes its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM, and the full desktop UI compiled from the same Rust codebase.
+Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earlier JavaScript build used. The browser edition is one 10.4 MB download (30.7 MB unpacked) with the fonts (Arabic and Hebrew included), icons, PDF reader, citation engine, database and the whole desktop interface inside.
 
 *How measured:* run `cargo run --release -p zn-bench -- --db <path-to-library-COPY.sqlite> --exe target/release/zinc-gpui.exe` inside `gpui-rs/`. `zn-bench` refuses to touch a live library database and runs all benchmarks against an isolated copy.
 
@@ -233,8 +233,8 @@ Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 
 | Library, collections and sub-collections | ✅ | ✅ | Collection colours, icons, pins and sections are extras, kept locally and not synced. |
 | Saved searches | ✅ | ⚠️ | Work locally and import from Zotero. They do not sync to zotero.org. |
 | Tags, tag colours, automatic tags | ✅ | ✅ | |
-| PDF reader and annotations | ✅ | ⚠️ | Pure-Rust `hayro 0.8` renderer: highlight, underline, note, ink, image, eraser. Zotero 10 also has a Text annotation tool, which Zinc does not. Printing a PDF from Zinc does not include reader annotations. |
-| Reading view (reflowed article) | ✅ | ✅ | Zotero 10 has a Reading Mode button for PDFs and web snapshots. Zinc reflows PDFs in pure Rust (0.46 ms) with figures and tables as cards, and reference and citation cards. |
+| PDF reader and annotations | ✅ | ⚠️ | Highlight, underline, note, ink, image and eraser. Zotero 10 also has a Text annotation tool, which Zinc does not. Printing a PDF from Zinc leaves out the annotations. |
+| Reading view (reflowed article) | ✅ | ✅ | Zotero 10 has a Reading Mode button for PDFs and web snapshots. Zinc reflows PDFs in under a millisecond, with figures and tables as cards and previews for references and citations. |
 | Read Aloud | ✅ | ❌ | Zotero 10: text-to-speech with local voices; its online voices need a Zotero login. |
 | Notes | ✅ | ✅ | Rich editor, child and standalone notes. |
 | Attachments and notes under items in the list | ✅ | ✅ | A twisty opens child rows, in Cards and in the Classic table. |
@@ -245,8 +245,8 @@ Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 
 | LibreOffice plugin | ✅ | ❌ | Zotero 10 ships the LibreOffice extension. Not planned for Zinc. |
 | Google Docs | ✅ | ❌ | Zotero 10 handles Google Docs through the browser connector (the install has the integration code); not tested end to end, so unverified. Not planned for Zinc. |
 | Browser connector | ✅ | ✅ | Works with the official connector on port 23119, or with the native-messaging fork, which also opens your library in a browser tab where you can edit it. |
-| Translators, import and export | ✅ | ✅ | Zotero's own translators (in QuickJS-NG), plus native Rust importers for common formats. |
-| Citation styles | ✅ | ✅ | Pure-Rust `hayagriva` CSL engine (5.5 ms) with embedded QuickJS-NG `citeproc-js` fallback for any CSL style. |
+| Translators, import and export | ✅ | ✅ | Zotero's own translators, plus faster built-in importers for common formats. |
+| Citation styles | ✅ | ✅ | Any CSL style, formatted by citeproc-js as in Zotero, in the desktop app and the browser edition. |
 | Drag citations into other apps | ✅ | ✅ | Drop items on Word, a browser or an email to insert the Quick Copy text; Shift gives a citation instead of a bibliography entry. Windows only in Zinc. |
 | Institutional access for PDFs | ✅ | ✅ | Zotero 10 uses library proxy settings. Zinc adds a sign-in window for OpenAthens, Shibboleth and library proxies, and keeps the session between runs. |
 | Better BibTeX | ⚠️ | ✅ | In Zotero it is a third-party plugin. Zotero 10 has a Citation Key field, but no key formulas, pinned keys or auto-export were found in its own files. Built in here: keys, exports, auto-export, endpoints. |
@@ -256,7 +256,7 @@ Private RAM is **4.1× lower** than the earlier Bun AOT build (`194 MB` vs `791 
 | Duplicate detection and merge | ✅ | ✅ | |
 | My Publications | ✅ | ✅ | |
 | Group libraries | ✅ | ⚠️ | Synced through zotero.org: sidebar section, collections, items, tags and adding items. Not yet for group Trash, saved searches or a local-Zotero route. |
-| Plugins and extensions | ✅ | ⚠️ | Sandboxed `zinc:plugin@0.1.0` WebAssembly plugins hosted in Wasmtime with Install/Uninstall in Settings and the Plugin Manager; existing Zotero XPI plugins must be ported. |
+| Plugins and extensions | ✅ | ⚠️ | Zinc has its own sandboxed plugins, installed and removed in Settings. Zotero plugins have to be rewritten for Zinc first. |
 | macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage and tarball) and macOS (disk image). The Word add-in, the closed-app connector, auto-update and the Find Full Text sign-in window are Windows only. For Zotero 10 this is unverified: the install checked here is the Windows build. |
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: an HTTP API on the Zotero Connector port, off by default (a preference turns it on). Zinc: the core's HTTP API on port 23120 and connector port 23119. |
@@ -289,7 +289,7 @@ An agent with a shell, such as Claude Code, can install Zinc on any of the three
 
 ### The browser edition
 
-Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `30.7 MB` raw / `10.4 MB` gzip WebAssembly bundle containing its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 233 Lucide icons, `hayro`, `hayagriva`, SQLite WASM and the full desktop UI. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
+Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `30.7 MB` raw / `10.4 MB` gzip WebAssembly bundle containing its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 233 Lucide icons, `hayro`, `hayagriva` (fallback), SQLite WASM and the full desktop UI, plus a `citeproc-web.js` file (about 1 MB, `citeproc-js` with the shared formatting glue) that the page loads before the app starts. Like the desktop edition, the browser edition formats citations with `citeproc-js` and falls back to `hayagriva` if that file is missing or fails. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
 
 ## First run
 
@@ -303,11 +303,11 @@ The choice is saved. You can pick another library later under Settings, Files an
 
 ## The Word add-in
 
-An add-in for desktop Word (.NET Framework 4.8) with a ribbon tab and a side panel for your library. It inserts live, Zotero-compatible citation fields and a bibliography using the same citation styles as the app, and it can refresh them. It can edit a citation (locator, prefix, suffix, several items), split or merge citations, edit the bibliography, and shows the full reference in a popup beside the cursor.
+An add-in for Word on Windows puts your library in a side panel. Search for a paper, click it, and the add-in inserts the citation and keeps the bibliography up to date in your chosen style. You can add page numbers, a prefix or a suffix, cite several papers together, split or merge citations, and edit the bibliography. Rest the cursor on a citation to see the full reference. The citations use the same field format as Zotero's Word plugin.
 
 **It works with the app closed.** The add-in reads your library file directly, in read-only mode. The app is only started on demand, when you click **Open in Zinc** on a cited item.
 
-It also runs a small **MCP server** so an AI agent can read the open document and manage its citations. Install it with the installer's "Word add-in" component, or build it from `word/` (see [`CONTRIBUTING.md`](CONTRIBUTING.md)). Details are in the [Word add-in guide](docs/user-guide/word.md).
+It also runs a small **MCP server** so an AI agent can read the open document and manage its citations. It needs desktop Word on Windows and .NET Framework 4.8. Install it with the installer's "Word add-in" component, or build it from `word/` (see [`CONTRIBUTING.md`](CONTRIBUTING.md)). Details are in the [Word add-in guide](docs/user-guide/word.md).
 
 ## The browser connector
 
@@ -393,7 +393,7 @@ Zinc stands on other people's work.
 - **[Zotero](https://www.zotero.org)**: the data model and schema, the translators and translation framework, the connector protocol, and the web reader and note editor. Zotero is a project of the Corporation for Digital Scholarship.
 - **[Zed](https://zed.dev) GPUI** (`gpui-unofficial`, `gpui_web`, `gpui_wgpu`): the pure-Rust GPU UI framework powering both the desktop app and the WebAssembly browser edition.
 - **[hayro](https://github.com/LaurenzV/hayro)**: pure-Rust PDF parsing, text extraction and 2× HiDPI page rendering.
-- **[hayagriva](https://github.com/typst/hayagriva)** and **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (via **[rquickjs](https://github.com/DelSkayn/rquickjs)** / QuickJS-NG): CSL citation formatting and Zotero translator execution.
+- **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (via **[rquickjs](https://github.com/DelSkayn/rquickjs)** / QuickJS-NG) and **[hayagriva](https://github.com/typst/hayagriva)**: CSL citation formatting (citeproc-js by default, hayagriva as the fallback) and Zotero translator execution.
 - **[Wasmtime](https://wasmtime.dev)**: WebAssembly component runtime powering sandboxed `zinc:plugin@0.1.0` plugins.
 - **[wry](https://github.com/tauri-apps/wry)** and **[rusqlite](https://github.com/rusqlite/rusqlite)**: native OS web views and embedded SQLite with FTS5.
 - **[Better BibTeX](https://retorque.re/zotero-better-bibtex/)** and **[ZotMoov](https://github.com/wileyyugioh/zotmoov)**: the concepts behind citation keys, auto-export and file moving.

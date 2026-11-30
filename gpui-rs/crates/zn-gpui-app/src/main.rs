@@ -132,6 +132,58 @@ fn build_titlebar_options() -> TitlebarOptions {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
+    // to QuickJS bytecode (plus a V8 startup snapshot of citeproc-js when built with V8) and
+    // exit. Runs before logging, windowing and any library access.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--precompile-js") {
+            let (Some(dir), None) = (args.next(), args.next()) else {
+                eprintln!("usage: zinc-gpui --precompile-js <vendor-dir>");
+                std::process::exit(2);
+            };
+            match zn_wasm_runtime::precompile_vendor_js(std::path::Path::new(&dir)) {
+                Ok(summary) => {
+                    print!("{summary}");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("precompile-js failed: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    // MCP over stdio: AI apps that launch a command (rather than connect to a URL) start
+    // `zinc-gpui --mcp-stdio [library.sqlite]`. Serves the library on stdin/stdout without a
+    // window, so it works while Zinc is closed, and exits when the AI app closes the pipe.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--mcp-stdio") {
+            let path = match (args.next(), args.next()) {
+                (Some(p), None) => std::path::PathBuf::from(p),
+                (None, None) => match zn_ui_state::default_user_db_path() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("zinc-gpui --mcp-stdio: no library found; pass its path");
+                        std::process::exit(2);
+                    }
+                },
+                _ => {
+                    eprintln!("usage: zinc-gpui --mcp-stdio [library.sqlite]");
+                    std::process::exit(2);
+                }
+            };
+            // stdout carries the protocol, so nothing else may print there.
+            match zn_mcp::mcp::stdio::run_stdio_db(&path.to_string_lossy()) {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("zinc-gpui --mcp-stdio: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");
@@ -336,6 +388,17 @@ fn main() {
                         state_poll.update(cx, |st, cx| st.poll_service_events(cx));
                     });
                 }
+            })
+            .detach();
+
+            // Warm citeproc-js up for the default citation style once launch work has settled,
+            // so the first Copy Citation / Create Bibliography does not wait for it.
+            let state_warm = app_state.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                let _ = cx.update(|cx| state_warm.update(cx, |st, _| st.prewarm_citations()));
             })
             .detach();
 

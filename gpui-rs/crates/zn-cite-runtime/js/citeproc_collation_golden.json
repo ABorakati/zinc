@@ -1,0 +1,1632 @@
+{
+  "items": [
+    {
+      "id": "ITEM0000",
+      "type": "book",
+      "title": "Collected works 0",
+      "author": [
+        {
+          "family": "Øberg",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2000
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0001",
+      "type": "book",
+      "title": "Collected works 1",
+      "author": [
+        {
+          "family": "Author18",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2001
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0002",
+      "type": "book",
+      "title": "Collected works 2",
+      "author": [
+        {
+          "family": "Ssang",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2002
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0003",
+      "type": "book",
+      "title": "Collected works 3",
+      "author": [
+        {
+          "family": "Author19",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2003
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0004",
+      "type": "book",
+      "title": "Collected works 4",
+      "author": [
+        {
+          "family": "O'Brien",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2004
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0005",
+      "type": "book",
+      "title": "Collected works 5",
+      "author": [
+        {
+          "family": "Author15",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2005
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0006",
+      "type": "book",
+      "title": "Collected works 6",
+      "author": [
+        {
+          "family": "Author1",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2006
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0007",
+      "type": "book",
+      "title": "Collected works 7",
+      "author": [
+        {
+          "family": "Author9",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2007
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0008",
+      "type": "book",
+      "title": "Collected works 8",
+      "author": [
+        {
+          "family": "Author17",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2008
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0009",
+      "type": "book",
+      "title": "Collected works 9",
+      "author": [
+        {
+          "family": "Author2",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2009
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0010",
+      "type": "book",
+      "title": "Collected works 10",
+      "author": [
+        {
+          "family": "Author46",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2010
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0011",
+      "type": "book",
+      "title": "Collected works 11",
+      "author": [
+        {
+          "family": "Author37",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2011
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0012",
+      "type": "book",
+      "title": "Collected works 12",
+      "author": [
+        {
+          "family": "Author3",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2012
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0013",
+      "type": "book",
+      "title": "Collected works 13",
+      "author": [
+        {
+          "family": "Celik",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2013
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0014",
+      "type": "book",
+      "title": "Collected works 14",
+      "author": [
+        {
+          "family": "Muller",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2014
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0015",
+      "type": "book",
+      "title": "Collected works 15",
+      "author": [
+        {
+          "family": "Author27",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2015
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0016",
+      "type": "book",
+      "title": "Collected works 16",
+      "author": [
+        {
+          "family": "Author30",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2016
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0017",
+      "type": "book",
+      "title": "Collected works 17",
+      "author": [
+        {
+          "family": "Author31",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2017
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0018",
+      "type": "book",
+      "title": "Collected works 18",
+      "author": [
+        {
+          "family": "Author5",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2018
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0019",
+      "type": "book",
+      "title": "Collected works 19",
+      "author": [
+        {
+          "family": "Author36",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2019
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0020",
+      "type": "book",
+      "title": "Collected works 20",
+      "author": [
+        {
+          "family": "Author33",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2000
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0021",
+      "type": "book",
+      "title": "Collected works 21",
+      "author": [
+        {
+          "family": "Author23",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2001
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0022",
+      "type": "book",
+      "title": "Collected works 22",
+      "author": [
+        {
+          "family": "Lukas",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2002
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0023",
+      "type": "book",
+      "title": "Collected works 23",
+      "author": [
+        {
+          "family": "Author28",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2003
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0024",
+      "type": "book",
+      "title": "Collected works 24",
+      "author": [
+        {
+          "family": "Obrien",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2004
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0025",
+      "type": "book",
+      "title": "Collected works 25",
+      "author": [
+        {
+          "family": "Zoë",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2005
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0026",
+      "type": "book",
+      "title": "Collected works 26",
+      "author": [
+        {
+          "family": "Author38",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2006
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0027",
+      "type": "book",
+      "title": "Collected works 27",
+      "author": [
+        {
+          "family": "Author42",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2007
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0028",
+      "type": "book",
+      "title": "Collected works 28",
+      "author": [
+        {
+          "family": "Author13",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2008
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0029",
+      "type": "book",
+      "title": "Collected works 29",
+      "author": [
+        {
+          "family": "Mueller",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2009
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0030",
+      "type": "book",
+      "title": "Collected works 30",
+      "author": [
+        {
+          "family": "Author43",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2010
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0031",
+      "type": "book",
+      "title": "Collected works 31",
+      "author": [
+        {
+          "family": "Abel",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2011
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0032",
+      "type": "book",
+      "title": "Collected works 32",
+      "author": [
+        {
+          "family": "Author10",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2012
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0033",
+      "type": "book",
+      "title": "Collected works 33",
+      "author": [
+        {
+          "family": "Author35",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2013
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0034",
+      "type": "book",
+      "title": "Collected works 34",
+      "author": [
+        {
+          "family": "Author14",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2014
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0035",
+      "type": "book",
+      "title": "Collected works 35",
+      "author": [
+        {
+          "family": "Ångström",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2015
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0036",
+      "type": "book",
+      "title": "Collected works 36",
+      "author": [
+        {
+          "family": "Author25",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2016
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0037",
+      "type": "book",
+      "title": "Collected works 37",
+      "author": [
+        {
+          "family": "Zoe",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2017
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0038",
+      "type": "book",
+      "title": "Collected works 38",
+      "author": [
+        {
+          "family": "Author45",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2018
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0039",
+      "type": "book",
+      "title": "Collected works 39",
+      "author": [
+        {
+          "family": "Author41",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2019
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0040",
+      "type": "book",
+      "title": "Collected works 40",
+      "author": [
+        {
+          "family": "zimmermann",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2000
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0041",
+      "type": "book",
+      "title": "Collected works 41",
+      "author": [
+        {
+          "family": "Zimmermann",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2001
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0042",
+      "type": "book",
+      "title": "Collected works 42",
+      "author": [
+        {
+          "family": "Author26",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2002
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0043",
+      "type": "book",
+      "title": "Collected works 43",
+      "author": [
+        {
+          "family": "Author20",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2003
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0044",
+      "type": "book",
+      "title": "Collected works 44",
+      "author": [
+        {
+          "family": "Author44",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2004
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0045",
+      "type": "book",
+      "title": "Collected works 45",
+      "author": [
+        {
+          "family": "Author47",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2005
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0046",
+      "type": "book",
+      "title": "Collected works 46",
+      "author": [
+        {
+          "family": "Smith",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2006
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0047",
+      "type": "book",
+      "title": "Collected works 47",
+      "author": [
+        {
+          "family": "Author50",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2007
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0048",
+      "type": "book",
+      "title": "Collected works 48",
+      "author": [
+        {
+          "family": "Author39",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2008
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0049",
+      "type": "book",
+      "title": "Collected works 49",
+      "author": [
+        {
+          "family": "smith",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2009
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0050",
+      "type": "book",
+      "title": "Collected works 50",
+      "author": [
+        {
+          "family": "Author49",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2010
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0051",
+      "type": "book",
+      "title": "Collected works 51",
+      "author": [
+        {
+          "family": "Author40",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2011
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0052",
+      "type": "book",
+      "title": "Collected works 52",
+      "author": [
+        {
+          "family": "Author34",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2012
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0053",
+      "type": "book",
+      "title": "Collected works 53",
+      "author": [
+        {
+          "family": "Author22",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2013
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0054",
+      "type": "book",
+      "title": "Collected works 54",
+      "author": [
+        {
+          "family": "Müller",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2014
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0055",
+      "type": "book",
+      "title": "Collected works 55",
+      "author": [
+        {
+          "family": "Łukasz",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2015
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0056",
+      "type": "book",
+      "title": "Collected works 56",
+      "author": [
+        {
+          "family": "Ibanez",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2016
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0057",
+      "type": "book",
+      "title": "Collected works 57",
+      "author": [
+        {
+          "family": "Author8",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2017
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0058",
+      "type": "book",
+      "title": "Collected works 58",
+      "author": [
+        {
+          "family": "Çelik",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2018
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0059",
+      "type": "book",
+      "title": "Collected works 59",
+      "author": [
+        {
+          "family": "Author12",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2019
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0060",
+      "type": "book",
+      "title": "Collected works 60",
+      "author": [
+        {
+          "family": "de la Cruz",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2000
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0061",
+      "type": "book",
+      "title": "Collected works 61",
+      "author": [
+        {
+          "family": "Author4",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2001
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0062",
+      "type": "book",
+      "title": "Collected works 62",
+      "author": [
+        {
+          "family": "van Gogh",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2002
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0063",
+      "type": "book",
+      "title": "Collected works 63",
+      "author": [
+        {
+          "family": "ßeta",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2003
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0064",
+      "type": "book",
+      "title": "Collected works 64",
+      "author": [
+        {
+          "family": "Author29",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2004
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0065",
+      "type": "book",
+      "title": "Collected works 65",
+      "author": [
+        {
+          "family": "Author48",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2005
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0066",
+      "type": "book",
+      "title": "Collected works 66",
+      "author": [
+        {
+          "family": "Author11",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2006
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0067",
+      "type": "book",
+      "title": "Collected works 67",
+      "author": [
+        {
+          "family": "Angstrom",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2007
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0068",
+      "type": "book",
+      "title": "Collected works 68",
+      "author": [
+        {
+          "family": "Élise",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2008
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0069",
+      "type": "book",
+      "title": "Collected works 69",
+      "author": [
+        {
+          "family": "Elise",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2009
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0070",
+      "type": "book",
+      "title": "Collected works 70",
+      "author": [
+        {
+          "family": "Author21",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2010
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0071",
+      "type": "book",
+      "title": "Collected works 71",
+      "author": [
+        {
+          "family": "Author16",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2011
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0072",
+      "type": "book",
+      "title": "Collected works 72",
+      "author": [
+        {
+          "family": "Author6",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2012
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0073",
+      "type": "book",
+      "title": "Collected works 73",
+      "author": [
+        {
+          "family": "Ibáñez",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2013
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0074",
+      "type": "book",
+      "title": "Collected works 74",
+      "author": [
+        {
+          "family": "Äbel",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2014
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0075",
+      "type": "book",
+      "title": "Collected works 75",
+      "author": [
+        {
+          "family": "Author24",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2015
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0076",
+      "type": "book",
+      "title": "Collected works 76",
+      "author": [
+        {
+          "family": "Vance",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2016
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0077",
+      "type": "book",
+      "title": "Collected works 77",
+      "author": [
+        {
+          "family": "Oberg",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2017
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0078",
+      "type": "book",
+      "title": "Collected works 78",
+      "author": [
+        {
+          "family": "Delacroix",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2018
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0079",
+      "type": "book",
+      "title": "Collected works 79",
+      "author": [
+        {
+          "family": "Author32",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2019
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ITEM0080",
+      "type": "book",
+      "title": "Collected works 80",
+      "author": [
+        {
+          "family": "Author7",
+          "given": "Ann"
+        }
+      ],
+      "publisher": "Example Press",
+      "issued": {
+        "date-parts": [
+          [
+            2000
+          ]
+        ]
+      }
+    }
+  ],
+  "order": [
+    "Abel",
+    "Äbel",
+    "Angstrom",
+    "Ångström",
+    "Author1",
+    "Author2",
+    "Author3",
+    "Author4",
+    "Author5",
+    "Author6",
+    "Author7",
+    "Author8",
+    "Author9",
+    "Author10",
+    "Author11",
+    "Author12",
+    "Author13",
+    "Author14",
+    "Author15",
+    "Author16",
+    "Author17",
+    "Author18",
+    "Author19",
+    "Author20",
+    "Author21",
+    "Author22",
+    "Author23",
+    "Author24",
+    "Author25",
+    "Author26",
+    "Author27",
+    "Author28",
+    "Author29",
+    "Author30",
+    "Author31",
+    "Author32",
+    "Author33",
+    "Author34",
+    "Author35",
+    "Author36",
+    "Author37",
+    "Author38",
+    "Author39",
+    "Author40",
+    "Author41",
+    "Author42",
+    "Author43",
+    "Author44",
+    "Author45",
+    "Author46",
+    "Author47",
+    "Author48",
+    "Author49",
+    "Author50",
+    "Celik",
+    "Çelik",
+    "de la Cruz",
+    "Delacroix",
+    "Élise",
+    "Elise",
+    "Ibáñez",
+    "Ibanez",
+    "Lukas",
+    "Łukasz",
+    "Mueller",
+    "Muller",
+    "Müller",
+    "Øberg",
+    "Oberg",
+    "O’Brien",
+    "Obrien",
+    "Smith",
+    "smith",
+    "Ssang",
+    "ßeta",
+    "van Gogh",
+    "Vance",
+    "zimmermann",
+    "Zimmermann",
+    "Zoë",
+    "Zoe"
+  ],
+  "expected": {
+    "citations": [
+      "(Abel, 2011; Äbel, 2014; Angstrom, 2007; Ångström, 2015; Author1, 2006; Author2, 2009; Author3, 2012; Author4, 2001; Author5, 2018; Author6, 2012; Author7, 2000; Author8, 2017; Author9, 2007; Author10, 2012; Author11, 2006; Author12, 2019; Author13, 2008; Author14, 2014; Author15, 2005; Author16, 2011; Author17, 2008; Author18, 2001; Author19, 2003; Author20, 2003; Author21, 2010; Author22, 2013; Author23, 2001; Author24, 2015; Author25, 2016; Author26, 2002; Author27, 2015; Author28, 2003; Author29, 2004; Author30, 2016; Author31, 2017; Author32, 2019; Author33, 2000; Author34, 2012; Author35, 2013; Author36, 2019; Author37, 2011; Author38, 2006; Author39, 2008; Author40, 2011; Author41, 2019; Author42, 2007; Author43, 2010; Author44, 2004; Author45, 2018; Author46, 2010; Author47, 2005; Author48, 2005; Author49, 2010; Author50, 2007; Celik, 2013; Çelik, 2018; de la Cruz, 2000; Delacroix, 2018; Élise, 2008; Elise, 2009; Ibáñez, 2013; Ibanez, 2016; Lukas, 2002; Łukasz, 2015; Mueller, 2009; Muller, 2014; Müller, 2014; Øberg, 2000; Oberg, 2017; O’Brien, 2004; Obrien, 2004; Smith, 2006; smith, 2009; Ssang, 2002; ßeta, 2003; van Gogh, 2002; Vance, 2016; zimmermann, 2000; Zimmermann, 2001; Zoë, 2005; Zoe, 2017)"
+    ],
+    "bibliography": "Abel, A. (2011). Collected works 31. Example Press.\nÄbel, A. (2014). Collected works 74. Example Press.\nAngstrom, A. (2007). Collected works 67. Example Press.\nÅngström, A. (2015). Collected works 35. Example Press.\nAuthor1, A. (2006). Collected works 6. Example Press.\nAuthor2, A. (2009). Collected works 9. Example Press.\nAuthor3, A. (2012). Collected works 12. Example Press.\nAuthor4, A. (2001). Collected works 61. Example Press.\nAuthor5, A. (2018). Collected works 18. Example Press.\nAuthor6, A. (2012). Collected works 72. Example Press.\nAuthor7, A. (2000). Collected works 80. Example Press.\nAuthor8, A. (2017). Collected works 57. Example Press.\nAuthor9, A. (2007). Collected works 7. Example Press.\nAuthor10, A. (2012). Collected works 32. Example Press.\nAuthor11, A. (2006). Collected works 66. Example Press.\nAuthor12, A. (2019). Collected works 59. Example Press.\nAuthor13, A. (2008). Collected works 28. Example Press.\nAuthor14, A. (2014). Collected works 34. Example Press.\nAuthor15, A. (2005). Collected works 5. Example Press.\nAuthor16, A. (2011). Collected works 71. Example Press.\nAuthor17, A. (2008). Collected works 8. Example Press.\nAuthor18, A. (2001). Collected works 1. Example Press.\nAuthor19, A. (2003). Collected works 3. Example Press.\nAuthor20, A. (2003). Collected works 43. Example Press.\nAuthor21, A. (2010). Collected works 70. Example Press.\nAuthor22, A. (2013). Collected works 53. Example Press.\nAuthor23, A. (2001). Collected works 21. Example Press.\nAuthor24, A. (2015). Collected works 75. Example Press.\nAuthor25, A. (2016). Collected works 36. Example Press.\nAuthor26, A. (2002). Collected works 42. Example Press.\nAuthor27, A. (2015). Collected works 15. Example Press.\nAuthor28, A. (2003). Collected works 23. Example Press.\nAuthor29, A. (2004). Collected works 64. Example Press.\nAuthor30, A. (2016). Collected works 16. Example Press.\nAuthor31, A. (2017). Collected works 17. Example Press.\nAuthor32, A. (2019). Collected works 79. Example Press.\nAuthor33, A. (2000). Collected works 20. Example Press.\nAuthor34, A. (2012). Collected works 52. Example Press.\nAuthor35, A. (2013). Collected works 33. Example Press.\nAuthor36, A. (2019). Collected works 19. Example Press.\nAuthor37, A. (2011). Collected works 11. Example Press.\nAuthor38, A. (2006). Collected works 26. Example Press.\nAuthor39, A. (2008). Collected works 48. Example Press.\nAuthor40, A. (2011). Collected works 51. Example Press.\nAuthor41, A. (2019). Collected works 39. Example Press.\nAuthor42, A. (2007). Collected works 27. Example Press.\nAuthor43, A. (2010). Collected works 30. Example Press.\nAuthor44, A. (2004). Collected works 44. Example Press.\nAuthor45, A. (2018). Collected works 38. Example Press.\nAuthor46, A. (2010). Collected works 10. Example Press.\nAuthor47, A. (2005). Collected works 45. Example Press.\nAuthor48, A. (2005). Collected works 65. Example Press.\nAuthor49, A. (2010). Collected works 50. Example Press.\nAuthor50, A. (2007). Collected works 47. Example Press.\nCelik, A. (2013). Collected works 13. Example Press.\nÇelik, A. (2018). Collected works 58. Example Press.\nde la Cruz, A. (2000). Collected works 60. Example Press.\nDelacroix, A. (2018). Collected works 78. Example Press.\nÉlise, A. (2008). Collected works 68. Example Press.\nElise, A. (2009). Collected works 69. Example Press.\nIbáñez, A. (2013). Collected works 73. Example Press.\nIbanez, A. (2016). Collected works 56. Example Press.\nLukas, A. (2002). Collected works 22. Example Press.\nŁukasz, A. (2015). Collected works 55. Example Press.\nMueller, A. (2009). Collected works 29. Example Press.\nMuller, A. (2014). Collected works 14. Example Press.\nMüller, A. (2014). Collected works 54. Example Press.\nØberg, A. (2000). Collected works 0. Example Press.\nOberg, A. (2017). Collected works 77. Example Press.\nO’Brien, A. (2004). Collected works 4. Example Press.\nObrien, A. (2004). Collected works 24. Example Press.\nSmith, A. (2006). Collected works 46. Example Press.\nsmith, A. (2009). Collected works 49. Example Press.\nSsang, A. (2002). Collected works 2. Example Press.\nßeta, A. (2003). Collected works 63. Example Press.\nvan Gogh, A. (2002). Collected works 62. Example Press.\nVance, A. (2016). Collected works 76. Example Press.\nzimmermann, A. (2000). Collected works 40. Example Press.\nZimmermann, A. (2001). Collected works 41. Example Press.\nZoë, A. (2005). Collected works 25. Example Press.\nZoe, A. (2017). Collected works 37. Example Press."
+  }
+}

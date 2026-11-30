@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Run citeproc-js on V8 on desktop (QuickJS stays available and is the fallback).
+v8 = ["dep:v8"]
+
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
@@ -15,4 +19,12 @@ zn-bbt.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
-rquickjs.workspace = true
+# `allocator`: the citeproc worker counts its heap bytes (cheap memory checks).
+rquickjs = { workspace = true, features = ["allocator"] }
+icu_collator.workspace = true
+icu_locale_core.workspace = true
+v8 = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true

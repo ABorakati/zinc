@@ -8,9 +8,9 @@ import Masthead from "../components/Masthead.astro";
 import "../styles/site.css";
 
 interface Props { title?: string; description?: string; page?: "home" | "features" | "demo" | "compare" | "download" }
-const { title, description = "A fast, native reference manager for Windows, Linux and macOS that works with your Zotero library.", page } = Astro.props;
+const { title, description = "A free reference manager for Windows, Linux and macOS that opens your Zotero library in under a second, saves from your browser and cites in Word.", page } = Astro.props;
 const base = import.meta.env.BASE_URL;
-const fullTitle = title ? `${title} · Zinc` : "Zinc: your Zotero library, at native speed";
+const fullTitle = title ? `${title} · Zinc` : "Zinc: your Zotero library, open in under a second";
 ---
 <!doctype html>
 <html lang="en">

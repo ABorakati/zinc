@@ -220,11 +220,13 @@ export class CslFormatter {
 	/**
 	 * format() for repeated refreshes of one document. The citeproc engine is kept between calls (building one parses the
 	 * style, about 0.7 s for APA), and when the citations changed only a little since the last call, just the inserted,
-	 * edited and deleted ones go through citeproc, with the rest of the document as context, the way Zotero updates a
-	 * document after an edit. Only for un-numbered in-text styles (author-date: the ones whose engine is slow to build).
-	 * Anything else (numbered and note styles, item data changed, citations moved, a citation with no resolvable items,
-	 * many changes) is formatted from scratch on a new engine, exactly as format() does. Returns the same result as
-	 * format() would for the same arguments.
+	 * edited and deleted ones go through citeproc (processCitationCluster with the citations before and after as context,
+	 * the way Zotero updates a document after an edit), and citeproc reports which other citations changed with them:
+	 * renumbering, ibid./subsequent forms, disambiguation.
+	 * Some edits citeproc-js cannot apply to a kept engine (see needsFullPass); those, and anything else that is not a
+	 * small edit (item data changed, citations moved, a citation with no resolvable items, many changes), re-run every
+	 * citation in order, on the kept engine when it is in a known state, else on a new one, exactly as format() does.
+	 * Returns the same result as format() would for the same arguments.
 	 * Use it only for a formatter that serves one document; one-off previews keep using format().
 	 */
 	formatDocument(
@@ -241,39 +243,26 @@ export class CslFormatter {
 		for (const c of citations) sig.set(c.citationID, citationSig(c));
 		const resolvable = (c: DocCitation) => c.items.filter((i) => items.has(i.id));
 
-		const incremental = !!this.doc && this.doc.order.length > 0 && this.canUpdate(this.doc, citations, itemSig, sig, resolvable);
-		const st = incremental ? this.doc! : this.rebuild(citations, items, resolvable);
-		if (incremental) {
-			// incremental: process the new and edited citations in document order; deleted ones drop out of the context lists
-			st.items = items;
-			const known = new Set(st.order);
-			const todo = citations.filter((c) => !known.has(c.citationID) || st.sig.get(c.citationID) !== sig.get(c.citationID));
-			const pending = new Set(todo.filter((c) => !known.has(c.citationID)).map((c) => c.citationID));
-			const deleted = st.order.filter((cid) => !sig.has(cid));
-			// a document that only lost citations: reprocess the one after the first deletion so citeproc drops them
-			if (!todo.length && deleted.length) {
-				const at = Math.min(...deleted.map((cid) => st.order.indexOf(cid)));
-				const keep = st.order.filter((cid) => sig.has(cid));
-				const next = keep.find((cid) => st.order.indexOf(cid) > at) ?? keep[keep.length - 1];
-				const c = citations.find((x) => x.citationID === next);
-				if (c) todo.push(c);
+		let st: DocState;
+		const prev = this.doc;
+		const small = !!prev && prev.order.length > 0 && this.canUpdate(prev, citations, itemSig, sig, resolvable);
+		if (small && !this.needsFullPass(prev!, citations, items)) {
+			try {
+				st = this.update(prev!, citations, items, sig, resolvable);
+			} catch {
+				// citeproc failed on the kept engine: start over from a new one
+				st = this.rebuild(citations, items, resolvable);
 			}
-			for (const c of todo) {
-				const i = citations.indexOf(c);
-				const pre = citations.slice(0, i).map((x) => [x.citationID, x.noteIndex] as [string, number]);
-				const post = citations
-					.slice(i + 1)
-					.filter((x) => !pending.has(x.citationID))
-					.map((x) => [x.citationID, x.noteIndex] as [string, number]);
-				const [, changed] = st.engine.processCitationCluster(cluster(c, resolvable(c)), pre, post);
-				for (const [, text, cid] of changed) st.html.set(cid, text);
-				pending.delete(c.citationID);
+		} else if (prev && prev.order.length > 0) {
+			// a full pass, on the kept engine (no style parse); a new engine if that fails
+			try {
+				st = this.rebuild(citations, items, resolvable, prev.engine);
+			} catch {
+				st = this.rebuild(citations, items, resolvable);
 			}
-			for (const cid of deleted) st.html.delete(cid);
-			st.order = citations.map((c) => c.citationID);
-			st.sig = sig;
-		}
+		} else st = this.rebuild(citations, items, resolvable);
 		st.itemSig = itemSig;
+		st.uncited = wantBibliography && this.style.hasBibliography ? uncited.filter((id) => items.has(id)) : [];
 		this.doc = st;
 
 		const out = new Map<string, CitationOut>();
@@ -286,6 +275,45 @@ export class CslFormatter {
 		return { citations: out, bibliography: wantBibliography ? this.bibliography(st.engine, edits) : null };
 	}
 
+	/** The incremental step of formatDocument: process the new and edited citations in document order with their context. */
+	private update(
+		st: DocState,
+		citations: DocCitation[],
+		items: Map<string, CslItem>,
+		sig: Map<string, string>,
+		resolvable: (c: DocCitation) => DocCitationItem[],
+	): DocState {
+		st.items = items;
+		const known = new Set(st.order);
+		const todo = citations.filter((c) => !known.has(c.citationID) || st.sig.get(c.citationID) !== sig.get(c.citationID));
+		const pending = new Set(todo.filter((c) => !known.has(c.citationID)).map((c) => c.citationID));
+		const deleted = st.order.filter((cid) => !sig.has(cid));
+		// a document that only lost citations: reprocess the one after the first deletion so citeproc drops them
+		if (!todo.length && deleted.length) {
+			const at = Math.min(...deleted.map((cid) => st.order.indexOf(cid)));
+			const keep = st.order.filter((cid) => sig.has(cid));
+			const next = keep.find((cid) => st.order.indexOf(cid) > at) ?? keep[keep.length - 1];
+			const c = citations.find((x) => x.citationID === next);
+			if (c) todo.push(c);
+		}
+		for (const c of todo) {
+			const i = citations.indexOf(c);
+			const pre = citations.slice(0, i).map((x) => [x.citationID, x.noteIndex] as [string, number]);
+			const post = citations
+				.slice(i + 1)
+				.filter((x) => !pending.has(x.citationID))
+				.map((x) => [x.citationID, x.noteIndex] as [string, number]);
+			const [, changed] = st.engine.processCitationCluster(cluster(c, resolvable(c)), pre, post);
+			for (const [, text, cid] of changed) st.html.set(cid, text);
+			pending.delete(c.citationID);
+		}
+		for (const cid of deleted) st.html.delete(cid);
+		st.order = citations.map((c) => c.citationID);
+		st.sig = sig;
+		st.citations = citations.map((c) => ({ ...c, items: [...c.items] }));
+		return st;
+	}
+
 	/** Whether the kept engine can take this call incrementally: same item data, citations only inserted, edited or deleted. */
 	private canUpdate(
 		st: DocState,
@@ -294,9 +322,6 @@ export class CslFormatter {
 		sig: Map<string, string>,
 		resolvable: (c: DocCitation) => DocCitationItem[],
 	): boolean {
-		// only author-date and other un-numbered in-text styles: after some edits a kept engine numbers a numeric style's items in
-		// the wrong order, and note styles' ibid./subsequent forms were not tested. Both are cheap to rebuild (10-20 ms).
-		if (this.numbered || this.style.xclass === "note") return false;
 		for (const [id, s] of itemSig) if (st.itemSig.has(id) && st.itemSig.get(id) !== s) return false;
 		// an item that is still cited went missing: that citation changes. (An item that left with its deleted citation is the
 		// ordinary case, and stays incremental: a rebuild is ten times slower in a long document.)
@@ -315,15 +340,61 @@ export class CslFormatter {
 		return true;
 	}
 
+	/**
+	 * Edits citeproc-js does not apply correctly to a kept engine (found by replaying random edit sequences against
+	 * format(); the same rules guard the app's document sessions in zn-cite-runtime/js/citeproc_session.js):
+	 * - an item leaves the document: the disambiguation it caused in other citations stays;
+	 * - numbered and note styles: the order in which the remaining items are first cited changes (numbers are not
+	 *   reassigned; first/subsequent forms move), or any edit while uncited items are listed (numbered after the cited ones, they upset the renumbering);
+	 * - note styles: a new item (it can make other short forms ambiguous), or existing notes renumbered (a footnote
+	 *   inserted or deleted before them: their "(n 5)" back-references are redone but their disambiguation is lost).
+	 */
+	private needsFullPass(st: DocState, citations: DocCitation[], items: Map<string, CslItem>): boolean {
+		const note = this.style.xclass === "note";
+		const oldOrder = firstCited(st.citations, (id) => st.items.has(id));
+		const nowOrder = firstCited(citations, (id) => items.has(id));
+		const nowSet = new Set(nowOrder);
+		if (oldOrder.some((id) => !nowSet.has(id))) return true;
+		if (!this.numbered && !note) return false;
+		const oldSet = new Set(oldOrder);
+		// numbered styles number uncited items after the cited ones, and a kept engine renumbers wrongly around them
+		if (this.numbered && st.uncited.length) return true;
+		if (note && nowOrder.some((id) => !oldSet.has(id))) return true;
+		const kept = nowOrder.filter((id) => oldSet.has(id));
+		if (kept.some((id, i) => id !== oldOrder[i])) return true;
+		if (note) {
+			const was = new Map(st.citations.map((c) => [c.citationID, c.noteIndex]));
+			if (citations.some((c) => was.has(c.citationID) && was.get(c.citationID) !== c.noteIndex)) return true;
+		}
+		return false;
+	}
+
 	/** The style numbers its citations (citation-number), so the order of first citation decides the numbering. */
 	private get numbered(): boolean {
 		return /\bcitation-number\b/.test(this.style.xml);
 	}
 
-	/** A new engine with every citation processed in document order: format()'s way. */
-	private rebuild(citations: DocCitation[], items: Map<string, CslItem>, resolvable: (c: DocCitation) => DocCitationItem[]): DocState {
-		const st = { items } as DocState;
-		st.engine = this.newEngine((id) => st.items.get(id));
+	/**
+	 * Every citation processed in document order: format()'s way. On a new engine, or on `reuse` (the kept engine of the
+	 * previous call, reset first: no style parse) whose retrieveItem reads the DocState it was made for, so that state is
+	 * reused too.
+	 */
+	private rebuild(
+		citations: DocCitation[],
+		items: Map<string, CslItem>,
+		resolvable: (c: DocCitation) => DocCitationItem[],
+		reuse?: CiteprocEngine,
+	): DocState {
+		let st: DocState;
+		if (reuse && this.doc && this.doc.engine === reuse) {
+			st = this.doc;
+			st.items = items;
+			reuse.updateUncitedItems([]); // restoreProcessorState keeps uncited items (and their numbers)
+			reuse.restoreProcessorState([]);
+		} else {
+			st = { items } as DocState;
+			st.engine = this.newEngine((id) => st.items.get(id));
+		}
 		st.html = new Map();
 		const pre: [string, number][] = [];
 		for (const c of citations) {
@@ -335,6 +406,7 @@ export class CslFormatter {
 		}
 		st.order = citations.map((c) => c.citationID);
 		st.sig = new Map(citations.map((c) => [c.citationID, citationSig(c)]));
+		st.citations = citations.map((c) => ({ ...c, items: [...c.items] }));
 		st.itemSig = new Map();
 		return st;
 	}
@@ -460,6 +532,22 @@ interface DocState {
 	itemSig: Map<string, string>;
 	/** latest HTML per citation id */
 	html: Map<string, string>;
+	/** the citations and the uncited items given to the engine as of the last call (for needsFullPass) */
+	citations: DocCitation[];
+	uncited: string[];
+}
+
+/** Item ids in the order they are first cited (what numbered styles number by). */
+function firstCited(citations: DocCitation[], has: (id: string) => boolean): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const c of citations)
+		for (const i of c.items)
+			if (has(i.id) && !seen.has(i.id)) {
+				seen.add(i.id);
+				out.push(i.id);
+			}
+	return out;
 }
 
 function cluster(c: DocCitation, citationItems: DocCitationItem[]) {

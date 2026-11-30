@@ -8,6 +8,8 @@
 //! - Open-access PDF resolver & landing-page scraper (`fulltext_finder`).
 //! - Duplicate detection & merging (`duplicates_service`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cite_document_api;
 pub mod connector_server;
 pub mod db_watcher;
 pub mod duplicates_service;
@@ -584,6 +586,41 @@ mod tests {
     use serde_json::json;
     use zn_db::db::items::{CreateItemOptions, create_item};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    /// Both local servers format citations with the one engine the app hands over, instead of
+    /// each building its own (and its own citeproc worker).
+    #[test]
+    fn both_servers_share_the_apps_citation_engine() {
+        let app_runtime = Arc::new(zn_cite_runtime::CiteRuntime::new());
+        let mut mgr = ServicesManager::new();
+        assert!(mgr.set_cite_runtime(Arc::clone(&app_runtime)));
+        mgr.start_dual(0, 0, None).expect("start both servers");
+        let payload = json!({
+            "style": "apa",
+            "engine": "hayagriva",
+            "items": [{
+                "id": "ITEM1", "key": "ITEM1", "type": "article-journal",
+                "title": "Liver regeneration", "author": [{"family": "Smith", "given": "Ann"}],
+                "issued": {"date-parts": [[2020]]}
+            }]
+        });
+        for base in [mgr.connector_base_url(), mgr.api_base_url()] {
+            let base = base.expect("server base url");
+            let body = ureq::post(&format!("{base}/api/cite/format"))
+                .header("Content-Type", "application/json")
+                .send(payload.to_string())
+                .expect("POST /api/cite/format")
+                .body_mut()
+                .read_to_string()
+                .expect("format body");
+            let v: Value = serde_json::from_str(&body).expect("format json");
+            assert!(v["citation"].as_str().unwrap_or("").contains("Smith"), "{body}");
+        }
+        assert!(Arc::ptr_eq(mgr.ui_selection.cite_runtime(), &app_runtime));
+        assert!(!mgr.set_cite_runtime(Arc::new(zn_cite_runtime::CiteRuntime::new())));
+        assert!(Arc::ptr_eq(mgr.ui_selection.cite_runtime(), &app_runtime));
+        mgr.stop_connector();
+    }
 
     #[test]
     fn connector_server_ping_mcp_save_reveal_and_bbt() {

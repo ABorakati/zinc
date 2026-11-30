@@ -212,6 +212,19 @@ if [ -d "$TRANSLATORS_SRC" ]; then
 fi
 echo "[bundle-standalone] Staged $TRANSLATORS_COUNT translators"
 
+# 8b. Precompile shipped JavaScript (citeproc-js + translators) to QuickJS bytecode with the
+#     freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
+#     here on the packaging machine, never checked in. A failure means the binary is broken.
+echo "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
+if ! "$BUNDLE_DIR/zinc-gpui" --precompile-js "$VENDOR_DIR"; then
+  echo "Error: 'zinc-gpui --precompile-js' failed; the built binary cannot precompile its JavaScript. Refusing to package." >&2
+  exit 1
+fi
+if [ ! -f "$VENDOR_DIR/citeproc_commonjs.qbc" ]; then
+  echo "Error: vendor/citeproc_commonjs.qbc was not produced." >&2
+  exit 1
+fi
+
 # 9. Copy window icon (icon.ico)
 ICON_ICO_SRC=""
 for candidate in \

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::translator_js::run_web_translator_source;
+use crate::translator_js::run_web_translator_source_at;
 use crate::translator_js::{JsTranslatorResult, extract_embedded_metadata_fallback};
 
 /// Zotero translatorType bitmask: Import translator.
@@ -571,13 +571,14 @@ impl TranslatorCatalog {
                 .with_context(|| format!("translator not found: {translator_id}"))?;
             let source = fs::read_to_string(&meta.path)
                 .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
-            run_web_translator_source(
+            run_web_translator_source_at(
                 &source,
                 &meta.translator_id,
                 &meta.label,
                 url,
                 html,
                 allow_network,
+                Some(&meta.path),
             )
         }
         #[cfg(target_arch = "wasm32")]
@@ -616,13 +617,14 @@ impl TranslatorCatalog {
                         continue;
                     }
                 };
-                match run_web_translator_source(
+                match run_web_translator_source_at(
                     &source,
                     &meta.translator_id,
                     &meta.label,
                     url,
                     html,
                     allow_network,
+                    Some(&meta.path),
                 ) {
                     Ok(mut res) => {
                         if !res.items.is_empty() {

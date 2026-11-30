@@ -1,22 +1,45 @@
 //! Unified native Citation Engine runtime for Zinc.
 //!
 //! Combines:
-//! - Default engine: `citeproc-js` running inside native QuickJS-NG (`rquickjs` 0.9) on a
-//!   persistent warm background worker thread with LRU-cached `CSL.Engine` instances.
+//! - Default engine: `citeproc-js` on a persistent warm background worker thread with
+//!   LRU-cached `CSL.Engine` instances, running on V8 (cargo feature `v8`, see `v8_worker`) or
+//!   QuickJS-NG (`rquickjs` 0.15, always built in; `ZN_CITE_JS_ENGINE=quickjs`, and the fallback
+//!   if V8 cannot start). See [`CiteJsBackend`]. In the
+//!   browser edition (`wasm32`) the same JS glue runs in the page's own JS engine instead
+//!   (see `web_citeproc`); the page must load `citeproc-web.js` before the wasm app starts.
 //! - Secondary engine: `zn-cite` (pure-Rust Hayagriva CSL 1.0.2 processor), also used as a
-//!   graceful fallback if `citeproc_commonjs.js` is absent on disk.
+//!   graceful fallback if `citeproc_commonjs.js` is absent (on disk, or in the page).
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod collation;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod js_bytecode;
+pub mod citeproc_js;
+pub mod cite_session;
+#[cfg(not(target_arch = "wasm32"))]
+mod cite_session_qjs;
+#[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
+mod cite_session_v8;
+#[cfg(target_arch = "wasm32")]
+mod cite_session_web;
 pub mod csl_convert;
+#[cfg(not(target_arch = "wasm32"))]
+mod js_host;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs_worker;
 mod styles;
+#[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
+mod v8_worker;
+#[cfg(target_arch = "wasm32")]
+mod web_citeproc;
 
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,9 +49,15 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use cite_session::{
+    CiteCluster, CiteClusterItem, CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate,
+    ClusterChange, ClusterRef, session_error_kind,
+};
 pub use csl_convert::zotero_item_to_csl_json;
 #[cfg(not(target_arch = "wasm32"))]
-pub use quickjs_worker::compile_bytecode_cache;
+pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
+#[cfg(not(target_arch = "wasm32"))]
+pub use js_host::precompile_citeproc_files;
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
     ZOTERO_STYLES_INDEX_URL, download_and_install_repo_style, fetch_or_load_repo_index,
@@ -39,7 +68,7 @@ pub use styles::{
 
 use csl_convert::normalize_item_for_bbt;
 #[cfg(not(target_arch = "wasm32"))]
-use quickjs_worker::CiteprocWorker;
+use js_host::CiteprocHost;
 use styles::StyleRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 use styles::discover_citeproc_js;
@@ -81,14 +110,35 @@ impl ElapsedTimer {
     }
 }
 
+/// Log (once per page) that a browser citeproc-js call failed and Hayagriva took over.
+#[cfg(target_arch = "wasm32")]
+fn log_web_fallback_once(err: &anyhow::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log::warn!("citeproc-js failed in the browser ({err}); falling back to Hayagriva");
+    }
+}
+
 /// Which citation formatting backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CiteRuntimeEngine {
-    /// `citeproc-js` running on a persistent warm QuickJS-NG worker thread (default).
+    /// `citeproc-js`: a persistent warm QuickJS-NG worker thread on desktop, the page's own JS
+    /// engine in the browser (default).
     #[default]
     CiteprocJs,
     /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
     Hayagriva,
+}
+
+/// JavaScript engine running citeproc-js on desktop (ignored in the browser, which uses the
+/// page's engine). Both format identically; V8 is much faster, QuickJS is smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CiteJsBackend {
+    /// V8 (cargo feature `v8`): the desktop default when built in.
+    V8,
+    /// QuickJS-NG (`rquickjs`): always built in; the fallback if V8 cannot start.
+    QuickJs,
 }
 
 /// Output representation for formatted citations and bibliographies.
@@ -177,10 +227,15 @@ pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
 /// Thread-safe (`Send + Sync`) native citation runtime, cheap to wrap in `Arc<CiteRuntime>`.
 pub struct CiteRuntime {
     styles: StyleRegistry,
+    /// Open document citation sessions (`cite_session`).
+    sessions: cite_session::SessionRegistry,
     #[cfg(not(target_arch = "wasm32"))]
     citeproc_path: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
-    citeproc: OnceLock<Option<CiteprocWorker>>,
+    citeproc: OnceLock<Option<CiteprocHost>>,
+    /// Engine to start citeproc-js on (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    js_backend: CiteJsBackend,
 }
 
 impl Default for CiteRuntime {
@@ -194,6 +249,19 @@ impl CiteRuntime {
     /// locales. The QuickJS-NG `citeproc-js` worker thread starts lazily on first citation call
     /// so application startup stays instantaneous and uses zero JS heap until needed.
     pub fn new() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::with_js_backend(CiteJsBackend::from_env())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::with_js_backend(CiteJsBackend::QuickJs)
+        }
+    }
+
+    /// Like [`Self::new`], running citeproc-js on `backend` on desktop (QuickJS when `backend`
+    /// is not built in or fails to start). Ignored in the browser.
+    pub fn with_js_backend(backend: CiteJsBackend) -> Self {
         let styles = StyleRegistry::load();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -206,25 +274,48 @@ impl CiteRuntime {
 
             Self {
                 styles,
+                sessions: Default::default(),
                 citeproc_path,
                 citeproc: OnceLock::new(),
+                js_backend: if backend.is_built_in() {
+                    backend
+                } else {
+                    CiteJsBackend::QuickJs
+                },
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self { styles }
+            let _ = backend;
+            Self {
+                styles,
+                sessions: Default::default(),
+            }
+        }
+    }
+
+    /// Engine citeproc-js runs on, starting it if needed (`None`: citeproc-js unavailable, or
+    /// the browser edition).
+    pub fn js_backend_in_use(&self) -> Option<CiteJsBackend> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.citeproc_worker().map(CiteprocHost::backend)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn citeproc_worker(&self) -> Option<&CiteprocWorker> {
+    fn citeproc_worker(&self) -> Option<&CiteprocHost> {
         self.citeproc
             .get_or_init(|| match &self.citeproc_path {
-                Some(path) => match CiteprocWorker::spawn(path) {
+                Some(path) => match CiteprocHost::spawn(path, self.js_backend, self.v8_warm_styles()) {
                     Ok(worker) => Some(worker),
                     Err(err) => {
                         log::warn!(
-                            "failed to start QuickJS citeproc-js worker from {}: {err}; falling back to Hayagriva",
+                            "failed to start the citeproc-js worker from {}: {err}; falling back to Hayagriva",
                             path.display()
                         );
                         None
@@ -235,7 +326,78 @@ impl CiteRuntime {
             .as_ref()
     }
 
-    /// Returns `true` when `citeproc_commonjs.js` is available for QuickJS-NG formatting.
+    /// Styles whose engines the V8 cache snapshot holds prebuilt: opt-in with
+    /// `ZN_CITE_V8_WARM_SNAPSHOT=<style id>[,<style id>...]` (`1` means `apa`), each in its
+    /// default locale. Costs a few seconds once and ~30 MB of cache per APA-sized style.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn v8_warm_styles(&self) -> Vec<(String, String)> {
+        let Ok(spec) = std::env::var("ZN_CITE_V8_WARM_SNAPSHOT") else {
+            return Vec::new();
+        };
+        spec.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0" && *s != "off")
+            .filter_map(|id| {
+                let id = if id == "1" { "apa" } else { id };
+                let (xml, locale) = self.styles.resolve_style(id).ok()?;
+                Some((xml, self.styles.locale_xml(&locale).to_owned()))
+            })
+            .collect()
+    }
+
+    /// Warm up citeproc-js for `style_id` in the background so the next citation in that style is
+    /// fast: starts the worker if needed (loading the precompiled bytecode), then builds and
+    /// caches the `CSL.Engine` for the style and `locale` (`None`: the style's default locale,
+    /// which is what [`Self::format_items`] uses). Returns at once; safe to call again (an
+    /// already warm engine is reused). A format call that arrives mid-warm-up waits for the
+    /// worker and reuses the engine instead of building a second one. Logs and gives up on an
+    /// unknown style or a missing citeproc-js. No-op in the browser (the page's JS runs
+    /// citeproc-js there).
+    pub fn prewarm(self: &Arc<Self>, style_id: &str, locale: Option<&str>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.citeproc_path.is_none() {
+                return;
+            }
+            let this = Arc::clone(self);
+            let style_id = style_id.to_owned();
+            let locale = locale.map(str::to_owned);
+            let spawned = std::thread::Builder::new()
+                .name("zn-cite-prewarm".to_owned())
+                .spawn(move || {
+                    if let Err(err) = this.prewarm_blocking(&style_id, locale.as_deref()) {
+                        log::debug!("citeproc-js warm-up for '{style_id}' skipped: {err:#}");
+                    }
+                });
+            if let Err(err) = spawned {
+                log::debug!("could not start citeproc-js warm-up thread: {err}");
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (style_id, locale);
+        }
+    }
+
+    /// Start the worker (blocking) and queue the warm-up request (not waiting for it).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prewarm_blocking(&self, style_id: &str, locale: Option<&str>) -> Result<()> {
+        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let locale_xml = self.styles.locale_xml(locale.unwrap_or(&default_locale));
+        let worker = self
+            .citeproc_worker()
+            .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?;
+        worker.prewarm(&style_xml, locale_xml)
+    }
+
+    /// `CSL.Engine`s built by the worker so far (`None`: no worker); waits for queued requests.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn citeproc_engine_builds(&self) -> Option<u64> {
+        self.citeproc.get()?.as_ref().map(CiteprocHost::engine_builds)
+    }
+
+    /// Returns `true` when citeproc-js is available: `citeproc_commonjs.js` found on disk for
+    /// QuickJS-NG (desktop), or the page's `citeproc-web.js` glue present (browser).
     pub fn citeproc_available(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -243,7 +405,7 @@ impl CiteRuntime {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            false
+            web_citeproc::glue_present()
         }
     }
 
@@ -334,7 +496,27 @@ impl CiteRuntime {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = engine;
+        if engine == CiteRuntimeEngine::CiteprocJs && web_citeproc::glue_present() {
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            match web_citeproc::format_items(
+                &style_xml,
+                locale_xml,
+                &items_json,
+                "both",
+                format.as_str(),
+            ) {
+                Ok(out) => {
+                    return Ok(FormattedCitation {
+                        engine_used: CiteRuntimeEngine::CiteprocJs,
+                        citation: out.citations.into_iter().next().unwrap_or_default(),
+                        bibliography: out.bibliography,
+                        elapsed_ms: started.elapsed_ms(),
+                    });
+                }
+                Err(err) => log_web_fallback_once(&err),
+            }
+        }
 
         self.format_items_hayagriva(&style_xml, &default_locale, csl_items, format, started)
     }
@@ -373,7 +555,21 @@ impl CiteRuntime {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = engine;
+        if engine == CiteRuntimeEngine::CiteprocJs && web_citeproc::glue_present() {
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            let clusters_json = serde_json::to_string(clusters)?;
+            match web_citeproc::format_document(
+                &style_xml,
+                locale_xml,
+                &items_json,
+                &clusters_json,
+                format.as_str(),
+            ) {
+                Ok(out) => return Ok((out.citations, out.bibliography)),
+                Err(err) => log_web_fallback_once(&err),
+            }
+        }
 
         self.format_document_hayagriva(
             &style_xml,
@@ -681,55 +877,58 @@ mod tests {
 
     #[test]
     fn citeproc_js_formats_apa_journal_article() {
-        let runtime = CiteRuntime::new();
-        assert!(
-            runtime.citeproc_available(),
-            "expected core/node_modules/citeproc/citeproc_commonjs.js to load in QuickJS-NG"
-        );
+        for backend in CiteJsBackend::built_in() {
+            let runtime = CiteRuntime::with_js_backend(backend);
+            assert!(
+                runtime.citeproc_available(),
+                "expected core/node_modules/citeproc/citeproc_commonjs.js to load in QuickJS-NG"
+            );
 
-        let items = vec![sample_zotero_article()];
-        let text_out = runtime
-            .format_items(
-                CiteRuntimeEngine::CiteprocJs,
-                "apa",
-                &items,
-                CiteOutputFormat::Text,
-            )
-            .expect("citeproc-js APA text formatting should succeed");
+            let items = vec![sample_zotero_article()];
+            let text_out = runtime
+                .format_items(
+                    CiteRuntimeEngine::CiteprocJs,
+                    "apa",
+                    &items,
+                    CiteOutputFormat::Text,
+                )
+                .expect("citeproc-js APA text formatting should succeed");
 
-        assert_eq!(text_out.engine_used, CiteRuntimeEngine::CiteprocJs);
-        assert!(
-            text_out.citation.contains("Smith")
-                && text_out.citation.contains("Jones")
-                && text_out.citation.contains("2020"),
-            "unexpected APA citation: {}",
-            text_out.citation
-        );
-        assert!(
-            text_out.bibliography.contains("Smith")
-                && text_out.bibliography.contains("2020")
-                && text_out
-                    .bibliography
-                    .contains("Enhanced recovery after surgery in liver transplantation"),
-            "unexpected APA bibliography: {}",
-            text_out.bibliography
-        );
+            assert_eq!(text_out.engine_used, CiteRuntimeEngine::CiteprocJs);
+            assert_eq!(runtime.js_backend_in_use(), Some(backend), "no silent engine fallback");
+            assert!(
+                text_out.citation.contains("Smith")
+                    && text_out.citation.contains("Jones")
+                    && text_out.citation.contains("2020"),
+                "unexpected APA citation: {}",
+                text_out.citation
+            );
+            assert!(
+                text_out.bibliography.contains("Smith")
+                    && text_out.bibliography.contains("2020")
+                    && text_out
+                        .bibliography
+                        .contains("Enhanced recovery after surgery in liver transplantation"),
+                "unexpected APA bibliography: {}",
+                text_out.bibliography
+            );
 
-        // Second warm call should reuse the cached CSL.Engine and also support HTML output.
-        let html_out = runtime
-            .format_items(
-                CiteRuntimeEngine::CiteprocJs,
-                "apa",
-                &items,
-                CiteOutputFormat::Html,
-            )
-            .expect("citeproc-js APA HTML formatting should succeed");
-        assert_eq!(html_out.engine_used, CiteRuntimeEngine::CiteprocJs);
-        assert!(
-            html_out.bibliography.contains("<i>New England Journal of Medicine</i>"),
-            "expected italicized journal title in APA HTML: {}",
-            html_out.bibliography
-        );
+            // Second warm call should reuse the cached CSL.Engine and also support HTML output.
+            let html_out = runtime
+                .format_items(
+                    CiteRuntimeEngine::CiteprocJs,
+                    "apa",
+                    &items,
+                    CiteOutputFormat::Html,
+                )
+                .expect("citeproc-js APA HTML formatting should succeed");
+            assert_eq!(html_out.engine_used, CiteRuntimeEngine::CiteprocJs);
+            assert!(
+                html_out.bibliography.contains("<i>New England Journal of Medicine</i>"),
+                "expected italicized journal title in APA HTML: {}",
+                html_out.bibliography
+            );
+        }
     }
 
     #[test]
@@ -774,25 +973,27 @@ mod tests {
 
     #[test]
     fn format_document_works_with_both_engines() {
-        let runtime = CiteRuntime::new();
-        let items = vec![sample_zotero_article(), sample_zotero_book()];
-        let clusters = vec![
-            vec!["ART00001".to_owned()],
-            vec!["BOOK0001".to_owned()],
-            vec!["ART00001".to_owned(), "BOOK0001".to_owned()],
-        ];
+        for backend in CiteJsBackend::built_in() {
+            let runtime = CiteRuntime::with_js_backend(backend);
+            let items = vec![sample_zotero_article(), sample_zotero_book()];
+            let clusters = vec![
+                vec!["ART00001".to_owned()],
+                vec!["BOOK0001".to_owned()],
+                vec!["ART00001".to_owned(), "BOOK0001".to_owned()],
+            ];
 
-        for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
-            let (cites, bib) = runtime
-                .format_document(engine, "vancouver", &items, &clusters, CiteOutputFormat::Text)
-                .expect("format_document should succeed");
-            assert_eq!(cites.len(), 3);
-            assert!(cites[0].contains('1'), "engine={engine:?}, cite0={}", cites[0]);
-            assert!(cites[1].contains('2'), "engine={engine:?}, cite1={}", cites[1]);
-            assert!(
-                bib.contains("Smith") && bib.contains("Schwartz"),
-                "engine={engine:?}, bib={bib}"
-            );
+            for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+                let (cites, bib) = runtime
+                    .format_document(engine, "vancouver", &items, &clusters, CiteOutputFormat::Text)
+                    .expect("format_document should succeed");
+                assert_eq!(cites.len(), 3);
+                assert!(cites[0].contains('1'), "engine={engine:?}, cite0={}", cites[0]);
+                assert!(cites[1].contains('2'), "engine={engine:?}, cite1={}", cites[1]);
+                assert!(
+                    bib.contains("Smith") && bib.contains("Schwartz"),
+                    "engine={engine:?}, bib={bib}"
+                );
+            }
         }
     }
 
@@ -822,34 +1023,36 @@ mod tests {
 
     #[test]
     fn available_styles_and_fallback_styles_format_cleanly() {
-        let runtime = CiteRuntime::new();
-        let styles = runtime.available_styles();
-        for expected in [
-            "apa",
-            "vancouver",
-            "chicago-author-date",
-            "ieee",
-            "mla",
-            "harvard-cite-them-right",
-        ] {
-            assert!(
-                styles.iter().any(|(id, _)| id == expected),
-                "missing expected style '{expected}' in {styles:?}"
-            );
-        }
-
-        let items = vec![sample_zotero_article()];
-        for style_id in ["chicago-author-date", "ieee", "mla", "harvard-cite-them-right"] {
-            for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
-                let res = runtime
-                    .format_items(engine, style_id, &items, CiteOutputFormat::Text)
-                    .unwrap_or_else(|e| panic!("style={style_id} engine={engine:?} failed: {e}"));
-                assert!(!res.citation.is_empty(), "empty citation for {style_id} ({engine:?})");
+        for backend in CiteJsBackend::built_in() {
+            let runtime = CiteRuntime::with_js_backend(backend);
+            let styles = runtime.available_styles();
+            for expected in [
+                "apa",
+                "vancouver",
+                "chicago-author-date",
+                "ieee",
+                "mla",
+                "harvard-cite-them-right",
+            ] {
                 assert!(
-                    res.bibliography.contains("Smith"),
-                    "missing author in {style_id} ({engine:?}): {}",
-                    res.bibliography
+                    styles.iter().any(|(id, _)| id == expected),
+                    "missing expected style '{expected}' in {styles:?}"
                 );
+            }
+
+            let items = vec![sample_zotero_article()];
+            for style_id in ["chicago-author-date", "ieee", "mla", "harvard-cite-them-right"] {
+                for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+                    let res = runtime
+                        .format_items(engine, style_id, &items, CiteOutputFormat::Text)
+                        .unwrap_or_else(|e| panic!("style={style_id} engine={engine:?} failed: {e}"));
+                    assert!(!res.citation.is_empty(), "empty citation for {style_id} ({engine:?})");
+                    assert!(
+                        res.bibliography.contains("Smith"),
+                        "missing author in {style_id} ({engine:?}): {}",
+                        res.bibliography
+                    );
+                }
             }
         }
     }
@@ -947,63 +1150,65 @@ mod tests {
 
     #[test]
     fn all_catalogue_styles_format_cleanly_in_both_engines() {
-        let runtime = CiteRuntime::new();
-        let items = vec![sample_zotero_article(), sample_zotero_book()];
-        let sample_styles = [
-            "apa",
-            "vancouver",
-            "ieee",
-            "chicago-author-date",
-            "chicago-note-bibliography",
-            "nature",
-            "science",
-            "the-lancet",
-            "bmj",
-            "new-england-journal-of-medicine",
-            "jama",
-            "cell",
-            "plos-one",
-            "mla",
-            "harvard-cite-them-right",
-            "springer-basic-author-date",
-            "elsevier-vancouver",
-            "elsevier-harvard",
-            "american-chemical-society",
-            "american-institute-of-physics",
-            "american-mathematical-society",
-            "royal-society-of-chemistry",
-            "oscola",
-            "bluebook-law-review",
-            "modern-humanities-research-association",
-            "turabian-fullnote-bibliography",
-            "pnas",
-            "frontiers",
-            "mdpi",
-            "american-sociological-association",
-            "american-political-science-association",
-            "american-anthropological-association",
-            "din-1505-2",
-            "associacao-brasileira-de-normas-tecnicas",
-            "china-national-standard-gb-t-7714-2015-numeric",
-            "american-medical-association",
-        ];
+        for backend in CiteJsBackend::built_in() {
+            let runtime = CiteRuntime::with_js_backend(backend);
+            let items = vec![sample_zotero_article(), sample_zotero_book()];
+            let sample_styles = [
+                "apa",
+                "vancouver",
+                "ieee",
+                "chicago-author-date",
+                "chicago-note-bibliography",
+                "nature",
+                "science",
+                "the-lancet",
+                "bmj",
+                "new-england-journal-of-medicine",
+                "jama",
+                "cell",
+                "plos-one",
+                "mla",
+                "harvard-cite-them-right",
+                "springer-basic-author-date",
+                "elsevier-vancouver",
+                "elsevier-harvard",
+                "american-chemical-society",
+                "american-institute-of-physics",
+                "american-mathematical-society",
+                "royal-society-of-chemistry",
+                "oscola",
+                "bluebook-law-review",
+                "modern-humanities-research-association",
+                "turabian-fullnote-bibliography",
+                "pnas",
+                "frontiers",
+                "mdpi",
+                "american-sociological-association",
+                "american-political-science-association",
+                "american-anthropological-association",
+                "din-1505-2",
+                "associacao-brasileira-de-normas-tecnicas",
+                "china-national-standard-gb-t-7714-2015-numeric",
+                "american-medical-association",
+            ];
 
-        for style_id in sample_styles {
-            for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
-                let res = runtime
-                    .format_items(engine, style_id, &items, CiteOutputFormat::Text)
-                    .unwrap_or_else(|e| {
-                        panic!("style '{style_id}' with engine {engine:?} failed: {e}")
-                    });
-                assert!(
-                    !res.citation.trim().is_empty(),
-                    "empty citation for '{style_id}' ({engine:?})"
-                );
-                assert!(
-                    res.bibliography.contains("Smith"),
-                    "missing author in bibliography for '{style_id}' ({engine:?}): {}",
-                    res.bibliography
-                );
+            for style_id in sample_styles {
+                for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
+                    let res = runtime
+                        .format_items(engine, style_id, &items, CiteOutputFormat::Text)
+                        .unwrap_or_else(|e| {
+                            panic!("style '{style_id}' with engine {engine:?} failed: {e}")
+                        });
+                    assert!(
+                        !res.citation.trim().is_empty(),
+                        "empty citation for '{style_id}' ({engine:?})"
+                    );
+                    assert!(
+                        res.bibliography.contains("Smith"),
+                        "missing author in bibliography for '{style_id}' ({engine:?}): {}",
+                        res.bibliography
+                    );
+                }
             }
         }
     }
@@ -1184,5 +1389,146 @@ mod tests {
         assert!(download_and_install_repo_style("../evil").is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Regression: a long document (50 items, many clusters) formatted repeatedly used to exhaust
+    /// the QuickJS heap limit and throw `citeproc-js error: null`.
+    #[test]
+    fn citeproc_js_survives_repeated_50_item_documents() {
+        for backend in CiteJsBackend::built_in() {
+            let runtime = CiteRuntime::with_js_backend(backend);
+            if !runtime.citeproc_available() {
+                return;
+            }
+            let items: Vec<Value> = (0..50)
+                .map(|i| {
+                    json!({
+                        "key": format!("LONG{i:04}"),
+                        "itemType": if i % 5 == 0 { "book" } else { "journalArticle" },
+                        "title": format!(
+                            "A long and realistic title about subject number {i}: methods, results and open questions in the field"
+                        ),
+                        "creators": [
+                            { "creatorType": "author", "firstName": format!("Given{i}"), "lastName": format!("Family{i}") },
+                            { "creatorType": "author", "firstName": "Alan B", "lastName": format!("Coauthor{}", i * 7) },
+                            { "creatorType": "author", "firstName": "Chris", "lastName": format!("Third{}", i * 3) }
+                        ],
+                        "publicationTitle": format!("Journal of Studies Volume {}", i % 11),
+                        "publisher": "Example Press",
+                        "volume": format!("{}", 10 + i),
+                        "issue": format!("{}", 1 + i % 4),
+                        "pages": format!("{}-{}", 100 + i, 120 + i),
+                        "date": format!("{}-0{}-1{}", 1990 + (i % 33), 1 + i % 9, i % 9),
+                        "DOI": format!("10.1000/long.{i}"),
+                        "url": format!("https://example.org/articles/{i}")
+                    })
+                })
+                .collect();
+            let ids: Vec<String> = items
+                .iter()
+                .map(|v| v["key"].as_str().unwrap().to_owned())
+                .collect();
+            let clusters: Vec<Vec<String>> = (0..120)
+                .map(|c| vec![ids[c % 50].clone(), ids[(c * 7 + 3) % 50].clone()])
+                .collect();
+
+            for round in 0..3 {
+                for style in ["apa"] {
+                    let out = runtime
+                        .format_items(CiteRuntimeEngine::CiteprocJs, style, &items, CiteOutputFormat::Html)
+                        .unwrap_or_else(|e| panic!("format_items {style} round {round}: {e}"));
+                    assert_eq!(out.engine_used, CiteRuntimeEngine::CiteprocJs);
+                    assert!(out.bibliography.contains("Family49") || out.bibliography.contains("Family0"));
+                    let (cites, bib) = runtime
+                        .format_document(CiteRuntimeEngine::CiteprocJs, style, &items, &clusters, CiteOutputFormat::Html)
+                        .unwrap_or_else(|e| panic!("format_document {style} round {round}: {e}"));
+                    assert_eq!(cites.len(), clusters.len());
+                    assert!(!bib.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Warm-up racing real format calls: the worker starts once, the engine is built once, and
+    /// every call returns what a runtime that was never warmed returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_prewarm_and_format_build_one_engine_with_correct_output() {
+        for backend in CiteJsBackend::built_in() {
+            let cold = CiteRuntime::with_js_backend(backend);
+            if !cold.citeproc_available() {
+                return;
+            }
+            let items = vec![sample_zotero_article(), sample_zotero_book()];
+            let expected = cold
+                .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                .unwrap();
+            assert_eq!(expected.engine_used, CiteRuntimeEngine::CiteprocJs);
+
+            let runtime = Arc::new(CiteRuntime::with_js_backend(backend));
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let runtime = Arc::clone(&runtime);
+                    let items = items.clone();
+                    std::thread::spawn(move || {
+                        if i % 2 == 0 {
+                            runtime.prewarm("apa", None);
+                            runtime.prewarm("apa", None);
+                        }
+                        runtime
+                            .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                let got = h.join().unwrap();
+                assert_eq!(got.citation, expected.citation);
+                assert_eq!(got.bibliography, expected.bibliography);
+            }
+            // Prewarm requests are queued by their own threads; let any late one land.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert_eq!(runtime.citeproc_engine_builds(), Some(1));
+        }
+    }
+
+    /// Timing only (`--release`): `cargo test --release -p zn-cite-runtime --lib
+    /// prewarm_latency -- --ignored --nocapture`
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn prewarm_latency() {
+        for backend in CiteJsBackend::built_in() {
+            if !CiteRuntime::with_js_backend(backend).citeproc_available() {
+                return;
+            }
+            let items = vec![sample_zotero_article(), sample_zotero_book()];
+            let time_first = |runtime: &CiteRuntime| {
+                let t = Instant::now();
+                runtime
+                    .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                    .unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            for round in 0..3 {
+                let cold = time_first(&CiteRuntime::with_js_backend(backend));
+                let runtime = Arc::new(CiteRuntime::with_js_backend(backend));
+                let t = Instant::now();
+                runtime.prewarm("apa", None);
+                let call = t.elapsed().as_secs_f64() * 1e3;
+                while runtime.citeproc.get().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                while runtime.citeproc_engine_builds() != Some(1) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let warm_done = t.elapsed().as_secs_f64() * 1e3;
+                let warm = time_first(&runtime);
+                println!(
+                    "round {round}: cold first citation {cold:.1} ms | prewarm() returned in {call:.2} ms, \
+                     warm-up finished after {warm_done:.1} ms | first citation after prewarm {warm:.1} ms"
+                );
+            }
+        }
     }
 }

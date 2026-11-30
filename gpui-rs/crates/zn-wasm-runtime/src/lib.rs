@@ -68,9 +68,11 @@ pub use sandbox::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sandbox::{component_val_to_json, json_to_component_val};
+#[cfg(not(target_arch = "wasm32"))]
+pub use translator_js::{PrecompileReport, precompile_translators, precompile_vendor_js};
 pub use translator_js::{
     JsTranslatorResult, extract_embedded_metadata_fallback, is_safe_public_url,
-    run_web_translator_source,
+    run_web_translator_source, run_web_translator_source_at,
 };
 pub use translators::{
     TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB, TranslatorCatalog,

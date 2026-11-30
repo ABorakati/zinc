@@ -219,6 +219,10 @@ pub struct AppState {
     bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
     #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
+    /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
+    /// when nothing was warmed, e.g. with Hayagriva selected).
+    #[cfg(not(target_arch = "wasm32"))]
+    cite_prewarmed_style: Option<String>,
     pub cite_preview_text: String,
     pub pending_drag_out: Option<(String, String)>,
 
@@ -463,6 +467,8 @@ impl AppState {
             let ph_arc = Arc::new(Mutex::new(ph));
             let mut svcs = ServicesManager::new();
             svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
+            #[cfg(not(target_arch = "wasm32"))]
+            svcs.set_cite_runtime(Arc::clone(&cite_runtime));
             let connector_db = if is_demo { None } else { Some(db_path.clone()) };
             let _ = svcs.start_default(connector_db);
             if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -608,6 +614,8 @@ impl AppState {
             bg_hydrate_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            cite_prewarmed_style: None,
             cite_preview_text: String::new(),
             pending_drag_out: None,
             open_menu: None,
@@ -989,7 +997,7 @@ impl AppState {
                     &db_path,
                     is_demo,
                     attachments_base_dir.as_deref(),
-                    cite_runtime,
+                    Arc::clone(&cite_runtime),
                 ));
                 let _ = ph.start_enabled_plugins();
                 let plugin_host = Arc::new(Mutex::new(ph));
@@ -997,6 +1005,7 @@ impl AppState {
                 services.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(
                     &plugin_host,
                 ))));
+                services.set_cite_runtime(Arc::clone(&cite_runtime));
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = services.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -2594,6 +2603,29 @@ impl AppState {
         cx.notify();
     }
 
+    /// Warm citeproc-js up in the background for the default citation style so the first Copy
+    /// Citation / Create Bibliography of the session is fast. The app calls this a few seconds
+    /// after launch; from then on the poll loop calls it again whenever the default style (or
+    /// engine) changes. Never blocks: the work runs on the citation worker thread. Desktop only;
+    /// in the browser the page runs citeproc-js.
+    pub fn prewarm_citations(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let target = if self.cite_engine == CiteEngine::Citeproc {
+                self.cite_style.as_str()
+            } else {
+                ""
+            };
+            if self.cite_prewarmed_style.as_deref() == Some(target) {
+                return;
+            }
+            if !target.is_empty() {
+                self.cite_runtime.prewarm(target, None);
+            }
+            self.cite_prewarmed_style = Some(target.to_owned());
+        }
+    }
+
     fn cite_runtime_engine(&self) -> CiteRuntimeEngine {
         match self.cite_engine {
             CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
@@ -2953,6 +2985,11 @@ impl AppState {
             // 9. Pick up on-demand tags load (triggered only when the user opens Tags).
             if self.drain_bg_tags() {
                 should_notify = true;
+            }
+
+            // 10. Re-warm citations when the default style changes (after the launch warm-up).
+            if self.cite_prewarmed_style.is_some() {
+                self.prewarm_citations();
             }
         }
 
@@ -4208,8 +4245,10 @@ pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
     None
 }
 
+/// The library the app opens when no `--db` is given: `ZN_DB`, else `library.sqlite` in the
+/// user config dir. The path may not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
-fn default_user_db_path() -> Option<PathBuf> {
+pub fn default_user_db_path() -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_DB") {
         let trimmed = env.trim();
         if !trimmed.is_empty() {
