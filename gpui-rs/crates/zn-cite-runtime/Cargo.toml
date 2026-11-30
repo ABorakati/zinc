@@ -20,6 +20,10 @@ citeproc.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
+# Bytecode cache authentication (HMAC-SHA256 with a per-install random secret).
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
 # `allocator`: the citeproc worker counts its heap bytes (cheap memory checks).
 rquickjs = { workspace = true, features = ["allocator"] }
 icu_collator.workspace = true

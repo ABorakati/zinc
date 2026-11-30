@@ -10380,6 +10380,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "citeproc",
+ "getrandom 0.3.4",
+ "hmac",
  "icu_collator",
  "icu_locale_core",
  "js-sys",
@@ -10387,6 +10389,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
  "v8",
  "wasm-bindgen",
