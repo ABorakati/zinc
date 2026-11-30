@@ -3,7 +3,7 @@
 // Build first: `bun run build`.
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../../core/src/db";
@@ -380,87 +380,5 @@ describe("native host: translators and library-free calls", () => {
 	});
 });
 
-describe("native host: concurrent writes with a running core server", () => {
-	// Skipped: this drives the legacy TypeScript server (core/src/server.ts), which the Rust app no longer ships, and it
-	// fails on Windows runners with "database is locked". TODO: rewrite against the Rust app's server (zn-services).
-	test.skip("host saves while the app's server writes the same database", async () => {
-		const dbPath = makeLibrary("concurrent");
-		const PORT = 23138;
-		const server = Bun.spawn(["bun", join(import.meta.dir, "../../core/src/server.ts"), "--db", dbPath, "--port", String(PORT)], {
-			stdout: "ignore",
-			stderr: "ignore",
-		});
-		const base = `http://127.0.0.1:${PORT}`;
-		try {
-			for (let i = 0; i < 100; i++) {
-				try {
-					if ((await fetch(`${base}/api/collections`)).ok) break;
-				} catch {
-					await Bun.sleep(100);
-				}
-			}
-			const h = new HostClient({ ZN_DB: dbPath, ZNH_APP_PORT: String(PORT) });
-			const N = 25;
-			const before = openDb(dbPath);
-			const base0 = {
-				articles: count(before, "SELECT count(*) n FROM items WHERE item_type = 'journalArticle'"),
-				atts: count(before, "SELECT count(*) n FROM attachments"),
-				dirs: existsSync(join(ROOT, "concurrent", "storage")) ? readdirSync(join(ROOT, "concurrent", "storage")).length : 0,
-			};
-			before.close(true);
-			const serverWrites = (async () => {
-				for (let i = 0; i < N; i++) {
-					const r = await fetch(`${base}/api/items`, {
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({ data: { itemType: "book", title: `Server book ${i}` } }),
-					});
-					if (!r.ok) throw new Error(`server write ${i}: ${r.status} ${await r.text()}`);
-				}
-			})();
-			const hostWrites = (async () => {
-				for (let i = 0; i < N; i++) {
-					const id = `c${i}`;
-					const r = await h.call("saveItems", {
-						json: {
-							sessionID: `CC${i}`,
-							items: [
-								article(id, {
-									attachments: [
-										{ id: "a", title: "PDF", url: "https://x.test/a.pdf", mimeType: "application/pdf", parentItem: id },
-									],
-								}),
-							],
-						},
-					});
-					if (r.status !== 201) throw new Error(`host write ${i}: ${r.status} ${r.text}`);
-					const meta = JSON.stringify({
-						id: "a",
-						url: "https://x.test/a.pdf",
-						contentType: "application/pdf",
-						parentItemID: id,
-						title: "PDF",
-					});
-					const a = await h.call("saveAttachment", {
-						bytes: fakePdf(20000 + i),
-						headers: { "Content-Type": "application/pdf", "X-Metadata": meta },
-						query: `sessionID=CC${i}`,
-					});
-					if (a.status !== 201) throw new Error(`host attachment ${i}: ${a.status} ${a.text}`);
-				}
-			})();
-			await Promise.all([serverWrites, hostWrites]);
-			await h.close();
-			const db = openDb(dbPath);
-			expect(count(db, "SELECT count(*) n FROM items WHERE title LIKE 'Server book %'")).toBe(N);
-			expect(count(db, "SELECT count(*) n FROM items WHERE item_type = 'journalArticle'")).toBe(base0.articles + N);
-			expect(count(db, "SELECT count(*) n FROM attachments")).toBe(base0.atts + N + 0);
-			expect((db.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok");
-			expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-			db.close(true);
-			expect(readdirSync(join(ROOT, "concurrent", "storage")).length).toBe(base0.dirs + N);
-		} finally {
-			server.kill();
-		}
-	}, 120_000);
-});
+// Writing alongside the running app (its local server and this host on one library) is tested in Rust:
+// gpui-rs/crates/zn-services/tests/host_concurrency.rs.

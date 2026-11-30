@@ -67,7 +67,8 @@ request rebuilt from what was matched, with the body bytes that were parsed. A w
   `%LOCALAPPDATA%\dev.zotero-next.app\stable\library.sqlite` (the folder of the old Electrobun app, kept so existing libraries still open). If none
   exists every call answers 500 "library not found".
 * Opened with `openDb()` like the app: WAL, `busy_timeout = 5000`, the sync-outbox triggers. A save is short
-  transactions, so it interleaves safely with the running app's writes (tested against `core/src/server.ts`).
+  transactions, so it interleaves safely with the running app's writes (tested against the app's local server in
+  `gpui-rs/crates/zn-services/tests/host_concurrency.rs`).
 * `connector-host-state.json` next to the database holds (a) `lastTarget`, the collection last chosen in the
   extension's progress window, and (b) in-flight save sessions (so a host restart between `saveItems` and
   `saveAttachment` loses nothing). Several hosts (browser profiles) share it safely (atomic rename, merge).
@@ -88,6 +89,7 @@ $env:ZNH_TEST_DIR = "<folder>"   # keep the temp libraries/storage there instead
 
 They spawn the compiled exe and replay a whole save as frames: ping, getSelectedCollection, saveItems (translator
 output), saveAttachment (9 MB PDF in three chunks), updateSession, saveSingleFile, session survival across a host
-restart, last-target persistence, a >1 MB response, PDF full-text, and 25 concurrent saves while a
-`core/src/server.ts` process writes the same database (integrity and foreign-key checks afterwards). The extension
+restart, last-target persistence, a >1 MB response, and PDF full-text. Saving while the app's local server writes
+the same database is a Rust test: `cargo test --manifest-path gpui-rs/Cargo.toml -p zn-services --test host_concurrency`
+(25 saves on each side, then integrity and foreign-key checks). The extension
 side is covered by `zotero-next-connector/test/native`.

@@ -10413,6 +10413,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-connector-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zn-core",
+]
+
+[[package]]
 name = "zn-core"
 version = "0.1.0"
 dependencies = [
@@ -10600,6 +10609,7 @@ dependencies = [
  "zn-bbt",
  "zn-cite-runtime",
  "zn-connector",
+ "zn-connector-host",
  "zn-core",
  "zn-db",
  "zn-io",

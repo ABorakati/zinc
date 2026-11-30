@@ -71,6 +71,7 @@ zn-mcp = { path = "../core/native/crates/zn-mcp" }
 zn-plugin-sup = { path = "../core/native/crates/zn-plugin-sup" }
 zn-core = { path = "../core/native/crates/zn-core" }
 citeproc = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
+zn-connector-host = { path = "../core/native/crates/zn-connector-host" }
 
 [profile.dev]
 debug = 0

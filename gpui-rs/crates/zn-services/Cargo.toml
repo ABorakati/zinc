@@ -25,3 +25,12 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tiny_http.workspace = true
 ureq.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+zn-connector-host.workspace = true
+
+# Starts the app's local server and a separate browser-connector host process on one library.
+# Own `main` (no libtest harness): the test binary re-runs itself as the host process.
+[[test]]
+name = "host_concurrency"
+harness = false
