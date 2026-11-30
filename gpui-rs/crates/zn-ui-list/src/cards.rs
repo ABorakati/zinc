@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{
-    App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
+    App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
     SharedString, StatefulInteractiveElement, Styled, Window, div, list, px,
 };
 use zn_ui_state::{
-    AppState, CardDensity, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView,
-    MenuAction, ToastKind,
+    AppState, CardDensity, ChildSummary, CitationCopy, DragItemsPayload, GroupBy, ItemSummary,
+    LibraryView, MenuAction,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction, safe_truncate_chars};
 use zn_ui_theme::{
@@ -1068,21 +1068,21 @@ fn render_card_row(
                         } else {
                             vec![key_qc.clone()]
                         };
-                        st.trigger_quick_copy_drag(&keys, cx);
-                        let (plain, _) = st.format_quick_copy_payload(&keys, true);
-                        if !plain.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-                            st.toast(
-                                if keys.len() > 1 {
-                                    format!("Quick Copied {} citations", keys.len())
-                                } else {
-                                    "Quick Copied citation".into()
-                                },
-                                Some(plain),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        }
+                        let toast_title = if keys.len() > 1 {
+                            format!("Quick Copied {} citations", keys.len())
+                        } else {
+                            "Quick Copied citation".into()
+                        };
+                        st.copy_citations(
+                            CitationCopy {
+                                keys,
+                                bibliography: true,
+                                toast_title,
+                                show_text: true,
+                                start_drag: true,
+                            },
+                            cx,
+                        );
                     });
                 },
             ));

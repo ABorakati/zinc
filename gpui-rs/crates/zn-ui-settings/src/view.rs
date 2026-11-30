@@ -396,10 +396,10 @@ struct SettingsSnapshot {
 
     cite_engine: CiteEngine,
     cite_style: String,
-    cite_preview_text: String,
-    cite_preview_citation: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
     cite_preview_compare_all: bool,
+    cite_preview_active: Option<EnginePreviewOutput>,
+    cite_preview_pending: bool,
 
     reader_default_zoom: String,
     reader_appearance: String,
@@ -449,10 +449,10 @@ impl SettingsSnapshot {
             base_font_size: s.base_font_size,
             cite_engine: s.cite_engine,
             cite_style: s.cite_style.clone(),
-            cite_preview_text: s.cite_preview_text.clone(),
-            cite_preview_citation: s.cite_preview_citation.clone(),
             cite_preview_comparison: s.cite_preview_comparison.clone(),
             cite_preview_compare_all: s.cite_preview_compare_all,
+            cite_preview_active: s.cite_preview_active.clone(),
+            cite_preview_pending: s.cite_preview_pending,
             reader_default_zoom: s.reader_default_zoom.clone(),
             reader_appearance: s.reader_appearance.clone(),
             reader_scroll_mode: s.reader_scroll_mode.clone(),
@@ -543,7 +543,18 @@ impl SettingsView {
                 .with_font_size(12.5)
         });
 
-        let state_obs = cx.observe(&state, |_, _, cx| cx.notify());
+        let state_obs = cx.observe(&state, |_, state, cx| {
+            // Keep the citation preview in step with the selected item (and its edits) while the
+            // Citations section is showing. A no-op when the preview is already current.
+            let (open, section) = {
+                let s = state.read(cx);
+                (s.settings_open, SectionId::from_str_or_default(&s.settings_section))
+            };
+            if open && section == SectionId::Cite {
+                state.update(cx, |s, cx| s.ensure_cite_preview(cx));
+            }
+            cx.notify();
+        });
 
         let search_sub = cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
             match event {
@@ -685,8 +696,8 @@ impl SettingsView {
         self.state.update(cx, |s, cx| {
             s.settings_query.clear();
             s.settings_section = id.as_str().to_owned();
-            if id == SectionId::Cite && s.cite_preview_comparison.is_none() {
-                s.refresh_cite_preview();
+            if id == SectionId::Cite {
+                s.ensure_cite_preview(cx);
             }
             cx.notify();
         });
@@ -886,7 +897,7 @@ impl SettingsView {
                         let chosen_title = installed.title.clone();
                         view.state.update(cx, |s, cx| {
                             s.cite_style = chosen_id;
-                            s.refresh_cite_preview();
+                            s.refresh_cite_preview(cx);
                             s.save_prefs_now();
                             s.toast(
                                 format!("Installed \"{chosen_title}\""),
@@ -951,7 +962,7 @@ impl SettingsView {
                 let style_title = installed.title.clone();
                 self.state.update(cx, |s, cx| {
                     s.cite_style = style_id;
-                    s.refresh_cite_preview();
+                    s.refresh_cite_preview(cx);
                     s.save_prefs_now();
                     s.toast(
                         format!("Installed \"{style_title}\""),
@@ -3493,7 +3504,7 @@ impl SettingsView {
                 Box::new(move |_window, cx| {
                     state_citeproc.update(cx, |s, cx| {
                         s.cite_engine = CiteEngine::Citeproc;
-                        s.refresh_cite_preview();
+                        s.ensure_cite_preview(cx);
                         s.save_prefs_now();
                         cx.notify();
                     });
@@ -3509,7 +3520,7 @@ impl SettingsView {
                 Box::new(move |_window, cx| {
                     state_citeproc_rs.update(cx, |s, cx| {
                         s.cite_engine = CiteEngine::CiteprocRs;
-                        s.refresh_cite_preview();
+                        s.ensure_cite_preview(cx);
                         s.save_prefs_now();
                         cx.notify();
                     });
@@ -3525,7 +3536,7 @@ impl SettingsView {
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
                         s.cite_engine = CiteEngine::Hayagriva;
-                        s.refresh_cite_preview();
+                        s.ensure_cite_preview(cx);
                         s.save_prefs_now();
                         cx.notify();
                     });
@@ -3762,7 +3773,7 @@ impl SettingsView {
                                     let target = style_id.clone();
                                     st.update(cx, |s, cx| {
                                         s.cite_style = target;
-                                        s.refresh_cite_preview();
+                                        s.refresh_cite_preview(cx);
                                         s.save_prefs_now();
                                         cx.notify();
                                     });
@@ -4038,7 +4049,7 @@ impl SettingsView {
                                                 let target = use_id.clone();
                                                 st.update(cx, |s, cx| {
                                                     s.cite_style = target;
-                                                    s.refresh_cite_preview();
+                                                    s.refresh_cite_preview(cx);
                                                     s.save_prefs_now();
                                                     cx.notify();
                                                 });
@@ -4334,6 +4345,9 @@ impl SettingsView {
         let style_category = matched.map(|s| s.category.as_str()).unwrap_or("author-date");
         let compare_all = snap.cite_preview_compare_all;
         let state_toggle = self.state.clone();
+        let updating = compare_all
+            && snap.cite_preview_pending
+            && snap.cite_preview_comparison.is_some();
 
         let header = div()
             .flex()
@@ -4370,7 +4384,10 @@ impl SettingsView {
                             _ => BadgeTone::Muted,
                         },
                         theme,
-                    )),
+                    ))
+                    .when(updating, |d| {
+                        d.child(status_badge("Updating…", BadgeTone::Muted, theme))
+                    }),
             )
             .child(
                 button(
@@ -4392,9 +4409,7 @@ impl SettingsView {
                 .on_click(move |_ev, _window, cx| {
                     state_toggle.update(cx, |s, cx| {
                         s.cite_preview_compare_all = !s.cite_preview_compare_all;
-                        if s.cite_preview_comparison.is_none() {
-                            s.refresh_cite_preview();
-                        }
+                        s.ensure_cite_preview(cx);
                         cx.notify();
                     });
                 }),
@@ -4407,7 +4422,9 @@ impl SettingsView {
         };
 
         let body: Div = if compare_all {
-            if let Some(cmp) = &snap.cite_preview_comparison {
+            if snap.cite_preview_pending && snap.cite_preview_comparison.is_none() {
+                preview_note("Formatting with all three engines…", theme)
+            } else if let Some(cmp) = &snap.cite_preview_comparison {
                 div()
                     .flex()
                     .flex_row()
@@ -4467,21 +4484,17 @@ impl SettingsView {
                         )
                         .on_click(move |_ev, _window, cx| {
                             state_run.update(cx, |s, cx| {
-                                s.refresh_cite_preview();
+                                s.refresh_cite_preview(cx);
                                 cx.notify();
                             });
                         }),
                     )
             }
         } else {
-            let active_out: Option<&EnginePreviewOutput> =
-                snap.cite_preview_comparison.as_ref().map(|cmp| match snap.cite_engine {
-                    CiteEngine::Citeproc => &cmp.citeproc_js,
-                    CiteEngine::Hayagriva => &cmp.hayagriva,
-                    CiteEngine::CiteprocRs => &cmp.citeproc_rs,
-                });
-            let (sample_in_text, sample_bibliography) =
-                format_sample_citation(&norm_id, style_category);
+            let active_out: Option<&EnginePreviewOutput> = snap
+                .cite_preview_active
+                .as_ref()
+                .filter(|o| o.engine == cite_runtime_engine(snap.cite_engine));
 
             let (active_badge_text, active_badge_tone) = match snap.cite_engine {
                 CiteEngine::Citeproc => ("Standard (citeproc-js) · Live", BadgeTone::Primary),
@@ -4496,7 +4509,10 @@ impl SettingsView {
                 .justify_between()
                 .gap(px(6.))
                 .child(status_badge(active_badge_text, active_badge_tone, theme));
-            if let Some(out) = active_out {
+            if snap.cite_preview_pending {
+                single_header =
+                    single_header.child(status_badge("Formatting…", BadgeTone::Muted, theme));
+            } else if let Some(out) = active_out {
                 single_header = single_header.child(status_badge(
                     format!("{} ms", out.elapsed_ms),
                     BadgeTone::Muted,
@@ -4515,77 +4531,110 @@ impl SettingsView {
                 .p(px(12.))
                 .child(single_header);
 
-            if let Some(err) = active_out.and_then(|o| o.error.as_deref()) {
-                single = single.child(
-                    div()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(with_alpha(theme.destructive, 0.35))
-                        .bg(with_alpha(theme.destructive, 0.08))
-                        .p(px(10.))
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.destructive)
-                        .child(err.to_owned()),
-                );
-            } else {
-                let citation_text = active_out
-                    .map(|o| o.citation.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        let s = snap.cite_preview_citation.trim();
-                        if s.is_empty() { None } else { Some(s) }
-                    })
-                    .unwrap_or(sample_in_text);
-
-                let bibliography_text = active_out
-                    .map(|o| o.bibliography.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        let s = snap.cite_preview_text.trim();
-                        if s.is_empty() { None } else { Some(s) }
-                    })
-                    .unwrap_or(sample_bibliography);
-
-                single = single
-                    .child(
+            match active_out {
+                None if snap.cite_preview_pending => {
+                    single = single.child(preview_note("Formatting the preview…", theme));
+                }
+                None => {
+                    let state_run = self.state.clone();
+                    single = single.child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(preview_note("No preview yet.", theme))
                             .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(citation_heading),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(citation_text.to_owned()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child("Bibliography entry"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme.font_title.clone())
-                                    .text_size(px(13. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(bibliography_text.to_owned()),
+                                button(
+                                    "settings-cite-run-single-preview",
+                                    "Run Preview",
+                                    None,
+                                    ButtonVariant::Primary,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    state_run.update(cx, |s, cx| s.refresh_cite_preview(cx));
+                                }),
                             ),
                     );
+                }
+                Some(out) if out.error.is_some() => {
+                    single = single.child(
+                        div()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(with_alpha(theme.destructive, 0.35))
+                            .bg(with_alpha(theme.destructive, 0.08))
+                            .p(px(10.))
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.destructive)
+                            .child(out.error.clone().unwrap_or_default()),
+                    );
+                }
+                Some(out) => {
+                    let citation_empty = out.citation.trim().is_empty();
+                    let bibliography_empty = out.bibliography.trim().is_empty();
+                    let citation_text = if citation_empty {
+                        "This style gave no in-text citation for this item.".to_owned()
+                    } else {
+                        out.citation.clone()
+                    };
+                    let bibliography_text = if bibliography_empty {
+                        "This style has no bibliography.".to_owned()
+                    } else {
+                        out.bibliography.clone()
+                    };
+                    single = single
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(citation_heading),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13. * theme.scale))
+                                        .text_color(if citation_empty {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .child(citation_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child("Bibliography entry"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme.font_title.clone())
+                                        .text_size(px(13. * theme.scale))
+                                        .text_color(if bibliography_empty {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .child(bibliography_text),
+                                ),
+                        );
+                }
             }
 
             single
@@ -4693,7 +4742,7 @@ impl SettingsView {
                         .on_click(move |_ev, _window, cx| {
                             state_use.update(cx, |s, cx| {
                                 s.cite_engine = target_engine;
-                                s.refresh_cite_preview();
+                                s.ensure_cite_preview(cx);
                                 s.save_prefs_now();
                                 cx.notify();
                             });
@@ -5922,64 +5971,6 @@ fn extract_csl_category(xml: &str) -> String {
     "author-date".to_owned()
 }
 
-fn format_sample_citation(style_id: &str, category: &str) -> (&'static str, &'static str) {
-    match style_id {
-        "vancouver" | "science" | "pnas" => (
-            "(1)",
-            "1. Borakati A, Patel R, Chen L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems. 2026;14(2):112-128. doi:10.1000/jss.2026.014.",
-        ),
-        "ieee"
-        | "plos-one"
-        | "elsevier-vancouver"
-        | "american-mathematical-society"
-        | "mdpi"
-        | "china-national-standard-gb-t-7714-2015-numeric" => (
-            "[1]",
-            "[1] A. Borakati, R. Patel, and L. Chen, \"High-throughput native reference management for systematic reviews,\" Journal of Scholarly Systems, vol. 14, no. 2, pp. 112–128, 2026, doi: 10.1000/jss.2026.014.",
-        ),
-        "nature"
-        | "the-lancet"
-        | "bmj"
-        | "new-england-journal-of-medicine"
-        | "jama"
-        | "american-medical-association"
-        | "american-chemical-society"
-        | "american-institute-of-physics"
-        | "royal-society-of-chemistry" => (
-            "¹",
-            "1. Borakati, A., Patel, R. & Chen, L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems 14, 112–128 (2026).",
-        ),
-        "chicago-author-date"
-        | "springer-basic-author-date"
-        | "american-sociological-association"
-        | "american-political-science-association"
-        | "american-anthropological-association" => (
-            "(Borakati, Patel, and Chen 2026)",
-            "Borakati, Aditya, Riya Patel, and Lin Chen. 2026. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems 14 (2): 112–28. https://doi.org/10.1000/jss.2026.014.",
-        ),
-        "harvard-cite-them-right" | "elsevier-harvard" | "frontiers" => (
-            "(Borakati et al., 2026)",
-            "Borakati, A., Patel, R. and Chen, L. (2026) 'High-throughput native reference management for systematic reviews', Journal of Scholarly Systems, 14(2), pp. 112–128. doi:10.1000/jss.2026.014.",
-        ),
-        "mla" => (
-            "(Borakati et al.)",
-            "Borakati, Aditya, et al. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems, vol. 14, no. 2, 2026, pp. 112–128.",
-        ),
-        _ if category == "note" => (
-            "1. Aditya Borakati, Riya Patel, and Lin Chen, \"High-Throughput Native Reference Management for Systematic Reviews,\" Journal of Scholarly Systems 14, no. 2 (2026): 112–128.",
-            "Borakati, Aditya, Riya Patel, and Lin Chen. \"High-Throughput Native Reference Management for Systematic Reviews.\" Journal of Scholarly Systems 14, no. 2 (2026): 112–128.",
-        ),
-        _ if category == "numeric" => (
-            "[1]",
-            "1. Borakati A, Patel R, Chen L. High-throughput native reference management for systematic reviews. Journal of Scholarly Systems. 2026;14(2):112–128.",
-        ),
-        _ => (
-            "(Borakati et al., 2026)",
-            "Borakati, A., Patel, R., & Chen, L. (2026). High-throughput native reference management for systematic reviews. Journal of Scholarly Systems, 14(2), 112–128. https://doi.org/10.1000/jss.2026.014",
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6097,4 +6088,20 @@ mod tests {
             assert!(!lower.contains("dns"));
         }
     }
+}
+
+fn cite_runtime_engine(engine: CiteEngine) -> CiteRuntimeEngine {
+    match engine {
+        CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
+        CiteEngine::Hayagriva => CiteRuntimeEngine::Hayagriva,
+        CiteEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
+    }
+}
+
+/// A muted one-line note inside the citation preview (formatting, nothing to show yet).
+fn preview_note(text: &'static str, theme: &ThemeTokens) -> Div {
+    div()
+        .text_size(px(12. * theme.scale))
+        .text_color(theme.muted_foreground)
+        .child(text)
 }

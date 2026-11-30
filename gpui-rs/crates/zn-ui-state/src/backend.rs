@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use zn_base::traits::Clock;
 use zn_base::traits::SqlBackend;
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, ThreeEnginePreview,
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, EnginePreviewOutput, ThreeEnginePreview,
 };
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
@@ -66,6 +66,12 @@ use crate::collection_style::{
 };
 use crate::demo::seed_demo_library;
 use crate::types::*;
+
+mod cite_jobs;
+pub use cite_jobs::{
+    CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
+};
+use cite_jobs::{format_copy_payload, is_cite_section, runtime_engine};
 
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
@@ -229,6 +235,13 @@ pub struct AppState {
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
     pub cite_preview_compare_all: bool,
+    /// Output of the chosen engine for the last finished preview.
+    pub cite_preview_active: Option<EnginePreviewOutput>,
+    /// A preview is being formatted in the background.
+    pub cite_preview_pending: bool,
+    cite_preview_generation: u64,
+    /// Settings and item of the newest preview (finished or still running).
+    cite_preview_request: Option<CitePreviewRequest>,
     pub pending_drag_out: Option<(String, String)>,
 
     // Overlays
@@ -625,6 +638,10 @@ impl AppState {
             cite_preview_citation: String::new(),
             cite_preview_comparison: None,
             cite_preview_compare_all: true,
+            cite_preview_active: None,
+            cite_preview_pending: false,
+            cite_preview_generation: 0,
+            cite_preview_request: None,
             pending_drag_out: None,
             open_menu: None,
             open_dialog: None,
@@ -2638,10 +2655,8 @@ impl AppState {
             self.settings_section = s.to_owned();
         }
         self.service_status.translator_count = self.translators.count();
-        if (self.cite_preview_text.is_empty() || self.cite_preview_comparison.is_none())
-            && self.settings_section == "cite"
-        {
-            self.refresh_cite_preview();
+        if is_cite_section(&self.settings_section) {
+            self.ensure_cite_preview(cx);
         }
         self.active_tab = ActiveTab::Settings;
         cx.notify();
@@ -2679,50 +2694,7 @@ impl AppState {
     }
 
     fn cite_runtime_engine(&self) -> CiteRuntimeEngine {
-        match self.cite_engine {
-            CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
-            CiteEngine::Hayagriva => CiteRuntimeEngine::Hayagriva,
-            CiteEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
-        }
-    }
-
-    pub fn refresh_cite_preview(&mut self) {
-        let sample: Value = self
-            .selected_detail
-            .as_ref()
-            .map(|d| Value::Object(d.data.clone()))
-            .unwrap_or_else(|| {
-                json!({
-                    "key": "PREVIEW1",
-                    "itemType": "journalArticle",
-                    "title": "Enhanced recovery after surgery protocols in hepatobiliary and liver transplantation",
-                    "creators": [
-                        { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
-                        { "creatorType": "author", "firstName": "Alan B", "lastName": "Jones" }
-                    ],
-                    "publicationTitle": "New England Journal of Medicine",
-                    "volume": "394",
-                    "issue": "9",
-                    "pages": "812-826",
-                    "date": "2026-02-15"
-                })
-            });
-        let cmp = self
-            .cite_runtime
-            .preview_all_engines(&self.cite_style, &[sample]);
-        let active = match self.cite_engine {
-            CiteEngine::Citeproc => &cmp.citeproc_js,
-            CiteEngine::Hayagriva => &cmp.hayagriva,
-            CiteEngine::CiteprocRs => &cmp.citeproc_rs,
-        };
-        if active.error.is_none() {
-            self.cite_preview_citation = active.citation.clone();
-            self.cite_preview_text = active.bibliography.clone();
-        } else {
-            self.cite_preview_citation.clear();
-            self.cite_preview_text.clear();
-        }
-        self.cite_preview_comparison = Some(cmp);
+        runtime_engine(self.cite_engine)
     }
 
     fn selected_item_plugin_context(&self) -> Option<Value> {
@@ -3231,36 +3203,6 @@ impl AppState {
         );
     }
 
-    pub fn copy_citation(&mut self, key: &str, bibliography: bool, cx: &mut Context<Self>) {
-        let Ok(Some(det)) = get_item_detail(&*self.db, key) else {
-            return;
-        };
-        let item_val = Value::Object(det.data.clone());
-        let text = match self.cite_runtime.format_items(
-            self.cite_runtime_engine(),
-            &self.cite_style,
-            std::slice::from_ref(&item_val),
-            CiteOutputFormat::Text,
-        ) {
-            Ok(f) => {
-                let s = if bibliography { f.bibliography } else { f.citation };
-                if s.trim().is_empty() {
-                    format_quick_citation(&det, bibliography)
-                } else {
-                    s
-                }
-            }
-            Err(_) => format_quick_citation(&det, bibliography),
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.toast(
-            if bibliography { "Copied bibliography" } else { "Copied citation" },
-            Some(text),
-            ToastKind::Success,
-            cx,
-        );
-    }
-
     pub fn open_popup_menu(&mut self, position: Point<Pixels>, width: f32, items: Vec<PopupMenuItem>, cx: &mut Context<Self>) {
         self.open_menu = Some(OpenMenu { position, width, items });
         cx.notify();
@@ -3633,46 +3575,22 @@ impl AppState {
         self.toast("Pinned Better BibTeX citekey", Some(citekey), ToastKind::Success, cx);
     }
 
+    /// Plain-text and HTML citation (or bibliography) for `keys`, formatted on the calling thread.
+    /// Used to start a quick-copy drag, which must begin straight away; clipboard copies go through
+    /// [`Self::copy_citations`], which formats in the background.
     pub fn format_quick_copy_payload(&self, keys: &[String], bibliography: bool) -> (String, String) {
-        let mut items_data: Vec<Value> = Vec::new();
-        let mut details = Vec::new();
-        for k in keys {
-            if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
-                items_data.push(Value::Object(det.data.clone()));
-                details.push(det);
-            }
-        }
-        if items_data.is_empty() {
-            return (String::new(), String::new());
-        }
-        if let (Ok(txt), Ok(htm)) = (
-            self.cite_runtime.format_items(
-                self.cite_runtime_engine(),
-                &self.cite_style,
-                &items_data,
-                CiteOutputFormat::Text,
-            ),
-            self.cite_runtime.format_items(
-                self.cite_runtime_engine(),
-                &self.cite_style,
-                &items_data,
-                CiteOutputFormat::Html,
-            ),
-        ) {
-            let p = if bibliography { txt.bibliography } else { txt.citation };
-            let h = if bibliography { htm.bibliography } else { htm.citation };
-            if !p.trim().is_empty() {
-                return (p, h);
-            }
-        }
-        let mut plain_parts = Vec::new();
-        let mut html_parts = Vec::new();
-        for det in &details {
-            let s = format_quick_citation(det, bibliography);
-            html_parts.push(format!("<div class=\"csl-entry\">{}</div>", html_escape(&s)));
-            plain_parts.push(s);
-        }
-        (plain_parts.join("\n"), html_parts.join("\n"))
+        let details: Vec<ItemDetail> = keys
+            .iter()
+            .filter_map(|k| get_item_detail(&*self.db, k).ok().flatten())
+            .collect();
+        format_copy_payload(
+            &self.cite_runtime,
+            self.cite_runtime_engine(),
+            &self.cite_style,
+            &details,
+            bibliography,
+            true,
+        )
     }
 
     pub fn add_by_identifier_live(&mut self, identifier: &str, cx: &mut Context<Self>) {
