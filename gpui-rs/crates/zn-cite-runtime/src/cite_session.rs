@@ -649,6 +649,7 @@ impl CiteRuntime {
             CiteRuntimeEngine::CiteprocJs if self.citeproc_available() => {
                 CiteRuntimeEngine::CiteprocJs
             }
+            CiteRuntimeEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
             _ => CiteRuntimeEngine::Hayagriva,
         };
         Ok(CiteSessionUpdate {

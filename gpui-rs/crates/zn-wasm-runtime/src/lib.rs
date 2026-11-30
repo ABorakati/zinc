@@ -72,8 +72,8 @@ pub use sandbox::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use sandbox::{component_val_to_json, json_to_component_val};
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
 pub use translator_js::{PrecompileReport, precompile_translators, precompile_vendor_js};
+#[cfg(not(target_arch = "wasm32"))]
 pub use translator_js::{CachedHttpResponse, HttpSessionState};
 pub use translator_js::{
     DEFAULT_MAX_HTTP_REQUESTS, JsExportResult, JsTranslatorResult, TranslatorChoice,
