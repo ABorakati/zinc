@@ -13,7 +13,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-static VENDOR_BUNDLE_JS: OnceLock<Option<String>> = OnceLock::new();
+static VENDOR_CORE_BUNDLE_JS: OnceLock<Option<String>> = OnceLock::new();
+static VENDOR_RDF_BUNDLE_JS: OnceLock<Option<String>> = OnceLock::new();
 
 /// Candidate Zotero vendor root directories checked in priority order.
 pub fn discover_vendor_root(hint: Option<&Path>) -> Option<PathBuf> {
@@ -74,13 +75,24 @@ fn is_valid_vendor_root(root: &Path) -> bool {
         && root.join("translate/src/rdf/init.js").is_file()
 }
 
-/// Returns the cached, pre-assembled pure-JS Zotero vendor bootstrap script if
-/// `core/vendor/zotero/` is present on disk.
-pub fn vendor_bundle_js(hint: Option<&Path>) -> Option<&'static str> {
-    VENDOR_BUNDLE_JS
+/// Returns the cached, pre-assembled pure-JS Zotero core utilities/schema bootstrap script
+/// (excluding RDF, which is loaded lazily via [`vendor_rdf_bundle_js`]).
+pub fn vendor_core_bundle_js(hint: Option<&Path>) -> Option<&'static str> {
+    VENDOR_CORE_BUNDLE_JS
         .get_or_init(|| {
             let root = discover_vendor_root(hint)?;
-            build_vendor_bundle(&root)
+            build_vendor_core_bundle(&root)
+        })
+        .as_deref()
+}
+
+/// Returns the cached, pre-assembled pure-JS Zotero AJAW RDF engine bootstrap script
+/// (loaded lazily on first RDF translator or `Embedded Metadata` RDF handoff).
+pub fn vendor_rdf_bundle_js(hint: Option<&Path>) -> Option<&'static str> {
+    VENDOR_RDF_BUNDLE_JS
+        .get_or_init(|| {
+            let root = discover_vendor_root(hint)?;
+            build_vendor_rdf_bundle(&root)
         })
         .as_deref()
 }
@@ -106,35 +118,9 @@ fn push_json_module(out: &mut String, id: &str, json_text: &str) {
     out.push_str("; };\n");
 }
 
-fn build_vendor_bundle(root: &Path) -> Option<String> {
-    let xregexp_all = read_text(root, "utilities/xregexp-all.js")?;
-    let xregexp_unicode = read_text(root, "utilities/xregexp-unicode-zotero.js")?;
-    let date_js = read_text(root, "utilities/date.js")?;
-    let date_formats = read_text(root, "utilities/resource/dateFormats.json")?;
-    let openurl_js = read_text(root, "utilities/openurl.js")?;
-    let schema_js = read_text(root, "utilities/schema.js")?;
-    let schema_json = read_text(root, "zotero-schema/schema.json")?;
-    let cached_types_js = read_text(root, "utilities/cachedTypes.js")?;
-    let type_schema_data = read_text(root, "utilities/resource/zoteroTypeSchemaData.js")?;
-    let utilities_js = read_text(root, "utilities/utilities.js")?;
-    let utilities_item_js = read_text(root, "utilities/utilities_item.js")?;
-
-    let rdf_init = read_text(root, "translate/src/rdf/init.js")?;
-    let rdf_uri = read_text(root, "translate/src/rdf/uri.js")?;
-    let rdf_term = read_text(root, "translate/src/rdf/term.js")?;
-    let rdf_identity = read_text(root, "translate/src/rdf/identity.js")?;
-    let rdf_n3 = read_text(root, "translate/src/rdf/n3parser.js")?;
-    let rdf_parser = read_text(root, "translate/src/rdf/rdfparser.js")?;
-    let rdf_serialize = read_text(root, "translate/src/rdf/serialize.js")?;
-
-    let mut out = String::with_capacity(1_100_000);
-    out.push_str("(function(global) {\n");
-    out.push_str("  var Zotero = global.Zotero;\n");
-    out.push_str("  if (!Zotero) return;\n");
-    out.push_str("  var __mods = Object.create(null);\n");
-    out.push_str("  var __cache = Object.create(null);\n");
-    out.push_str(
-        r#"  function __resolve(base, id) {
+const CJS_LOADER_PRELUDE: &str = r#"  var __mods = Object.create(null);
+  var __cache = Object.create(null);
+  function __resolve(base, id) {
     if (!id.startsWith(".")) return id;
     var parts = base.split("/");
     parts.pop();
@@ -166,10 +152,28 @@ fn build_vendor_bundle(root: &Path) -> Option<String> {
     };
   }
   var __req = __requireFrom("root");
-"#,
-    );
+"#;
 
-    // Register all vendored Zotero utility & RDF modules
+fn build_vendor_core_bundle(root: &Path) -> Option<String> {
+    let xregexp_all = read_text(root, "utilities/xregexp-all.js")?;
+    let xregexp_unicode = read_text(root, "utilities/xregexp-unicode-zotero.js")?;
+    let date_js = read_text(root, "utilities/date.js")?;
+    let date_formats = read_text(root, "utilities/resource/dateFormats.json")?;
+    let openurl_js = read_text(root, "utilities/openurl.js")?;
+    let schema_js = read_text(root, "utilities/schema.js")?;
+    let schema_json = read_text(root, "zotero-schema/schema.json")?;
+    let cached_types_js = read_text(root, "utilities/cachedTypes.js")?;
+    let type_schema_data = read_text(root, "utilities/resource/zoteroTypeSchemaData.js")?;
+    let utilities_js = read_text(root, "utilities/utilities.js")?;
+    let utilities_item_js = read_text(root, "utilities/utilities_item.js")?;
+
+    let mut out = String::with_capacity(950_000);
+    out.push_str("(function(global) {\n");
+    out.push_str("  var Zotero = global.Zotero;\n");
+    out.push_str("  if (!Zotero) return;\n");
+    out.push_str(CJS_LOADER_PRELUDE);
+
+    // Register all vendored Zotero utility & schema modules
     push_cjs_module(&mut out, "utilities/xregexp-all.js", &xregexp_all);
     push_cjs_module(&mut out, "utilities/xregexp-unicode-zotero.js", &xregexp_unicode);
     push_cjs_module(&mut out, "utilities/date.js", &date_js);
@@ -185,14 +189,6 @@ fn build_vendor_bundle(root: &Path) -> Option<String> {
     );
     push_cjs_module(&mut out, "utilities/utilities.js", &utilities_js);
     push_cjs_module(&mut out, "utilities/utilities_item.js", &utilities_item_js);
-
-    push_cjs_module(&mut out, "rdf/init.js", &rdf_init);
-    push_cjs_module(&mut out, "rdf/uri.js", &rdf_uri);
-    push_cjs_module(&mut out, "rdf/term.js", &rdf_term);
-    push_cjs_module(&mut out, "rdf/identity.js", &rdf_identity);
-    push_cjs_module(&mut out, "rdf/n3parser.js", &rdf_n3);
-    push_cjs_module(&mut out, "rdf/rdfparser.js", &rdf_parser);
-    push_cjs_module(&mut out, "rdf/serialize.js", &rdf_serialize);
 
     // Boot and wire all official Zotero objects onto `global.Zotero` and `global.ZU`
     out.push_str(
@@ -356,6 +352,41 @@ fn build_vendor_bundle(root: &Path) -> Option<String> {
   Object.assign(Zotero, cachedTypes);
   var typeSchemaData = __req("utilities/resource/zoteroTypeSchemaData.js");
   Zotero.setTypeSchema(typeSchemaData);
+  Zotero.__vendorLoaded = true;
+})(globalThis);
+"#,
+    );
+
+    Some(out)
+}
+
+fn build_vendor_rdf_bundle(root: &Path) -> Option<String> {
+    let rdf_init = read_text(root, "translate/src/rdf/init.js")?;
+    let rdf_uri = read_text(root, "translate/src/rdf/uri.js")?;
+    let rdf_term = read_text(root, "translate/src/rdf/term.js")?;
+    let rdf_identity = read_text(root, "translate/src/rdf/identity.js")?;
+    let rdf_n3 = read_text(root, "translate/src/rdf/n3parser.js")?;
+    let rdf_parser = read_text(root, "translate/src/rdf/rdfparser.js")?;
+    let rdf_serialize = read_text(root, "translate/src/rdf/serialize.js")?;
+
+    let mut out = String::with_capacity(180_000);
+    out.push_str("(function(global) {\n");
+    out.push_str("  var Zotero = global.Zotero;\n");
+    out.push_str("  if (!Zotero || Zotero.__rdfVendorLoaded) return;\n");
+    out.push_str(CJS_LOADER_PRELUDE);
+
+    push_cjs_module(&mut out, "rdf/init.js", &rdf_init);
+    push_cjs_module(&mut out, "rdf/uri.js", &rdf_uri);
+    push_cjs_module(&mut out, "rdf/term.js", &rdf_term);
+    push_cjs_module(&mut out, "rdf/identity.js", &rdf_identity);
+    push_cjs_module(&mut out, "rdf/n3parser.js", &rdf_n3);
+    push_cjs_module(&mut out, "rdf/rdfparser.js", &rdf_parser);
+    push_cjs_module(&mut out, "rdf/serialize.js", &rdf_serialize);
+
+    out.push_str(
+        r#"
+  Zotero.Translate = Zotero.Translate || {};
+  Zotero.Translate.IO = Zotero.Translate.IO || {};
 
   // 7. AJAW RDF Engine + Zotero.Translate.IO._RDFSandbox
   var rdfAjaw = __req("rdf/init.js");
@@ -516,7 +547,7 @@ fn build_vendor_bundle(root: &Path) -> Option<String> {
     }
   };
   Zotero.Translate.IO._RDFSandbox = _RDFSandbox;
-  Zotero.__vendorLoaded = true;
+  Zotero.__rdfVendorLoaded = true;
 })(globalThis);
 "#,
     );

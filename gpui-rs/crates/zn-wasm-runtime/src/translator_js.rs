@@ -14,6 +14,8 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use anyhow::{Result, anyhow};
 #[cfg(not(target_arch = "wasm32"))]
-use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
+use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime, context::EvalOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1090,51 +1092,197 @@ fn handle_sub_translate(req_json: &str, parent_opts: &TranslatorRunOptions) -> S
 // ============================================================================
 
 #[cfg(not(target_arch = "wasm32"))]
-fn create_sandboxed_runtime_and_context(
-    opts: &TranslatorRunOptions,
-) -> Result<(Runtime, Context)> {
+const MAX_WARM_RUNTIMES: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RUNS_PER_WARM_RUNTIME: usize = 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct ActiveRunHost {
+    allow_network: bool,
+    public_only: bool,
+    max_requests: usize,
+    session: Arc<Mutex<HttpSessionState>>,
+    sub_opts: TranslatorRunOptions,
+    catalog: Option<TranslatorCatalog>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmTranslatorRuntime {
+    rt: Runtime,
+    ctx: Context,
+    active_host: Arc<Mutex<Option<ActiveRunHost>>>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    vendor_loaded: bool,
+    run_count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WARM_RUNTIME_POOL: RefCell<Vec<WarmTranslatorRuntime>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmRuntimeLease {
+    runtime: Option<WarmTranslatorRuntime>,
+    healthy: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WarmRuntimeLease {
+    fn acquire(opts: &TranslatorRunOptions) -> Result<Self> {
+        let vendor_hint = opts.catalog.as_ref().and_then(|c| c.source_dir());
+        let want_vendor = crate::translator_vendor::vendor_core_bundle_js(vendor_hint).is_some();
+
+        let popped = WARM_RUNTIME_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.iter()
+                .rposition(|r| r.vendor_loaded == want_vendor)
+                .map(|idx| pool.swap_remove(idx))
+        });
+
+        let runtime = match popped {
+            Some(rt) => rt,
+            None => create_warm_runtime(vendor_hint)?,
+        };
+
+        let session = opts
+            .http_session
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(HttpSessionState::default())));
+        let mut sub_opts = opts.clone();
+        sub_opts.http_session = Some(Arc::clone(&session));
+
+        let host = ActiveRunHost {
+            allow_network: opts.allow_network,
+            public_only: opts.public_only,
+            max_requests: opts.max_requests,
+            session,
+            sub_opts,
+            catalog: opts.catalog.clone(),
+        };
+
+        if let Ok(mut g) = runtime.active_host.lock() {
+            *g = Some(host);
+        }
+        if let Ok(mut d) = runtime.deadline.lock() {
+            *d = Some(Instant::now() + TRANSLATOR_EXEC_TIMEOUT);
+        }
+
+        Ok(Self {
+            runtime: Some(runtime),
+            healthy: false,
+        })
+    }
+
+    fn rt(&self) -> &Runtime {
+        &self.runtime.as_ref().expect("lease active").rt
+    }
+
+    fn ctx(&self) -> &Context {
+        &self.runtime.as_ref().expect("lease active").ctx
+    }
+
+    fn mark_healthy(&mut self) {
+        self.healthy = true;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WarmRuntimeLease {
+    fn drop(&mut self) {
+        let Some(mut runtime) = self.runtime.take() else {
+            return;
+        };
+
+        if let Ok(mut d) = runtime.deadline.lock() {
+            *d = None;
+        }
+        if let Ok(mut g) = runtime.active_host.lock() {
+            *g = None;
+        }
+
+        if !self.healthy || runtime.run_count >= MAX_RUNS_PER_WARM_RUNTIME {
+            return;
+        }
+
+        // Scrub per-run JS state and any undeclared globals before returning to pool.
+        let cleaned = runtime.ctx.with(|ctx| -> bool {
+            let Ok(cleanup) = ctx.globals().get::<_, Function>("__znCleanupAfterRun") else {
+                return false;
+            };
+            cleanup.call::<_, ()>(()).is_ok()
+        });
+        if !cleaned {
+            return;
+        }
+
+        runtime.run_count += 1;
+        if runtime.run_count % 16 == 0 {
+            runtime.rt.run_gc();
+        }
+
+        let _ = WARM_RUNTIME_POOL.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                if pool.len() < MAX_WARM_RUNTIMES {
+                    pool.push(runtime);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_warm_runtime(vendor_hint: Option<&std::path::Path>) -> Result<WarmTranslatorRuntime> {
     let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
     rt.set_memory_limit(TRANSLATOR_QJS_MEMORY_LIMIT_BYTES);
     rt.set_max_stack_size(TRANSLATOR_QJS_STACK_LIMIT_BYTES);
 
-    let started = Instant::now();
+    let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let deadline_cb = Arc::clone(&deadline);
     rt.set_interrupt_handler(Some(Box::new(move || {
-        started.elapsed() > TRANSLATOR_EXEC_TIMEOUT
+        deadline_cb
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|dl| Instant::now() > dl)
     })));
 
     let ctx = Context::full(&rt).map_err(|e| anyhow!("QuickJS Context::full failed: {e}"))?;
-    let session = opts
-        .http_session
-        .clone()
-        .unwrap_or_else(|| Arc::new(Mutex::new(HttpSessionState::default())));
-    let allow_network = opts.allow_network;
-    let public_only = opts.public_only;
-    let max_requests = opts.max_requests;
+    let active_host: Arc<Mutex<Option<ActiveRunHost>>> = Arc::new(Mutex::new(None));
 
-    let mut sub_opts = opts.clone();
-    sub_opts.http_session = Some(Arc::clone(&session));
+    let vendor_core = crate::translator_vendor::vendor_core_bundle_js(vendor_hint);
+    let vendor_loaded = vendor_core.is_some();
 
     ctx.with(|ctx| -> Result<()> {
-        let sess_get = Arc::clone(&session);
+        let host_get = Arc::clone(&active_host);
         let http_get_fn = Function::new(ctx.clone(), move |target_url: String| -> String {
+            let host = host_get.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "status": 0, "url": target_url, "error": "no active translator host" }).to_string();
+            };
             host_http_request_session(
                 "GET",
                 &target_url,
                 None,
                 &HashMap::new(),
-                allow_network,
-                public_only,
-                max_requests,
-                &sess_get,
+                host.allow_network,
+                host.public_only,
+                host.max_requests,
+                &host.session,
             )
         })
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_http_get: {e}"))?;
 
-        let sess_post = Arc::clone(&session);
+        let host_post = Arc::clone(&active_host);
         let http_post_fn = Function::new(
             ctx.clone(),
             move |target_url: String, body: String, content_type: String| -> String {
+                let host = host_post.lock().ok().and_then(|g| g.clone());
+                let Some(host) = host else {
+                    return json!({ "ok": false, "status": 0, "url": target_url, "error": "no active translator host" }).to_string();
+                };
                 let mut headers = HashMap::new();
                 if !content_type.is_empty() {
                     headers.insert("Content-Type".to_owned(), content_type);
@@ -1144,32 +1292,51 @@ fn create_sandboxed_runtime_and_context(
                     &target_url,
                     Some(&body),
                     &headers,
-                    allow_network,
-                    public_only,
-                    max_requests,
-                    &sess_post,
+                    host.allow_network,
+                    host.public_only,
+                    host.max_requests,
+                    &host.session,
                 )
             },
         )
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_http_post: {e}"))?;
 
-        let sess_req = Arc::clone(&session);
+        let host_req = Arc::clone(&active_host);
         let http_req_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
-            host_http_request_json(&req_json, allow_network, public_only, max_requests, &sess_req)
+            let host = host_req.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "status": 0, "url": "", "error": "no active translator host" }).to_string();
+            };
+            host_http_request_json(
+                &req_json,
+                host.allow_network,
+                host.public_only,
+                host.max_requests,
+                &host.session,
+            )
         })
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_http_request: {e}"))?;
 
+        let host_sub = Arc::clone(&active_host);
         let sub_translate_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
-            handle_sub_translate(&req_json, &sub_opts)
+            let host = host_sub.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "items": [], "error": "no active translator host" }).to_string();
+            };
+            handle_sub_translate(&req_json, &host.sub_opts)
         })
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_sub_translate: {e}"))?;
 
-        let read_src_catalog = opts.catalog.clone();
+        let host_src = Arc::clone(&active_host);
         let read_source_fn = Function::new(ctx.clone(), move |translator_id: String| -> String {
-            let Some(ref catalog) = read_src_catalog else {
+            let catalog = host_src
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|h| h.catalog.clone()));
+            let Some(catalog) = catalog else {
                 return json!({ "ok": false }).to_string();
             };
             let id = translator_id.trim();
@@ -1193,6 +1360,23 @@ fn create_sandboxed_runtime_and_context(
         })
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_read_translator_source: {e}"))?;
+
+        let host_rdf = Arc::clone(&active_host);
+        let ensure_rdf_fn = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> bool {
+            let catalog_dir = host_rdf
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|h| h.catalog.as_ref().and_then(|c| c.source_dir().map(std::path::Path::to_path_buf))));
+            let Some(rdf_js) = crate::translator_vendor::vendor_rdf_bundle_js(catalog_dir.as_deref()) else {
+                return false;
+            };
+            let mut rdf_opts = EvalOptions::default();
+            rdf_opts.global = true;
+            rdf_opts.strict = false;
+            ctx.eval_with_options::<(), _>(rdf_js, rdf_opts).is_ok()
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_ensure_rdf: {e}"))?;
 
         let parse_co_fn = Function::new(ctx.clone(), move |kev: String| -> String {
             match parse_context_object_kev(&kev) {
@@ -1225,6 +1409,10 @@ fn create_sandboxed_runtime_and_context(
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to register __zn_read_translator_source: {e}"))?;
         globals
+            .set("__zn_ensure_rdf", ensure_rdf_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_ensure_rdf: {e}"))?;
+        globals
             .set("__zn_parse_context_object", parse_co_fn)
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to register __zn_parse_context_object: {e}"))?;
@@ -1237,8 +1425,7 @@ fn create_sandboxed_runtime_and_context(
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
 
-        let vendor_hint = opts.catalog.as_ref().and_then(|c| c.source_dir());
-        if let Some(vendor_js) = crate::translator_vendor::vendor_bundle_js(vendor_hint) {
+        if let Some(vendor_js) = vendor_core {
             let mut vendor_opts = EvalOptions::default();
             vendor_opts.global = true;
             vendor_opts.strict = false;
@@ -1247,10 +1434,38 @@ fn create_sandboxed_runtime_and_context(
                 .map_err(|e| anyhow!("failed to initialize vendored Zotero utilities bundle: {e}"))?;
         }
 
+        let snap: Function = globals
+            .get("__znSnapshotGlobals")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znSnapshotGlobals: {e}"))?;
+        snap.call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znSnapshotGlobals failed: {e}"))?;
+
         Ok(())
     })?;
 
-    Ok((rt, ctx))
+    Ok(WarmTranslatorRuntime {
+        rt,
+        ctx,
+        active_host,
+        deadline,
+        vendor_loaded,
+        run_count: 0,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_translator_code_in_ctx(ctx: &Ctx<'_>, code_body: &str, err_prefix: &str) -> Result<()> {
+    let loader: Function = ctx
+        .globals()
+        .get("__znLoadTranslatorCode")
+        .catch(ctx)
+        .map_err(|e| anyhow!("missing __znLoadTranslatorCode: {e}"))?;
+    loader
+        .call::<_, ()>((code_body.to_owned(),))
+        .catch(ctx)
+        .map_err(|e| anyhow!("{err_prefix}: {e}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1286,7 +1501,7 @@ fn collect_js_result(ctx: &Context) -> Result<RawCollectedJsResult> {
         .with_context(|| format!("invalid JSON from __znCollectResult: {payload_json}"))
 }
 
-/// Executes a Zotero web translator JS source in a fresh, memory- and stack-limited
+/// Executes a Zotero web translator JS source in a memory- and stack-limited
 /// QuickJS-NG context against `(url, html)`.
 pub fn run_web_translator_source(
     source: &str,
@@ -1314,7 +1529,7 @@ pub fn run_web_translator_with_options(
     opts: TranslatorRunOptions,
 ) -> Result<JsTranslatorResult> {
     let code_body = strip_translator_header(source);
-    let (rt, ctx) = create_sandboxed_runtime_and_context(&opts)?;
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
 
     let selected_json = match &opts.selected_keys {
         Some(keys) => serde_json::to_string(keys)?,
@@ -1322,7 +1537,7 @@ pub fn run_web_translator_with_options(
     };
     let display_opts_json = serde_json::to_string(&opts.display_options)?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let globals = ctx.globals();
         let init_fn: Function = globals
             .get("__znInitSession")
@@ -1340,17 +1555,16 @@ pub fn run_web_translator_with_options(
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitSession failed: {e}"))?;
 
-        let mut trans_opts = EvalOptions::default();
-        trans_opts.global = true;
-        trans_opts.strict = false;
-        ctx.eval_with_options::<(), _>(code_body, trans_opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("translator '{translator_label}' evaluation failed: {e}"))?;
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("translator '{translator_label}' evaluation failed"),
+        )?;
         Ok(())
     })?;
 
     // Run detectWeb(doc, url) and drain pending Promise jobs.
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let run_detect: Function = ctx
             .globals()
             .get("__znRunDetectWeb")
@@ -1362,10 +1576,10 @@ pub fn run_web_translator_with_options(
             .map_err(|e| anyhow!("detectWeb failed in '{translator_label}': {e}"))?;
         Ok(())
     })?;
-    drain_quickjs_jobs(&rt, &ctx)?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
 
     // If detectWeb returned a truthy item type, run doWeb(doc, url) and drain Promise jobs.
-    let should_run_do_web = ctx.with(|ctx| -> Result<bool> {
+    let should_run_do_web = lease.ctx().with(|ctx| -> Result<bool> {
         let has_detect: Function = ctx
             .globals()
             .get("__znHasDetectedType")
@@ -1378,7 +1592,7 @@ pub fn run_web_translator_with_options(
     })?;
 
     if should_run_do_web {
-        ctx.with(|ctx| -> Result<()> {
+        lease.ctx().with(|ctx| -> Result<()> {
             let run_do_web: Function = ctx
                 .globals()
                 .get("__znRunDoWeb")
@@ -1390,10 +1604,11 @@ pub fn run_web_translator_with_options(
                 .map_err(|e| anyhow!("doWeb failed in '{translator_label}': {e}"))?;
             Ok(())
         })?;
-        drain_quickjs_jobs(&rt, &ctx)?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
     }
 
-    let raw = collect_js_result(&ctx)?;
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
     let mut logs = raw.logs;
     if let Some(err_msg) = raw.error {
         if !err_msg.is_empty() {
@@ -1454,10 +1669,10 @@ pub fn run_import_translator_source(
         merged_display.insert(k.clone(), v.clone());
     }
     let code_body = strip_translator_header(source);
-    let (rt, ctx) = create_sandboxed_runtime_and_context(&opts)?;
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
     let display_opts_json = serde_json::to_string(&merged_display)?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let globals = ctx.globals();
         let init_fn: Function = globals
             .get("__znInitImportSession")
@@ -1475,16 +1690,15 @@ pub fn run_import_translator_source(
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitImportSession failed: {e}"))?;
 
-        let mut trans_opts = EvalOptions::default();
-        trans_opts.global = true;
-        trans_opts.strict = false;
-        ctx.eval_with_options::<(), _>(code_body, trans_opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("import translator '{translator_label}' evaluation failed: {e}"))?;
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("import translator '{translator_label}' evaluation failed"),
+        )?;
         Ok(())
     })?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let run_detect: Function = ctx
             .globals()
             .get("__znRunDetectImport")
@@ -1496,9 +1710,9 @@ pub fn run_import_translator_source(
             .map_err(|e| anyhow!("detectImport failed in '{translator_label}': {e}"))?;
         Ok(())
     })?;
-    drain_quickjs_jobs(&rt, &ctx)?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
 
-    let detected = ctx.with(|ctx| -> Result<bool> {
+    let detected = lease.ctx().with(|ctx| -> Result<bool> {
         let has_detect: Function = ctx
             .globals()
             .get("__znHasDetectedType")
@@ -1511,7 +1725,7 @@ pub fn run_import_translator_source(
     })?;
 
     if detected {
-        ctx.with(|ctx| -> Result<()> {
+        lease.ctx().with(|ctx| -> Result<()> {
             let run_do_import: Function = ctx
                 .globals()
                 .get("__znRunDoImport")
@@ -1523,10 +1737,11 @@ pub fn run_import_translator_source(
                 .map_err(|e| anyhow!("doImport failed in '{translator_label}': {e}"))?;
             Ok(())
         })?;
-        drain_quickjs_jobs(&rt, &ctx)?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
     }
 
-    let raw = collect_js_result(&ctx)?;
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
     let mut logs = raw.logs;
     if let Some(err_msg) = raw.error {
         if !err_msg.is_empty() {
@@ -1560,11 +1775,11 @@ pub fn run_export_translator_source(
     }
 
     let code_body = strip_translator_header(source);
-    let (rt, ctx) = create_sandboxed_runtime_and_context(&opts)?;
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
     let items_json = serde_json::to_string(items)?;
     let display_opts_json = serde_json::to_string(&merged_display)?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let globals = ctx.globals();
         let init_fn: Function = globals
             .get("__znInitExportSession")
@@ -1582,12 +1797,11 @@ pub fn run_export_translator_source(
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitExportSession failed: {e}"))?;
 
-        let mut trans_opts = EvalOptions::default();
-        trans_opts.global = true;
-        trans_opts.strict = false;
-        ctx.eval_with_options::<(), _>(code_body, trans_opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("export translator '{translator_label}' evaluation failed: {e}"))?;
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("export translator '{translator_label}' evaluation failed"),
+        )?;
 
         let run_export: Function = globals
             .get("__znRunDoExport")
@@ -1599,9 +1813,10 @@ pub fn run_export_translator_source(
             .map_err(|e| anyhow!("doExport failed in '{translator_label}': {e}"))?;
         Ok(())
     })?;
-    drain_quickjs_jobs(&rt, &ctx)?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
 
-    let raw = collect_js_result(&ctx)?;
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
     let mut logs = raw.logs;
     if let Some(err_msg) = raw.error {
         if !err_msg.is_empty() {
@@ -1628,11 +1843,11 @@ pub fn run_search_translator_source(
     opts: TranslatorRunOptions,
 ) -> Result<JsTranslatorResult> {
     let code_body = strip_translator_header(source);
-    let (rt, ctx) = create_sandboxed_runtime_and_context(&opts)?;
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
     let search_json = serde_json::to_string(search_item)?;
     let display_opts_json = serde_json::to_string(&opts.display_options)?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let globals = ctx.globals();
         let init_fn: Function = globals
             .get("__znInitSearchSession")
@@ -1648,16 +1863,15 @@ pub fn run_search_translator_source(
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitSearchSession failed: {e}"))?;
 
-        let mut trans_opts = EvalOptions::default();
-        trans_opts.global = true;
-        trans_opts.strict = false;
-        ctx.eval_with_options::<(), _>(code_body, trans_opts)
-            .catch(&ctx)
-            .map_err(|e| anyhow!("search translator '{translator_label}' evaluation failed: {e}"))?;
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("search translator '{translator_label}' evaluation failed"),
+        )?;
         Ok(())
     })?;
 
-    ctx.with(|ctx| -> Result<()> {
+    lease.ctx().with(|ctx| -> Result<()> {
         let run_detect: Function = ctx
             .globals()
             .get("__znRunDetectSearch")
@@ -1669,9 +1883,9 @@ pub fn run_search_translator_source(
             .map_err(|e| anyhow!("detectSearch failed in '{translator_label}': {e}"))?;
         Ok(())
     })?;
-    drain_quickjs_jobs(&rt, &ctx)?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
 
-    let detected = ctx.with(|ctx| -> Result<bool> {
+    let detected = lease.ctx().with(|ctx| -> Result<bool> {
         let has_detect: Function = ctx
             .globals()
             .get("__znHasDetectedType")
@@ -1684,7 +1898,7 @@ pub fn run_search_translator_source(
     })?;
 
     if detected {
-        ctx.with(|ctx| -> Result<()> {
+        lease.ctx().with(|ctx| -> Result<()> {
             let run_do_search: Function = ctx
                 .globals()
                 .get("__znRunDoSearch")
@@ -1696,10 +1910,11 @@ pub fn run_search_translator_source(
                 .map_err(|e| anyhow!("doSearch failed in '{translator_label}': {e}"))?;
             Ok(())
         })?;
-        drain_quickjs_jobs(&rt, &ctx)?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
     }
 
-    let raw = collect_js_result(&ctx)?;
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
     let mut logs = raw.logs;
     if let Some(err_msg) = raw.error {
         if !err_msg.is_empty() {
@@ -5299,11 +5514,27 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         },
     };
 
+    let __baseRdfAjaw = null;
+    function __ensureRdfEngine() {
+        if (!Zotero.__rdfVendorLoaded && typeof global.__zn_ensure_rdf === "function") {
+            global.__zn_ensure_rdf();
+            if (Zotero.RDF && Zotero.RDF.AJAW) {
+                __baseRdfAjaw = Zotero.RDF.AJAW;
+            }
+            if (__baseGlobals && Object.prototype.hasOwnProperty.call(global, "$rdf")) {
+                __baseGlobals.add("$rdf");
+            }
+        } else if (Zotero.RDF && Zotero.RDF.AJAW && !__baseRdfAjaw) {
+            __baseRdfAjaw = Zotero.RDF.AJAW;
+        }
+    }
+
     function __initRdfStore(parseInput) {
-        if (!Zotero.RDF || !Zotero.RDF.AJAW || !Zotero.Translate || !Zotero.Translate.IO || !Zotero.Translate.IO._RDFSandbox) {
+        __ensureRdfEngine();
+        const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
+        if (!$rdf || !Zotero.Translate || !Zotero.Translate.IO || !Zotero.Translate.IO._RDFSandbox) {
             return;
         }
-        const $rdf = Zotero.RDF.AJAW;
         const ds = new $rdf.IndexedFormula();
         const sandbox = new Zotero.Translate.IO._RDFSandbox(ds);
         sandbox.AJAW = $rdf;
@@ -5555,21 +5786,23 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                             if (!xmlDoc.documentElement) throw new Error("XML document has no root element");
                             return xmlDoc;
                         };
-                        if ((srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3") &&
-                            Zotero.RDF && Zotero.RDF.AJAW && Zotero.Translate && Zotero.Translate.IO && Zotero.Translate.IO._RDFSandbox) {
-                            const $rdf = Zotero.RDF.AJAW;
-                            const ds = new $rdf.IndexedFormula();
-                            const rdfBox = new Zotero.Translate.IO._RDFSandbox(ds);
-                            rdfBox.AJAW = $rdf;
-                            childZ.RDF = rdfBox;
-                            if (stringRef && stringRef.length > 0) {
-                                try {
-                                    if (srcMeta.dataMode === "rdf/n3") {
-                                        new $rdf.N3Parser(ds, ds, "", "", null, null, "", null).loadBuf(stringRef);
-                                    } else {
-                                        new $rdf.RDFParser(ds).parse(childZ.getXML(), "");
-                                    }
-                                } catch (_) {}
+                        if (srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3") {
+                            __ensureRdfEngine();
+                            const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
+                            if ($rdf && Zotero.Translate && Zotero.Translate.IO && Zotero.Translate.IO._RDFSandbox) {
+                                const ds = new $rdf.IndexedFormula();
+                                const rdfBox = new Zotero.Translate.IO._RDFSandbox(ds);
+                                rdfBox.AJAW = $rdf;
+                                childZ.RDF = rdfBox;
+                                if (stringRef && stringRef.length > 0) {
+                                    try {
+                                        if (srcMeta.dataMode === "rdf/n3") {
+                                            new $rdf.N3Parser(ds, ds, "", "", null, null, "", null).loadBuf(stringRef);
+                                        } else {
+                                            new $rdf.RDFParser(ds).parse(childZ.getXML(), "");
+                                        }
+                                    } catch (_) {}
+                                }
                             }
                         }
 
@@ -5776,7 +6009,74 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.requestDocument = requestDocument;
     global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
 
+    let __baseGlobals = null;
+    let __runEntry = null;
+
+    global.__znSnapshotGlobals = function() {
+        __baseGlobals = new Set(Object.getOwnPropertyNames(global));
+        if (Zotero.RDF && Zotero.RDF.AJAW && !__baseRdfAjaw) {
+            __baseRdfAjaw = Zotero.RDF.AJAW;
+        }
+    };
+
+    global.__znLoadTranslatorCode = function(code) {
+        __runEntry = null;
+        // Zero formal parameters so top-level `let`/`const` (e.g. `let text = ...`)
+        // never collide with parameter names while staying 100% isolated from globalThis.
+        const wrapper = new Function(
+            String(code || "") + "\n" +
+            "return {\n" +
+            "  detectWeb: typeof detectWeb === 'function' ? detectWeb : null,\n" +
+            "  doWeb: typeof doWeb === 'function' ? doWeb : null,\n" +
+            "  detectImport: typeof detectImport === 'function' ? detectImport : null,\n" +
+            "  doImport: typeof doImport === 'function' ? doImport : null,\n" +
+            "  doExport: typeof doExport === 'function' ? doExport : null,\n" +
+            "  detectSearch: typeof detectSearch === 'function' ? detectSearch : null,\n" +
+            "  doSearch: typeof doSearch === 'function' ? doSearch : null\n" +
+            "};\n"
+        );
+        __runEntry = wrapper();
+    };
+
+    global.__znCleanupAfterRun = function() {
+        __runEntry = null;
+        __state.doc = null;
+        __state.html = "";
+        __state.url = "";
+        __state.ioBuffer = "";
+        __state.ioPos = 0;
+        __state.exportItems = [];
+        __state.exportCollections = [];
+        __state.exportOutput = "";
+        __state.items = [];
+        __state.choices = [];
+        __state.selectedKeys = null;
+        __state.displayOptions = {};
+        __state.searchItem = null;
+        __state.logs = [];
+        __state.error = null;
+        __state.rdfInitError = null;
+        __state.detectedType = null;
+        __state.doneCalled = false;
+        global.document = null;
+        if (__baseRdfAjaw) {
+            Zotero.RDF = { AJAW: __baseRdfAjaw };
+        } else {
+            delete Zotero.RDF;
+        }
+        if (__baseGlobals) {
+            const names = Object.getOwnPropertyNames(global);
+            for (let i = 0; i < names.length; i++) {
+                const k = names[i];
+                if (!__baseGlobals.has(k)) {
+                    try { delete global[k]; } catch (_) {}
+                }
+            }
+        }
+    };
+
     function __resetSession(id, label, displayOptsJson, mode, minVersion, dataMode) {
+        __runEntry = null;
         __state.mode = mode || "web";
         __state.translatorId = id || "";
         __state.translatorLabel = label || "";
@@ -5800,6 +6100,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         __state.searchItem = null;
         __state.logs = [];
         __state.error = null;
+        __state.rdfInitError = null;
         __state.doneCalled = false;
         global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
     }
@@ -5842,12 +6143,19 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         __state.searchItem = searchJson ? JSON.parse(searchJson) : {};
     };
 
+    function __getEntry(name) {
+        if (__runEntry && typeof __runEntry[name] === "function") return __runEntry[name];
+        if (typeof global[name] === "function") return global[name];
+        return null;
+    }
+
     global.__znRunDetectWeb = function() {
-        if (typeof global.detectWeb !== "function") {
+        const fn = __getEntry("detectWeb");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.detectWeb(__state.doc, __state.url);
+            const ret = fn(__state.doc, __state.url);
             if (ret && typeof ret.then === "function") {
                 ret.then(
                     function(v) {
@@ -5872,12 +6180,13 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         if (__state.rdfInitError) {
             return;
         }
-        if (typeof global.detectImport !== "function") {
+        const fn = __getEntry("detectImport");
+        if (!fn) {
             __state.detectedType = "import";
             return;
         }
         try {
-            const ret = global.detectImport();
+            const ret = fn();
             if (ret && typeof ret.then === "function") {
                 ret.then(
                     function(v) {
@@ -5897,11 +6206,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 
     global.__znRunDoImport = function() {
         __state.ioPos = 0;
-        if (typeof global.doImport !== "function") {
+        const fn = __getEntry("doImport");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.doImport();
+            const ret = fn();
             if (ret && typeof ret.then === "function") {
                 ret.catch(function(err) {
                     __state.error = (err && err.message) ? err.message : String(err);
@@ -5913,11 +6223,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znRunDoExport = function() {
-        if (typeof global.doExport !== "function") {
+        const fn = __getEntry("doExport");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.doExport();
+            const ret = fn();
             if (ret && typeof ret.then === "function") {
                 ret.catch(function(err) {
                     __state.error = (err && err.message) ? err.message : String(err);
@@ -5929,11 +6240,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znRunDetectSearch = function() {
-        if (typeof global.detectSearch !== "function") {
+        const fn = __getEntry("detectSearch");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.detectSearch(__state.searchItem);
+            const ret = fn(__state.searchItem);
             if (ret && typeof ret.then === "function") {
                 ret.then(
                     function(v) {
@@ -5952,11 +6264,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znRunDoSearch = function() {
-        if (typeof global.doSearch !== "function") {
+        const fn = __getEntry("doSearch");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.doSearch(__state.searchItem);
+            const ret = fn(__state.searchItem);
             if (ret && typeof ret.then === "function") {
                 ret.catch(function(err) {
                     __state.error = (err && err.message) ? err.message : String(err);
@@ -5972,11 +6285,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znRunDoWeb = function() {
-        if (typeof global.doWeb !== "function") {
+        const fn = __getEntry("doWeb");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.doWeb(__state.doc, __state.url);
+            const ret = fn(__state.doc, __state.url);
             if (ret && typeof ret.then === "function") {
                 ret.catch(function(err) {
                     __state.error = (err && err.message) ? err.message : String(err);
