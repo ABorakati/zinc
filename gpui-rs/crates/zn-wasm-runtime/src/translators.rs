@@ -369,7 +369,9 @@ impl TranslatorCatalog {
     /// Discovers and indexes Zotero translators synchronously from:
     /// 1. `ZN_TRANSLATORS_DIR` environment variable
     /// 2. Executable-adjacent `vendor/translators`
-    /// 3. Repository paths (`core/vendor/zotero/translators`, parent/manifest-relative fallbacks)
+    /// 3. Repository paths: the compile-time source tree (development builds only) and, with
+    ///    `ZN_TRANSLATORS_SEARCH_CWD=1`, `core/vendor/zotero/translators` under the working
+    ///    directory and its parents
     pub fn discover() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1014,6 +1016,17 @@ pub fn extract_leading_json_object(source: &str) -> Option<&str> {
     None
 }
 
+/// `ZN_TRANSLATORS_SEARCH_CWD=1` lets the catalog look for `core/vendor/zotero/translators`
+/// under the working directory and its parents (development from a source checkout).
+#[cfg(not(target_arch = "wasm32"))]
+fn search_cwd_opted_in() -> bool {
+    std::env::var("ZN_TRANSLATORS_SEARCH_CWD")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+/// Translator folders in order of preference: the user's configured folder
+/// (`ZN_TRANSLATORS_DIR`), then the app's own bundled copy next to the executable. Source-tree
+/// folders are only used in development builds or when opted in (see [`search_cwd_opted_in`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn candidate_translator_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -1045,20 +1058,21 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
             dirs.push(exe_dir.join("translators"));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("core").join("vendor").join("zotero").join("translators"));
-        if let Some(p1) = cwd.parent() {
-            dirs.push(p1.join("core").join("vendor").join("zotero").join("translators"));
-            if let Some(p2) = p1.parent() {
-                dirs.push(p2.join("core").join("vendor").join("zotero").join("translators"));
-                if let Some(p3) = p2.parent() {
-                    dirs.push(p3.join("core").join("vendor").join("zotero").join("translators"));
-                }
+    // Folders relative to the working directory are only searched on request: whoever controls
+    // the folder the app is started from must not get to supply the translators it runs.
+    if search_cwd_opted_in() {
+        if let Ok(cwd) = std::env::current_dir() {
+            for base in cwd.ancestors().take(4) {
+                dirs.push(base.join("core").join("vendor").join("zotero").join("translators"));
             }
         }
     }
-    // Compile-time workspace root fallback (`gpui-rs/crates/zn-wasm-runtime` -> repo root).
+    // Compile-time workspace root fallback (`gpui-rs/crates/zn-wasm-runtime` -> repo root), for
+    // development builds only: in a release binary that path belongs to the build machine and
+    // could be created by anyone on the user's machine.
+    #[cfg(debug_assertions)]
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(debug_assertions)]
     if let Some(repo_root) = manifest_dir
         .parent()
         .and_then(Path::parent)
@@ -1104,6 +1118,31 @@ mod tests {
 
             let matches = catalog.match_url("https://www.abc.net.au/news/2024-01-01/example");
             assert!(matches.iter().any(|t| t.label == "ABC News Australia"));
+        }
+    }
+
+    #[test]
+    fn working_directory_is_not_searched_by_default() {
+        if search_cwd_opted_in() {
+            return;
+        }
+        let compile_time_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|r| r.join("core").join("vendor").join("zotero").join("translators"));
+        let dirs = candidate_translator_dirs();
+        let cwd = std::env::current_dir().unwrap();
+        for base in cwd.ancestors().take(4) {
+            let from_cwd = base.join("core").join("vendor").join("zotero").join("translators");
+            if Some(&from_cwd) == compile_time_root.as_ref() {
+                continue; // the development-build source tree, which may contain the cwd
+            }
+            assert!(
+                !dirs.contains(&from_cwd),
+                "working directory searched without opt-in: {}",
+                from_cwd.display()
+            );
         }
     }
 

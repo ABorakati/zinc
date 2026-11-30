@@ -240,6 +240,19 @@ pub(crate) fn js_bytecode_cache_dir() -> Option<PathBuf> {
     Some(app_config_dir().join("cache"))
 }
 
+/// Per-install secret that authenticates bytecode cache files (see `js_bytecode`). It lives in the
+/// app config area, outside the cache folder; with `ZN_JS_CACHE_DIR` set it sits in that folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn js_bytecode_secret_path() -> PathBuf {
+    if let Ok(custom) = env::var("ZN_JS_CACHE_DIR") {
+        let t = custom.trim();
+        if !matches!(t, "" | "off" | "0") {
+            return PathBuf::from(t).join("js-cache.key");
+        }
+    }
+    app_config_dir().join("js-cache.key")
+}
+
 fn is_valid_repo_style_id(id: &str) -> bool {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,12 +108,22 @@ pub struct CachedHttpResponse {
     pub body: String,
 }
 
-/// Per-run shared HTTP state: request counter, per-host cookie jar, and GET response cache.
+/// One stored cookie of the per-run jar.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCookie {
+    pub value: String,
+    /// Set with the `Secure` attribute: only sent over HTTPS.
+    pub secure: bool,
+}
+
+/// Per-run shared HTTP state: request counter (every request and redirect hop), per-host cookie
+/// jar, and GET response cache.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub struct HttpSessionState {
     pub request_count: usize,
-    pub cookies: HashMap<String, HashMap<String, String>>,
+    pub cookies: HashMap<String, HashMap<String, SessionCookie>>,
     pub get_cache: HashMap<String, CachedHttpResponse>,
 }
 
@@ -343,7 +353,11 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC1918
         || (a == 192 && b == 168) // 192.168.0.0/16 RFC1918
         || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay anycast
         || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
         || a >= 224 // multicast, reserved, broadcast
 }
 
@@ -394,6 +408,12 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
     if o[0] == 1 && o[1..8].iter().all(|&x| x == 0) {
         return true; // 100::/64 discard-only
     }
+    if o[0] == 0x20 && o[1] == 0x01 && o[2] == 0 && o[3] == 0 {
+        return true; // 2001::/32 Teredo (tunnels to an obfuscated IPv4 address)
+    }
+    if o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8 {
+        return true; // 2001:db8::/32 documentation
+    }
     false
 }
 
@@ -435,10 +455,38 @@ fn is_private_host(host: &str) -> bool {
     false
 }
 
-/// Validates URL syntax, private-host rules, and DNS resolution (ensuring every
-/// resolved address is globally routable).
+/// DNS lookup used by the SSRF guard: `(host, port)` to socket addresses. Replaceable in tests.
 #[cfg(not(target_arch = "wasm32"))]
-fn validate_public_url_with_dns(raw_url: &str) -> Result<ParsedHttpUrl> {
+type DnsLookup = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_dns_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let lookup_host = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(lookup_host.to_socket_addrs()?.collect())
+}
+
+/// Most addresses ureq keeps from a resolver.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PINNED_ADDRS: usize = 16;
+
+/// A URL that passed the SSRF guard, with the addresses its host resolved to *at check time*.
+/// The connection is made to exactly these addresses (see [`PinnedResolver`]), so a DNS server
+/// cannot answer the check with a public address and the connect with a private one.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct ValidatedTarget {
+    parsed: ParsedHttpUrl,
+    addrs: Vec<SocketAddr>,
+}
+
+/// Validates URL syntax, private-host rules, and DNS resolution (ensuring every
+/// resolved address is globally routable). Returns the checked addresses to connect to.
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_public_url_with_dns(raw_url: &str, lookup: &DnsLookup) -> Result<ValidatedTarget> {
     let parsed = parse_http_url(raw_url)
         .ok_or_else(|| anyhow!("invalid or disallowed URL scheme/host: {raw_url}"))?;
     if is_private_host(&parsed.host) {
@@ -446,19 +494,12 @@ fn validate_public_url_with_dns(raw_url: &str) -> Result<ParsedHttpUrl> {
     }
 
     // Resolve DNS and verify every returned IP address is public.
-    let lookup_host = if parsed.host.contains(':') {
-        format!("[{}]:{}", parsed.host, parsed.port)
-    } else {
-        format!("{}:{}", parsed.host, parsed.port)
-    };
-    let addrs: Vec<_> = lookup_host
-        .to_socket_addrs()
-        .with_context(|| format!("DNS lookup failed for {}", parsed.host))?
-        .collect();
+    let addrs = lookup(&parsed.host, parsed.port)
+        .with_context(|| format!("DNS lookup failed for {}", parsed.host))?;
     if addrs.is_empty() {
         anyhow::bail!("DNS lookup returned no addresses for {}", parsed.host);
     }
-    for sock in addrs {
+    for sock in &addrs {
         if is_private_ip(sock.ip()) {
             anyhow::bail!(
                 "SSRF guard blocked {} (resolved to private IP {})",
@@ -467,7 +508,76 @@ fn validate_public_url_with_dns(raw_url: &str) -> Result<ParsedHttpUrl> {
             );
         }
     }
-    Ok(parsed)
+    let addrs = addrs
+        .into_iter()
+        .take(MAX_PINNED_ADDRS)
+        .map(|a| SocketAddr::new(a.ip(), parsed.port))
+        .collect();
+    Ok(ValidatedTarget { parsed, addrs })
+}
+
+/// ureq resolver that answers for the validated host with the validated addresses only. TLS
+/// SNI and the `Host` header still use the URL's hostname. A configured proxy's own hostname is
+/// resolved normally (with an HTTP(S) proxy the proxy resolves the target itself, as before);
+/// any other name fails closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PinnedResolver {
+    host: String,
+    port: u16,
+    addrs: Vec<SocketAddr>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().map(normalize_host).unwrap_or_default();
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+        if host == self.host && port == self.port {
+            let mut out = self.empty();
+            for addr in self.addrs.iter().take(MAX_PINNED_ADDRS) {
+                out.push(*addr);
+            }
+            return if out.is_empty() {
+                Err(ureq::Error::HostNotFound)
+            } else {
+                Ok(out)
+            };
+        }
+        if let Some(proxy) = config.proxy() {
+            if normalize_host(proxy.host()) == host && proxy.port() == port {
+                return ureq::unversioned::resolver::DefaultResolver::default()
+                    .resolve(uri, config, timeout);
+            }
+        }
+        Err(ureq::Error::HostNotFound)
+    }
+}
+
+/// One agent per hop: with a pin, connections go only to the validated addresses.
+#[cfg(not(target_arch = "wasm32"))]
+fn translator_agent(pin: Option<PinnedResolver>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .user_agent(TRANSLATOR_USER_AGENT)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build();
+    match pin {
+        Some(resolver) => ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            resolver,
+        ),
+        None => ureq::Agent::new_with_config(config),
+    }
 }
 
 fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
@@ -512,10 +622,14 @@ fn decode_http_body(bytes: &[u8], content_type: &str) -> String {
     bytes.iter().map(|&b| b as char).collect()
 }
 
+/// Stores `Set-Cookie` values for `host` (host-only cookies; `Domain` is not widened). A cookie
+/// marked `Secure` is only accepted from an HTTPS response and only sent over HTTPS; a plain-HTTP
+/// response cannot overwrite a `Secure` cookie. `Max-Age<=0` deletes.
 #[cfg(not(target_arch = "wasm32"))]
 fn capture_set_cookies(
     session: &Arc<Mutex<HttpSessionState>>,
     host: &str,
+    https: bool,
     headers: &ureq::http::HeaderMap,
 ) {
     let mut guard = match session.lock() {
@@ -524,32 +638,108 @@ fn capture_set_cookies(
     };
     let jar = guard.cookies.entry(host.to_ascii_lowercase()).or_default();
     for val in headers.get_all("set-cookie") {
-        if let Ok(s) = val.to_str() {
-            if let Some(first_pair) = s.split(';').next() {
-                if let Some((k, v)) = first_pair.split_once('=') {
-                    let key = k.trim();
-                    if !key.is_empty() {
-                        jar.insert(key.to_owned(), v.trim().to_owned());
-                    }
-                }
+        let Ok(s) = val.to_str() else { continue };
+        let mut parts = s.split(';');
+        let Some((k, v)) = parts.next().and_then(|p| p.split_once('=')) else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut secure = false;
+        let mut expired = false;
+        for attr in parts {
+            let (name, value) = attr.split_once('=').unwrap_or((attr, ""));
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("secure") {
+                secure = true;
+            } else if name.eq_ignore_ascii_case("max-age") {
+                expired = value.trim().parse::<i64>().is_ok_and(|n| n <= 0);
             }
+        }
+        if !https && (secure || jar.get(key).is_some_and(|c| c.secure)) {
+            continue;
+        }
+        if expired {
+            jar.remove(key);
+        } else {
+            jar.insert(
+                key.to_owned(),
+                SessionCookie {
+                    value: v.trim().to_owned(),
+                    secure,
+                },
+            );
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_cookie_header(session: &Arc<Mutex<HttpSessionState>>, host: &str) -> Option<String> {
+fn build_cookie_header(
+    session: &Arc<Mutex<HttpSessionState>>,
+    host: &str,
+    https: bool,
+) -> Option<String> {
     let guard = session.lock().ok()?;
     let jar = guard.cookies.get(&host.to_ascii_lowercase())?;
-    if jar.is_empty() {
-        return None;
-    }
     let joined = jar
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .filter(|(_, c)| https || !c.secure)
+        .map(|(k, c)| format!("{k}={}", c.value))
         .collect::<Vec<_>>()
         .join("; ");
-    Some(joined)
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Translator-supplied headers that may follow a redirect to another origin. Everything else
+/// (`Authorization`, `Cookie`, `Proxy-Authorization`, API-key and other custom headers) is only
+/// sent to the origin the translator asked for.
+#[cfg(not(target_arch = "wasm32"))]
+const CROSS_ORIGIN_SAFE_HEADERS: &[&str] = &["accept", "accept-language", "user-agent"];
+
+/// Headers to send on this hop. Once a redirect has left the original origin, only
+/// [`CROSS_ORIGIN_SAFE_HEADERS`] (plus `Content-Type` when a body is re-sent on 307/308) remain.
+#[cfg(not(target_arch = "wasm32"))]
+fn forwarded_headers<'a>(
+    req_headers: &'a HashMap<String, String>,
+    crossed_origin: bool,
+    has_body: bool,
+) -> Vec<(&'a str, &'a str)> {
+    req_headers
+        .iter()
+        .filter(|(k, _)| {
+            !crossed_origin
+                || CROSS_ORIGIN_SAFE_HEADERS
+                    .iter()
+                    .any(|safe| k.eq_ignore_ascii_case(safe))
+                || (has_body && k.eq_ignore_ascii_case("content-type"))
+        })
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+/// A redirect may not move from HTTPS to plain HTTP (cookies, headers and the body would then
+/// travel unencrypted).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_redirect_scheme(previous: Option<&str>, next: &str, next_url: &str) -> Result<()> {
+    if previous == Some("https") && next != "https" {
+        anyhow::bail!("refused redirect from HTTPS to plain HTTP: {next_url}");
+    }
+    Ok(())
+}
+
+/// Counts one request against the run's budget, or fails when it is spent.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_request_slot(session: &Arc<Mutex<HttpSessionState>>, max_requests: usize) -> Result<()> {
+    let mut guard = session
+        .lock()
+        .map_err(|_| anyhow!("HTTP session lock poisoned"))?;
+    if guard.request_count >= max_requests {
+        anyhow::bail!("HTTP request limit exceeded (max {max_requests})");
+    }
+    guard.request_count += 1;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -642,30 +832,15 @@ fn host_http_request_session(
         }
     }
 
-    // Enforce per-run HTTP request cap.
-    {
-        let mut guard = match session.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return json!({
-                    "ok": false,
-                    "status": 0,
-                    "url": raw_url,
-                    "error": "HTTP session lock poisoned"
-                })
-                .to_string();
-            }
-        };
-        if guard.request_count >= max_requests {
-            return json!({
-                "ok": false,
-                "status": 0,
-                "url": raw_url,
-                "error": format!("HTTP request limit exceeded (max {max_requests})")
-            })
-            .to_string();
-        }
-        guard.request_count += 1;
+    // Enforce per-run HTTP request cap (redirect hops are counted as they happen).
+    if let Err(err) = take_request_slot(session, max_requests) {
+        return json!({
+            "ok": false,
+            "status": 0,
+            "url": raw_url,
+            "error": err.to_string(),
+        })
+        .to_string();
     }
 
     match perform_guarded_http_session(
@@ -674,6 +849,7 @@ fn host_http_request_session(
         body,
         req_headers,
         public_only,
+        max_requests,
         session,
     ) {
         Ok(resp) => {
@@ -709,81 +885,102 @@ fn perform_guarded_http_session(
     initial_body: Option<&str>,
     req_headers: &HashMap<String, String>,
     public_only: bool,
+    max_requests: usize,
     session: &Arc<Mutex<HttpSessionState>>,
 ) -> Result<CachedHttpResponse> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .user_agent(TRANSLATOR_USER_AGENT)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
+    perform_guarded_http_session_with(
+        initial_method,
+        initial_url,
+        initial_body,
+        req_headers,
+        public_only,
+        max_requests,
+        session,
+        &system_dns_lookup,
+    )
+}
 
+/// Applies the cookie jar value and the forwarded translator headers to one request.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_request_headers<B>(
+    mut req: ureq::RequestBuilder<B>,
+    cookie: Option<&str>,
+    headers: &[(&str, &str)],
+) -> ureq::RequestBuilder<B> {
+    if let Some(c) = cookie {
+        req = req.header("Cookie", c);
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req
+}
+
+/// The first request was already counted by the caller; every redirect hop takes another slot
+/// from the run's budget. Each hop is re-validated and pinned to its checked addresses, an
+/// HTTPS -> HTTP downgrade is refused, and translator headers are trimmed once the chain leaves
+/// the original origin.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn perform_guarded_http_session_with(
+    initial_method: &str,
+    initial_url: &str,
+    initial_body: Option<&str>,
+    req_headers: &HashMap<String, String>,
+    public_only: bool,
+    max_requests: usize,
+    session: &Arc<Mutex<HttpSessionState>>,
+    lookup: &DnsLookup,
+) -> Result<CachedHttpResponse> {
     let mut current_url = initial_url.to_owned();
     let mut method = initial_method.to_ascii_uppercase();
     let mut body_opt = initial_body.map(str::to_owned);
     let initial_origin = parse_http_url(initial_url).map(|p| p.origin);
+    let mut crossed_origin = false;
+    let mut previous_scheme: Option<String> = None;
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
-        let parsed = if public_only {
-            validate_public_url_with_dns(&current_url)?
+        if hop > 0 {
+            take_request_slot(session, max_requests)?;
+        }
+        let (parsed, pin) = if public_only {
+            let target = validate_public_url_with_dns(&current_url, lookup)?;
+            let pin = PinnedResolver {
+                host: target.parsed.host.clone(),
+                port: target.parsed.port,
+                addrs: target.addrs,
+            };
+            (target.parsed, Some(pin))
         } else {
-            parse_http_url(&current_url)
-                .ok_or_else(|| anyhow!("invalid HTTP(S) URL: {current_url}"))?
+            let parsed = parse_http_url(&current_url)
+                .ok_or_else(|| anyhow!("invalid HTTP(S) URL: {current_url}"))?;
+            (parsed, None)
         };
-        let same_origin = initial_origin
+        check_redirect_scheme(previous_scheme.as_deref(), &parsed.scheme, &current_url)?;
+        crossed_origin |= !initial_origin
             .as_deref()
-            .map(|o| o.eq_ignore_ascii_case(&parsed.origin))
-            .unwrap_or(false);
-        let cookie_hdr = build_cookie_header(session, &parsed.host);
+            .is_some_and(|o| o.eq_ignore_ascii_case(&parsed.origin));
+        let https = parsed.scheme == "https";
+        let cookie_hdr = build_cookie_header(session, &parsed.host, https);
+        let headers = forwarded_headers(req_headers, crossed_origin, body_opt.is_some());
+        let agent = translator_agent(pin);
 
         let mut response = match method.as_str() {
             "POST" => {
-                let mut req = agent.post(&current_url);
-                if let Some(c) = cookie_hdr.as_deref() {
-                    req = req.header("Cookie", c);
-                }
-                for (k, v) in req_headers {
-                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
-                        continue;
-                    }
-                    req = req.header(k.as_str(), v.as_str());
-                }
+                let req = with_request_headers(agent.post(&current_url), cookie_hdr.as_deref(), &headers);
                 match body_opt.as_deref() {
                     Some(b) => req.send(b.as_bytes()),
                     None => req.send_empty(),
                 }
             }
             "HEAD" => {
-                let mut req = agent.head(&current_url);
-                if let Some(c) = cookie_hdr.as_deref() {
-                    req = req.header("Cookie", c);
-                }
-                for (k, v) in req_headers {
-                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
-                        continue;
-                    }
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                req.call()
+                with_request_headers(agent.head(&current_url), cookie_hdr.as_deref(), &headers).call()
             }
-            _ => {
-                let mut req = agent.get(&current_url);
-                if let Some(c) = cookie_hdr.as_deref() {
-                    req = req.header("Cookie", c);
-                }
-                for (k, v) in req_headers {
-                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
-                        continue;
-                    }
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                req.call()
-            }
+            _ => with_request_headers(agent.get(&current_url), cookie_hdr.as_deref(), &headers).call(),
         }
         .map_err(|e| anyhow!("HTTP request failed: {e}"))?;
 
-        capture_set_cookies(session, &parsed.host, response.headers());
+        capture_set_cookies(session, &parsed.host, https, response.headers());
 
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -801,6 +998,7 @@ fn perform_guarded_http_session(
                     method = "GET".to_owned();
                     body_opt = None;
                 }
+                previous_scheme = Some(parsed.scheme.clone());
                 current_url = next_url;
                 continue;
             }
@@ -6677,6 +6875,9 @@ mod bytecode_tests {
     "#;
     const HTML: &str = "<html><head><title>hello</title></head><body></body></html>";
 
+    /// Tests that read `BODY_BYTECODE_LOADS` run one at a time.
+    static COUNTER_TESTS: Mutex<()> = Mutex::new(());
+
     fn run(dir: &Path, name: &str, src: &str) -> JsTranslatorResult {
         run_web_translator_source_at(
             src,
@@ -6699,6 +6900,7 @@ mod bytecode_tests {
 
     #[test]
     fn shipped_bytecode_keeps_global_script_semantics_and_falls_back_safely() {
+        let _serial = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // No cache folder: only shipped bytecode matters in this test.
         // SAFETY: tests in this module share one process; the variable is set before any run.
         unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
@@ -6741,6 +6943,38 @@ mod bytecode_tests {
         let key = translator_key(strip_translator_header(TRANSLATOR));
         js_bytecode::write_file_atomic(&qbc, &key, &[0xabu8; 2048]).unwrap();
         let res = run(&dir, "t.js", TRANSLATOR);
+        assert_eq!(res.items, from_source.items);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bytecode_outside_the_app_folder_needs_this_installs_tag() {
+        let _serial = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
+        let dir = temp("foreign");
+        std::fs::write(dir.join("t.js"), TRANSLATOR).unwrap();
+        let from_source = run(&dir, "t.js", TRANSLATOR);
+
+        // A well-formed `.qbc` (right key, length and digest) made with someone else's secret,
+        // dropped next to a translator outside the app's install folder: never loaded.
+        let key = translator_key(strip_translator_header(TRANSLATOR));
+        let bc = js_bytecode::compile_global_script(
+            &scoped_translator_script(strip_translator_header(TRANSLATOR)),
+            "translator.js",
+        )
+        .unwrap();
+        let qbc = dir.join("t.qbc");
+        js_bytecode::write_file_atomic_with(&qbc, &key, &bc, b"another machine").unwrap();
+        let before = BODY_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let res = run(&dir, "t.js", TRANSLATOR);
+        assert_eq!(BODY_BYTECODE_LOADS.load(Ordering::SeqCst), before, "untrusted bytecode loaded");
+        assert_eq!(res.items, from_source.items);
+
+        // The same bytes tagged by this install are used.
+        js_bytecode::write_file_atomic(&qbc, &key, &bc).unwrap();
+        let before = BODY_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let res = run(&dir, "t.js", TRANSLATOR);
+        assert!(BODY_BYTECODE_LOADS.load(Ordering::SeqCst) > before);
         assert_eq!(res.items, from_source.items);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6812,5 +7046,297 @@ mod bytecode_tests {
         }
         println!("all-source baseline: {:.2} ms/run", t.elapsed().as_secs_f64() * 1e3 / 30.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod net_guard_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn blocklist_covers_special_purpose_ranges() {
+        for ip in [
+            "0.1.2.3",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.2.10",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+        ] {
+            assert!(is_private_v4(ip.parse().unwrap()), "{ip} should be blocked");
+            assert!(!is_safe_public_url(&format!("http://{ip}/")), "{ip} URL should be blocked");
+        }
+        for ip in ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001::1", "2001:db8::1", "ff02::1"] {
+            assert!(is_private_v6(ip.parse().unwrap()), "{ip} should be blocked");
+            assert!(!is_safe_public_url(&format!("http://[{ip}]/")), "[{ip}] URL should be blocked");
+        }
+        for ip in ["8.8.8.8", "93.184.216.34", "192.0.3.1", "198.51.101.1", "203.0.114.1"] {
+            assert!(!is_private_v4(ip.parse().unwrap()), "{ip} is public");
+        }
+        for ip in ["2606:4700:4700::1111", "2001:4860:4860::8888", "2001:1::1"] {
+            assert!(!is_private_v6(ip.parse().unwrap()), "{ip} is public");
+        }
+    }
+
+    #[test]
+    fn dns_is_checked_once_and_the_checked_answer_is_pinned() {
+        // A rebinding DNS server: public answer for the check, loopback afterwards.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let lookup = move |_host: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            let n = calls_in.fetch_add(1, Ordering::SeqCst);
+            let ip = if n == 0 { "93.184.216.34" } else { "127.0.0.1" };
+            Ok(vec![SocketAddr::new(ip.parse().unwrap(), port)])
+        };
+        let target = validate_public_url_with_dns("https://rebind.example/a", &lookup).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(target.addrs, vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]);
+        // A second validation (next redirect hop) sees the rebound answer and is refused.
+        let err = validate_public_url_with_dns("https://rebind.example/b", &lookup).unwrap_err();
+        assert!(err.to_string().contains("private IP"), "{err}");
+
+        // Mixed answers are refused outright.
+        let mixed = |_h: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![
+                SocketAddr::new("93.184.216.34".parse().unwrap(), port),
+                SocketAddr::new("169.254.169.254".parse().unwrap(), port),
+            ])
+        };
+        assert!(validate_public_url_with_dns("http://mixed.example/", &mixed).is_err());
+    }
+
+    /// Minimal HTTP/1.1 fixture: records each request (head + body) and answers via `respond`.
+    fn serve(
+        respond: impl Fn(&str, u16) -> String + Send + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                seen_srv.lock().unwrap().push(req);
+                let _ = stream.write_all(respond(&path, port).as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn redirect(to: &str, status: u16) -> String {
+        format!("HTTP/1.1 {status} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn has_header(req: &str, name: &str) -> bool {
+        req.lines()
+            .any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name)))
+    }
+
+    #[test]
+    fn pinned_agent_connects_to_checked_address_and_keeps_the_hostname() {
+        let (port, seen) = serve(|_, _| ok("pinned"));
+        let pin = PinnedResolver {
+            host: "rebind.example".to_owned(),
+            port,
+            addrs: vec![SocketAddr::new("127.0.0.1".parse().unwrap(), port)],
+        };
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            pin,
+        );
+        let mut resp = agent
+            .get(&format!("http://rebind.example:{port}/x"))
+            .call()
+            .expect("request to the pinned address");
+        assert_eq!(resp.body_mut().read_to_string().unwrap(), "pinned");
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(
+            req.lines().any(|l| l.eq_ignore_ascii_case(&format!("host: rebind.example:{port}"))),
+            "Host header must stay the original name: {req}"
+        );
+        // Any other name is not resolved at all (no proxy configured).
+        let other = agent.get(&format!("http://other.example:{port}/x")).call();
+        assert!(other.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cross_origin_redirect_drops_sensitive_headers() {
+        // 127.0.0.1 -> localhost is a different origin (same server).
+        let (port, seen) = serve(|path, port| match path {
+            "/start" => redirect(&format!("http://localhost:{port}/landing"), 307),
+            _ => ok("landed"),
+        });
+        let session = Arc::new(Mutex::new(HttpSessionState::default()));
+        let headers: HashMap<String, String> = [
+            ("Authorization", "Bearer secret"),
+            ("Cookie", "sid=secret"),
+            ("Proxy-Authorization", "Basic c2VjcmV0"),
+            ("X-Api-Key", "secret"),
+            ("Accept", "application/json"),
+            ("Content-Type", "application/json"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let out = host_http_request_session(
+            "POST",
+            &format!("http://127.0.0.1:{port}/start"),
+            Some("{\"q\":1}"),
+            &headers,
+            true,
+            false,
+            10,
+            &session,
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["body"], "landed", "{out}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for h in ["authorization", "cookie", "proxy-authorization", "x-api-key"] {
+            assert!(has_header(&seen[0], h), "{h} sent to the original origin");
+            assert!(!has_header(&seen[1], h), "{h} leaked across origins: {}", seen[1]);
+        }
+        assert!(has_header(&seen[1], "accept"));
+        assert!(has_header(&seen[1], "content-type"));
+        assert!(seen[1].ends_with("{\"q\":1}"), "307 keeps the body");
+        assert_eq!(session.lock().unwrap().request_count, 2, "redirect hop counted");
+    }
+
+    #[test]
+    fn redirect_hops_count_against_the_request_budget() {
+        let (port, seen) = serve(|path, _| match path {
+            "/r1" => redirect("/r2", 302),
+            "/r2" => redirect("/r3", 302),
+            "/r3" => redirect("/final", 302),
+            _ => ok("final"),
+        });
+        let session = Arc::new(Mutex::new(HttpSessionState::default()));
+        let out = host_http_request_session(
+            "GET",
+            &format!("http://127.0.0.1:{port}/r1"),
+            None,
+            &HashMap::new(),
+            true,
+            false,
+            2,
+            &session,
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("HTTP request limit exceeded"),
+            "{out}"
+        );
+        assert_eq!(session.lock().unwrap().request_count, 2);
+        assert_eq!(seen.lock().unwrap().len(), 2, "no request beyond the budget");
+
+        // With room in the budget the chain completes and every hop is counted.
+        let session = Arc::new(Mutex::new(HttpSessionState::default()));
+        let out = host_http_request_session(
+            "GET",
+            &format!("http://127.0.0.1:{port}/r1"),
+            None,
+            &HashMap::new(),
+            true,
+            false,
+            10,
+            &session,
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["body"], "final", "{out}");
+        assert_eq!(session.lock().unwrap().request_count, 4);
+    }
+
+    #[test]
+    fn https_to_http_redirect_is_refused() {
+        assert!(check_redirect_scheme(Some("https"), "http", "http://x.example/").is_err());
+        assert!(check_redirect_scheme(Some("https"), "https", "https://x.example/").is_ok());
+        assert!(check_redirect_scheme(Some("http"), "https", "https://x.example/").is_ok());
+        assert!(check_redirect_scheme(Some("http"), "http", "http://x.example/").is_ok());
+        assert!(check_redirect_scheme(None, "http", "http://x.example/").is_ok());
+    }
+
+    fn set_cookies(values: &[&str]) -> ureq::http::HeaderMap {
+        let mut map = ureq::http::HeaderMap::new();
+        for v in values {
+            map.append("set-cookie", v.parse().unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn secure_cookies_stay_on_https() {
+        let session = Arc::new(Mutex::new(HttpSessionState::default()));
+        capture_set_cookies(
+            &session,
+            "Pub.Example",
+            true,
+            &set_cookies(&["sid=s1; Path=/; Secure; HttpOnly", "lang=en"]),
+        );
+        let https = build_cookie_header(&session, "pub.example", true).unwrap();
+        assert!(https.contains("sid=s1") && https.contains("lang=en"), "{https}");
+        assert_eq!(build_cookie_header(&session, "pub.example", false).as_deref(), Some("lang=en"));
+
+        // Plain HTTP can neither set a Secure cookie nor overwrite one.
+        capture_set_cookies(
+            &session,
+            "pub.example",
+            false,
+            &set_cookies(&["tok=t; Secure", "sid=evil"]),
+        );
+        let https = build_cookie_header(&session, "pub.example", true).unwrap();
+        assert!(https.contains("sid=s1") && !https.contains("tok=") && !https.contains("evil"));
+
+        // Max-Age=0 deletes.
+        capture_set_cookies(&session, "pub.example", true, &set_cookies(&["lang=; Max-Age=0"]));
+        assert_eq!(build_cookie_header(&session, "pub.example", false), None);
+        // Other hosts get nothing.
+        assert_eq!(build_cookie_header(&session, "other.example", true), None);
     }
 }
