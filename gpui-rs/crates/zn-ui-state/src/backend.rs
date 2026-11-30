@@ -14,7 +14,9 @@ use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
 use zn_base::traits::SqlBackend;
-use zn_cite_runtime::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_cite_runtime::{
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, ThreeEnginePreview,
+};
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
     ConflictResolution, FullTextJobProgress, OAuthCallbackHandle, OAuthCallbackPayload,
@@ -224,6 +226,9 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     cite_prewarmed_style: Option<String>,
     pub cite_preview_text: String,
+    pub cite_preview_citation: String,
+    pub cite_preview_comparison: Option<ThreeEnginePreview>,
+    pub cite_preview_compare_all: bool,
     pub pending_drag_out: Option<(String, String)>,
 
     // Overlays
@@ -617,6 +622,9 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             cite_prewarmed_style: None,
             cite_preview_text: String::new(),
+            cite_preview_citation: String::new(),
+            cite_preview_comparison: None,
+            cite_preview_compare_all: true,
             pending_drag_out: None,
             open_menu: None,
             open_dialog: None,
@@ -2588,7 +2596,9 @@ impl AppState {
             self.settings_section = s.to_owned();
         }
         self.service_status.translator_count = self.translators.count();
-        if self.cite_preview_text.is_empty() && self.settings_section == "cite" {
+        if (self.cite_preview_text.is_empty() || self.cite_preview_comparison.is_none())
+            && self.settings_section == "cite"
+        {
             self.refresh_cite_preview();
         }
         self.active_tab = ActiveTab::Settings;
@@ -2630,6 +2640,7 @@ impl AppState {
         match self.cite_engine {
             CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
             CiteEngine::Hayagriva => CiteRuntimeEngine::Hayagriva,
+            CiteEngine::CiteprocRs => CiteRuntimeEngine::CiteprocRs,
         }
     }
 
@@ -2654,16 +2665,22 @@ impl AppState {
                     "date": "2026-02-15"
                 })
             });
-        if let Ok(formatted) = self.cite_runtime.format_items(
-            self.cite_runtime_engine(),
-            &self.cite_style,
-            &[sample],
-            CiteOutputFormat::Text,
-        ) {
-            if !formatted.bibliography.trim().is_empty() {
-                self.cite_preview_text = formatted.bibliography;
-            }
+        let cmp = self
+            .cite_runtime
+            .preview_all_engines(&self.cite_style, &[sample]);
+        let active = match self.cite_engine {
+            CiteEngine::Citeproc => &cmp.citeproc_js,
+            CiteEngine::Hayagriva => &cmp.hayagriva,
+            CiteEngine::CiteprocRs => &cmp.citeproc_rs,
+        };
+        if active.error.is_none() {
+            self.cite_preview_citation = active.citation.clone();
+            self.cite_preview_text = active.bibliography.clone();
+        } else {
+            self.cite_preview_citation.clear();
+            self.cite_preview_text.clear();
         }
+        self.cite_preview_comparison = Some(cmp);
     }
 
     fn selected_item_plugin_context(&self) -> Option<Value> {
@@ -3761,7 +3778,14 @@ impl AppState {
                 self.toast("Could not read file", Some(path_str.to_owned()), ToastKind::Error, cx);
                 return;
             };
-            match zn_wasm_runtime::import_text_auto(&raw) {
+            let imported = match zn_wasm_runtime::import_text_auto(&raw) {
+                Ok(items) if !items.is_empty() => Ok(items),
+                native_res => match self.translators.import_text(&raw, None) {
+                    Ok(tr_res) if !tr_res.items.is_empty() => Ok(tr_res.items),
+                    _ => native_res,
+                },
+            };
+            match imported {
                 Ok(items) => {
                     let mut count = 0usize;
                     for item in items {
@@ -3833,7 +3857,13 @@ impl AppState {
                     items.push(Value::Object(det.data));
                 }
             }
-            zn_wasm_runtime::export_items(&items, format)
+            if self.translators.find_by_id(format).is_some() {
+                self.translators
+                    .export_with_translator(format, &items, Default::default())
+                    .map(|r| r.output)
+            } else {
+                zn_wasm_runtime::export_items(&items, format)
+            }
         };
         match exported {
             Ok(content) => {
@@ -4965,6 +4995,11 @@ mod tests {
     fn cite_engine_labels_are_plain_language() {
         assert_eq!(CiteEngine::Citeproc.label(), "Standard");
         assert_eq!(CiteEngine::Hayagriva.label(), "Fast");
+        assert_eq!(CiteEngine::CiteprocRs.label(), "Native Rust");
+        let ser = serde_json::to_string(&CiteEngine::CiteprocRs).unwrap();
+        assert_eq!(ser, "\"citeproc-rs\"");
+        let de: CiteEngine = serde_json::from_str(&ser).unwrap();
+        assert_eq!(de, CiteEngine::CiteprocRs);
     }
 
     #[test]

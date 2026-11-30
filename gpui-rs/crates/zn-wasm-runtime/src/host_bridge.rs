@@ -1012,6 +1012,7 @@ fn handle_cite(
                 .as_deref()
             {
                 Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
+                Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
                 _ => CiteRuntimeEngine::CiteprocJs,
             };
 
@@ -1056,6 +1057,7 @@ fn handle_cite(
                 "engine": match formatted.engine_used {
                     CiteRuntimeEngine::CiteprocJs => "citeproc-js",
                     CiteRuntimeEngine::Hayagriva => "hayagriva",
+                    CiteRuntimeEngine::CiteprocRs => "citeproc-rs",
                 },
                 "format": match format {
                     CiteOutputFormat::Text => "text",
