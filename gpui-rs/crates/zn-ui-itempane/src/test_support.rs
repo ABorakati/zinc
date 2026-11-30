@@ -18,6 +18,16 @@ impl ItemPaneView {
         self.native.failed.is_some()
     }
 
+    /// True when the rich editor holds edits that are not saved yet.
+    pub fn test_native_dirty(&self) -> bool {
+        self.native.dirty
+    }
+
+    /// The note the rich editor currently holds.
+    pub fn test_native_note_key(&self) -> Option<String> {
+        self.native.note_key.clone()
+    }
+
     /// The Markdown source box's text.
     pub fn test_markdown_text(&self, cx: &gpui::App) -> String {
         self.note_input.read(cx).text().to_owned()

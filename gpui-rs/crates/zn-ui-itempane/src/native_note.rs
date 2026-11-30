@@ -5,9 +5,16 @@
 //! Zotero HTML is parsed on open and written back with `serialize_note` using the note's own
 //! metadata, so what Zotero stores around the body round-trips unchanged.
 //!
-//! Saving goes through `AppState::patch_item_field(note_key, "note", html)`, the same call the
-//! Markdown editor uses. Changes are saved ~800 ms after the last edit and always saved when the
-//! note is closed, switched to View, or another item is selected.
+//! Saving goes through `AppState::save_note_html`, which reports whether the note was written: a
+//! refused or failed save keeps the edit in the editor (still unsaved) and says so. Changes are
+//! saved ~800 ms after the last edit and always saved when the note is closed, switched to View,
+//! another item is selected, the window is closed, or Zinc quits.
+//!
+//! Two cases are never written over:
+//! - a note saved by a newer Zotero (`data-schema-version` above the editor's own) opens read-only,
+//!   since saving it here could drop parts this editor does not know;
+//! - a note that changed elsewhere (sync, a plugin) since it was opened: the edits are saved as a
+//!   separate note next to it, so both versions are kept.
 
 use std::time::Duration;
 
@@ -27,6 +34,18 @@ use crate::util::open_external_url;
 
 /// How long after the last edit the note is saved.
 pub(crate) const NATIVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// What happened when the editor's pending edits were written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteSaveOutcome {
+    /// No unsaved edits, or they serialise to what is already stored.
+    Nothing,
+    Saved,
+    /// The note changed elsewhere since it was opened; the edits were saved as a separate note.
+    SavedAsCopy,
+    /// The edits could not be written and are still in the editor, unsaved.
+    Failed,
+}
 
 #[derive(Default)]
 pub(crate) struct NativeNote {
@@ -52,6 +71,10 @@ pub(crate) struct NativeNote {
     pub pending_link: Option<bool>,
     /// The editor asked for the link field (Ctrl/Cmd+K); opened on the next render, which has a window.
     pub pending_link_open: bool,
+    /// The note was saved by a newer note editor, so it is shown read-only even in Edit.
+    pub newer_schema: bool,
+    /// The "read-only" notice for such a note is still owed when Edit starts.
+    pub newer_notice_due: bool,
     /// Tests only: treat the next note as unreadable (`parse_note` accepts every input we know of).
     #[cfg(any(test, feature = "test-support"))]
     pub force_parse_error: bool,
@@ -110,6 +133,21 @@ impl ItemPaneView {
         }
         let want = self.native_wanted_key(cx);
         let editing = self.is_note_editing();
+        if editing && self.native.newer_notice_due && self.native.newer_schema && want == self.native.note_key {
+            self.native.newer_notice_due = false;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "This note can only be viewed",
+                    Some(
+                        "It was saved by a newer version of Zotero. To keep everything in it safe, \
+                         it can't be edited here yet."
+                            .to_owned(),
+                    ),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
         if editing && self.native.failed_notice_due && self.native.failed.is_some() {
             self.native.failed_notice_due = false;
             self.state.update(cx, |s, cx| {
@@ -124,16 +162,17 @@ impl ItemPaneView {
         if want == self.native.note_key && (want.is_none() || self.native.editor.is_some()) {
             // Same note: View and Edit share one editor, so only the read-only switch changes.
             if let (Some(key), Some(ed)) = (want.as_deref(), self.native.editor.clone()) {
-                if !editing && !self.native.dirty && self.load_note_html(key, cx) != self.native.loaded_html {
+                let read_only = !editing || self.native.newer_schema;
+                if read_only && !self.native.dirty && self.load_note_html(key, cx) != self.native.loaded_html {
                     // Changed elsewhere (sync, plugin) while only being viewed: show the new text.
                 } else {
-                    if ed.read(cx).read_only == editing {
-                        let placeholder = if editing { "Start writing…" } else { "This note is empty." };
+                    if ed.read(cx).read_only != read_only {
+                        let placeholder = if read_only { "This note is empty." } else { "Start writing…" };
                         ed.update(cx, |ed, cx| {
-                            ed.set_read_only(!editing, cx);
+                            ed.set_read_only(read_only, cx);
                             ed.set_placeholder(placeholder, cx);
                         });
-                        if editing {
+                        if !read_only {
                             let fh = ed.focus_handle(cx);
                             window.focus(&fh, cx);
                         } else {
@@ -163,11 +202,13 @@ impl ItemPaneView {
         match parsed {
             Ok((doc, meta)) => {
                 let labels = citation_labels(&doc, &meta);
+                let newer = meta.is_newer_than_editor();
+                let read_only = !editing || newer;
                 let editor = cx.new(|cx| {
                     let mut ed = RichTextEditor::new(doc, window, cx);
-                    ed.set_placeholder(if editing { "Start writing…" } else { "This note is empty." }, cx);
+                    ed.set_placeholder(if read_only { "This note is empty." } else { "Start writing…" }, cx);
                     ed.set_citation_labels(labels, cx);
-                    ed.set_read_only(!editing, cx);
+                    ed.set_read_only(read_only, cx);
                     ed
                 });
                 let sub = cx.subscribe_in(&editor, window, Self::on_native_event);
@@ -177,10 +218,17 @@ impl ItemPaneView {
                 self.native.note_key = Some(key);
                 self.native.loaded_html = html;
                 self.native.dirty = false;
+                self.native.newer_schema = newer;
+                self.native.newer_notice_due = newer;
                 let fh = editor.focus_handle(cx);
                 self.native.editor = Some(editor);
-                if editing {
+                if !read_only {
                     window.focus(&fh, cx);
+                }
+                if newer && editing {
+                    // Edit was asked for: say why the note stays read-only (on the next render, as for
+                    // a note reached in View).
+                    cx.notify();
                 }
             }
             Err(_) => {
@@ -207,13 +255,15 @@ impl ItemPaneView {
 
     /// Save pending edits, then release the editor.
     pub(crate) fn drop_native_editor(&mut self, cx: &mut Context<Self>) {
-        self.flush_native_note(cx);
+        self.flush_native_note_closing(cx, true);
         self.native.editor = None;
         self.native.note_key = None;
         self.native.meta = None;
         self.native.loaded_html.clear();
         self.native.sel = Value::Null;
         self.native.dirty = false;
+        self.native.newer_schema = false;
+        self.native.newer_notice_due = false;
         self.native.subs.clear();
         self.native_panel = NotePanel::None;
     }
@@ -260,28 +310,104 @@ impl ItemPaneView {
     }
 
     /// Write the rich editor's content to the library if it has unsaved edits.
-    /// Returns true when something was written.
-    pub(crate) fn flush_native_note(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.native.dirty {
-            return false;
+    pub(crate) fn flush_native_note(&mut self, cx: &mut Context<Self>) -> NoteSaveOutcome {
+        self.flush_native_note_closing(cx, false)
+    }
+
+    /// [`Self::flush_native_note`]; `closing` says the editor is about to go away (item switch,
+    /// window close, quit), which only changes what the user is told when the save fails.
+    pub(crate) fn flush_native_note_closing(&mut self, cx: &mut Context<Self>, closing: bool) -> NoteSaveOutcome {
+        if !self.native.dirty || self.native.newer_schema {
+            return NoteSaveOutcome::Nothing;
         }
         let (Some(editor), Some(key), Some(meta)) = (
             self.native.editor.clone(),
             self.native.note_key.clone(),
             self.native.meta.as_ref(),
         ) else {
-            return false;
+            return NoteSaveOutcome::Nothing;
         };
         let html = serialize_note(editor.read(cx).document(), meta);
-        self.native.dirty = false;
-        if html == self.load_note_html(&key, cx) {
-            return false;
+        let stored = self.load_note_html(&key, cx);
+        if html == stored {
+            self.native.dirty = false;
+            self.native.loaded_html = stored;
+            return NoteSaveOutcome::Nothing;
         }
-        self.native.loaded_html = html.clone();
+        if stored != self.native.loaded_html {
+            // Changed elsewhere since it was opened: writing would throw the other change away.
+            let copy = self
+                .state
+                .update(cx, |s, cx| s.save_note_copy(&key, html.clone(), cx));
+            return match copy {
+                Ok(copy_key) => {
+                    // The editor now holds the copy; the next render reopens the original as stored.
+                    self.native.note_key = Some(copy_key);
+                    self.native.loaded_html = html;
+                    self.native.dirty = false;
+                    self.state.update(cx, |s, cx| {
+                        s.toast(
+                            "This note was changed somewhere else",
+                            Some(
+                                "Your edits were saved as a separate note next to it, so both \
+                                 versions are kept."
+                                    .to_owned(),
+                            ),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                    NoteSaveOutcome::SavedAsCopy
+                }
+                Err(reason) => {
+                    self.note_save_failed(&reason, closing, cx);
+                    NoteSaveOutcome::Failed
+                }
+            };
+        }
+        match self
+            .state
+            .update(cx, |s, cx| s.save_note_html(&key, html.clone(), cx))
+        {
+            Ok(()) => {
+                // What the library now holds, so the next save's "changed elsewhere" check compares
+                // like with like.
+                self.native.loaded_html = self.load_note_html(&key, cx);
+                self.native.dirty = false;
+                NoteSaveOutcome::Saved
+            }
+            Err(reason) => {
+                self.note_save_failed(&reason, closing, cx);
+                NoteSaveOutcome::Failed
+            }
+        }
+    }
+
+    fn note_save_failed(&mut self, reason: &str, closing: bool, cx: &mut Context<Self>) {
+        let detail = if closing {
+            format!("{reason} Your latest changes to this note were not kept.")
+        } else {
+            format!("{reason} Your changes are still in the editor.")
+        };
         self.state.update(cx, |s, cx| {
-            s.patch_item_field(&key, "note", Value::String(html), cx);
+            s.toast("Your note could not be saved", Some(detail), ToastKind::Error, cx);
         });
-        true
+    }
+
+    /// Save pending note edits when `window` is about to close. This sets the window's one
+    /// "should close" handler, so call it once, where the window is opened.
+    pub fn save_note_edits_before_window_closes(pane: WeakEntity<Self>, window: &Window, cx: &gpui::App) {
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+            true
+        });
+    }
+
+    /// Save the note being edited, if it has unsaved changes. Called when the window is about to
+    /// close and when Zinc quits, so edits made within the save delay are not lost.
+    pub fn flush_pending_note_edits(&mut self, cx: &mut Context<Self>) -> NoteSaveOutcome {
+        self.flush_native_note_closing(cx, true)
     }
 
     /// Run an editor command from the toolbar, then hand focus back to the editor.

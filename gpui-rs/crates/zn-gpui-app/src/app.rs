@@ -127,6 +127,11 @@ pub struct ZincApp {
 }
 
 impl ZincApp {
+    /// The item pane (it holds the note editor).
+    pub fn item_pane(&self) -> &Entity<ItemPaneView> {
+        &self.item_pane
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let (is_demo, initial_left_open, initial_right_open) = {
             let st = state.read(cx);

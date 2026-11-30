@@ -1775,6 +1775,48 @@ impl AppState {
         }
     }
 
+    /// Store a note's HTML and report whether it was written. Unlike [`Self::patch_item_field`] this shows no message
+    /// of its own: the caller keeps the unsaved text and tells the user, with the returned reason, what happened.
+    pub fn save_note_html(&mut self, note_key: &str, html: String, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.is_active_library_readonly() {
+            return Err("This library is read-only, so changes can't be saved.".to_owned());
+        }
+        let mut patch = Map::new();
+        patch.insert("note".to_owned(), Value::String(html));
+        patch_item(&*self.db, note_key, &patch).map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_items_sync();
+        self.load_selected_detail_sync();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Save `html` as a new note next to `original_key` (same parent item, same collections), so an edit that would
+    /// overwrite a note changed elsewhere is kept as well. Returns the new note's key.
+    pub fn save_note_copy(&mut self, original_key: &str, html: String, cx: &mut Context<Self>) -> Result<String, String> {
+        if self.is_active_library_readonly() {
+            return Err("This library is read-only, so changes can't be saved.".to_owned());
+        }
+        let original = get_item_detail(&*self.db, original_key)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "The note no longer exists.".to_owned())?;
+        let mut map = Map::new();
+        map.insert("itemType".into(), json!("note"));
+        map.insert("note".into(), Value::String(html));
+        if let Some(parent) = original.data.get("parentItem").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            map.insert("parentItem".into(), json!(parent));
+        } else if !original.collections.is_empty() {
+            map.insert("collections".into(), json!(original.collections));
+        }
+        let det = create_item(&*self.db, &map, Some(self.library_id), CreateItemOptions::default())
+            .map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_items_sync();
+        self.load_selected_detail_sync();
+        cx.notify();
+        Ok(det.data.get("key").and_then(Value::as_str).unwrap_or_default().to_owned())
+    }
+
     pub fn add_tag_to_item(&mut self, key: &str, tag: &str, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
