@@ -23,7 +23,9 @@ mod native {
     use std::net::TcpStream;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
     use zn_base::traits::SqlBackend;
@@ -38,6 +40,11 @@ mod native {
     const TEST_NAME: &str = "host_and_server_write_the_same_library";
     /// Writes per side, as in the connector-host test this replaces.
     const N: usize = 25;
+    /// Per request. A host request is a few SQLite writes; far longer than that means it hung.
+    const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+    /// At stdin EOF the host may wait up to `DEFAULT_DRAIN_MS` (45 s) for in-flight extractions.
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(180);
+    const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub fn main() {
         if std::env::var_os(CHILD_ENV).is_some() {
@@ -52,33 +59,103 @@ mod native {
             std::process::exit(code);
         }
 
-        // Minimal libtest-style command line: `--list`, and a name filter.
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.iter().any(|a| a == "--list") {
-            if !args.iter().any(|a| a == "--ignored") {
+        let opts = parse_args(std::env::args().skip(1));
+        if opts.list {
+            // libtest `--list` prints nothing for tests excluded by `--ignored`.
+            if !opts.ignored_only && opts.selects(TEST_NAME) {
                 println!("{TEST_NAME}: test");
             }
             return;
         }
-        let exact = args.iter().any(|a| a == "--exact");
-        let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-        let selected = filters.is_empty()
-            || filters.iter().any(|f| {
-                if exact {
-                    f.as_str() == TEST_NAME
-                } else {
-                    TEST_NAME.contains(f.as_str())
-                }
-            });
-        println!("\nrunning {} test", usize::from(selected));
-        if selected {
-            host_and_server_write_the_same_library();
-            println!("test {TEST_NAME} ... ok");
-        }
+        let selected = !opts.ignored_only && opts.selects(TEST_NAME);
+        let count = usize::from(selected);
         println!(
-            "\ntest result: ok. {} passed; 0 failed\n",
-            usize::from(selected)
+            "\nrunning {count} test{}",
+            if count == 1 { "" } else { "s" }
         );
+        if selected {
+            print!("test {TEST_NAME} ... ");
+            let _ = std::io::stdout().flush();
+            // A panic unwinds through the guards (host child, server, temp dir) and then
+            // fails the process with the panic message, as libtest would.
+            let result = std::panic::catch_unwind(host_and_server_write_the_same_library);
+            if let Err(e) = result {
+                println!("FAILED");
+                let msg = e
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| e.downcast_ref::<&str>().copied())
+                    .unwrap_or("(non-string panic)");
+                println!("\nfailures:\n\n---- {TEST_NAME} ----\n{msg}\n");
+                println!("test result: FAILED. 0 passed; 1 failed; 0 ignored\n");
+                std::process::exit(101);
+            }
+            println!("ok");
+        }
+        println!("\ntest result: ok. {count} passed; 0 failed; 0 ignored\n");
+    }
+
+    #[derive(Default)]
+    struct Opts {
+        list: bool,
+        exact: bool,
+        ignored_only: bool,
+        filters: Vec<String>,
+        skips: Vec<String>,
+    }
+
+    impl Opts {
+        fn matches(&self, pat: &str, name: &str) -> bool {
+            if self.exact {
+                name == pat
+            } else {
+                name.contains(pat)
+            }
+        }
+
+        fn selects(&self, name: &str) -> bool {
+            (self.filters.is_empty() || self.filters.iter().any(|f| self.matches(f, name)))
+                && !self.skips.iter().any(|s| self.matches(s, name))
+        }
+    }
+
+    /// The libtest command line subset cargo and IDEs pass. Value-taking flags consume their
+    /// value (`--flag value` or `--flag=value`) so it is never mistaken for a name filter;
+    /// unknown flags are ignored.
+    fn parse_args(args: impl Iterator<Item = String>) -> Opts {
+        const WITH_VALUE: &[&str] = &[
+            "--test-threads",
+            "--format",
+            "--color",
+            "--logfile",
+            "--shuffle-seed",
+            "--skip",
+            "-Z",
+        ];
+        let mut o = Opts::default();
+        let mut args = args;
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--list" => o.list = true,
+                "--exact" => o.exact = true,
+                "--ignored" => o.ignored_only = true,
+                "--include-ignored" => o.ignored_only = false,
+                "--skip" => o.skips.extend(args.next()),
+                // `--report-time` / `--ensure-time` take no space-separated value.
+                "--report-time" | "--ensure-time" => {}
+                f if WITH_VALUE.contains(&f) => {
+                    args.next();
+                }
+                "--" => {}
+                f if f.starts_with('-') => {
+                    if let Some(v) = f.strip_prefix("--skip=") {
+                        o.skips.push(v.to_owned());
+                    }
+                }
+                _ => o.filters.push(a),
+            }
+        }
+        o
     }
 
     struct TempDir(PathBuf);
@@ -123,8 +200,11 @@ mod native {
     /// One HTTP/1.1 POST to the app's server; returns (status, body).
     fn http_post(port: u16, path: &str, body: &Value) -> (u16, String) {
         let body = serde_json::to_vec(body).unwrap();
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut s = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT)
+            .unwrap_or_else(|e| panic!("connect to the app server on port {port}: {e}"));
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
              X-Zotero-Connector-API-Version: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -133,7 +213,8 @@ mod native {
         s.write_all(head.as_bytes()).unwrap();
         s.write_all(&body).unwrap();
         let mut raw = Vec::new();
-        s.read_to_end(&mut raw).unwrap();
+        s.read_to_end(&mut raw)
+            .unwrap_or_else(|e| panic!("read the app server response to {path}: {e}"));
         let text = String::from_utf8_lossy(&raw).into_owned();
         let status = text
             .split_whitespace()
@@ -149,10 +230,15 @@ mod native {
 
     /// The extension's side of the native-messaging protocol, talking to a host child process.
     struct Host {
-        child: Child,
+        child: Arc<Mutex<Child>>,
         stdin: Option<ChildStdin>,
         stdout: ChildStdout,
         next_id: u64,
+        /// When the watchdog kills the child if nothing has finished by then.
+        deadline: Arc<Mutex<Instant>>,
+        timed_out: Arc<AtomicBool>,
+        stop_watchdog: Arc<AtomicBool>,
+        watchdog: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Host {
@@ -168,11 +254,46 @@ mod native {
                 .expect("spawn the host process");
             let stdin = child.stdin.take();
             let stdout = child.stdout.take().unwrap();
+            let child = Arc::new(Mutex::new(child));
+            let deadline = Arc::new(Mutex::new(Instant::now() + CALL_TIMEOUT));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let stop_watchdog = Arc::new(AtomicBool::new(false));
+            // Killing the child closes its pipes, which unblocks a stuck read or write below.
+            let watchdog = {
+                let (child, deadline) = (child.clone(), deadline.clone());
+                let (timed_out, stop) = (timed_out.clone(), stop_watchdog.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        if Instant::now() >= *deadline.lock().unwrap() {
+                            timed_out.store(true, Ordering::SeqCst);
+                            let _ = child.lock().unwrap().kill();
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                })
+            };
             Self {
                 child,
                 stdin,
                 stdout,
                 next_id: 1,
+                deadline,
+                timed_out,
+                stop_watchdog,
+                watchdog: Some(watchdog),
+            }
+        }
+
+        fn arm(&self, within: Duration) {
+            *self.deadline.lock().unwrap() = Instant::now() + within;
+        }
+
+        fn hung(&self, what: &str) -> String {
+            if self.timed_out.load(Ordering::SeqCst) {
+                format!("the host process hung ({what}) and was killed by the watchdog")
+            } else {
+                what.to_owned()
             }
         }
 
@@ -195,9 +316,18 @@ mod native {
             }
             let msg = json!({ "t": "req", "id": id, "method": method, "http": "POST",
                               "query": query, "headers": hdrs, "body": body });
-            let stdin = self.stdin.as_mut().unwrap();
-            stdin.write_all(&encode_frame(&msg).unwrap()).unwrap();
-            stdin.flush().unwrap();
+            self.arm(CALL_TIMEOUT);
+            let frame_bytes = encode_frame(&msg).unwrap();
+            let sent = {
+                let stdin = self.stdin.as_mut().unwrap();
+                stdin.write_all(&frame_bytes).and_then(|()| stdin.flush())
+            };
+            if let Err(e) = sent {
+                panic!(
+                    "{}",
+                    self.hung(&format!("write request {id} ({method}) failed: {e}"))
+                );
+            }
 
             let mut status = 0u16;
             let mut want: Option<usize> = None;
@@ -206,9 +336,19 @@ mod native {
                 if want.is_some_and(|n| chunks.len() == n) {
                     break;
                 }
-                let frame = read_frame(&mut self.stdout)
-                    .expect("read a host frame")
-                    .expect("the host exited mid-request");
+                let frame = match read_frame(&mut self.stdout) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => panic!(
+                        "{}",
+                        self.hung(&format!("the host exited mid-request {id} ({method})"))
+                    ),
+                    Err(e) => panic!(
+                        "{}",
+                        self.hung(&format!(
+                            "read a host frame for request {id} ({method}): {e}"
+                        ))
+                    ),
+                };
                 if frame.get("id").and_then(Value::as_u64) != Some(id) {
                     continue;
                 }
@@ -230,8 +370,37 @@ mod native {
 
         fn close(mut self) {
             drop(self.stdin.take());
-            let status = self.child.wait().unwrap();
+            self.arm(CLOSE_TIMEOUT);
+            // Poll rather than block in `wait()`, so the watchdog can take the lock to kill.
+            let status = loop {
+                let polled = self.child.lock().unwrap().try_wait();
+                match polled {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(e) => panic!("wait for the host process: {e}"),
+                }
+            };
+            assert!(
+                !self.timed_out.load(Ordering::SeqCst),
+                "the host did not exit within {CLOSE_TIMEOUT:?} of stdin EOF and was killed"
+            );
             assert!(status.success(), "host exited with {status}");
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            self.stop_watchdog.store(true, Ordering::SeqCst);
+            drop(self.stdin.take());
+            if let Ok(mut child) = self.child.lock() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
+            if let Some(w) = self.watchdog.take() {
+                let _ = w.join();
+            }
         }
     }
 
@@ -241,6 +410,8 @@ mod native {
         let db_str = db_path.to_str().unwrap().to_owned();
         drop(RusqliteBackend::open_library(&db_str).unwrap());
 
+        // `ConnectorServerHandle` stops its thread on drop, so a panic below still releases the
+        // database before `tmp` (declared first, dropped last) is removed.
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
             fallback_ephemeral: false,
@@ -258,7 +429,7 @@ mod native {
                     &json!({ "sessionID": format!("S{i}"),
                              "items": [{ "itemType": "book", "title": format!("Server book {i}") }] }),
                 );
-                assert!(status < 300, "server write {i}: {status} {body}");
+                assert_eq!(status, 201, "server write {i}: {body}");
             }
         });
 
