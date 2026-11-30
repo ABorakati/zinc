@@ -68,7 +68,9 @@ Useful CLI flags for `zinc-gpui`:
 | `--dark` / `--light` | Override initial theme mode |
 | `--view cards` / `--view table` | Override initial list view |
 | `--open-reader` / `--reading-view` | Open the demo PDF directly in the reader or Reading View |
-| `--width <px> --height <px>` | Set initial window dimensions |
+| `--width <px> --height <px>` | Set initial window dimensions (wins over the remembered size, which is then left unchanged) |
+
+Zinc remembers where its window was and how big, in `prefs.json` (key `window_frame`). Demo launches never read or change it. For scripted or automated runs against a real library, set `ZN_AUTOMATION=1` so they do not either; `zn-bench --exe` does this for you.
 
 ## Running benchmarks (`zn-bench`)
 

@@ -88,7 +88,8 @@ mod imp {
     const SM_CXICON: i32 = 11;
     const SM_CXSMICON: i32 = 49;
 
-    const SW_SHOWNORMAL: i32 = 1;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
     const HWND_TOPMOST: *mut c_void = (-1isize) as *mut c_void;
     const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
     const SWP_NOSIZE: u32 = 0x0001;
@@ -186,6 +187,7 @@ mod imp {
         fn BringWindowToTop(hwnd: *mut c_void) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn LoadImageW(
@@ -772,7 +774,9 @@ mod imp {
                 }
                 return;
             }
-            ShowWindow(hwnd, SW_SHOWNORMAL);
+            // SW_SHOWNORMAL would undo a restored maximized window; only un-minimize.
+            let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+            ShowWindow(hwnd, cmd);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);

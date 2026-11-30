@@ -1,0 +1,143 @@
+//! GPUI glue for remembering the main window's position and size. The decisions live in
+//! `zn_ui_state::window_frame`; this module only converts GPUI values and wires the callbacks.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{
+    App, Bounds, DisplayId, Entity, Pixels, Task, Window, WindowBounds, WindowHandle, point, px,
+    size,
+};
+use zn_ui_state::AppState;
+
+use crate::ZincApp;
+use zn_ui_state::window_frame::{
+    DisplayInfo, LaunchRequest, Placement, Rect, SavedWindowFrame, WindowFrameState, WindowPlan,
+    plan_window,
+};
+
+/// How long the window must stay still before its frame is written to preferences.
+const SAVE_DELAY: Duration = Duration::from_millis(750);
+
+fn to_rect(b: Bounds<Pixels>) -> Rect {
+    Rect::new(
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    )
+}
+
+fn to_bounds(r: Rect) -> Bounds<Pixels> {
+    Bounds::new(point(px(r.x), px(r.y)), size(px(r.width), px(r.height)))
+}
+
+/// The opening bounds and display for the main window, from the saved frame (if any) and the
+/// displays connected now.
+pub fn initial_window_bounds(
+    saved: Option<&SavedWindowFrame>,
+    launch: LaunchRequest,
+    cx: &App,
+) -> (WindowBounds, Option<DisplayId>, WindowPlan) {
+    let displays = cx.displays();
+    let infos: Vec<DisplayInfo> = displays
+        .iter()
+        .map(|d| DisplayInfo {
+            uuid: d.uuid().ok().map(|u| u.to_string()),
+            bounds: to_rect(d.bounds()),
+            visible: to_rect(d.visible_bounds()),
+        })
+        .collect();
+    let primary = cx
+        .primary_display()
+        .and_then(|p| displays.iter().position(|d| d.id() == p.id()));
+    let plan = plan_window(saved, &infos, primary, launch);
+    let display_id = plan.display.map(|i| displays[i].id());
+    let bounds = match plan.placement {
+        Placement::At(r) => to_bounds(r),
+        Placement::Centered { width, height } => {
+            Bounds::centered(display_id, size(px(width), px(height)), cx)
+        }
+    };
+    let window_bounds = match plan.state {
+        WindowFrameState::Windowed => WindowBounds::Windowed(bounds),
+        WindowFrameState::Maximized => WindowBounds::Maximized(bounds),
+        WindowFrameState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    };
+    (window_bounds, display_id, plan)
+}
+
+/// Whether the platform lets the app place its own window (not on Wayland).
+pub fn can_position_windows(cx: &App) -> bool {
+    cx.compositor_name() != "Wayland"
+}
+
+/// Copies the window's current frame into `state`; true when it changed.
+fn record_frame(state: &Entity<AppState>, window: &Window, cx: &mut App) -> bool {
+    let (bounds, frame_state) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, WindowFrameState::Windowed),
+        WindowBounds::Maximized(b) => (b, WindowFrameState::Maximized),
+        WindowBounds::Fullscreen(b) => (b, WindowFrameState::Fullscreen),
+    };
+    let display = window
+        .display(cx)
+        .and_then(|d| d.uuid().ok())
+        .map(|u| u.to_string());
+    let Some(frame) = SavedWindowFrame::new(to_rect(bounds), frame_state, display) else {
+        return false;
+    };
+    state.update(cx, |st, _| {
+        if st.window_frame.as_ref() == Some(&frame) {
+            false
+        } else {
+            st.window_frame = Some(frame);
+            true
+        }
+    })
+}
+
+/// Saves the window's frame to preferences when it moves or resizes (after it settles), when
+/// it closes, and when the app quits.
+pub fn track_window_frame(window: &WindowHandle<ZincApp>, state: Entity<AppState>, cx: &mut App) {
+    let pending: Rc<RefCell<Option<Task<()>>>> = Rc::default();
+
+    let st_quit = state.clone();
+    let st = state.clone();
+    let pending_moves = pending.clone();
+    let pending_close = pending.clone();
+    let _ = window.update(cx, move |_, window, cx| {
+        cx.observe_window_bounds(window, move |_, window, cx| {
+            if !record_frame(&st, window, cx) {
+                return;
+            }
+            let st = st.clone();
+            // Replacing the task drops (cancels) the previous one, so only the last move saves.
+            let task = cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(SAVE_DELAY).await;
+                cx.update(|cx| st.read(cx).save_prefs_now());
+            });
+            *pending_moves.borrow_mut() = Some(task);
+        })
+        .detach();
+
+        let st = state.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let changed = record_frame(&st, window, cx);
+            if pending_close.borrow_mut().take().is_some() || changed {
+                st.read(cx).save_prefs_now();
+            }
+            true
+        });
+    });
+
+    // Quitting (Ctrl+Q / Cmd+Q) does not ask the window whether it may close: save a pending
+    // frame here.
+    cx.on_app_quit(move |cx| {
+        if pending.borrow_mut().take().is_some() {
+            st_quit.read(cx).save_prefs_now();
+        }
+        async {}
+    })
+    .detach();
+}

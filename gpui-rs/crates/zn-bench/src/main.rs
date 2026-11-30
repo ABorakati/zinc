@@ -1197,6 +1197,7 @@ public static class ZnBenchWin {
 }
 "@
 $argList = if ($Db) { @('--db', $Db) } else { @('--demo') }
+$env:ZN_AUTOMATION = '1'
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $proc = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
 $windowMs = $null
@@ -1377,6 +1378,8 @@ fn measure_exe_single_run(
     } else {
         cmd.arg("--demo");
     }
+    // Benchmark runs must not reuse or overwrite the user's remembered window position.
+    cmd.env("ZN_AUTOMATION", "1");
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
     let t0 = Instant::now();

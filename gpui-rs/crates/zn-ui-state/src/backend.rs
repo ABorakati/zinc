@@ -200,6 +200,9 @@ pub struct AppState {
     pub reader_open_reading_view: bool,
     /// Experimental pref: edit notes with the built-in rich editor instead of Markdown source.
     pub native_note_editor: bool,
+    /// The main window's last frame, as loaded from preferences and updated by the desktop app
+    /// while the window moves. Written back with the other preferences.
+    pub window_frame: Option<crate::window_frame::SavedWindowFrame>,
     pub auto_attach_pdfs: bool,
     pub auto_tag: bool,
     pub openurl_resolver: String,
@@ -586,6 +589,7 @@ impl AppState {
             reader_spread_mode: "none".into(),
             reader_open_reading_view: false,
             native_note_editor: prefs.native_note_editor,
+            window_frame: prefs.window_frame,
             auto_attach_pdfs: true,
             auto_tag: true,
             openurl_resolver: String::new(),
@@ -721,6 +725,7 @@ impl AppState {
                 visible_columns: self.visible_columns.clone(),
                 column_widths: self.column_widths.clone(),
                 native_note_editor: self.native_note_editor,
+                window_frame: self.window_frame.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {

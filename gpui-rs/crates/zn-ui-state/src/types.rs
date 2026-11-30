@@ -581,6 +581,9 @@ pub struct PersistedPrefs {
     /// Experimental: edit notes directly with formatting buttons (off by default).
     #[serde(default)]
     pub native_note_editor: bool,
+    /// Where the main window was and how big, restored at the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame: Option<crate::window_frame::SavedWindowFrame>,
 }
 
 impl Default for PersistedPrefs {
@@ -617,6 +620,7 @@ impl Default for PersistedPrefs {
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),
             native_note_editor: false,
+            window_frame: None,
         }
     }
 }
