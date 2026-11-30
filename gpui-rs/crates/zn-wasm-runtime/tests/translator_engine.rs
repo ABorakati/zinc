@@ -212,7 +212,7 @@ fn import_export_and_search_translators_execute_in_quickjs() {
         var line;
         while ((line = Zotero.read()) !== false) {
             if (line.indexOf("TITLE: ") === 0) item.title = line.slice(7);
-            else if (line.indexOf("AUTHOR: ") === 0) item.creators.push(ZU.cleanAuthor(line.slice(8), "author"));
+            else if (line.indexOf("AUTHOR: ") === 0) item.creators.push(ZU.cleanAuthor(line.slice(8), "author", true));
             else if (line.indexOf("YEAR: ") === 0) item.date = line.slice(6);
         }
         item.complete();

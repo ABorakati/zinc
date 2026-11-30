@@ -26,9 +26,10 @@ use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions}
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::translator_metadata::parse_context_object_kev;
 use crate::translator_metadata::{
     apply_url_identifiers, extract_coins_metadata, extract_json_ld_metadata, merge_item_metadata,
-    parse_context_object_kev,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::translators::{TranslatorCatalog, extract_leading_json_object};
@@ -984,13 +985,7 @@ fn handle_sub_translate(req_json: &str, parent_opts: &TranslatorRunOptions) -> S
 
     match req.kind.as_str() {
         "import" => {
-            // 1. Native `zn-io` fast path (zero JS overhead for RIS/BibTeX/CSL-JSON/EndNote/PubMed/RDF/MODS).
-            if let Some(items) = try_native_import_by_uuid(&req.translator_id, &req.text) {
-                if !items.is_empty() {
-                    return json!({ "ok": true, "items": items }).to_string();
-                }
-            }
-            // 2. Fallback: run the real JS import translator from the catalog if available.
+            // 1. Prefer the real JS import translator from the catalog for 100% Zotero parity.
             if let Some(catalog) = child_opts.catalog.clone() {
                 if !req.translator_id.is_empty() {
                     if let (Some(meta), Ok(source)) = (
@@ -1012,6 +1007,12 @@ fn handle_sub_translate(req_json: &str, parent_opts: &TranslatorRunOptions) -> S
                             }
                         }
                     }
+                }
+            }
+            // 2. Fallback: native `zn-io` parser when catalog is absent or translator ID is omitted.
+            if let Some(items) = try_native_import_by_uuid(&req.translator_id, &req.text) {
+                if !items.is_empty() {
+                    return json!({ "ok": true, "items": items }).to_string();
                 }
             }
             json!({ "ok": false, "items": [], "error": format!("no import sub-translator available for '{}'", req.translator_id) }).to_string()
@@ -1166,6 +1167,33 @@ fn create_sandboxed_runtime_and_context(
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_sub_translate: {e}"))?;
 
+        let read_src_catalog = opts.catalog.clone();
+        let read_source_fn = Function::new(ctx.clone(), move |translator_id: String| -> String {
+            let Some(ref catalog) = read_src_catalog else {
+                return json!({ "ok": false }).to_string();
+            };
+            let id = translator_id.trim();
+            if id.is_empty() {
+                return json!({ "ok": false }).to_string();
+            }
+            if let (Some(meta), Ok(source)) = (catalog.find_by_id(id), catalog.read_source(id)) {
+                let (min_version, data_mode, _) = extract_header_config(&source);
+                let code = strip_translator_header(&source);
+                return json!({
+                    "ok": true,
+                    "id": meta.translator_id,
+                    "label": meta.label,
+                    "code": code,
+                    "minVersion": min_version,
+                    "dataMode": data_mode,
+                })
+                .to_string();
+            }
+            json!({ "ok": false }).to_string()
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_read_translator_source: {e}"))?;
+
         let parse_co_fn = Function::new(ctx.clone(), move |kev: String| -> String {
             match parse_context_object_kev(&kev) {
                 Some(v) => v.to_string(),
@@ -1193,6 +1221,10 @@ fn create_sandboxed_runtime_and_context(
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to register __zn_sub_translate: {e}"))?;
         globals
+            .set("__zn_read_translator_source", read_source_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_read_translator_source: {e}"))?;
+        globals
             .set("__zn_parse_context_object", parse_co_fn)
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to register __zn_parse_context_object: {e}"))?;
@@ -1204,6 +1236,16 @@ fn create_sandboxed_runtime_and_context(
         ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, eval_opts)
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
+
+        let vendor_hint = opts.catalog.as_ref().and_then(|c| c.source_dir());
+        if let Some(vendor_js) = crate::translator_vendor::vendor_bundle_js(vendor_hint) {
+            let mut vendor_opts = EvalOptions::default();
+            vendor_opts.global = true;
+            vendor_opts.strict = false;
+            ctx.eval_with_options::<(), _>(vendor_js, vendor_opts)
+                .catch(&ctx)
+                .map_err(|e| anyhow!("failed to initialize vendored Zotero utilities bundle: {e}"))?;
+        }
 
         Ok(())
     })?;
@@ -1369,6 +1411,34 @@ pub fn run_web_translator_with_options(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_header_config(source: &str) -> (String, String, Map<String, Value>) {
+    let mut min_version = String::new();
+    let mut data_mode = String::new();
+    let mut display_defaults = Map::new();
+    let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if let Some(hdr) = extract_leading_json_object(trimmed) {
+        if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(hdr) {
+            if let Some(mv) = meta_obj.get("minVersion").and_then(Value::as_str) {
+                min_version = mv.to_owned();
+            }
+            if let Some(dm) = meta_obj
+                .get("configOptions")
+                .and_then(|c| c.get("dataMode"))
+                .and_then(Value::as_str)
+            {
+                data_mode = dm.to_owned();
+            }
+            if let Some(Value::Object(defaults)) = meta_obj.get("displayOptions") {
+                for (k, v) in defaults {
+                    display_defaults.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    (min_version, data_mode, display_defaults)
+}
+
 /// Executes a Zotero import translator JS source (`detectImport` + `doImport` with `Zotero.read`)
 /// in a sandboxed QuickJS-NG context against raw bibliographic `text`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1379,9 +1449,13 @@ pub fn run_import_translator_source(
     text: &str,
     opts: TranslatorRunOptions,
 ) -> Result<JsTranslatorResult> {
+    let (min_version, data_mode, mut merged_display) = extract_header_config(source);
+    for (k, v) in &opts.display_options {
+        merged_display.insert(k.clone(), v.clone());
+    }
     let code_body = strip_translator_header(source);
     let (rt, ctx) = create_sandboxed_runtime_and_context(&opts)?;
-    let display_opts_json = serde_json::to_string(&opts.display_options)?;
+    let display_opts_json = serde_json::to_string(&merged_display)?;
 
     ctx.with(|ctx| -> Result<()> {
         let globals = ctx.globals();
@@ -1395,6 +1469,8 @@ pub fn run_import_translator_source(
                 translator_label.to_owned(),
                 text.to_owned(),
                 display_opts_json,
+                min_version,
+                data_mode,
             ))
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitImportSession failed: {e}"))?;
@@ -1478,18 +1554,7 @@ pub fn run_export_translator_source(
     items: &[Value],
     opts: TranslatorRunOptions,
 ) -> Result<JsExportResult> {
-    // Merge translator metadata `displayOptions` defaults under caller overrides.
-    let mut merged_display = Map::new();
-    let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
-    if let Some(hdr) = extract_leading_json_object(trimmed) {
-        if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(hdr) {
-            if let Some(Value::Object(defaults)) = meta_obj.get("displayOptions") {
-                for (k, v) in defaults {
-                    merged_display.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
+    let (min_version, data_mode, mut merged_display) = extract_header_config(source);
     for (k, v) in &opts.display_options {
         merged_display.insert(k.clone(), v.clone());
     }
@@ -1511,6 +1576,8 @@ pub fn run_export_translator_source(
                 translator_label.to_owned(),
                 items_json,
                 display_opts_json,
+                min_version,
+                data_mode,
             ))
             .catch(&ctx)
             .map_err(|e| anyhow!("__znInitExportSession failed: {e}"))?;
@@ -2766,6 +2833,8 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         get nodeValue() { return this._value; }
         set nodeValue(v) { this._value = v === null || v === undefined ? "" : String(v); }
+        get data() { return this._value || ""; }
+        set data(v) { this._value = v === null || v === undefined ? "" : String(v); }
         get textContent() {
             if (this.nodeType === 3 || this.nodeType === 2 || this.nodeType === 8) {
                 return this._value || "";
@@ -2807,7 +2876,19 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             return out;
         }
         set innerText(v) { this.textContent = v; }
+        _coerceNode(item) {
+            if (item && typeof item === "object" && typeof item.nodeType === "number") return item;
+            const doc = this.ownerDocument || (this.nodeType === 9 ? this : null);
+            const t = new Node(3, "#text", doc);
+            t._value = String(item);
+            return t;
+        }
         appendChild(child) {
+            if (child && child.nodeType === 11) {
+                const kids = child.childNodes.slice();
+                for (let i = 0; i < kids.length; i++) this.appendChild(kids[i]);
+                return child;
+            }
             if (child.parentNode) child.parentNode.removeChild(child);
             child.parentNode = this;
             this.childNodes.push(child);
@@ -2815,12 +2896,49 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         insertBefore(newNode, refNode) {
             if (!refNode) return this.appendChild(newNode);
+            if (newNode && newNode.nodeType === 11) {
+                const kids = newNode.childNodes.slice();
+                for (let i = 0; i < kids.length; i++) this.insertBefore(kids[i], refNode);
+                return newNode;
+            }
             if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
             const idx = this.childNodes.indexOf(refNode);
             if (idx === -1) return this.appendChild(newNode);
             newNode.parentNode = this;
             this.childNodes.splice(idx, 0, newNode);
             return newNode;
+        }
+        append() {
+            for (let i = 0; i < arguments.length; i++) {
+                this.appendChild(this._coerceNode(arguments[i]));
+            }
+        }
+        prepend() {
+            const first = this.firstChild;
+            for (let i = 0; i < arguments.length; i++) {
+                this.insertBefore(this._coerceNode(arguments[i]), first);
+            }
+        }
+        before() {
+            if (!this.parentNode) return;
+            for (let i = 0; i < arguments.length; i++) {
+                this.parentNode.insertBefore(this._coerceNode(arguments[i]), this);
+            }
+        }
+        after() {
+            if (!this.parentNode) return;
+            const ref = this.nextSibling;
+            for (let i = 0; i < arguments.length; i++) {
+                this.parentNode.insertBefore(this._coerceNode(arguments[i]), ref);
+            }
+        }
+        replaceWith() {
+            const parent = this.parentNode;
+            if (!parent) return;
+            for (let i = 0; i < arguments.length; i++) {
+                parent.insertBefore(this._coerceNode(arguments[i]), this);
+            }
+            parent.removeChild(this);
         }
         removeChild(child) {
             const idx = this.childNodes.indexOf(child);
@@ -2832,6 +2950,9 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         remove() {
             if (this.parentNode) this.parentNode.removeChild(this);
+        }
+        hasChildNodes() {
+            return this.childNodes.length > 0;
         }
         contains(other) {
             let cur = other;
@@ -2864,36 +2985,93 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.Node = Node;
 
     class AttrNode extends Node {
-        constructor(name, value, ownerElement) {
+        constructor(name, value, ownerElement, explicitNs) {
             super(2, name, ownerElement ? ownerElement.ownerDocument : null);
             this.name = name;
             this._value = String(value);
             this.ownerElement = ownerElement || null;
+            const colon = name.indexOf(":");
+            if (name === "xmlns") {
+                this.prefix = null;
+                this.localName = "xmlns";
+                this.namespaceURI = "http://www.w3.org/2000/xmlns/";
+            } else if (colon >= 0) {
+                this.prefix = name.slice(0, colon);
+                this.localName = name.slice(colon + 1);
+                if (this.prefix === "xmlns") {
+                    this.namespaceURI = "http://www.w3.org/2000/xmlns/";
+                } else if (this.prefix === "xml") {
+                    this.namespaceURI = "http://www.w3.org/XML/1998/namespace";
+                } else if (explicitNs !== undefined) {
+                    this.namespaceURI = explicitNs;
+                } else {
+                    this.namespaceURI = ownerElement ? ownerElement.lookupNamespaceURI(this.prefix) : null;
+                }
+            } else {
+                this.prefix = null;
+                this.localName = name;
+                this.namespaceURI = explicitNs !== undefined ? explicitNs : null;
+            }
         }
         get value() { return this._value; }
         set value(v) { this._value = String(v); }
     }
 
     class Element extends Node {
-        constructor(rawTag, ownerDocument, isXml) {
+        constructor(rawTag, ownerDocument, isXml, explicitNs) {
             const cleanTag = String(rawTag || "div");
             const colon = cleanTag.indexOf(":");
-            const local = (colon >= 0 ? cleanTag.slice(colon + 1) : cleanTag).toLowerCase();
+            const prefix = colon >= 0 ? cleanTag.slice(0, colon) : null;
+            const rawLocal = colon >= 0 ? cleanTag.slice(colon + 1) : cleanTag;
+            const local = isXml ? rawLocal : rawLocal.toLowerCase();
             const nodeName = isXml ? cleanTag : cleanTag.toUpperCase();
             super(1, nodeName, ownerDocument);
             this._rawTag = cleanTag;
             this._isXml = !!isXml;
             this.tagName = nodeName;
+            this.prefix = prefix;
             this.localName = local;
-            this.namespaceURI = isXml ? null : "http://www.w3.org/1999/xhtml";
+            this._explicitNs = explicitNs !== undefined ? explicitNs : null;
             this._attrs = Object.create(null);
+            this._attrNs = Object.create(null);
             this._classList = null;
+        }
+        get namespaceURI() {
+            if (this._explicitNs !== null) return this._explicitNs;
+            if (!this._isXml) return "http://www.w3.org/1999/xhtml";
+            return this.lookupNamespaceURI(this.prefix);
+        }
+        set namespaceURI(v) {
+            this._explicitNs = v === undefined ? null : v;
+        }
+        lookupNamespaceURI(prefix) {
+            if (prefix === "xml") return "http://www.w3.org/XML/1998/namespace";
+            if (prefix === "xmlns") return "http://www.w3.org/2000/xmlns/";
+            let cur = this;
+            while (cur && cur.nodeType === 1) {
+                if (!prefix) {
+                    if (Object.prototype.hasOwnProperty.call(cur._attrs, "xmlns")) {
+                        return cur._attrs["xmlns"] || null;
+                    }
+                    if (cur._explicitNs && !cur.prefix) return cur._explicitNs;
+                } else {
+                    const attrKey = "xmlns:" + prefix;
+                    if (Object.prototype.hasOwnProperty.call(cur._attrs, attrKey)) {
+                        return cur._attrs[attrKey] || null;
+                    }
+                    if (cur._explicitNs && cur.prefix === prefix) return cur._explicitNs;
+                }
+                cur = cur.parentNode;
+            }
+            return null;
         }
         getAttribute(name) {
             const key = this._isXml ? String(name) : String(name).toLowerCase();
             if (Object.prototype.hasOwnProperty.call(this._attrs, key)) return this._attrs[key];
-            const lower = String(name).toLowerCase();
-            if (Object.prototype.hasOwnProperty.call(this._attrs, lower)) return this._attrs[lower];
+            if (!this._isXml) {
+                const lower = String(name).toLowerCase();
+                if (Object.prototype.hasOwnProperty.call(this._attrs, lower)) return this._attrs[lower];
+            }
             return null;
         }
         setAttribute(name, val) {
@@ -2906,12 +3084,99 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         removeAttribute(name) {
             const key = this._isXml ? String(name) : String(name).toLowerCase();
             delete this._attrs[key];
+            delete this._attrNs[key];
+        }
+        getAttributeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = null;
+                if (Object.prototype.hasOwnProperty.call(this._attrNs, k)) attrNs = this._attrNs[k];
+                else if (k === "xmlns" || pref === "xmlns") attrNs = "http://www.w3.org/2000/xmlns/";
+                else if (pref === "xml") attrNs = "http://www.w3.org/XML/1998/namespace";
+                else if (pref) attrNs = this.lookupNamespaceURI(pref);
+                if (attrNs === wantNs) return this._attrs[k];
+            }
+            return null;
+        }
+        hasAttributeNS(ns, localName) {
+            return this.getAttributeNS(ns, localName) !== null;
+        }
+        setAttributeNS(ns, qualifiedName, val) {
+            const key = String(qualifiedName);
+            this._attrs[key] = String(val);
+            this._attrNs[key] = ns || null;
+        }
+        removeAttributeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = Object.prototype.hasOwnProperty.call(this._attrNs, k)
+                    ? this._attrNs[k]
+                    : (pref ? this.lookupNamespaceURI(pref) : null);
+                if (attrNs === wantNs) {
+                    delete this._attrs[k];
+                    delete this._attrNs[k];
+                    return;
+                }
+            }
+        }
+        getAttributeNode(name) {
+            const key = this._isXml ? String(name) : String(name).toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(this._attrs, key)) {
+                return new AttrNode(
+                    key,
+                    this._attrs[key],
+                    this,
+                    Object.prototype.hasOwnProperty.call(this._attrNs, key) ? this._attrNs[key] : undefined
+                );
+            }
+            return null;
+        }
+        getAttributeNodeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = null;
+                if (Object.prototype.hasOwnProperty.call(this._attrNs, k)) attrNs = this._attrNs[k];
+                else if (k === "xmlns" || pref === "xmlns") attrNs = "http://www.w3.org/2000/xmlns/";
+                else if (pref === "xml") attrNs = "http://www.w3.org/XML/1998/namespace";
+                else if (pref) attrNs = this.lookupNamespaceURI(pref);
+                if (attrNs === wantNs) {
+                    return new AttrNode(k, this._attrs[k], this, attrNs);
+                }
+            }
+            return null;
+        }
+        removeAttributeNode(attr) {
+            if (attr && attr.name) {
+                delete this._attrs[attr.name];
+                delete this._attrNs[attr.name];
+            }
+            return attr;
         }
         getAttributeNames() {
             return Object.keys(this._attrs);
         }
         get attributes() {
-            return Object.keys(this._attrs).map(k => ({ name: k, value: this._attrs[k], nodeName: k, nodeValue: this._attrs[k] }));
+            return Object.keys(this._attrs).map(k => new AttrNode(
+                k,
+                this._attrs[k],
+                this,
+                Object.prototype.hasOwnProperty.call(this._attrNs, k) ? this._attrNs[k] : undefined
+            ));
         }
         get id() { return this.getAttribute("id") || ""; }
         set id(v) { this.setAttribute("id", v); }
@@ -2942,6 +3207,55 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         get lang() { return this.getAttribute("lang") || ""; }
         get type() { return this.getAttribute("type") || ""; }
         get title() { return this.getAttribute("title") || ""; }
+        get style() {
+            const el = this;
+            function parseStyle() {
+                const map = Object.create(null);
+                const raw = el.getAttribute("style") || "";
+                const parts = raw.split(";");
+                for (let i = 0; i < parts.length; i++) {
+                    const idx = parts[i].indexOf(":");
+                    if (idx === -1) continue;
+                    const k = parts[i].slice(0, idx).trim().toLowerCase();
+                    const v = parts[i].slice(idx + 1).trim();
+                    if (k) map[k] = v;
+                }
+                return map;
+            }
+            function writeStyle(map) {
+                const out = [];
+                for (const k of Object.keys(map)) {
+                    if (map[k] !== "" && map[k] !== null && map[k] !== undefined) {
+                        out.push(k + ": " + map[k]);
+                    }
+                }
+                if (out.length) el.setAttribute("style", out.join("; ") + ";");
+                else el.removeAttribute("style");
+            }
+            function toKebab(prop) {
+                return String(prop).replace(/[A-Z]/g, m => "-" + m.toLowerCase());
+            }
+            return new Proxy({}, {
+                get: function(_t, prop) {
+                    if (prop === "cssText") return el.getAttribute("style") || "";
+                    if (prop === "getPropertyValue") return function(p) { return parseStyle()[String(p).toLowerCase()] || ""; };
+                    if (prop === "setProperty") return function(p, v) { const m = parseStyle(); m[String(p).toLowerCase()] = String(v); writeStyle(m); };
+                    if (prop === "removeProperty") return function(p) { const m = parseStyle(); const old = m[String(p).toLowerCase()] || ""; delete m[String(p).toLowerCase()]; writeStyle(m); return old; };
+                    if (typeof prop !== "string") return undefined;
+                    return parseStyle()[toKebab(prop)] || "";
+                },
+                set: function(_t, prop, val) {
+                    if (prop === "cssText") { el.setAttribute("style", String(val || "")); return true; }
+                    if (typeof prop !== "string") return true;
+                    const m = parseStyle();
+                    const k = toKebab(prop);
+                    if (val === "" || val === null || val === undefined) delete m[k];
+                    else m[k] = String(val);
+                    writeStyle(m);
+                    return true;
+                }
+            });
+        }
         get dataset() {
             const out = {};
             for (const k of Object.keys(this._attrs)) {
@@ -2978,7 +3292,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
         getElementById(id) { return findById(this, id); }
         getElementsByTagName(tag) { return findByTagName(this, tag); }
-        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(ns, tag) { return findByTagNameNS(this, ns, tag); }
         getElementsByName(name) { return findByAttr(this, "name", name); }
         getElementsByClassName(cls) { return findByClassName(this, cls); }
     }
@@ -2996,6 +3310,25 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             this.documentElement = null;
             this.head = null;
             this.body = null;
+            this.implementation = {
+                createDocument: function(ns, qualifiedName) {
+                    const d = new Document("", true);
+                    if (qualifiedName) {
+                        const root = d.createElementNS(ns, qualifiedName);
+                        if (ns) {
+                            const colon = qualifiedName.indexOf(":");
+                            if (colon >= 0) root.setAttribute("xmlns:" + qualifiedName.slice(0, colon), ns);
+                            else root.setAttribute("xmlns", ns);
+                        }
+                        d.appendChild(root);
+                        d.documentElement = root;
+                    }
+                    return d;
+                },
+                createHTMLDocument: function(title) {
+                    return parseDocument("<html><head><title>" + escapeHtml(title || "") + "</title></head><body></body></html>", "", false, false);
+                }
+            };
         }
         get title() {
             const t = this.querySelector("title");
@@ -3009,17 +3342,45 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             if (t) t.textContent = String(v);
         }
+        lookupNamespaceURI(prefix) {
+            return this.documentElement ? this.documentElement.lookupNamespaceURI(prefix) : null;
+        }
+        createNSResolver(node) {
+            const target = node || this.documentElement || this;
+            return {
+                lookupNamespaceURI: function(prefix) {
+                    if (target && typeof target.lookupNamespaceURI === "function") {
+                        return target.lookupNamespaceURI(prefix);
+                    }
+                    return null;
+                }
+            };
+        }
         createElement(tag) { return new Element(tag, this, this._isXml); }
+        createElementNS(ns, qualifiedName) { return new Element(qualifiedName, this, true, ns || null); }
         createTextNode(text) {
             const n = new Node(3, "#text", this);
             n._value = String(text);
             return n;
         }
+        createComment(text) {
+            const n = new Node(8, "#comment", this);
+            n._value = String(text);
+            return n;
+        }
+        createDocumentFragment() {
+            return new Node(11, "#document-fragment", this);
+        }
+        importNode(node, deep) {
+            const copy = node.cloneNode(!!deep);
+            copy.ownerDocument = this;
+            return copy;
+        }
         querySelector(selector) { return querySelectorFirst(this, selector); }
         querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
         getElementById(id) { return findById(this, id); }
         getElementsByTagName(tag) { return findByTagName(this, tag); }
-        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(ns, tag) { return findByTagNameNS(this, ns, tag); }
         getElementsByName(name) { return findByAttr(this, "name", name); }
         getElementsByClassName(cls) { return findByClassName(this, cls); }
         evaluate(expr, contextNode, nsResolver, type, _result) {
@@ -3063,27 +3424,45 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     ]);
     const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
 
-    function serializeNode(node) {
+    function serializeNode(node, inheritedNs) {
         if (!node) return "";
         if (node.nodeType === 3) return escapeHtml(node._value || "");
         if (node.nodeType === 8) return "<!--" + (node._value || "") + "-->";
         if (node.nodeType === 1) {
             const tag = node._isXml ? node._rawTag : node.localName;
             let s = "<" + tag;
+            let nextInherited = inheritedNs || Object.create(null);
+            if (node._isXml) {
+                nextInherited = Object.assign(Object.create(null), nextInherited);
+                const elNs = node.namespaceURI || null;
+                const nsAttrKey = node.prefix ? ("xmlns:" + node.prefix) : "xmlns";
+                if (elNs && !Object.prototype.hasOwnProperty.call(node._attrs, nsAttrKey) && nextInherited[nsAttrKey] !== elNs) {
+                    s += " " + nsAttrKey + '="' + escapeHtml(elNs) + '"';
+                    nextInherited[nsAttrKey] = elNs;
+                }
+                for (const k of Object.keys(node._attrs)) {
+                    if (k === "xmlns" || k.startsWith("xmlns:")) {
+                        nextInherited[k] = node._attrs[k];
+                    }
+                }
+            }
             for (const k of Object.keys(node._attrs)) {
                 s += " " + k + '="' + escapeHtml(node._attrs[k]) + '"';
             }
             if (!node._isXml && VOID_TAGS.has(node.localName)) {
                 return s + ">";
             }
+            if (node._isXml && node.childNodes.length === 0) {
+                return s + "/>";
+            }
             s += ">";
             for (let i = 0; i < node.childNodes.length; i++) {
-                s += serializeNode(node.childNodes[i]);
+                s += serializeNode(node.childNodes[i], nextInherited);
             }
             return s + "</" + tag + ">";
         }
         let out = "";
-        for (let i = 0; i < node.childNodes.length; i++) out += serializeNode(node.childNodes[i]);
+        for (let i = 0; i < node.childNodes.length; i++) out += serializeNode(node.childNodes[i], inheritedNs);
         return out;
     }
 
@@ -3135,10 +3514,33 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 i = close;
                 continue;
             }
-            // DOCTYPE / XML PI / declarations
+            // DOCTYPE / XML PI / declarations (handle DOCTYPE internal subset [...])
             if (src[i + 1] === "!" || src[i + 1] === "?") {
-                const gt = src.indexOf(">", i + 2);
-                i = gt === -1 ? len : gt + 1;
+                if (src[i + 1] === "?" ) {
+                    const endPi = src.indexOf("?>", i + 2);
+                    i = endPi === -1 ? len : endPi + 2;
+                    continue;
+                }
+                let k = i + 2;
+                let inSubset = false;
+                let quote = null;
+                while (k < len) {
+                    const ch = src[k];
+                    if (quote) {
+                        if (ch === quote) quote = null;
+                    } else if (ch === '"' || ch === "'") {
+                        quote = ch;
+                    } else if (ch === "[") {
+                        inSubset = true;
+                    } else if (ch === "]") {
+                        inSubset = false;
+                    } else if (ch === ">" && !inSubset) {
+                        k++;
+                        break;
+                    }
+                    k++;
+                }
+                i = k;
                 continue;
             }
             // Closing tag: </tag>
@@ -3146,11 +3548,23 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 const gt = src.indexOf(">", i + 2);
                 const rawClose = src.slice(i + 2, gt === -1 ? len : gt).trim();
                 const closeLower = rawClose.toLowerCase();
-                for (let s = stack.length - 1; s >= 1; s--) {
-                    const el = stack[s];
-                    if (el._rawTag.toLowerCase() === closeLower || el.localName === closeLower) {
-                        stack.length = s;
-                        break;
+                let matched = false;
+                if (isXml) {
+                    for (let s = stack.length - 1; s >= 1; s--) {
+                        if (stack[s]._rawTag === rawClose) {
+                            stack.length = s;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (let s = stack.length - 1; s >= 1; s--) {
+                        const el = stack[s];
+                        if (el._rawTag.toLowerCase() === closeLower || el.localName.toLowerCase() === closeLower) {
+                            stack.length = s;
+                            break;
+                        }
                     }
                 }
                 i = gt === -1 ? len : gt + 1;
@@ -3158,7 +3572,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             // Opening tag: <tag ...>
             let j = i + 1;
-            while (j < len && /[A-Za-z0-9_:\-]/.test(src[j])) j++;
+            while (j < len && /[A-Za-z0-9_:\-.]/.test(src[j])) j++;
             if (j === i + 1) {
                 // Lone '<' not starting a tag
                 const tn = doc.createTextNode("<");
@@ -3212,6 +3626,24 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
 
             stack[stack.length - 1].appendChild(el);
+            if (isXml) {
+                // Freeze element and attribute namespaceURIs at parse time per W3C DOM spec
+                // so mutations (e.g. RDFParser removing xmlns:* attributes) do not erase namespaces.
+                el._explicitNs = el.lookupNamespaceURI(el.prefix);
+                for (const ak of Object.keys(el._attrs)) {
+                    const ac = ak.indexOf(":");
+                    if (ak === "xmlns") {
+                        el._attrNs[ak] = "http://www.w3.org/2000/xmlns/";
+                    } else if (ac >= 0) {
+                        const ap = ak.slice(0, ac);
+                        if (ap === "xmlns") el._attrNs[ak] = "http://www.w3.org/2000/xmlns/";
+                        else if (ap === "xml") el._attrNs[ak] = "http://www.w3.org/XML/1998/namespace";
+                        else el._attrNs[ak] = el.lookupNamespaceURI(ap);
+                    } else {
+                        el._attrNs[ak] = null;
+                    }
+                }
+            }
             i = j;
 
             if (!selfClosing && (isXml || !VOID_TAGS.has(lowerTag))) {
@@ -3311,10 +3743,30 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     }
 
     function findByTagName(root, tag) {
-        const want = String(tag || "").toLowerCase();
+        const raw = String(tag || "");
+        const wantLower = raw.toLowerCase();
+        const isXml = !!(root && (root._isXml || (root.ownerDocument && root.ownerDocument._isXml)));
         const out = [];
         walkElements(root, el => {
-            if (want === "*" || el.localName === want || el._rawTag.toLowerCase() === want) out.push(el);
+            if (raw === "*") {
+                out.push(el);
+            } else if (isXml) {
+                if (el._rawTag === raw || el.localName === raw) out.push(el);
+            } else {
+                if (el.localName === wantLower || el._rawTag.toLowerCase() === wantLower) out.push(el);
+            }
+        });
+        return out;
+    }
+
+    function findByTagNameNS(root, ns, localName) {
+        const wantNs = ns === undefined || ns === "" ? null : ns;
+        const wantLocal = String(localName || "*");
+        const out = [];
+        walkElements(root, el => {
+            const nsOk = wantNs === "*" || el.namespaceURI === wantNs;
+            const localOk = wantLocal === "*" || el.localName === wantLocal || (!el._isXml && el.localName === wantLocal.toLowerCase());
+            if (nsOk && localOk) out.push(el);
         });
         return out;
     }
@@ -3492,7 +3944,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 
     function matchesCompound(el, spec) {
         if (!el || el.nodeType !== 1) return false;
-        if (spec.tag !== null && el.localName !== spec.tag && el._rawTag.toLowerCase() !== spec.tag) return false;
+        if (spec.tag !== null && el.localName.toLowerCase() !== spec.tag && el._rawTag.toLowerCase() !== spec.tag) return false;
         if (spec.id !== null && el.getAttribute("id") !== spec.id) return false;
         for (let i = 0; i < spec.classes.length; i++) {
             if (!el.classList.contains(spec.classes[i])) return false;
@@ -3740,68 +4192,137 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         return parts;
     }
 
-    function evalXPathScalar(expr, node) {
+    function resolveNsPrefix(nsResolver, prefix) {
+        if (!prefix || !nsResolver) return null;
+        if (typeof nsResolver === "function") return nsResolver(prefix) || null;
+        if (typeof nsResolver.lookupNamespaceURI === "function") return nsResolver.lookupNamespaceURI(prefix) || null;
+        return nsResolver[prefix] || null;
+    }
+
+    function getAttrWithNs(node, attrExpr, nsResolver) {
+        if (!node || node.nodeType !== 1) return null;
+        const colon = attrExpr.indexOf(":");
+        if (colon >= 0) {
+            const pref = attrExpr.slice(0, colon);
+            const loc = attrExpr.slice(colon + 1);
+            const uri = resolveNsPrefix(nsResolver, pref);
+            if (uri) return node.getAttributeNS(uri, loc);
+            if (pref === "xml") return node.getAttributeNS("http://www.w3.org/XML/1998/namespace", loc);
+        }
+        return node.getAttribute(attrExpr);
+    }
+
+    function evalXPathValues(expr, node, index1, total, nsResolver) {
         const e = expr.trim();
         if ((e.startsWith('"') && e.endsWith('"')) || (e.startsWith("'") && e.endsWith("'"))) {
-            return e.slice(1, -1);
+            return { kind: "string", value: e.slice(1, -1) };
         }
-        if (/^-?\d+(?:\.\d+)?$/.test(e)) return Number(e);
-        if (e === "." || e === "text()") return node.textContent || "";
-        if (e === "local-name()") return node.localName || "";
-        if (e === "name()") return node.nodeName || "";
+        if (/^-?\d+(?:\.\d+)?$/.test(e)) return { kind: "number", value: Number(e) };
+        if (e === "position()") return { kind: "number", value: index1 || 1 };
+        if (e === "last()") return { kind: "number", value: total || 1 };
+        if (e === "." || e === "text()") return { kind: "string", value: node.textContent || "" };
+        if (e === "local-name()") return { kind: "string", value: node.localName || "" };
+        if (e === "name()") return { kind: "string", value: node.nodeName || "" };
+        if (e === "namespace-uri()") return { kind: "string", value: node.namespaceURI || "" };
         if (e.startsWith("@")) {
-            if (node.nodeType !== 1) return "";
-            const v = node.getAttribute(e.slice(1));
-            return v === null ? "" : v;
+            const v = getAttrWithNs(node, e.slice(1), nsResolver);
+            return v === null ? { kind: "nodeset", nodes: [] } : { kind: "nodeset", nodes: [new AttrNode(e.slice(1), v, node)] };
         }
         const fnMatch = /^([a-zA-Z_-]+)\(([\s\S]*)\)$/.exec(e);
         if (fnMatch) {
             const fn = fnMatch[1];
             const args = splitTopLevel(fnMatch[2], ",");
+            if (fn === "local-name") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].localName || "") : "" };
+            }
+            if (fn === "name") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].nodeName || "") : "" };
+            }
+            if (fn === "namespace-uri") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].namespaceURI || "") : "" };
+            }
+            if (fn === "count") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [];
+                return { kind: "number", value: sub.length };
+            }
+            if (fn === "boolean") {
+                return { kind: "boolean", value: args.length ? evalXPathPredicate(args[0], node, index1, total, nsResolver) : false };
+            }
+            if (fn === "number") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "number", value: Number(s.trim()) };
+            }
             if (fn === "normalize-space") {
-                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
-                return s.trim().replace(/\s+/g, " ");
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "string", value: s.trim().replace(/\s+/g, " ") };
             }
             if (fn === "string-length") {
-                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
-                return s.length;
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "number", value: s.length };
             }
             if (fn === "substring") {
-                const s = String(evalXPathScalar(args[0] || "''", node));
-                const start = Math.round(evalXPathMath(args[1] || "1", node)) - 1;
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const start = Math.round(evalXPathMath(args[1] || "1", node, index1, total, nsResolver)) - 1;
                 if (args.length >= 3) {
-                    const count = Math.round(evalXPathMath(args[2], node));
-                    return s.substr(Math.max(0, start), Math.max(0, count));
+                    const count = Math.round(evalXPathMath(args[2], node, index1, total, nsResolver));
+                    return { kind: "string", value: s.substr(Math.max(0, start), Math.max(0, count)) };
                 }
-                return s.slice(Math.max(0, start));
+                return { kind: "string", value: s.slice(Math.max(0, start)) };
+            }
+            if (fn === "substring-before") {
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const idx = s.indexOf(needle);
+                return { kind: "string", value: idx === -1 ? "" : s.slice(0, idx) };
+            }
+            if (fn === "substring-after") {
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const idx = s.indexOf(needle);
+                return { kind: "string", value: idx === -1 ? "" : s.slice(idx + needle.length) };
             }
             if (fn === "translate") {
-                const s = String(evalXPathScalar(args[0] || "''", node));
-                const from = String(evalXPathScalar(args[1] || "''", node));
-                const to = String(evalXPathScalar(args[2] || "''", node));
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const from = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const to = String(evalXPathScalar(args[2] || "''", node, index1, total, nsResolver));
                 let out = "";
                 for (let k = 0; k < s.length; k++) {
                     const idx = from.indexOf(s[k]);
                     if (idx === -1) out += s[k];
                     else if (idx < to.length) out += to[idx];
                 }
-                return out;
+                return { kind: "string", value: out };
             }
             if (fn === "concat") {
-                return args.map(a => String(evalXPathScalar(a, node))).join("");
+                return { kind: "string", value: args.map(a => String(evalXPathScalar(a, node, index1, total, nsResolver))).join("") };
             }
             if (fn === "string") {
-                return args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
+                return { kind: "string", value: args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "") };
             }
         }
-        // Fallback: evaluate relative XPath against node
-        const sub = evalXPathBranch(node.ownerDocument || node, node, e);
-        return sub.length ? (sub[0].textContent || "") : "";
+        // Fallback: evaluate relative XPath union against node
+        const branches = splitXPathUnion(e);
+        const nodes = [];
+        for (let b = 0; b < branches.length; b++) {
+            const sub = evalXPathBranch(node.ownerDocument || node, node, branches[b], nsResolver);
+            for (let k = 0; k < sub.length; k++) nodes.push(sub[k]);
+        }
+        return { kind: "nodeset", nodes: nodes };
     }
 
-    function evalXPathMath(expr, node) {
+    function evalXPathScalar(expr, node, index1, total, nsResolver) {
+        const res = evalXPathValues(expr, node, index1, total, nsResolver);
+        if (res.kind === "nodeset") {
+            return res.nodes.length ? (res.nodes[0].textContent || "") : "";
+        }
+        return res.value;
+    }
+
+    function evalXPathMath(expr, node, index1, total, nsResolver) {
         const e = expr.trim();
-        // Handle simple `a - b` or `a + b` outside parens
         let depth = 0, quote = null;
         for (let i = e.length - 1; i >= 1; i--) {
             const ch = e[i];
@@ -3810,33 +4331,81 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             if (ch === ")") depth++;
             else if (ch === "(") depth--;
             else if (depth === 0 && (ch === "+" || ch === "-")) {
-                const lhs = evalXPathMath(e.slice(0, i), node);
-                const rhs = evalXPathMath(e.slice(i + 1), node);
+                // Avoid splitting on '-' inside identifier/tag names like `following-sibling` or `string-length`
+                const prev = e[i - 1];
+                const next = e[i + 1];
+                if (ch === "-" && /[A-Za-z0-9_]/.test(prev) && /[A-Za-z_]/.test(next)) continue;
+                const lhs = evalXPathMath(e.slice(0, i), node, index1, total, nsResolver);
+                const rhs = evalXPathMath(e.slice(i + 1), node, index1, total, nsResolver);
                 return ch === "+" ? (lhs + rhs) : (lhs - rhs);
             }
         }
-        return Number(evalXPathScalar(e, node));
+        return Number(evalXPathScalar(e, node, index1, total, nsResolver));
     }
 
-    function evalXPathPredicate(pred, node, index1, total) {
+    function compareXPathValues(lhs, rhs, op) {
+        function cmpPair(a, b) {
+            if (op === "=") return String(a) === String(b);
+            if (op === "!=") return String(a) !== String(b);
+            const na = Number(a), nb = Number(b);
+            if (op === "<") return na < nb;
+            if (op === "<=") return na <= nb;
+            if (op === ">") return na > nb;
+            if (op === ">=") return na >= nb;
+            return false;
+        }
+        if (lhs.kind === "nodeset" && rhs.kind === "nodeset") {
+            for (let i = 0; i < lhs.nodes.length; i++) {
+                const a = lhs.nodes[i].textContent || "";
+                for (let j = 0; j < rhs.nodes.length; j++) {
+                    if (cmpPair(a, rhs.nodes[j].textContent || "")) return true;
+                }
+            }
+            return false;
+        }
+        if (lhs.kind === "nodeset") {
+            for (let i = 0; i < lhs.nodes.length; i++) {
+                if (cmpPair(lhs.nodes[i].textContent || "", rhs.value)) return true;
+            }
+            return false;
+        }
+        if (rhs.kind === "nodeset") {
+            for (let j = 0; j < rhs.nodes.length; j++) {
+                if (cmpPair(lhs.value, rhs.nodes[j].textContent || "")) return true;
+            }
+            return false;
+        }
+        return cmpPair(lhs.value, rhs.value);
+    }
+
+    function evalXPathPredicate(pred, node, index1, total, nsResolver) {
         const p = pred.trim();
         if (!p) return true;
         if (/^\d+$/.test(p)) return index1 === parseInt(p, 10);
         if (p === "last()") return index1 === total;
 
         const orParts = splitLogical(p, "or");
-        if (orParts.length > 1) return orParts.some(part => evalXPathPredicate(part, node, index1, total));
+        if (orParts.length > 1) return orParts.some(part => evalXPathPredicate(part, node, index1, total, nsResolver));
         const andParts = splitLogical(p, "and");
-        if (andParts.length > 1) return andParts.every(part => evalXPathPredicate(part, node, index1, total));
+        if (andParts.length > 1) return andParts.every(part => evalXPathPredicate(part, node, index1, total, nsResolver));
 
         if (p.startsWith("(") && p.endsWith(")")) {
-            return evalXPathPredicate(p.slice(1, -1), node, index1, total);
+            // Only strip outer parens if they match each other (not `(a) and (b)` which was already split, or `(a)=(b)`)
+            let d = 0, q = null, wrapsAll = true;
+            for (let i = 0; i < p.length - 1; i++) {
+                const ch = p[i];
+                if (q) { if (ch === q) q = null; continue; }
+                if (ch === '"' || ch === "'") { q = ch; continue; }
+                if (ch === "(") d++;
+                else if (ch === ")") { d--; if (d === 0) { wrapsAll = false; break; } }
+            }
+            if (wrapsAll) return evalXPathPredicate(p.slice(1, -1), node, index1, total, nsResolver);
         }
         if (/^not\(([\s\S]*)\)$/.test(p)) {
-            return !evalXPathPredicate(p.slice(4, -1), node, index1, total);
+            return !evalXPathPredicate(p.slice(4, -1), node, index1, total, nsResolver);
         }
 
-        // Comparison operators (=, !=) outside quotes/parens/brackets
+        // Comparison operators (=, !=, <=, >=, <, >) outside quotes/parens/brackets
         let depthParen = 0, depthBrack = 0, quote = null;
         for (let i = 0; i < p.length; i++) {
             const ch = p[i];
@@ -3847,15 +4416,16 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             else if (ch === "[") depthBrack++;
             else if (ch === "]") depthBrack--;
             else if (depthParen === 0 && depthBrack === 0) {
-                if (ch === "!" && p[i + 1] === "=") {
-                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
-                    const rhs = String(evalXPathScalar(p.slice(i + 2), node));
-                    return lhs !== rhs;
+                if ((ch === "!" || ch === "<" || ch === ">") && p[i + 1] === "=") {
+                    const op = ch + "=";
+                    const lhs = evalXPathValues(p.slice(0, i), node, index1, total, nsResolver);
+                    const rhs = evalXPathValues(p.slice(i + 2), node, index1, total, nsResolver);
+                    return compareXPathValues(lhs, rhs, op);
                 }
-                if (ch === "=") {
-                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
-                    const rhs = String(evalXPathScalar(p.slice(i + 1), node));
-                    return lhs === rhs;
+                if (ch === "=" || ch === "<" || ch === ">") {
+                    const lhs = evalXPathValues(p.slice(0, i), node, index1, total, nsResolver);
+                    const rhs = evalXPathValues(p.slice(i + 1), node, index1, total, nsResolver);
+                    return compareXPathValues(lhs, rhs, ch);
                 }
             }
         }
@@ -3865,54 +4435,151 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             const fn = fnMatch[1];
             const args = splitTopLevel(fnMatch[2], ",");
             if (fn === "contains" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.indexOf(needle) !== -1;
             }
             if (fn === "starts-with" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.startsWith(needle);
             }
             if (fn === "ends-with" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.endsWith(needle);
+            }
+            if (fn === "boolean") {
+                return args.length ? evalXPathPredicate(args[0], node, index1, total, nsResolver) : false;
+            }
+            if (fn === "string-length") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return s.length > 0;
+            }
+            if (fn === "normalize-space") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return s.trim().length > 0;
             }
         }
 
         if (p.startsWith("@")) {
-            return node.nodeType === 1 && node.hasAttribute(p.slice(1));
+            return getAttrWithNs(node, p.slice(1), nsResolver) !== null;
         }
 
         // Nested sub-path existence test (e.g. `a[contains(@id, "Abstract")]`)
-        const matches = evalXPathBranch(node.ownerDocument || node, node, p);
+        const matches = evalXPathBranch(node.ownerDocument || node, node, p, nsResolver);
         return matches.length > 0;
     }
 
-    function matchesNodeTest(node, test) {
+    function matchesNodeTest(node, test, nsResolver, isXml) {
         if (test === "node()") return true;
         if (test === "text()") return node.nodeType === 3;
+        if (test === "comment()") return node.nodeType === 8;
         if (node.nodeType !== 1) return false;
         if (test === "*") return true;
         const colon = test.indexOf(":");
-        const local = (colon >= 0 ? test.slice(colon + 1) : test).toLowerCase();
-        return node.localName === local || node._rawTag.toLowerCase() === test.toLowerCase();
+        if (colon >= 0) {
+            const pref = test.slice(0, colon);
+            const loc = test.slice(colon + 1);
+            const resolvedUri = resolveNsPrefix(nsResolver, pref);
+            const localOk = loc === "*" || (isXml ? node.localName === loc : node.localName === loc.toLowerCase());
+            if (!localOk) return false;
+            if (resolvedUri !== null) {
+                return node.namespaceURI === resolvedUri;
+            }
+            return node.prefix === pref;
+        }
+        if (isXml) {
+            if (node.localName !== test) return false;
+            // In XPath 1.0 over XML, unprefixed name tests match elements in no namespace
+            return !node.namespaceURI;
+        }
+        const lower = test.toLowerCase();
+        return node.localName === lower || node._rawTag.toLowerCase() === lower;
     }
 
-    function evalXPathBranch(doc, contextNode, branch) {
+    function evalXPathBranch(doc, contextNode, branch, nsResolver) {
+        const isXml = !!(doc && doc._isXml);
         let expr = String(branch || "").trim();
-        let outerIdx = null;
-        const grouped = /^\(([\s\S]+)\)\[(\d+)\]$/.exec(expr);
-        if (grouped) {
-            expr = grouped[1].trim();
-            outerIdx = parseInt(grouped[2], 10);
-        }
-        const parsed = parseXPathSteps(expr);
-        let current = [parsed.fromRoot ? doc : contextNode];
+        let current;
+        let steps;
 
-        for (let s = 0; s < parsed.steps.length; s++) {
-            const step = parsed.steps[s];
+        if (expr.startsWith("(")) {
+            // XPath 1.0 FilterExpr: '(' Expr ')' Predicate* (('/' | '//') RelativeLocationPath)?
+            let depth = 0, quote = null, closeIdx = -1;
+            for (let i = 0; i < expr.length; i++) {
+                const ch = expr[i];
+                if (quote) { if (ch === quote) quote = null; continue; }
+                if (ch === '"' || ch === "'") { quote = ch; continue; }
+                if (ch === "(") depth++;
+                else if (ch === ")") {
+                    depth--;
+                    if (depth === 0) { closeIdx = i; break; }
+                }
+            }
+            if (closeIdx > 0) {
+                const inner = expr.slice(1, closeIdx).trim();
+                const innerBranches = splitXPathUnion(inner);
+                current = [];
+                const seenInner = new Set();
+                for (let b = 0; b < innerBranches.length; b++) {
+                    const matched = evalXPathBranch(doc, contextNode, innerBranches[b], nsResolver);
+                    for (let m = 0; m < matched.length; m++) {
+                        if (!seenInner.has(matched[m])) {
+                            seenInner.add(matched[m]);
+                            current.push(matched[m]);
+                        }
+                    }
+                }
+                let pos = closeIdx + 1;
+                while (pos < expr.length) {
+                    while (pos < expr.length && /\s/.test(expr[pos])) pos++;
+                    if (expr[pos] !== "[") break;
+                    let bd = 0, bq = null, endBr = -1;
+                    for (let j = pos; j < expr.length; j++) {
+                        const ch = expr[j];
+                        if (bq) { if (ch === bq) bq = null; continue; }
+                        if (ch === '"' || ch === "'") { bq = ch; continue; }
+                        if (ch === "[") bd++;
+                        else if (ch === "]") {
+                            bd--;
+                            if (bd === 0) { endBr = j; break; }
+                        }
+                    }
+                    if (endBr < 0) break;
+                    const pred = expr.slice(pos + 1, endBr);
+                    const total = current.length;
+                    const filtered = [];
+                    for (let ci = 0; ci < total; ci++) {
+                        if (evalXPathPredicate(pred, current[ci], ci + 1, total, nsResolver)) {
+                            filtered.push(current[ci]);
+                        }
+                    }
+                    current = filtered;
+                    pos = endBr + 1;
+                }
+                const rest = expr.slice(pos).trim();
+                if (!rest) {
+                    return current;
+                }
+                if (rest.startsWith("//")) {
+                    steps = parseXPathSteps("." + rest).steps;
+                } else if (rest.startsWith("/")) {
+                    steps = parseXPathSteps(rest.slice(1)).steps;
+                } else {
+                    steps = [];
+                }
+            }
+        }
+
+        if (current === undefined) {
+            const parsed = parseXPathSteps(expr);
+            current = [parsed.fromRoot ? doc : contextNode];
+            steps = parsed.steps;
+        }
+
+        for (let s = 0; s < steps.length; s++) {
+            const step = steps[s];
             const next = [];
             const seen = new Set();
 
@@ -3928,27 +4595,28 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     if (node.parentNode) candidates.push(node.parentNode);
                 } else if (step.axis === "self" || step.test === ".") {
                     candidates.push(node);
-                } else if (step.test.startsWith("@")) {
-                    const attrName = step.test.slice(1);
+                } else if (step.test.startsWith("@") || step.axis === "attribute") {
+                    const attrName = step.test.startsWith("@") ? step.test.slice(1) : step.test;
                     if (node.nodeType === 1) {
                         if (attrName === "*") {
                             for (const k of Object.keys(node._attrs)) {
+                                if (k === "xmlns" || k.startsWith("xmlns:")) continue;
                                 candidates.push(new AttrNode(k, node._attrs[k], node));
                             }
                         } else {
-                            const val = node.getAttribute(attrName);
+                            const val = getAttrWithNs(node, attrName, nsResolver);
                             if (val !== null) candidates.push(new AttrNode(attrName, val, node));
                         }
                     }
                 } else if (step.axis === "descendant" || step.axis === "descendant-or-self") {
                     const stack = [];
-                    if (step.axis === "descendant-or-self" && matchesNodeTest(node, step.test)) {
+                    if (step.axis === "descendant-or-self" && matchesNodeTest(node, step.test, nsResolver, isXml)) {
                         candidates.push(node);
                     }
                     for (let k = node.childNodes.length - 1; k >= 0; k--) stack.push(node.childNodes[k]);
                     while (stack.length) {
                         const cur = stack.pop();
-                        if (matchesNodeTest(cur, step.test)) candidates.push(cur);
+                        if (matchesNodeTest(cur, step.test, nsResolver, isXml)) candidates.push(cur);
                         if (cur.childNodes && cur.childNodes.length) {
                             for (let k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);
                         }
@@ -3956,26 +4624,26 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 } else if (step.axis === "following-sibling") {
                     let sib = node.nextSibling;
                     while (sib) {
-                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        if (matchesNodeTest(sib, step.test, nsResolver, isXml)) candidates.push(sib);
                         sib = sib.nextSibling;
                     }
                 } else if (step.axis === "preceding-sibling") {
                     let sib = node.previousSibling;
                     while (sib) {
-                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        if (matchesNodeTest(sib, step.test, nsResolver, isXml)) candidates.push(sib);
                         sib = sib.previousSibling;
                     }
                 } else if (step.axis === "ancestor" || step.axis === "ancestor-or-self") {
                     let anc = step.axis === "ancestor-or-self" ? node : node.parentNode;
                     while (anc) {
-                        if (matchesNodeTest(anc, step.test)) candidates.push(anc);
+                        if (matchesNodeTest(anc, step.test, nsResolver, isXml)) candidates.push(anc);
                         anc = anc.parentNode;
                     }
                 } else {
                     // child axis
                     for (let k = 0; k < node.childNodes.length; k++) {
                         const child = node.childNodes[k];
-                        if (matchesNodeTest(child, step.test)) candidates.push(child);
+                        if (matchesNodeTest(child, step.test, nsResolver, isXml)) candidates.push(child);
                     }
                 }
 
@@ -3985,7 +4653,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     const total = candidates.length;
                     const filtered = [];
                     for (let ci = 0; ci < total; ci++) {
-                        if (evalXPathPredicate(pred, candidates[ci], ci + 1, total)) {
+                        if (evalXPathPredicate(pred, candidates[ci], ci + 1, total, nsResolver)) {
                             filtered.push(candidates[ci]);
                         }
                     }
@@ -3996,18 +4664,26 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             current = next;
         }
-        if (outerIdx !== null) {
-            return outerIdx >= 1 && outerIdx <= current.length ? [current[outerIdx - 1]] : [];
-        }
         return current;
     }
 
-    function evaluateXPath(doc, expr, contextNode, _nsResolver, resultType) {
-        const branches = splitXPathUnion(String(expr || ""));
+    function evaluateXPath(doc, expr, contextNode, nsResolver, resultType) {
+        const trimmed = String(expr || "").trim();
+        // Direct scalar/boolean/number XPath expressions (e.g. `count(...)`, `string(...)`, `local-name(...)`)
+        if (resultType === XPathResult.NUMBER_TYPE || resultType === XPathResult.STRING_TYPE || resultType === XPathResult.BOOLEAN_TYPE) {
+            const ctx = contextNode || doc;
+            if (resultType === XPathResult.BOOLEAN_TYPE) {
+                const bv = evalXPathPredicate(trimmed, ctx, 1, 1, nsResolver);
+                return { resultType, snapshotLength: 0, snapshotItem: () => null, iterateNext: () => null, singleNodeValue: null, stringValue: String(bv), numberValue: bv ? 1 : 0, booleanValue: bv };
+            }
+            const sv = evalXPathScalar(trimmed, ctx, 1, 1, nsResolver);
+            return { resultType, snapshotLength: 0, snapshotItem: () => null, iterateNext: () => null, singleNodeValue: null, stringValue: String(sv), numberValue: Number(sv), booleanValue: Boolean(sv) };
+        }
+        const branches = splitXPathUnion(trimmed);
         const nodes = [];
         const seen = new Set();
         for (let i = 0; i < branches.length; i++) {
-            const matched = evalXPathBranch(doc, contextNode || doc, branches[i]);
+            const matched = evalXPathBranch(doc, contextNode || doc, branches[i], nsResolver);
             for (let j = 0; j < matched.length; j++) {
                 if (!seen.has(matched[j])) {
                     seen.add(matched[j]);
@@ -4046,39 +4722,113 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     }
 
     function serializeCompletedItem(item) {
+        const allowedObjects = { attachments: 1, creators: 1, tags: 1, notes: 1, relations: 1, seeAlso: 1 };
         const out = {};
         for (const k of Object.keys(item)) {
             if (k.startsWith("_")) continue;
             const v = item[k];
-            if (typeof v === "function" || v === undefined) continue;
+            if (typeof v === "function" || v === undefined || v === null || v === false || v === "") continue;
             if (k === "attachments" && Array.isArray(v)) {
-                out.attachments = v.map(att => {
+                out.attachments = v.filter(Boolean).map(att => {
                     if (!att || typeof att !== "object") return att;
                     const clean = {};
                     for (const ak of Object.keys(att)) {
                         if (ak === "document") {
-                            clean.url = clean.url || (att.document && att.document.URL) || __state.url;
+                            clean.url = clean.url || (att.document && (att.document.documentURI || att.document.URL)) || __state.url;
                             clean.mimeType = clean.mimeType || "text/html";
                             continue;
                         }
                         if (typeof att[ak] !== "function" && att[ak] !== undefined) clean[ak] = att[ak];
                     }
+                    if (typeof clean.url === "string" && clean.url && __state.url) {
+                        clean.url = resolveUrl(clean.url, __state.url);
+                    }
                     return clean;
                 });
+            } else if (k === "creators" && Array.isArray(v)) {
+                out.creators = v.filter(c => c && (c.firstName || c.lastName || c.name));
             } else if (k === "tags" && Array.isArray(v)) {
-                out.tags = v.filter(Boolean).map(t => typeof t === "string" ? { tag: t } : t);
+                const seenTags = Object.create(null);
+                const cleanTags = [];
+                for (let i = 0; i < v.length; i++) {
+                    const t = v[i];
+                    if (!t) continue;
+                    const tagStr = typeof t === "string" ? t.trim() : (typeof t === "object" && (t.tag || t.name) ? String(t.tag || t.name).trim() : "");
+                    if (!tagStr || seenTags[tagStr]) continue;
+                    seenTags[tagStr] = true;
+                    if (typeof t === "object") {
+                        const copy = Object.assign({}, t);
+                        copy.tag = tagStr;
+                        delete copy.name;
+                        cleanTags.push(copy);
+                    } else {
+                        cleanTags.push({ tag: tagStr });
+                    }
+                }
+                out.tags = cleanTags;
+            } else if (k === "notes" && Array.isArray(v)) {
+                out.notes = v.filter(Boolean).map(n => typeof n === "object" ? n : { note: String(n) });
+            } else if (typeof v === "string") {
+                const trimmed = v.trim();
+                if (trimmed) out[k] = trimmed;
+            } else if (typeof v === "object" && !allowedObjects[k]) {
+                const s = String(v).trim();
+                if (s) out[k] = s;
             } else {
                 out[k] = v;
             }
         }
-        if (!out.libraryCatalog && __state.translatorLabel) {
-            out.libraryCatalog = __state.translatorLabel;
+        if (!out.creators) out.creators = [];
+        if (!out.tags) out.tags = [];
+        if (!out.notes) out.notes = [];
+        if (!out.attachments) out.attachments = [];
+        if (!out.seeAlso) out.seeAlso = [];
+
+        if (!out.itemType && __state.mode === "web") {
+            out.itemType = "webpage";
+        }
+
+        // Schema-driven base-field mapping (e.g. publicationTitle -> bookTitle/proceedingsTitle,
+        // publisher -> university/institution, type -> thesisType/reportType) using Zotero.ItemFields.
+        if (Zotero.ItemTypes && Zotero.ItemFields && out.itemType) {
+            const typeId = Zotero.ItemTypes.getID(out.itemType);
+            if (typeId) {
+                const keys = Object.keys(out);
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    if (k === "itemType" || k === "creators" || k === "tags" || k === "notes" || k === "attachments" || k === "seeAlso" || k === "relations") continue;
+                    const fieldId = Zotero.ItemFields.getID(k);
+                    if (!fieldId) continue;
+                    const mappedId = Zotero.ItemFields.getFieldIDFromTypeAndBase(typeId, fieldId);
+                    if (mappedId && Number(mappedId) !== Number(fieldId)) {
+                        const mappedName = Zotero.ItemFields.getName(mappedId);
+                        if (mappedName) {
+                            out[mappedName] = out[k];
+                            delete out[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (__state.mode === "web") {
+            if (out.libraryCatalog === undefined && out.itemType !== "webpage" && __state.translatorLabel) {
+                let valid = true;
+                if (Zotero.ItemTypes && Zotero.ItemFields) {
+                    const typeId = Zotero.ItemTypes.getID(out.itemType);
+                    const fieldId = Zotero.ItemFields.getID("libraryCatalog");
+                    if (typeId && fieldId && !Zotero.ItemFields.isValidForType(fieldId, typeId)) {
+                        valid = false;
+                    }
+                }
+                if (valid) out.libraryCatalog = __state.translatorLabel;
+            }
         }
         return out;
     }
 
     function ZoteroItem(itemType) {
-        this.itemType = itemType || "webpage";
+        this.itemType = itemType;
         this.creators = [];
         this.tags = [];
         this.notes = [];
@@ -4549,6 +5299,27 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         },
     };
 
+    function __initRdfStore(parseInput) {
+        if (!Zotero.RDF || !Zotero.RDF.AJAW || !Zotero.Translate || !Zotero.Translate.IO || !Zotero.Translate.IO._RDFSandbox) {
+            return;
+        }
+        const $rdf = Zotero.RDF.AJAW;
+        const ds = new $rdf.IndexedFormula();
+        const sandbox = new Zotero.Translate.IO._RDFSandbox(ds);
+        sandbox.AJAW = $rdf;
+        Zotero.RDF = sandbox;
+        if (parseInput && __state.ioBuffer && __state.ioBuffer.length > 0) {
+            if (__state.dataMode === "rdf/n3") {
+                const n3 = new $rdf.N3Parser(ds, ds, "", "", null, null, "", null);
+                n3.loadBuf(__state.ioBuffer);
+            } else {
+                const xml = Zotero.getXML();
+                const parser = new $rdf.RDFParser(ds);
+                parser.parse(xml, "");
+            }
+        }
+    }
+
     const Zotero = {
         Item: ZoteroItem,
         Collection: ZoteroCollection,
@@ -4556,6 +5327,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         HTTP: ZoteroHTTP,
         Date: ZoteroDate,
         debug: function(msg) { __log(msg); },
+        logError: function(err) { __log(err && err.message ? err.message : String(err)); },
         done: function(val) {
             __state.doneCalled = true;
             if (val !== undefined && val !== null && val !== false && __state.detectedType === null) {
@@ -4563,8 +5335,25 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
         },
         monitorDOMChanges: function() {},
+        setCharacterSet: function(_cs) {},
+        setProgress: function(_p) {},
         // Import I/O (`detectImport` / `doImport`)
+        getXML: function() {
+            const raw = String(__state.ioBuffer || "");
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed[0] !== "<") {
+                throw new Error("Invalid XML input");
+            }
+            const xmlDoc = parseDocument(raw, "", true, false);
+            if (!xmlDoc.documentElement) {
+                throw new Error("XML document has no root element");
+            }
+            return xmlDoc;
+        },
         read: function(amount) {
+            if ((__state.dataMode === "rdf" || __state.dataMode === "rdf/xml" || __state.dataMode === "rdf/n3") && __state.ioBuffer === "" && Zotero.RDF && typeof Zotero.RDF.serialize === "function") {
+                __state.ioBuffer = Zotero.RDF.serialize(__state.dataMode);
+            }
             const buf = __state.ioBuffer;
             if (__state.ioPos >= buf.length) return false;
             if (amount === undefined || amount === null) {
@@ -4587,13 +5376,35 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         // Export I/O (`doExport`)
         nextItem: function() {
             if (!__state.exportItems || __state.exportItems.length === 0) return false;
-            const next = __state.exportItems.shift();
+            let next = __state.exportItems.shift();
             if (next && typeof next === "object") {
+                if (!next.uri && next.key) {
+                    next.uri = next.key;
+                    delete next.key;
+                }
+                if (__state.legacyExport) {
+                    if (next.dateAdded && Zotero.Date && Zotero.Date.isoToSQL) next.dateAdded = Zotero.Date.isoToSQL(next.dateAdded);
+                    if (next.dateModified && Zotero.Date && Zotero.Date.isoToSQL) next.dateModified = Zotero.Date.isoToSQL(next.dateModified);
+                    if (next.accessDate && Zotero.Date && Zotero.Date.isoToSQL) next.accessDate = Zotero.Date.isoToSQL(next.accessDate);
+                    if (Zotero.Utilities && Zotero.Utilities.Item && Zotero.Utilities.Item.itemToLegacyExportFormat) {
+                        next = Zotero.Utilities.Item.itemToLegacyExportFormat(next);
+                    }
+                }
                 if (!Array.isArray(next.creators)) next.creators = [];
                 if (!Array.isArray(next.tags)) next.tags = [];
                 if (!Array.isArray(next.notes)) next.notes = [];
                 if (!Array.isArray(next.attachments)) next.attachments = [];
                 if (!Array.isArray(next.seeAlso)) next.seeAlso = [];
+                for (let i = 0; i < next.creators.length; i++) {
+                    const c = next.creators[i];
+                    if (c && c.name) {
+                        c.lastName = c.name;
+                        c.firstName = "";
+                        delete c.name;
+                        c.fieldMode = 1;
+                    }
+                }
+                next.itemID = ++__state.nextItemId;
             }
             return next;
         },
@@ -4657,7 +5468,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         },
         loadTranslator: function(type) {
             const kind = String(type || "import").toLowerCase();
-            let targetId = "";
+            let targetIds = [];
             let docRef = __state.doc;
             let stringRef = "";
             let searchRef = null;
@@ -4665,10 +5476,15 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             const loader = {
                 type: kind,
                 setTranslator: function(id) {
-                    if (id && typeof id === "object" && id.translatorID) {
-                        targetId = String(id.translatorID);
-                    } else {
-                        targetId = String(id || "");
+                    const list = Array.isArray(id) ? id : [id];
+                    targetIds = [];
+                    for (let i = 0; i < list.length; i++) {
+                        const entry = list[i];
+                        if (entry && typeof entry === "object" && entry.translatorID) {
+                            targetIds.push(String(entry.translatorID));
+                        } else if (entry) {
+                            targetIds.push(String(entry));
+                        }
                     }
                 },
                 setDocument: function(d) { docRef = d; },
@@ -4676,13 +5492,120 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 setSearch: function(s) { searchRef = s; },
                 setHandler: function(ev, fn) { handlers[ev] = fn; },
                 getTranslators: function() {
-                    const list = targetId ? [{ translatorID: targetId }] : [];
+                    const list = targetIds.map(id => ({ translatorID: id }));
                     if (typeof handlers.translators === "function") {
                         handlers.translators(loader, list);
                     }
                     return Promise.resolve(list);
                 },
                 getTranslatorObject: function(cb) {
+                    const targetId = targetIds[0] || "";
+                    let srcMeta = null;
+                    try {
+                        if (typeof global.__zn_read_translator_source === "function" && targetId) {
+                            const parsed = JSON.parse(global.__zn_read_translator_source(targetId));
+                            if (parsed && parsed.ok && parsed.code) srcMeta = parsed;
+                        }
+                    } catch (_) {}
+
+                    if (srcMeta) {
+                        let subPos = 0;
+                        const childZ = Object.create(Zotero);
+                        function ChildItem(itemType) {
+                            this.itemType = itemType;
+                            this.creators = [];
+                            this.tags = [];
+                            this.notes = [];
+                            this.attachments = [];
+                            this.seeAlso = [];
+                        }
+                        ChildItem.prototype.complete = function() {
+                            if (typeof handlers.itemDone === "function") {
+                                const parentItem = hydrateZoteroItem(serializeCompletedItem(this));
+                                handlers.itemDone(loader, parentItem);
+                            } else {
+                                __state.items.push(serializeCompletedItem(this));
+                            }
+                        };
+                        childZ.Item = ChildItem;
+                        childZ.read = function(amount) {
+                            const buf = stringRef;
+                            if (subPos >= buf.length) return false;
+                            if (amount === undefined || amount === null) {
+                                const nl = buf.indexOf("\n", subPos);
+                                if (nl === -1) {
+                                    const rest = buf.slice(subPos);
+                                    subPos = buf.length;
+                                    return rest.replace(/\r$/, "");
+                                }
+                                const line = buf.slice(subPos, nl).replace(/\r$/, "");
+                                subPos = nl + 1;
+                                return line;
+                            }
+                            const n = Math.max(1, Number(amount) || 4096);
+                            const chunk = buf.slice(subPos, subPos + n);
+                            subPos += chunk.length;
+                            return chunk;
+                        };
+                        childZ.getXML = function() {
+                            const raw = String(stringRef || "");
+                            const trimmed = raw.trim();
+                            if (!trimmed || trimmed[0] !== "<") throw new Error("Invalid XML input");
+                            const xmlDoc = parseDocument(raw, "", true, false);
+                            if (!xmlDoc.documentElement) throw new Error("XML document has no root element");
+                            return xmlDoc;
+                        };
+                        if ((srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3") &&
+                            Zotero.RDF && Zotero.RDF.AJAW && Zotero.Translate && Zotero.Translate.IO && Zotero.Translate.IO._RDFSandbox) {
+                            const $rdf = Zotero.RDF.AJAW;
+                            const ds = new $rdf.IndexedFormula();
+                            const rdfBox = new Zotero.Translate.IO._RDFSandbox(ds);
+                            rdfBox.AJAW = $rdf;
+                            childZ.RDF = rdfBox;
+                            if (stringRef && stringRef.length > 0) {
+                                try {
+                                    if (srcMeta.dataMode === "rdf/n3") {
+                                        new $rdf.N3Parser(ds, ds, "", "", null, null, "", null).loadBuf(stringRef);
+                                    } else {
+                                        new $rdf.RDFParser(ds).parse(childZ.getXML(), "");
+                                    }
+                                } catch (_) {}
+                            }
+                        }
+
+                        // Collect top-level function and var/let/const identifiers to expose as live properties
+                        const declNames = [];
+                        const seenDecl = Object.create(null);
+                        const declRe = /^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:var|let|const)\s+([A-Za-z_$][\w$]*)/gm;
+                        let dm;
+                        while ((dm = declRe.exec(srcMeta.code)) !== null) {
+                            const nm = dm[1] || dm[2];
+                            if (nm && !seenDecl[nm] && nm !== "testCases" && nm !== "Zotero" && nm !== "Z" && nm !== "ZU") {
+                                seenDecl[nm] = true;
+                                declNames.push(nm);
+                            }
+                        }
+                        let exportTail = "\nvar __out = { Zotero: Zotero, Z: Z, ZU: ZU };\n";
+                        for (let i = 0; i < declNames.length; i++) {
+                            const nm = declNames[i];
+                            exportTail += "try { Object.defineProperty(__out, " + JSON.stringify(nm) + ", { enumerable: true, configurable: true, get: function(){ return " + nm + "; }, set: function(v){ try { " + nm + " = v; } catch(_){} } }); } catch(_){}\n";
+                        }
+                        exportTail += "if (typeof exports === 'object' && exports) { for (var __ek in exports) { if (!(__ek in __out)) __out[__ek] = exports[__ek]; } }\n";
+                        exportTail += "return __out;\n";
+
+                        try {
+                            const factory = new Function(
+                                "Zotero", "Z", "ZU", "ZT", "ZW", "attr", "text", "requestText", "requestJSON", "requestDocument",
+                                srcMeta.code + exportTail
+                            );
+                            const childObj = factory(childZ, childZ, Zotero.Utilities, ZT, ZW, attr, text, requestText, requestJSON, requestDocument);
+                            if (typeof cb === "function") cb(childObj);
+                            return Promise.resolve(childObj);
+                        } catch (err) {
+                            __log("getTranslatorObject(" + targetId + ") eval failed: " + (err && err.message ? err.message : String(err)));
+                        }
+                    }
+
                     if (targetId === "5e3ad958-ac79-463d-812b-a86a9235c28f") {
                         const rdf = makeRdfSubTranslator(handlers);
                         if (typeof cb === "function") cb(rdf);
@@ -4709,25 +5632,34 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     const subHtml = (kind === "web")
                         ? (subDoc === __state.doc ? __state.html : (subDoc ? serializeNode(subDoc) : ""))
                         : "";
-                    const reqPayload = {
-                        kind: kind,
-                        translator_id: targetId,
-                        text: stringRef,
-                        url: subUrl,
-                        html: subHtml,
-                        search: searchRef,
-                    };
-                    let res;
-                    try {
-                        res = JSON.parse(global.__zn_sub_translate(JSON.stringify(reqPayload)));
-                    } catch (err) {
-                        res = { ok: false, items: [], error: String(err) };
-                    }
+                    const candidates = targetIds.length ? targetIds : [""];
+                    let lastRes = null;
                     let hydrated = [];
-                    if (res && Array.isArray(res.items) && res.items.length > 0) {
-                        hydrated = res.items.map(hydrateZoteroItem);
-                    } else if (kind === "web" && targetId === "951c027d-74ac-47d4-a107-9c3069ab7b48" && subDoc) {
-                        hydrated = [extractEmbeddedItemJs(subDoc, subUrl)];
+                    for (let ci = 0; ci < candidates.length; ci++) {
+                        const tid = candidates[ci];
+                        const reqPayload = {
+                            kind: kind,
+                            translator_id: tid,
+                            text: stringRef,
+                            url: subUrl,
+                            html: subHtml,
+                            search: searchRef,
+                        };
+                        let res;
+                        try {
+                            res = JSON.parse(global.__zn_sub_translate(JSON.stringify(reqPayload)));
+                        } catch (err) {
+                            res = { ok: false, items: [], error: String(err) };
+                        }
+                        lastRes = res;
+                        if (res && Array.isArray(res.items) && res.items.length > 0) {
+                            hydrated = res.items.map(hydrateZoteroItem);
+                            break;
+                        }
+                        if (kind === "web" && tid === "951c027d-74ac-47d4-a107-9c3069ab7b48" && subDoc) {
+                            hydrated = [extractEmbeddedItemJs(subDoc, subUrl)];
+                            break;
+                        }
                     }
 
                     if (hydrated.length > 0) {
@@ -4741,7 +5673,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                         if (typeof handlers.done === "function") handlers.done(loader, true);
                         return Promise.resolve(hydrated);
                     }
-                    if (res && res.error) __log("loadTranslator(" + kind + ":" + targetId + "): " + res.error);
+                    if (lastRes && lastRes.error) __log("loadTranslator(" + kind + ":" + candidates.join(",") + "): " + lastRes.error);
                     if (typeof handlers.done === "function") handlers.done(loader, false);
                     return Promise.resolve([]);
                 }
@@ -4749,6 +5681,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             return loader;
         },
         getHiddenBrowser: function() { return null; },
+        getHiddenPref: function(_pref) { return undefined; },
     };
 
     function attr(doc, selector, attrName, index) {
@@ -4767,17 +5700,35 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         const nodes = doc.querySelectorAll ? doc.querySelectorAll(selector) : [];
         const el = nodes[index || 0];
         if (!el) return "";
-        return ZU.trimInternal(el.textContent || "");
+        return Zotero.Utilities.trimInternal(el.textContent || "");
+    }
+
+    function requestRaw(url, options) {
+        const opts = (options && typeof options === "object") ? options : {};
+        const target = resolveUrl(url, __state.url);
+        const method = String(opts.method || "GET").toUpperCase();
+        const hdrs = (opts.headers && typeof opts.headers === "object") ? opts.headers : {};
+        const raw = JSON.parse(global.__zn_http_request(JSON.stringify({
+            method: method,
+            url: target,
+            body: opts.body !== undefined ? String(opts.body) : undefined,
+            headers: hdrs,
+        })));
+        if (!raw.ok) {
+            const err = new Error(raw.error || ("HTTP " + raw.status));
+            err.status = raw.status || 0;
+            return Promise.reject(err);
+        }
+        return Promise.resolve({
+            status: raw.status || 200,
+            responseURL: raw.url || target,
+            headers: raw.headers || {},
+            body: raw.body || "",
+        });
     }
 
     function requestText(url, options) {
-        const target = resolveUrl(url, __state.url);
-        const hdrs = (options && options.headers && typeof options.headers === "object") ? options.headers : {};
-        const raw = JSON.parse(global.__zn_http_request(JSON.stringify({ method: "GET", url: target, headers: hdrs })));
-        if (!raw.ok) {
-            return Promise.reject(new Error(raw.error || ("HTTP " + raw.status)));
-        }
-        return Promise.resolve(raw.body || "");
+        return requestRaw(url, options).then(r => r.body);
     }
 
     function requestJSON(url, options) {
@@ -4786,13 +5737,14 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 
     function requestDocument(url, options) {
         const target = resolveUrl(url, __state.url);
-        return requestText(target, options).then(html => parseDocument(html, target, false, false));
+        return requestRaw(target, options).then(r => parseDocument(r.body, r.responseURL || target, false, false));
     }
 
     const ZT = {
         attr: attr,
         text: text,
         getDocument: requestDocument,
+        request: requestRaw,
         requestText: requestText,
         requestJSON: requestJSON,
         requestDocument: requestDocument,
@@ -4804,6 +5756,11 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         strToISO: ZU.strToISO,
         trimInternal: ZU.trimInternal,
     };
+    ZU.HTTP = ZoteroHTTP;
+    ZU.request = requestRaw;
+    ZU.requestText = requestText;
+    ZU.requestJSON = requestJSON;
+    ZU.requestDocument = requestDocument;
     ZU.Translate = ZT;
     ZU.Web = ZW;
 
@@ -4817,10 +5774,16 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.requestText = requestText;
     global.requestJSON = requestJSON;
     global.requestDocument = requestDocument;
+    global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
 
-    function __resetSession(id, label, displayOptsJson) {
+    function __resetSession(id, label, displayOptsJson, mode, minVersion, dataMode) {
+        __state.mode = mode || "web";
         __state.translatorId = id || "";
         __state.translatorLabel = label || "";
+        __state.minVersion = minVersion || "";
+        __state.dataMode = dataMode || "";
+        __state.legacyExport = !!(minVersion && Zotero.Utilities && Zotero.Utilities.semverCompare && Zotero.Utilities.semverCompare("4.0.27", minVersion) > 0);
+        __state.nextItemId = 0;
         __state.url = "";
         __state.html = "";
         __state.doc = null;
@@ -4838,11 +5801,12 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         __state.logs = [];
         __state.error = null;
         __state.doneCalled = false;
+        global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
     }
 
     // ---------------- Host Entrypoints ----------------
     global.__znInitSession = function(id, label, url, html, selectedKeysJson, displayOptsJson) {
-        __resetSession(id, label, displayOptsJson);
+        __resetSession(id, label, displayOptsJson, "web", "", "");
         __state.url = url;
         __state.html = html;
         __state.doc = parseDocument(html, url, false, false);
@@ -4850,21 +5814,31 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         global.document = __state.doc;
     };
 
-    global.__znInitImportSession = function(id, label, textInput, displayOptsJson) {
-        __resetSession(id, label, displayOptsJson);
+    global.__znInitImportSession = function(id, label, textInput, displayOptsJson, minVersion, dataMode) {
+        __resetSession(id, label, displayOptsJson, "import", minVersion, dataMode);
         __state.ioBuffer = String(textInput == null ? "" : textInput);
         __state.ioPos = 0;
+        if (dataMode === "rdf" || dataMode === "rdf/xml" || dataMode === "rdf/n3") {
+            try {
+                __initRdfStore(true);
+            } catch (err) {
+                __state.rdfInitError = (err && err.message) ? err.message : String(err);
+            }
+        }
     };
 
-    global.__znInitExportSession = function(id, label, itemsJson, displayOptsJson) {
-        __resetSession(id, label, displayOptsJson);
+    global.__znInitExportSession = function(id, label, itemsJson, displayOptsJson, minVersion, dataMode) {
+        __resetSession(id, label, displayOptsJson, "export", minVersion, dataMode);
         __state.exportItems = itemsJson ? JSON.parse(itemsJson) : [];
         __state.exportCollections = [];
         __state.exportOutput = "";
+        if (dataMode === "rdf" || dataMode === "rdf/xml" || dataMode === "rdf/n3") {
+            __initRdfStore(false);
+        }
     };
 
     global.__znInitSearchSession = function(id, label, searchJson, displayOptsJson) {
-        __resetSession(id, label, displayOptsJson);
+        __resetSession(id, label, displayOptsJson, "search", "", "");
         __state.searchItem = searchJson ? JSON.parse(searchJson) : {};
     };
 
@@ -4895,6 +5869,9 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 
     global.__znRunDetectImport = function() {
         __state.ioPos = 0;
+        if (__state.rdfInitError) {
+            return;
+        }
         if (typeof global.detectImport !== "function") {
             __state.detectedType = "import";
             return;
@@ -5015,6 +5992,15 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znCollectResult = function() {
+        if (__state.mode === "export" && !__state.error && __state.exportOutput === "" &&
+            (__state.dataMode === "rdf" || __state.dataMode === "rdf/xml" || __state.dataMode === "rdf/n3") &&
+            Zotero.RDF && typeof Zotero.RDF.serialize === "function") {
+            try {
+                __state.exportOutput = Zotero.RDF.serialize(__state.dataMode);
+            } catch (err) {
+                __state.error = (err && err.message) ? err.message : String(err);
+            }
+        }
         return JSON.stringify({
             detected_type: __state.detectedType,
             items: __state.items,

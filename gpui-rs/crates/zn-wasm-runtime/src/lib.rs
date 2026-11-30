@@ -37,6 +37,8 @@ pub mod sandbox;
 
 pub mod translator_js;
 pub mod translator_metadata;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod translator_vendor;
 pub mod translators;
 
 pub use host_bridge::{
@@ -376,7 +378,8 @@ mod tests {
             item.abstractNote = ZU.trimInternal(doc.querySelector('#abstract p').textContent);
             var authors = doc.querySelectorAll('.authors li');
             for (var i = 0; i < authors.length; i++) {
-                item.creators.push(ZU.cleanAuthor(authors[i].textContent, "author"));
+                var rawAuthor = authors[i].textContent;
+                item.creators.push(ZU.cleanAuthor(rawAuthor, "author", rawAuthor.indexOf(",") !== -1));
             }
             item.tags = ZU.cleanTags(ZU.xpathText(doc, '//meta[@name="citation_keywords"]/@content'));
             item.url = url;
