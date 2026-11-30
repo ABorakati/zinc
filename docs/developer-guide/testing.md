@@ -2,7 +2,7 @@
 
 Zinc's primary pure-Rust workspaces (`gpui-rs/` and `core/native/`) run under `cargo test`. The TypeScript core compatibility suite, Word sidebar/Office.js suites, and legacy `gpui-ui` frontend run under Bun's test runner (never Node). Typecheck TypeScript packages with `bun check`, not `tsc`.
 
-The same commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `bun core/scripts/fetch-zotero-vendor.ts`, and the fulltext placeholder file.
+The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `bun core/scripts/fetch-zotero-vendor.ts`, and the fulltext placeholder file.
 
 ## The checks
 
@@ -184,16 +184,15 @@ The harness refuses to start while any `WINWORD.EXE` is running (rebuild `word/h
 
 - **`gpui-rs.yml`** runs on pushes, pull requests, and releases: builds and tests the 15-crate pure-Rust GPUI workspace across `windows-latest`, `ubuntu-latest`, and `macos-15`, runs `cargo check -p zn-gpui-web --target wasm32-unknown-unknown`, and publishes attested desktop binaries on tags.
 - **`web.yml`** builds the pure-Rust `zn-gpui-web` WebAssembly app (`gpui-rs/scripts/build-wasm-app.sh`) and deploys the Astro documentation site and live web demo to GitHub Pages.
-- **`ci.yml`** runs on every push and pull request (Bun pinned to 1.4.5) for the TypeScript `core`, legacy `gpui-ui`, `word/sidebar`, and `word/addin` checks:
+- **`ci.yml`** runs on every push and pull request (Bun pinned to 1.4.5) for the parts of the release that are not the app itself:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| `core` | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core` and `word/sidebar`; fetch the vendored Zotero code (cached on the hash of `fetch-zotero-vendor.ts`); create the empty fulltext placeholder; `bun check`; `bun test --timeout 30000` |
-| `windows-rest` ("gpui-ui, word") | `windows-latest`, 20 min timeout | install `gpui-ui`, `core`, `word/sidebar`; `gpui-ui` `bun check` and `bun test --timeout 30000`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
+| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core`; fetch the vendored Zotero code (cached on the hash of `fetch-zotero-vendor.ts`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`; on Windows, build and test the browser connector's native host (`connector-host`) |
+| `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
+| `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 
-`ci.yml` never runs the screenshot scripts. The `core` job runs on Linux as well as Windows, so path and platform code in `core` must work on both (`core/src/platform-dirs.ts` takes the platform and environment as arguments so tests can resolve Linux and macOS paths from Windows).
-
-`macos.yml` and `desktop-packages.yml` remain for legacy `gpui-ui` smoke checks and packaging; see [Releasing](releasing.md#linux-and-macos-packages).
+CI no longer runs the legacy TypeScript `core` and `gpui-ui` suites or the legacy UI harness; run them locally if you change that code. `desktop-packages.yml` remains for legacy `gpui-ui` packaging; see [Releasing](releasing.md#linux-and-macos-packages).
 
 ### Native smoke test (legacy `gpui-ui`)
 

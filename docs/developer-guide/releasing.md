@@ -225,7 +225,7 @@ gh workflow run desktop-packages.yml -f mac_build=bytecode -f linux_build=aot   
 
 With an empty `release_tag` a manual run only builds and keeps the artifacts. Pinning a new `zotero/reader` commit means changing `ZOTERO_READER_COMMIT` in the workflow; the reader cache key includes it. The document worker is built from the commit in `DOCWORKER_COMMIT` in `scripts/build-docworker.sh`, and the workflows' cache key is a hash of that script. Every action in the workflows is pinned to a full commit with its version in a comment (`scripts/workflows.test.ts` checks this); to update one, look up the new commit of its release tag and change both.
 
-The workflow does not run on every push, only on releases and by hand: the macOS job can wait a long time for a runner. A separate workflow, `macos.yml`, runs the tests, builds the native PDF library and smoke-tests the app window on `macos-15`; it runs by hand and when code that differs per OS changes on `main`.
+The workflow does not run on every push, only on releases and by hand: the macOS job can wait a long time for a runner. The Rust app's macOS tests run in `gpui-rs.yml` on every push.
 
 The disk image is signed ad hoc and not notarised, and the AppImage is not signed.
 

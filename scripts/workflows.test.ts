@@ -64,7 +64,8 @@ describe("workflows", () => {
 				expect(id, `${f}: ${id} has write permissions`).toMatch(/^(release|pages)/);
 				for (const s of job.steps ?? []) {
 					expect(s.uses ?? "", `${f} ${id}`).not.toMatch(/^(actions\/checkout|oven-sh\/setup-bun|actions\/cache)@/);
-					if (s.run) expect(s.run, `${f} ${id}`).toMatch(/^gh release upload /);
+					// the step may gather the files first (gpui-rs.yml), but what it runs is `gh release upload`
+					if (s.run) expect(s.run, `${f} ${id}`).toMatch(/(^|\n)\s*gh release upload /);
 				}
 			}
 		}
@@ -78,7 +79,14 @@ describe("workflows", () => {
 				const downloads = (job.steps ?? []).filter((s) => s.uses?.startsWith("actions/download-artifact@"));
 				expect(downloads.length, `${f} ${id}`).toBe(1);
 				const dl = downloads[0]!;
-				const name = String(dl.with?.name);
+				// one artifact by name, or several by pattern (gpui-rs.yml: one per runner OS, merged)
+				const name = String(dl.with?.name ?? dl.with?.pattern);
+				const matches = (uploaded: unknown) => {
+					if (typeof uploaded !== "string") return false;
+					if (dl.with?.name !== undefined) return uploaded === name;
+					const glob = new RegExp(`^${name.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+					return glob.test(uploaded.replace(/\$\{\{[^}]*\}\}/g, "x"));
+				};
 				const dir = String(dl.with?.path);
 				// the job that uploads it is one of its needs (or behind one)
 				const reach = new Set<string>();
@@ -89,7 +97,7 @@ describe("workflows", () => {
 				};
 				for (const n of needsOf(job)) walk(n);
 				const uploader = [...reach].find((j) =>
-					(wf.jobs[j]!.steps ?? []).some((s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === name),
+					(wf.jobs[j]!.steps ?? []).some((s) => s.uses?.startsWith("actions/upload-artifact@") && matches(s.with?.name)),
 				);
 				expect(uploader, `${f} ${id}: nothing uploads "${name}"`).toBeDefined();
 				// everything the job attests and uploads comes from the download folder
@@ -109,7 +117,7 @@ describe("workflows", () => {
 		// web.yml: the zip, flat; extension.yml: the zips; desktop-packages.yml: package, checksum and stamp files
 		const web = parse("web.yml");
 		const up = web.jobs.build!.steps!.find((s) => s.with?.name === "zinc-web-zip")!;
-		expect(up.with!.path).toBe("gpui-ui/out/Zinc-Web-*.zip");
+		expect(up.with!.path).toBe("gpui-rs/dist/release/Zinc-Web-*.zip");
 		expect(up.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
 		const ext = parse("extension.yml");
 		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-connector-zips")!.with!.path).toBe("ext-out/*.zip");
@@ -121,8 +129,9 @@ describe("workflows", () => {
 		const script = readFileSync(join(import.meta.dir, "build-docworker.sh"), "utf8");
 		expect(script).toMatch(/^DOCWORKER_COMMIT=[0-9a-f]{40}$/m);
 		expect(script).not.toMatch(/git clone/);
-		for (const f of ["web.yml", "desktop-packages.yml", "extension.yml"]) expect(text(f)).toContain("scripts/build-docworker.sh");
-		for (const f of ["web.yml", "desktop-packages.yml"]) expect(text(f)).toContain("docworker-${{ hashFiles('scripts/build-docworker.sh') }}");
+		// the Rust browser build (web.yml) has no document worker; the extension and the legacy desktop packages still build it
+		for (const f of ["desktop-packages.yml", "extension.yml"]) expect(text(f)).toContain("scripts/build-docworker.sh");
+		expect(text("desktop-packages.yml")).toContain("docworker-${{ hashFiles('scripts/build-docworker.sh') }}");
 		expect(text("extension.yml")).toContain("hashFiles('zotero-next/reader-host/build.sh', 'zotero-next/scripts/build-docworker.sh')");
 	});
 
