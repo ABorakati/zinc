@@ -729,6 +729,12 @@ impl Drop for EnvIsolationGuard {
     }
 }
 
+/// Quit from a task on the running event loop. On Linux the loop clears its stop flag when it
+/// starts, so a quit requested during start-up is lost and the test hangs.
+fn quit_once_running(cx: &mut App) {
+    cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+}
+
 /// Run a test body inside a real headless GPUI `Application` (`gpui::Application::headless()`),
 /// serialized via [`EnvIsolationGuard`] so Windows OLE / DirectWrite / message-window teardown
 /// and isolated config environment variables are 100% deterministic and zero-flake.
@@ -745,7 +751,7 @@ pub fn run_headless_gpui<R: Send + 'static>(
         cx.set_global(ThemeTokens::default());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
         *slot_inner.lock().unwrap() = Some(outcome);
-        cx.quit();
+        quit_once_running(cx);
     });
 
     let outcome = slot
@@ -774,7 +780,7 @@ pub fn run_headless_gpui_with_fixture<R: Send + 'static>(
         cx.set_global(ThemeTokens::default());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&fixture, cx)));
         *slot_inner.lock().unwrap() = Some(outcome);
-        cx.quit();
+        quit_once_running(cx);
     });
 
     let outcome = slot
