@@ -81,8 +81,10 @@ pub fn moves_forward(right_key: bool, rtl_paragraph: bool) -> bool {
 }
 
 /// First byte and left x of each wrapped row of a line, from its wrap
-/// boundaries. The leftmost glyph of a right-to-left row is its last
-/// character, so there the row starts at the smallest byte offset drawn in it.
+/// boundaries. A wrapped line with right-to-left text is laid out row by row
+/// in reading order (`text::wrap_bidi`), so its rows are consecutive byte
+/// ranges; the leftmost glyph of a right-to-left row is its last character,
+/// so there the row starts at the smallest byte offset drawn in it.
 pub fn row_starts(layout: &LineLayout, wraps: &[WrapBoundary], text: &str) -> Vec<(usize, Pixels)> {
     let mut out = vec![(0, Pixels::ZERO)];
     for b in wraps {
@@ -374,21 +376,33 @@ mod tests {
 
     #[test]
     fn rows_of_a_wrapped_rtl_line() {
-        // "ابتث": two glyphs per row, each row drawn right to left.
-        let text = "ابتث";
-        let l = layout(&[(2, 0.), (0, 10.), (6, 20.), (4, 30.)], 40., text.len());
-        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 2 }];
+        // "ابت ثجح" shaped as the platform returns it (visual order, indices
+        // descending), then wrapped in reading order: the first row holds the
+        // first word, each row drawn right to left.
+        let text = "ابت ثجح";
+        let visual = crate::test_shaping::shape_visual(text, 10.);
+        assert_eq!(visual.runs[0].glyphs[0].index, 11, "the platform draws the last letter first");
+        let shape = |r: Range<usize>, m: Option<char>| {
+            let s: String = m.into_iter().chain(text[r].chars()).collect();
+            std::sync::Arc::new(crate::test_shaping::shape_visual(&s, 10.))
+        };
+        let (l, wraps) = crate::text::wrap_bidi(text, &visual, &[], Some(px(35.)), shape);
         let rows = rows(&l, &wraps, text);
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].start, rows[0].end), (0, 4));
-        assert_eq!((rows[1].start, rows[1].end), (4, 8));
-        assert_eq!(f32::from(rows[1].x0), 20.);
-        // Row 2 is "ثت" in byte order 4..8; its caret x is relative to the row.
-        assert_eq!(f32::from(caret_x(&l, text, &rows[1], 4)), 20.);
-        assert_eq!(f32::from(caret_x(&l, text, &rows[1], 8)), 0.);
-        assert_eq!(row_for_index(&rows, 4), 0);
-        assert_eq!(row_for_index(&rows, 6), 1);
-        assert_eq!(caret_index(&l, text, &rows[1], px(2.)), 8);
+        assert_eq!((rows[0].start, rows[0].end), (0, 7));
+        assert_eq!((rows[1].start, rows[1].end), (7, 13));
+        assert_eq!((f32::from(rows[0].width()), f32::from(rows[1].width())), (30., 30.));
+        // Row 1 reads ا ب ت from the right; its trailing space hangs at the left.
+        assert_eq!(f32::from(caret_x(&l, text, &rows[0], 0)), 30.);
+        assert_eq!(f32::from(caret_x(&l, text, &rows[0], 2)), 20.);
+        assert_eq!(f32::from(caret_x(&l, text, &rows[0], 6)), 0.);
+        // Row 2 is "ثجح" in byte order 7..13; its caret x is relative to the row.
+        assert_eq!(f32::from(caret_x(&l, text, &rows[1], 7)), 30.);
+        assert_eq!(f32::from(caret_x(&l, text, &rows[1], 13)), 0.);
+        assert_eq!(row_for_index(&rows, 7), 0);
+        assert_eq!(row_for_index(&rows, 9), 1);
+        assert_eq!(caret_index(&l, text, &rows[1], px(2.)), 13);
+        assert_eq!(caret_index(&l, text, &rows[1], px(28.)), 7);
     }
 
     #[test]
