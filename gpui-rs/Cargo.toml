@@ -63,8 +63,7 @@ zn-connector = { path = "../core/native/crates/zn-connector" }
 zn-mcp = { path = "../core/native/crates/zn-mcp" }
 zn-plugin-sup = { path = "../core/native/crates/zn-plugin-sup" }
 zn-core = { path = "../core/native/crates/zn-core" }
-# Switch to git = "https://github.com/ABorakati/citeproc-rs" once pushed
-citeproc = { path = "/home/antigravity/citeproc-rs/crates/citeproc" }
+citeproc = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
 
 [profile.dev]
 debug = 0
