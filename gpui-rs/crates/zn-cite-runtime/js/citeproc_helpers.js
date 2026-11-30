@@ -144,6 +144,12 @@
         engineCache.clear();
     };
 
+    // Drop every cached CSL.Engine and nothing else (document sessions stay): used after a
+    // request was stopped mid-run, which can leave the engine it used half-updated.
+    globalThis.__znClearEngineCache = function() {
+        engineCache.clear();
+    };
+
     // Number of CSL.Engine instances built so far (cache misses); used by tests.
     globalThis.__znEngineBuilds = function() {
         return engineBuilds;

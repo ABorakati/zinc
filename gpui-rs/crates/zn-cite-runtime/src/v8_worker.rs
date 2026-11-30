@@ -26,7 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::Duration;
 use std::thread;
 
@@ -38,6 +38,7 @@ use crate::citeproc_js::{
 };
 use crate::collation::{self, QUICKJS_INTL_SHIM_JS};
 use crate::js_bytecode;
+use crate::worker_health::{self, EngineFailure, ThreadAlive, WorkerHealth};
 
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// Heap cap for the citeproc isolate (QuickJS uses 1 GiB; V8 objects are smaller).
@@ -296,6 +297,16 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial
     current.saturating_mul(2)
 }
 
+/// An [`EngineFailure`] (time limit) passes through unchanged so callers can tell it from a
+/// JavaScript error; anything else is reworded by `wrap`.
+fn keep_failure(err: anyhow::Error, wrap: impl FnOnce(anyhow::Error) -> anyhow::Error) -> anyhow::Error {
+    if worker_health::engine_failure(&err).is_some() {
+        err
+    } else {
+        wrap(err)
+    }
+}
+
 /// One V8 isolate with the citeproc context. Field order is drop order.
 pub(crate) struct V8Engine {
     context: v8::Global<v8::Context>,
@@ -303,6 +314,8 @@ pub(crate) struct V8Engine {
     oom: Box<OomState>,
     heap_limit: usize,
     limit_raised: bool,
+    /// The worker's request time limit (`None` outside a worker, e.g. a snapshot creator).
+    health: Option<Arc<WorkerHealth>>,
     /// Last: released after the isolate is gone (`None` for a snapshot creator).
     _live: Option<LiveIsolate>,
 }
@@ -351,7 +364,7 @@ impl V8Engine {
                 None => Err(exception_text!(tc)),
             }
         };
-        self.map_error(res).map_err(|e| anyhow!("evaluating {name} failed: {e}"))
+        self.map_error(res).map_err(|e| keep_failure(e, |e| anyhow!("evaluating {name} failed: {e}")))
     }
 
     /// Call global function `name` with string arguments; it must return a string.
@@ -385,7 +398,7 @@ impl V8Engine {
                 }
             }
         };
-        self.map_error(res).map_err(|e| anyhow!("{name} threw JS error: {e}"))
+        self.map_error(res).map_err(|e| keep_failure(e, |e| anyhow!("{name} threw JS error: {e}")))
     }
 
     /// Evaluate a boolean/number expression (tests and sanity checks).
@@ -410,6 +423,15 @@ impl V8Engine {
                 self.heap_limit / (1024 * 1024)
             ));
         }
+        if let Some(health) = &self.health {
+            if health.take_stop() {
+                // The watchdog stopped the script: let JS run again for the next call.
+                self.isolate.cancel_terminate_execution();
+            }
+            if health.take_timeout() {
+                return Err(EngineFailure::timed_out(health.timeout()));
+            }
+        }
         res.map_err(|e| anyhow!("{e}"))
     }
 
@@ -430,6 +452,14 @@ impl V8Engine {
                 &*self.oom as *const OomState as *mut c_void,
             );
         }
+    }
+
+    /// Drop cached `CSL.Engine`s only (document sessions stay).
+    pub(crate) fn clear_engine_cache(&mut self) {
+        let _ = self.eval(
+            "globalThis.__znClearEngineCache && globalThis.__znClearEngineCache()",
+            "clear-engine-cache",
+        );
     }
 
     /// Drop cached `CSL.Engine`s (and, once sessions are installed, all but the newest session).
@@ -673,6 +703,7 @@ impl V8Engine {
             oom,
             heap_limit,
             limit_raised: false,
+            health: None,
             _live: live,
         }
     }
@@ -704,6 +735,8 @@ pub(crate) struct V8Options {
     pub heap_limit: usize,
     /// Style/locale XML pairs whose engines the cached snapshot holds already built.
     pub warm: Vec<(String, String)>,
+    /// Time limit for one request.
+    pub timeout: Duration,
 }
 
 impl Default for V8Options {
@@ -713,6 +746,7 @@ impl Default for V8Options {
             cache_dir: None,
             heap_limit: V8_HEAP_LIMIT_BYTES,
             warm: Vec::new(),
+            timeout: worker_health::DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
@@ -734,6 +768,7 @@ enum Request {
 /// Handle to the persistent V8 citeproc-js thread.
 pub(crate) struct V8Worker {
     tx: Mutex<Sender<Request>>,
+    health: Arc<WorkerHealth>,
     start: StartKind,
 }
 
@@ -743,7 +778,11 @@ impl V8Worker {
     /// snapshot saves almost nothing). With `warm` styles, a snapshot holding their engines
     /// already built is kept in the app cache folder, created on the first start (seconds, once)
     /// and cutting the first citation in those styles from ~0.6 s to ~0.2 s.
-    pub fn spawn(citeproc_js_path: &Path, warm: Vec<(String, String)>) -> Result<Self> {
+    pub fn spawn(
+        citeproc_js_path: &Path,
+        warm: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> Result<Self> {
         Self::spawn_with(
             citeproc_js_path,
             V8Options {
@@ -754,6 +793,7 @@ impl V8Worker {
                     js_bytecode::cache_dir()
                 },
                 warm,
+                timeout,
                 ..V8Options::default()
             },
         )
@@ -768,10 +808,15 @@ impl V8Worker {
         })?;
         let (tx, rx) = mpsc::channel::<Request>();
         let (init_tx, init_rx) = mpsc::channel::<Result<StartKind>>();
+        let health = WorkerHealth::new(opts.timeout);
+        let thread_health = Arc::clone(&health);
         thread::Builder::new()
             .name("zn-citeproc-v8".to_owned())
             .stack_size(WORKER_THREAD_STACK_BYTES)
             .spawn(move || {
+                // Dropped last: marks the worker dead (and ends the watchdog) however the
+                // thread ends.
+                let _alive = ThreadAlive(Arc::clone(&thread_health));
                 let (mut engine, kind) = match start_engine(&source, &opts) {
                     Ok(started) => started,
                     Err(e) => {
@@ -779,6 +824,14 @@ impl V8Worker {
                         return;
                     }
                 };
+                engine.health = Some(Arc::clone(&thread_health));
+                let handle = engine.isolate.thread_safe_handle();
+                if let Err(e) = thread_health.spawn_watchdog("zn-citeproc-v8-watchdog", move || {
+                    handle.terminate_execution();
+                }) {
+                    let _ = init_tx.send(Err(anyhow!("failed to start the V8 watchdog: {e}")));
+                    return;
+                }
                 let _ = init_tx.send(Ok(kind));
                 let mut dirty = false;
                 loop {
@@ -794,16 +847,30 @@ impl V8Worker {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    if matches!(req, Request::Shutdown) {
+                        break;
+                    }
                     dirty = true;
-                    match req {
-                        Request::FormatItems { args, reply } => {
-                            let _ = reply.send(format_with_retry(&mut engine, "__znFormatItems", &args));
-                        }
-                        Request::FormatDocument { args, reply } => {
-                            let _ = reply.send(format_with_retry(&mut engine, "__znFormatDocument", &args));
-                        }
-                        Request::Run(job) => job(&mut engine),
-                        Request::Shutdown => break,
+                    thread_health.begin();
+                    // A panic fails only this request (its reply channel is dropped, so the
+                    // caller gets an error); the worker keeps serving.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve(req, &mut engine)
+                    }));
+                    let stopped = thread_health.end();
+                    if stopped {
+                        // A stop requested by the watchdog must not hit the next request.
+                        engine.isolate.cancel_terminate_execution();
+                    }
+                    if let Err(payload) = &outcome {
+                        log::error!(
+                            "citeproc-js request failed unexpectedly: {}",
+                            worker_health::panic_message(payload.as_ref())
+                        );
+                    }
+                    if stopped || outcome.is_err() {
+                        // The script was cut off mid-run: its cached engine may be half-updated.
+                        engine.clear_engine_cache();
                     }
                 }
             })
@@ -813,8 +880,23 @@ impl V8Worker {
             .map_err(|_| anyhow!("zn-citeproc-v8 worker thread exited during startup"))??;
         Ok(Self {
             tx: Mutex::new(tx),
+            health,
             start,
         })
+    }
+
+    /// Whether the worker still serves requests.
+    pub fn is_alive(&self) -> bool {
+        self.health.is_alive()
+    }
+
+    /// Stop the worker thread and wait until it has exited (tests: a dead worker).
+    #[cfg(test)]
+    pub fn shut_down_for_test(&self) {
+        let _ = self.send(Request::Shutdown);
+        while self.health.is_alive() {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn start_kind(&self) -> StartKind {
@@ -826,7 +908,10 @@ impl V8Worker {
             .lock()
             .map_err(|_| anyhow!("citeproc worker channel mutex poisoned"))?
             .send(req)
-            .map_err(|_| anyhow!("citeproc worker thread is no longer running"))
+            .map_err(|_| {
+                self.health.mark_dead();
+                EngineFailure::stopped()
+            })
     }
 
     pub fn format_items(
@@ -840,8 +925,7 @@ impl V8Worker {
         let (reply, rx) = mpsc::channel();
         let args = [style_xml, locale_xml, items_json, mode, output_format].map(str::to_owned);
         self.send(Request::FormatItems { args, reply })?;
-        rx.recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+        self.health.await_reply(&rx)?
     }
 
     pub fn format_document(
@@ -856,8 +940,7 @@ impl V8Worker {
         let args =
             [style_xml, locale_xml, items_json, clusters_json, output_format].map(str::to_owned);
         self.send(Request::FormatDocument { args, reply })?;
-        rx.recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+        self.health.await_reply(&rx)?
     }
 
     /// Queue a warm-up for the style + locale and return at once (see the QuickJS worker).
@@ -884,8 +967,7 @@ impl V8Worker {
         self.send(Request::Run(Box::new(move |engine| {
             let _ = reply.send(f(engine));
         })))?;
-        rx.recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))
+        self.health.await_reply(&rx)
     }
 }
 
@@ -895,8 +977,24 @@ impl Drop for V8Worker {
     }
 }
 
-pub(crate) fn is_out_of_memory(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("out of memory")
+pub(crate) use worker_health::is_out_of_memory;
+
+/// Handle one request on the worker thread (`Shutdown` is handled by the loop).
+fn serve(req: Request, engine: &mut V8Engine) {
+    match req {
+        Request::FormatItems { args, reply } => {
+            let _ = reply.send(format_with_retry(engine, "__znFormatItems", &args));
+        }
+        Request::FormatDocument { args, reply } => {
+            let _ = reply.send(format_with_retry(engine, "__znFormatDocument", &args));
+        }
+        Request::Run(job) => {
+            job(engine);
+            // As on QuickJS: a session operation can leave a large heap behind.
+            relieve_memory(engine, false);
+        }
+        Request::Shutdown => {}
+    }
 }
 
 fn format_with_retry(engine: &mut V8Engine, func: &str, args: &[String; 5]) -> Result<JsFormatOutput> {
@@ -1272,6 +1370,99 @@ mod tests {
             .unwrap();
             assert_collation_golden(&w);
         }
+    }
+
+    fn golden_items() -> String {
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        golden["items"].to_string()
+    }
+
+    /// A job that panics fails with an error; the worker survives and keeps formatting.
+    #[test]
+    fn panicking_job_fails_alone_and_worker_keeps_working() {
+        let Some(path) = citeproc_path() else { return };
+        let w = V8Worker::spawn_with(&path, opts(None)).unwrap();
+        let items = golden_items();
+        let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        for _ in 0..2 {
+            let err = w
+                .run(|_| -> u32 { panic!("boom (expected by this test)") })
+                .unwrap_err();
+            assert_eq!(
+                worker_health::engine_failure(&err),
+                Some(worker_health::FailureKind::Crashed),
+                "{err:#}"
+            );
+            assert!(w.is_alive());
+            let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+            assert_eq!(got.bibliography, want.bibliography);
+        }
+    }
+
+    /// A request that never ends is terminated at the time limit; the next request works.
+    #[test]
+    fn runaway_request_is_stopped_and_next_request_works() {
+        let Some(path) = citeproc_path() else { return };
+        // Generous: the first APA citation builds the engine (seconds in a loaded debug run).
+        let limit = Duration::from_secs(8);
+        let w = V8Worker::spawn_with(
+            &path,
+            V8Options {
+                timeout: limit,
+                ..V8Options::default()
+            },
+        )
+        .unwrap();
+        let items = golden_items();
+        let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+
+        let t = Instant::now();
+        let err = w.run(|e| e.eval("for (;;) {}", "loop.js")).unwrap().unwrap_err();
+        assert_eq!(
+            worker_health::engine_failure(&err),
+            Some(worker_health::FailureKind::TimedOut),
+            "{err:#}"
+        );
+        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+
+        w.run(|e| {
+            e.eval(
+                "globalThis.__saved = globalThis.__znFormatItems; \
+                 globalThis.__znFormatItems = function() { for (;;) {} };",
+                "patch.js",
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let t = Instant::now();
+        let err = w.format_items(APA, LOCALE, &items, "both", "text").unwrap_err();
+        assert_eq!(
+            worker_health::engine_failure(&err),
+            Some(worker_health::FailureKind::TimedOut),
+            "{err:#}"
+        );
+        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+        w.run(|e| e.eval("globalThis.__znFormatItems = globalThis.__saved;", "restore.js"))
+            .unwrap()
+            .unwrap();
+
+        let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        assert_eq!(got.bibliography, want.bibliography);
+        assert!(w.is_alive());
+    }
+
+    /// A worker whose thread exited answers every request with an error instead of hanging.
+    #[test]
+    fn stopped_worker_answers_with_an_error() {
+        let Some(path) = citeproc_path() else { return };
+        let w = V8Worker::spawn_with(&path, opts(None)).unwrap();
+        w.shut_down_for_test();
+        let err = w.format_items(APA, LOCALE, "[]", "both", "text").unwrap_err();
+        assert_eq!(
+            worker_health::engine_failure(&err),
+            Some(worker_health::FailureKind::Stopped),
+            "{err:#}"
+        );
     }
 
     /// Workers wanting different snapshots (and none) start at the same time: each must run

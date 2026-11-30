@@ -31,6 +31,10 @@ mod quickjs_worker;
 mod styles;
 #[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
 mod v8_worker;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_health;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod resilience_tests;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
 
@@ -41,9 +45,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -262,11 +266,51 @@ pub struct CiteRuntime {
     sessions: cite_session::SessionRegistry,
     #[cfg(not(target_arch = "wasm32"))]
     citeproc_path: Option<PathBuf>,
+    /// The citeproc-js worker, started on first use and replaced when it dies (desktop).
     #[cfg(not(target_arch = "wasm32"))]
-    citeproc: OnceLock<Option<CiteprocHost>>,
+    citeproc: Mutex<WorkerSlot>,
     /// Engine to start citeproc-js on (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     js_backend: CiteJsBackend,
+    /// Time limit for one citeproc-js request (`ZN_CITE_JS_TIMEOUT_SECS`, default 30 s).
+    #[cfg(not(target_arch = "wasm32"))]
+    js_timeout: Duration,
+    /// After a failed start, how long to use Hayagriva before trying to start citeproc-js again.
+    #[cfg(not(target_arch = "wasm32"))]
+    spawn_retry_after: Duration,
+}
+
+/// The running citeproc-js worker, or when starting one last failed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WorkerSlot {
+    host: Option<Arc<CiteprocHost>>,
+    failed_at: Option<Instant>,
+}
+
+/// How long to wait before trying again to start a citeproc-js worker that failed to start.
+#[cfg(not(target_arch = "wasm32"))]
+const SPAWN_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Whether a citeproc-js failure should be answered with Hayagriva output instead of an error.
+///
+/// Falls back: the engine itself failed — its worker stopped or could not be restarted, the
+/// request crashed, ran past the time limit, or ran out of memory (after the worker's own
+/// clean-up and retry). None of these say anything about the style or the items, and Hayagriva
+/// can still produce a citation.
+///
+/// Does not fall back: an error citeproc-js raised while formatting (a broken or unsupported
+/// style, item data it rejects). That is a genuine answer about this style and these items;
+/// silently switching engines would hide it and format the document differently.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn citeproc_failure_falls_back(err: &anyhow::Error) -> bool {
+    worker_health::engine_failure(err).is_some() || worker_health::is_out_of_memory(err)
+}
+
+/// In the browser the format calls fall back on any error themselves; sessions never do.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn citeproc_failure_falls_back(_err: &anyhow::Error) -> bool {
+    false
 }
 
 impl Default for CiteRuntime {
@@ -314,12 +358,14 @@ impl CiteRuntime {
                 styles,
                 sessions: Default::default(),
                 citeproc_path,
-                citeproc: OnceLock::new(),
+                citeproc: Mutex::new(WorkerSlot::default()),
                 js_backend: if backend.is_built_in() {
                     backend
                 } else {
                     CiteJsBackend::QuickJs
                 },
+                js_timeout: worker_health::request_timeout_from_env(),
+                spawn_retry_after: SPAWN_RETRY_AFTER,
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -337,7 +383,7 @@ impl CiteRuntime {
     pub fn js_backend_in_use(&self) -> Option<CiteJsBackend> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.citeproc_worker().map(CiteprocHost::backend)
+            self.citeproc_worker().map(|h| h.backend())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -346,22 +392,80 @@ impl CiteRuntime {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn citeproc_worker(&self) -> Option<&CiteprocHost> {
-        self.citeproc
-            .get_or_init(|| match &self.citeproc_path {
-                Some(path) => match CiteprocHost::spawn(path, self.js_backend, self.v8_warm_styles()) {
-                    Ok(worker) => Some(worker),
-                    Err(err) => {
-                        log::warn!(
-                            "failed to start the citeproc-js worker from {}: {err}; falling back to Hayagriva",
-                            path.display()
-                        );
-                        None
-                    }
-                },
-                None => None,
-            })
+    fn worker_slot(&self) -> std::sync::MutexGuard<'_, WorkerSlot> {
+        self.citeproc.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The citeproc-js worker, starting it (or a replacement for one that died) if needed.
+    /// `None`: no citeproc-js on disk, or starting it failed less than `spawn_retry_after` ago.
+    /// Concurrent callers wait for one start.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn citeproc_worker(&self) -> Option<Arc<CiteprocHost>> {
+        let path = self.citeproc_path.as_ref()?;
+        let mut slot = self.worker_slot();
+        if let Some(host) = &slot.host {
+            if host.is_alive() {
+                return Some(Arc::clone(host));
+            }
+            log::warn!("the citeproc-js worker stopped; starting a new one");
+            slot.host = None;
+        }
+        if slot
+            .failed_at
+            .is_some_and(|t| t.elapsed() < self.spawn_retry_after)
+        {
+            return None;
+        }
+        match CiteprocHost::spawn(path, self.js_backend, self.v8_warm_styles(), self.js_timeout) {
+            Ok(host) => {
+                let host = Arc::new(host);
+                slot.host = Some(Arc::clone(&host));
+                slot.failed_at = None;
+                Some(host)
+            }
+            Err(err) => {
+                log::warn!(
+                    "failed to start the citeproc-js worker from {}: {err:#}; falling back to Hayagriva",
+                    path.display()
+                );
+                slot.failed_at = Some(Instant::now());
+                None
+            }
+        }
+    }
+
+    /// The running worker, without starting one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live_citeproc_worker(&self) -> Option<Arc<CiteprocHost>> {
+        self.worker_slot()
+            .host
             .as_ref()
+            .filter(|h| h.is_alive())
+            .cloned()
+    }
+
+    /// Run `f` on the citeproc-js worker (`None`: no worker). If the worker turns out to have
+    /// stopped, `f` runs once more on a freshly started one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_citeproc<T>(
+        &self,
+        f: impl Fn(&CiteprocHost) -> Result<T>,
+    ) -> Option<Result<T>> {
+        let host = self.citeproc_worker()?;
+        let res = f(&host);
+        match &res {
+            Err(err)
+                if worker_health::engine_failure(err) == Some(worker_health::FailureKind::Stopped)
+                    && !host.is_alive() =>
+            {
+                drop(host);
+                Some(match self.citeproc_worker() {
+                    Some(fresh) => f(&fresh),
+                    None => res,
+                })
+            }
+            _ => Some(res),
+        }
     }
 
     /// Styles whose engines the V8 cache snapshot holds prebuilt: opt-in with
@@ -422,24 +526,29 @@ impl CiteRuntime {
     fn prewarm_blocking(&self, style_id: &str, locale: Option<&str>) -> Result<()> {
         let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
         let locale_xml = self.styles.locale_xml(locale.unwrap_or(&default_locale));
-        let worker = self
-            .citeproc_worker()
-            .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?;
-        worker.prewarm(&style_xml, locale_xml)
+        self.with_citeproc(|worker| worker.prewarm(&style_xml, locale_xml))
+            .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?
     }
 
     /// `CSL.Engine`s built by the worker so far (`None`: no worker); waits for queued requests.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn citeproc_engine_builds(&self) -> Option<u64> {
-        self.citeproc.get()?.as_ref().map(CiteprocHost::engine_builds)
+        self.live_citeproc_worker().map(|h| h.engine_builds())
     }
 
-    /// Returns `true` when citeproc-js is available: `citeproc_commonjs.js` found on disk for
-    /// QuickJS-NG (desktop), or the page's `citeproc-web.js` glue present (browser).
+    /// Returns `true` when citeproc-js is available: `citeproc_commonjs.js` found on disk on
+    /// desktop (and its worker did not just fail to start), or the page's `citeproc-web.js` glue
+    /// present (browser). Does not start the worker.
     pub fn citeproc_available(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.citeproc_path.is_some()
+            self.citeproc_path.is_some() && {
+                let slot = self.worker_slot();
+                slot.host.as_ref().is_some_and(|h| h.is_alive())
+                    || !slot
+                        .failed_at
+                        .is_some_and(|t| t.elapsed() < self.spawn_retry_after)
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -485,7 +594,10 @@ impl CiteRuntime {
     /// Format a list of Zotero (or CSL-JSON) items into an in-text citation and bibliography.
     ///
     /// Gracefully falls back to `CiteRuntimeEngine::Hayagriva` if `CiteprocJs` is requested
-    /// while `citeproc_commonjs.js` is unavailable on disk.
+    /// while `citeproc_commonjs.js` is unavailable on disk, or when the citeproc-js engine fails
+    /// (its worker stopped and could not be restarted, the request crashed, ran past the time
+    /// limit or ran out of memory). An error citeproc-js raises for the style or the items is
+    /// returned instead (see `citeproc_failure_falls_back`); `engine_used` says which ran.
     pub fn format_items(
         &self,
         engine: CiteRuntimeEngine,
@@ -525,23 +637,26 @@ impl CiteRuntime {
 
         #[cfg(not(target_arch = "wasm32"))]
         if engine == CiteRuntimeEngine::CiteprocJs {
-            if let Some(worker) = self.citeproc_worker() {
-                let locale_xml = self.styles.locale_xml(&default_locale);
-                let items_json = serde_json::to_string(&csl_items)?;
-                let out = worker.format_items(
-                    &style_xml,
-                    locale_xml,
-                    &items_json,
-                    "both",
-                    format.as_str(),
-                )?;
-                let citation = out.citations.into_iter().next().unwrap_or_default();
-                return Ok(FormattedCitation {
-                    engine_used: CiteRuntimeEngine::CiteprocJs,
-                    citation,
-                    bibliography: out.bibliography,
-                    elapsed_ms: started.elapsed_ms(),
-                });
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            let res = self.with_citeproc(|worker| {
+                worker.format_items(&style_xml, locale_xml, &items_json, "both", format.as_str())
+            });
+            match res {
+                Some(Ok(out)) => {
+                    let citation = out.citations.into_iter().next().unwrap_or_default();
+                    return Ok(FormattedCitation {
+                        engine_used: CiteRuntimeEngine::CiteprocJs,
+                        citation,
+                        bibliography: out.bibliography,
+                        elapsed_ms: started.elapsed_ms(),
+                    });
+                }
+                Some(Err(err)) if !citeproc_failure_falls_back(&err) => return Err(err),
+                Some(Err(err)) => log::warn!(
+                    "citeproc-js could not format ({err:#}); formatting with Hayagriva instead"
+                ),
+                None => {}
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -572,6 +687,10 @@ impl CiteRuntime {
 
     /// Format an ordered sequence of document citation clusters (`clusters[i]` = item IDs in
     /// cluster `i`) and the resulting document bibliography.
+    ///
+    /// Like [`Self::format_items`], citeproc-js falls back to Hayagriva when it is missing or
+    /// its engine fails (see `citeproc_failure_falls_back`); an error citeproc-js raises for the
+    /// style or items is returned.
     pub fn format_document(
         &self,
         engine: CiteRuntimeEngine,
@@ -580,37 +699,55 @@ impl CiteRuntime {
         clusters: &[Vec<String>],
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String)> {
+        self.format_document_with_engine(engine, style_id, items, clusters, format)
+            .map(|(citations, bibliography, _)| (citations, bibliography))
+    }
+
+    /// [`Self::format_document`], also returning the engine that produced the output.
+    pub(crate) fn format_document_with_engine(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        items: &[Value],
+        clusters: &[Vec<String>],
+        format: CiteOutputFormat,
+    ) -> Result<(Vec<String>, String, CiteRuntimeEngine)> {
         let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
         let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
 
         if clusters.is_empty() {
-            return Ok((Vec::new(), String::new()));
+            return Ok((Vec::new(), String::new(), engine));
         }
 
         if engine == CiteRuntimeEngine::CiteprocRs {
-            return self.format_document_citeproc_rs(
-                &style_xml,
-                &default_locale,
-                csl_items,
-                clusters,
-                format,
-            );
+            return self
+                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, clusters, format)
+                .map(|(c, b)| (c, b, CiteRuntimeEngine::CiteprocRs));
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         if engine == CiteRuntimeEngine::CiteprocJs {
-            if let Some(worker) = self.citeproc_worker() {
-                let locale_xml = self.styles.locale_xml(&default_locale);
-                let items_json = serde_json::to_string(&csl_items)?;
-                let clusters_json = serde_json::to_string(clusters)?;
-                let out = worker.format_document(
+            let locale_xml = self.styles.locale_xml(&default_locale);
+            let items_json = serde_json::to_string(&csl_items)?;
+            let clusters_json = serde_json::to_string(clusters)?;
+            let res = self.with_citeproc(|worker| {
+                worker.format_document(
                     &style_xml,
                     locale_xml,
                     &items_json,
                     &clusters_json,
                     format.as_str(),
-                )?;
-                return Ok((out.citations, out.bibliography));
+                )
+            });
+            match res {
+                Some(Ok(out)) => {
+                    return Ok((out.citations, out.bibliography, CiteRuntimeEngine::CiteprocJs));
+                }
+                Some(Err(err)) if !citeproc_failure_falls_back(&err) => return Err(err),
+                Some(Err(err)) => log::warn!(
+                    "citeproc-js could not format the document ({err:#}); formatting with Hayagriva instead"
+                ),
+                None => {}
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -625,18 +762,15 @@ impl CiteRuntime {
                 &clusters_json,
                 format.as_str(),
             ) {
-                Ok(out) => return Ok((out.citations, out.bibliography)),
+                Ok(out) => {
+                    return Ok((out.citations, out.bibliography, CiteRuntimeEngine::CiteprocJs));
+                }
                 Err(err) => log_web_fallback_once(&err),
             }
         }
 
-        self.format_document_hayagriva(
-            &style_xml,
-            &default_locale,
-            csl_items,
-            clusters,
-            format,
-        )
+        self.format_document_hayagriva(&style_xml, &default_locale, csl_items, clusters, format)
+            .map(|(c, b)| (c, b, CiteRuntimeEngine::Hayagriva))
     }
 
     /// Run all three citation engines (`citeproc-js`, `Hayagriva`, `citeproc-rs`) in plain text
@@ -1914,7 +2048,7 @@ mod tests {
                 let t = Instant::now();
                 runtime.prewarm("apa", None);
                 let call = t.elapsed().as_secs_f64() * 1e3;
-                while runtime.citeproc.get().is_none() {
+                while runtime.live_citeproc_worker().is_none() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 while runtime.citeproc_engine_builds() != Some(1) {

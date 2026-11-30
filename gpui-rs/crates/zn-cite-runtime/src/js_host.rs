@@ -3,6 +3,7 @@
 //! `ZN_CITE_JS_ENGINE=quickjs` (or `v8`) picks one, and QuickJS takes over if V8 cannot start.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -61,14 +62,16 @@ pub(crate) enum CiteprocHost {
 impl CiteprocHost {
     /// Start the worker for `backend`; if V8 fails to start, QuickJS is used instead.
     /// `v8_warm`: style/locale XML pairs whose engines a V8 cache snapshot should hold.
+    /// `timeout`: how long one request may run before it is stopped.
     pub fn spawn(
         citeproc_js_path: &Path,
         backend: CiteJsBackend,
         v8_warm: Vec<(String, String)>,
+        timeout: Duration,
     ) -> Result<Self> {
         #[cfg(feature = "v8")]
         if backend == CiteJsBackend::V8 {
-            match V8Worker::spawn(citeproc_js_path, v8_warm) {
+            match V8Worker::spawn(citeproc_js_path, v8_warm, timeout) {
                 Ok(worker) => return Ok(Self::V8(worker)),
                 Err(err) => log::warn!(
                     "citeproc-js could not start on V8 ({err:#}); using QuickJS instead"
@@ -77,7 +80,17 @@ impl CiteprocHost {
         }
         #[cfg(not(feature = "v8"))]
         let _ = (backend, v8_warm);
-        CiteprocWorker::spawn(citeproc_js_path).map(Self::QuickJs)
+        CiteprocWorker::spawn(citeproc_js_path, timeout).map(Self::QuickJs)
+    }
+
+    /// Whether the worker still serves requests (its thread runs and is not stuck); a dead
+    /// worker is replaced by the runtime.
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::QuickJs(w) => w.is_alive(),
+            #[cfg(feature = "v8")]
+            Self::V8(w) => w.is_alive(),
+        }
     }
 
     pub fn backend(&self) -> CiteJsBackend {
@@ -136,6 +149,31 @@ impl CiteprocHost {
             Self::QuickJs(w) => crate::cite_session_qjs::call(w, op, args_json),
             #[cfg(feature = "v8")]
             Self::V8(w) => crate::cite_session_v8::call(w, op, args_json),
+        }
+    }
+
+    /// Stop the worker thread and wait for it to exit (tests: simulate a dead worker).
+    #[cfg(test)]
+    pub fn shut_down_for_test(&self) {
+        match self {
+            Self::QuickJs(w) => w.shut_down_for_test(),
+            #[cfg(feature = "v8")]
+            Self::V8(w) => w.shut_down_for_test(),
+        }
+    }
+
+    /// Evaluate a global script on the worker (tests).
+    #[cfg(test)]
+    pub fn eval_for_test(&self, js: &'static str) -> Result<()> {
+        match self {
+            Self::QuickJs(w) => w.run(move |_, ctx, _| {
+                ctx.with(|ctx| {
+                    ctx.eval::<(), _>(js)
+                        .map_err(|e| anyhow::anyhow!("test script failed: {e}"))
+                })
+            })?,
+            #[cfg(feature = "v8")]
+            Self::V8(w) => w.run(move |e| e.eval(js, "test.js"))?,
         }
     }
 

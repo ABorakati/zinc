@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::collation::{self, QUICKJS_INTL_SHIM_JS};
 use crate::js_bytecode;
+use crate::worker_health::{
+    self, EngineFailure, ThreadAlive, WorkerHealth, is_out_of_memory as is_oom_error,
+};
 use crate::citeproc_js::{
     CITEPROC_HELPERS_JS, CITEPROC_WRAP_HEAD_JS, CITEPROC_WRAP_TAIL_JS, JsFormatOutput,
 };
@@ -118,9 +122,21 @@ pub(crate) struct Heap {
     meter: HeapMeter,
     baseline: i64,
     policy: MemoryPolicy,
+    health: Arc<WorkerHealth>,
 }
 
 impl Heap {
+    /// `true` once if the running request was stopped by its time limit (see
+    /// [`WorkerHealth::take_timeout`]).
+    pub fn take_timeout(&self) -> bool {
+        self.health.take_timeout()
+    }
+
+    /// The request time limit.
+    pub fn timeout(&self) -> Duration {
+        self.health.timeout()
+    }
+
     /// Bytes held by the runtime right now (one atomic load).
     pub fn used(&self) -> i64 {
         self.meter.bytes()
@@ -169,17 +185,21 @@ const PREWARM_ITEMS_JSON: &str = r#"[{"id":"zn-prewarm","type":"article-journal"
 /// compiled `CSL.Engine` instances (cap 8).
 pub(crate) struct CiteprocWorker {
     tx: Mutex<Sender<WorkerRequest>>,
+    health: Arc<WorkerHealth>,
     #[allow(dead_code)] // read by tests
     from_cache: bool,
 }
 
 impl CiteprocWorker {
     /// Spawn the persistent QuickJS-NG worker thread, loading `citeproc_commonjs.js` once.
-    pub fn spawn(citeproc_js_path: &Path) -> Result<Self> {
-        Self::spawn_with_bytecode(
+    /// Each request may run for `timeout` before it is stopped.
+    pub fn spawn(citeproc_js_path: &Path, timeout: Duration) -> Result<Self> {
+        Self::spawn_with_limits(
             citeproc_js_path,
             Some(js_bytecode::shipped_path(citeproc_js_path)),
             js_bytecode::cache_dir(),
+            MemoryPolicy::default(),
+            timeout,
         )
     }
 
@@ -190,6 +210,7 @@ impl CiteprocWorker {
     }
 
     /// Spawn with an explicit shipped-bytecode path and cache folder (`None` disables each).
+    #[cfg(test)]
     pub fn spawn_with_bytecode(
         citeproc_js_path: &Path,
         shipped: Option<PathBuf>,
@@ -199,11 +220,29 @@ impl CiteprocWorker {
     }
 
     /// Spawn with an explicit [`MemoryPolicy`] (tests use tiny thresholds).
+    #[cfg(test)]
     pub(crate) fn spawn_with_policy(
         citeproc_js_path: &Path,
         shipped: Option<PathBuf>,
         cache_dir: Option<PathBuf>,
         policy: MemoryPolicy,
+    ) -> Result<Self> {
+        Self::spawn_with_limits(
+            citeproc_js_path,
+            shipped,
+            cache_dir,
+            policy,
+            worker_health::DEFAULT_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Spawn with an explicit [`MemoryPolicy`] and per-request time limit.
+    pub(crate) fn spawn_with_limits(
+        citeproc_js_path: &Path,
+        shipped: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        policy: MemoryPolicy,
+        timeout: Duration,
     ) -> Result<Self> {
         let citeproc_source = fs::read_to_string(citeproc_js_path).with_context(|| {
             format!(
@@ -214,83 +253,58 @@ impl CiteprocWorker {
 
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<bool>>();
+        let health = WorkerHealth::new(timeout);
+        let thread_health = Arc::clone(&health);
 
         thread::Builder::new()
             .name("zn-citeproc-qjs".to_owned())
             .stack_size(WORKER_THREAD_STACK_BYTES)
             .spawn(move || {
+                // Dropped last: marks the worker dead however the thread ends.
+                let _alive = ThreadAlive(Arc::clone(&thread_health));
                 let runtime_init = init_quickjs_context(
                     &citeproc_source,
                     shipped.as_deref(),
                     cache_dir.as_deref(),
                 );
-                match runtime_init {
-                    Ok((rt, ctx, meter, from_cache)) => {
-                        let _ = init_tx.send(Ok(from_cache));
-                        let baseline = meter.bytes();
-                        let mut heap = Heap { meter, baseline, policy };
-                        while let Ok(req) = rx.recv() {
-                            match req {
-                                WorkerRequest::FormatItems {
-                                    style_xml,
-                                    locale_xml,
-                                    items_json,
-                                    mode,
-                                    output_format,
-                                    reply,
-                                } => {
-                                    let args = (style_xml, locale_xml, items_json, mode, output_format);
-                                    let mut res = call_zn_format_items(
-                                        &ctx, args.0.clone(), args.1.clone(), args.2.clone(),
-                                        args.3.clone(), args.4.clone(),
-                                    );
-                                    if is_out_of_memory(&res) {
-                                        // Heap exhausted: drop cached engines, collect, retry once.
-                                        relieve_memory(&rt, &ctx, &mut heap, true);
-                                        res = call_zn_format_items(&ctx, args.0, args.1, args.2, args.3, args.4);
-                                    }
-                                    relieve_memory(&rt, &ctx, &mut heap, false);
-                                    let _ = reply.send(res);
-                                }
-                                WorkerRequest::FormatDocument {
-                                    style_xml,
-                                    locale_xml,
-                                    items_json,
-                                    clusters_json,
-                                    output_format,
-                                    reply,
-                                } => {
-                                    let args = (style_xml, locale_xml, items_json, clusters_json, output_format);
-                                    let mut res = call_zn_format_document(
-                                        &ctx, args.0.clone(), args.1.clone(), args.2.clone(),
-                                        args.3.clone(), args.4.clone(),
-                                    );
-                                    if is_out_of_memory(&res) {
-                                        relieve_memory(&rt, &ctx, &mut heap, true);
-                                        res = call_zn_format_document(&ctx, args.0, args.1, args.2, args.3, args.4);
-                                    }
-                                    relieve_memory(&rt, &ctx, &mut heap, false);
-                                    let _ = reply.send(res);
-                                }
-                                #[cfg(test)]
-                                WorkerRequest::EngineBuilds(reply) => {
-                                    let n = ctx.with(|ctx| {
-                                        ctx.eval::<f64, _>("globalThis.__znEngineBuilds()").unwrap_or(-1.0)
-                                    });
-                                    let _ = reply.send(n as u64);
-                                }
-                                WorkerRequest::Run(job) => {
-                                    // The job handles its own out-of-memory retry and session
-                                    // budget; the shared collection / eviction runs after it.
-                                    job(&rt, &ctx, &mut heap);
-                                    relieve_memory(&rt, &ctx, &mut heap, false);
-                                }
-                                WorkerRequest::Shutdown => break,
-                            }
-                        }
-                    }
+                let (rt, ctx, meter, from_cache) = match runtime_init {
+                    Ok(started) => started,
                     Err(e) => {
                         let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // Stops a request that runs past the time limit (uncatchable by the script).
+                let watch = Arc::clone(&thread_health);
+                rt.set_interrupt_handler(Some(Box::new(move || watch.check_deadline())));
+                let _ = init_tx.send(Ok(from_cache));
+                let baseline = meter.bytes();
+                let mut heap = Heap {
+                    meter,
+                    baseline,
+                    policy,
+                    health: Arc::clone(&thread_health),
+                };
+                while let Ok(req) = rx.recv() {
+                    if matches!(req, WorkerRequest::Shutdown) {
+                        break;
+                    }
+                    thread_health.begin();
+                    // A panic fails only this request (its reply channel is dropped, so the
+                    // caller gets an error); the worker keeps serving.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve(req, &rt, &ctx, &mut heap)
+                    }));
+                    let stopped = thread_health.end();
+                    if let Err(payload) = &outcome {
+                        log::error!(
+                            "citeproc-js request failed unexpectedly: {}",
+                            worker_health::panic_message(payload.as_ref())
+                        );
+                    }
+                    if stopped || outcome.is_err() {
+                        // The script was cut off mid-run: its cached engine may be half-updated.
+                        clear_engine_cache(&ctx);
                     }
                 }
             })
@@ -302,6 +316,7 @@ impl CiteprocWorker {
 
         Ok(Self {
             tx: Mutex::new(tx),
+            health,
             from_cache,
         })
     }
@@ -335,11 +350,9 @@ impl CiteprocWorker {
                     output_format: output_format.to_owned(),
                     reply: reply_tx,
                 })
-                .map_err(|_| anyhow!("citeproc worker thread is no longer running"))?;
+                .map_err(|_| self.stopped())?;
         }
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+        self.health.await_reply(&reply_rx)?
     }
 
     /// Queue a warm-up for `style_xml` + `locale_xml` and return at once: the worker builds (and
@@ -362,7 +375,7 @@ impl CiteprocWorker {
                 output_format: "text".to_owned(),
                 reply: reply_tx,
             })
-            .map_err(|_| anyhow!("citeproc worker thread is no longer running"))
+            .map_err(|_| self.stopped())
     }
 
     /// `CSL.Engine`s built so far; waits for every request queued before it.
@@ -370,7 +383,7 @@ impl CiteprocWorker {
     pub fn engine_builds(&self) -> u64 {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx.lock().unwrap().send(WorkerRequest::EngineBuilds(reply_tx)).unwrap();
-        reply_rx.recv().unwrap()
+        self.health.await_reply(&reply_rx).unwrap()
     }
 
     pub fn format_document(
@@ -396,11 +409,9 @@ impl CiteprocWorker {
                     output_format: output_format.to_owned(),
                     reply: reply_tx,
                 })
-                .map_err(|_| anyhow!("citeproc worker thread is no longer running"))?;
+                .map_err(|_| self.stopped())?;
         }
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))?
+        self.health.await_reply(&reply_rx)?
     }
 }
 
@@ -421,11 +432,28 @@ impl CiteprocWorker {
                 .send(WorkerRequest::Run(Box::new(move |rt, ctx, heap| {
                     let _ = reply_tx.send(f(rt, ctx, heap));
                 })))
-                .map_err(|_| anyhow!("citeproc worker thread is no longer running"))?;
+                .map_err(|_| self.stopped())?;
         }
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow!("citeproc worker thread dropped response channel"))
+        self.health.await_reply(&reply_rx)
+    }
+
+    /// Whether the worker still serves requests.
+    pub fn is_alive(&self) -> bool {
+        self.health.is_alive()
+    }
+
+    fn stopped(&self) -> anyhow::Error {
+        self.health.mark_dead();
+        EngineFailure::stopped()
+    }
+
+    /// Stop the worker thread and wait until it has exited (tests: a dead worker).
+    #[cfg(test)]
+    pub fn shut_down_for_test(&self) {
+        let _ = self.tx.lock().unwrap().send(WorkerRequest::Shutdown);
+        while self.health.is_alive() {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -646,8 +674,101 @@ fn init_quickjs_context(
     Ok((rt, ctx, meter, false))
 }
 
+/// Handle one request on the worker thread (`Shutdown` is handled by the loop).
+fn serve(req: WorkerRequest, rt: &Runtime, ctx: &Context, heap: &mut Heap) {
+    match req {
+        WorkerRequest::FormatItems {
+            style_xml,
+            locale_xml,
+            items_json,
+            mode,
+            output_format,
+            reply,
+        } => {
+            let res = format_with_retry(rt, ctx, heap, || {
+                call_zn_format_items(
+                    ctx,
+                    style_xml.clone(),
+                    locale_xml.clone(),
+                    items_json.clone(),
+                    mode.clone(),
+                    output_format.clone(),
+                )
+            });
+            let _ = reply.send(res);
+        }
+        WorkerRequest::FormatDocument {
+            style_xml,
+            locale_xml,
+            items_json,
+            clusters_json,
+            output_format,
+            reply,
+        } => {
+            let res = format_with_retry(rt, ctx, heap, || {
+                call_zn_format_document(
+                    ctx,
+                    style_xml.clone(),
+                    locale_xml.clone(),
+                    items_json.clone(),
+                    clusters_json.clone(),
+                    output_format.clone(),
+                )
+            });
+            let _ = reply.send(res);
+        }
+        #[cfg(test)]
+        WorkerRequest::EngineBuilds(reply) => {
+            let n = ctx.with(|ctx| {
+                ctx.eval::<f64, _>("globalThis.__znEngineBuilds()").unwrap_or(-1.0)
+            });
+            let _ = reply.send(n as u64);
+        }
+        WorkerRequest::Run(job) => {
+            // The job handles its own out-of-memory retry and session budget; the shared
+            // collection / eviction runs after it.
+            job(rt, ctx, heap);
+            relieve_memory(rt, ctx, heap, false);
+        }
+        WorkerRequest::Shutdown => {}
+    }
+}
+
+/// Run a format call; on out of memory drop cached engines, collect and retry once. A call
+/// stopped by the time limit fails with [`EngineFailure::timed_out`] (not retried).
+fn format_with_retry(
+    rt: &Runtime,
+    ctx: &Context,
+    heap: &mut Heap,
+    call: impl Fn() -> Result<JsFormatOutput>,
+) -> Result<JsFormatOutput> {
+    let mut res = call();
+    if heap.take_timeout() {
+        return Err(EngineFailure::timed_out(heap.timeout()));
+    }
+    if is_out_of_memory(&res) {
+        // Heap exhausted: drop cached engines, collect, retry once.
+        relieve_memory(rt, ctx, heap, true);
+        res = call();
+        if heap.take_timeout() {
+            return Err(EngineFailure::timed_out(heap.timeout()));
+        }
+    }
+    relieve_memory(rt, ctx, heap, false);
+    res
+}
+
+/// Drop cached `CSL.Engine`s (document sessions stay).
+pub(crate) fn clear_engine_cache(ctx: &Context) {
+    ctx.with(|ctx| {
+        let _ = ctx.eval::<(), _>(
+            "globalThis.__znClearEngineCache && globalThis.__znClearEngineCache()",
+        );
+    });
+}
+
 fn is_out_of_memory(res: &Result<JsFormatOutput>) -> bool {
-    matches!(res, Err(e) if format!("{e:#}").contains("out of memory"))
+    matches!(res, Err(e) if is_oom_error(e))
 }
 
 /// Keep the QuickJS heap healthy between requests; runs after every request (the check is one
@@ -1186,6 +1307,90 @@ mod tests {
             })
             .collect();
         serde_json::to_string(&items).unwrap()
+    }
+
+    fn golden_items() -> String {
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        golden["items"].to_string()
+    }
+
+    /// A job that panics fails with an error; the worker survives and keeps formatting.
+    #[test]
+    fn panicking_job_fails_alone_and_worker_keeps_working() {
+        let Some(path) = citeproc_path() else { return };
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        let items = golden_items();
+        let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        for _ in 0..2 {
+            let err = w
+                .run(|_, _, _| -> u32 { panic!("boom (expected by this test)") })
+                .unwrap_err();
+            assert_eq!(
+                worker_health::engine_failure(&err),
+                Some(worker_health::FailureKind::Crashed),
+                "{err:#}"
+            );
+            assert!(w.is_alive());
+            let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+            assert_eq!(got.bibliography, want.bibliography);
+        }
+    }
+
+    /// A request that never ends is stopped at the time limit; the next request works.
+    #[test]
+    fn runaway_request_is_stopped_and_next_request_works() {
+        let Some(path) = citeproc_path() else { return };
+        // Generous: the first APA citation builds the engine (seconds in a loaded debug run).
+        let limit = Duration::from_secs(8);
+        let w = CiteprocWorker::spawn_with_limits(&path, None, None, MemoryPolicy::default(), limit)
+            .unwrap();
+        let items = golden_items();
+        let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+
+        // A script looping in a job, and a format call whose JS loops (in a regexp-free loop).
+        let t = Instant::now();
+        let (failed, timed_out) = w
+            .run(|_, ctx, heap| {
+                let failed = ctx.with(|ctx| ctx.eval::<(), _>("for (;;) {}").is_err());
+                (failed, heap.take_timeout())
+            })
+            .unwrap();
+        assert!(failed && timed_out);
+        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+
+        assert!(eval_on_worker(
+            &w,
+            "globalThis.__saved = globalThis.__znFormatItems; \
+             globalThis.__znFormatItems = function() { for (;;) {} }; true"
+        ));
+        let t = Instant::now();
+        let err = w.format_items(APA, LOCALE, &items, "both", "text").unwrap_err();
+        assert_eq!(
+            worker_health::engine_failure(&err),
+            Some(worker_health::FailureKind::TimedOut),
+            "{err:#}"
+        );
+        assert!(t.elapsed() < limit * 3, "{:?}", t.elapsed());
+        assert!(eval_on_worker(&w, "globalThis.__znFormatItems = globalThis.__saved; true"));
+
+        let got = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
+        assert_eq!(got.bibliography, want.bibliography);
+        assert!(w.is_alive());
+    }
+
+    /// A worker whose thread exited answers every request with an error instead of hanging.
+    #[test]
+    fn stopped_worker_answers_with_an_error() {
+        let Some(path) = citeproc_path() else { return };
+        let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
+        w.shut_down_for_test();
+        let err = w.format_items(APA, LOCALE, "[]", "both", "text").unwrap_err();
+        assert_eq!(
+            worker_health::engine_failure(&err),
+            Some(worker_health::FailureKind::Stopped),
+            "{err:#}"
+        );
+        assert!(w.run(|_, _, _| ()).is_err());
     }
 
     /// Timing only (`--release`): first APA citation from source (no bytecode), warm 3-item APA,
