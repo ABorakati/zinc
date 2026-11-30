@@ -83,10 +83,11 @@ jobs:
       # citeproc_commonjs.js (the version core/package.json pins), as the package job does.
       - name: Fetch citeproc_commonjs.js
         shell: bash
+        # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
         run: |
-          mkdir -p "$RUNNER_TEMP/citeproc"
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$RUNNER_TEMP/citeproc" --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$RUNNER_TEMP/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
+          mkdir -p gpui-rs/target/citeproc
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
+          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         shell: bash
@@ -173,10 +174,10 @@ jobs:
         shell: bash
         run: |
           test -d gpui-rs/assets/icons
-          ASSETS_DIR="$RUNNER_TEMP/zinc-static-assets"
-          mkdir -p "$ASSETS_DIR/citeproc"
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$ASSETS_DIR/citeproc" --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$ASSETS_DIR/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
+          # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
+          mkdir -p gpui-rs/target/citeproc
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
+          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
       - name: Package Windows ZIP & Inno Setup installer
         if: matrix.os == 'windows-latest'
