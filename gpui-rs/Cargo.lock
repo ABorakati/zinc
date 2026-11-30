@@ -2904,8 +2904,6 @@ dependencies = [
 [[package]]
 name = "gpui-unofficial"
 version = "1.30.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c8eef86aeef28265effefc014397be6c27f96ad8d9e881f092aef6c6c3b0a7a"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3044,8 +3042,6 @@ dependencies = [
 [[package]]
 name = "gpui-windows-gpui-unofficial"
 version = "1.30.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "710c414b08ae3f43c8f2ac9efe77f7b9303828575affdc67cb87c7fb631ed178"
 dependencies = [
  "accesskit",
  "accesskit_windows",
