@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use zn_db::db::tags::remove_tags;
-use zn_ui_state::{ActiveDialog, ItemDetail, LibraryView, ToastKind};
+use zn_ui_state::{ActiveDialog, CitationCopy, ItemDetail, LibraryView, ToastKind};
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
     ButtonVariant, ThemeTokens, button, collection_folder_color, icon, item_type_icon,
@@ -982,21 +982,19 @@ pub fn render_multi_select(
                     )
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        let (plain, _) = this
-                            .state
-                            .read(cx)
-                            .format_quick_copy_payload(&keys_cite, false);
-                        if !plain.trim().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-                            this.state.update(cx, |s, cx| {
-                                s.toast(
-                                    format!("Copied {} citations", keys_cite.len()),
-                                    Some(plain),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
-                        }
+                        let keys = keys_cite.clone();
+                        this.state.update(cx, |s, cx| {
+                            s.copy_citations(
+                                CitationCopy {
+                                    toast_title: format!("Copied {} citations", keys.len()),
+                                    keys,
+                                    bibliography: false,
+                                    show_text: true,
+                                    start_drag: false,
+                                },
+                                cx,
+                            );
+                        });
                     })),
                 )
                 .child(
@@ -1010,21 +1008,19 @@ pub fn render_multi_select(
                     )
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        let (plain, _) = this
-                            .state
-                            .read(cx)
-                            .format_quick_copy_payload(&keys_bib, true);
-                        if !plain.trim().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-                            this.state.update(cx, |s, cx| {
-                                s.toast(
-                                    format!("Copied bibliography ({} items)", keys_bib.len()),
-                                    None,
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
-                        }
+                        let keys = keys_bib.clone();
+                        this.state.update(cx, |s, cx| {
+                            s.copy_citations(
+                                CitationCopy {
+                                    toast_title: format!("Copied bibliography ({} items)", keys.len()),
+                                    keys,
+                                    bibliography: true,
+                                    show_text: false,
+                                    start_drag: false,
+                                },
+                                cx,
+                            );
+                        });
                     })),
                 ),
         )

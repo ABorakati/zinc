@@ -7,12 +7,14 @@ mod table;
 mod toolbar;
 
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollStrategy, Styled, Subscription,
     UniformListScrollHandle, Window, div, px,
 };
-use zn_ui_state::{AppState, GroupBy, LibraryView, QuickSearchMode, ToastKind, ViewMode};
+use zn_ui_state::{
+    AppState, CitationCopy, GroupBy, LibraryView, QuickSearchMode, ToastKind, ViewMode,
+};
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
 use crate::cards::{CardListRow, render_cards_view};
@@ -428,20 +430,21 @@ impl ItemsPaneView {
             if keys.len() == 1 {
                 st.copy_citation(&keys[0], bibliography, cx);
             } else {
-                let (plain, _) = st.format_quick_copy_payload(&keys, bibliography);
-                if !plain.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-                    st.toast(
-                        if bibliography {
-                            format!("Copied {} bibliography entries", keys.len())
-                        } else {
-                            format!("Copied {} citations", keys.len())
-                        },
-                        Some(plain),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
+                let toast_title = if bibliography {
+                    format!("Copied {} bibliography entries", keys.len())
+                } else {
+                    format!("Copied {} citations", keys.len())
+                };
+                st.copy_citations(
+                    CitationCopy {
+                        keys,
+                        bibliography,
+                        toast_title,
+                        show_text: true,
+                        start_drag: false,
+                    },
+                    cx,
+                );
             }
         });
     }
