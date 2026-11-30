@@ -84,6 +84,7 @@ fn repo_root() -> PathBuf {
 // Test 1 — Plugin Install & Uninstall E2E through PluginHostRuntime + AppState
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
     let fixture = TempLibraryFixture::seeded("e2e-plugin-lifecycle").expect("seed fixture");
@@ -680,6 +681,7 @@ impl HttpBackend for MockZoteroV3Http {
     }
 }
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution() {
     let fixture = TempLibraryFixture::empty("e2e-zotero-v3-sync").expect("create temp fixture");
@@ -1177,6 +1179,7 @@ fn e2e_workflow_3_hayro_pdf_reader_citations_overlay_reading_view_and_annotation
 // Test 4 — Responsive Layout + Demo Library `open_with_backend` E2E
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn e2e_workflow_4_responsive_layout_and_open_with_backend_crud_search_persistence() {
     // Part A: In-memory `RusqliteBackend` passed via `AppState::open_with_backend(..., seed_demo=true)`

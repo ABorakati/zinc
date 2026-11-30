@@ -1694,6 +1694,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
 // (`POST /connector/saveItems`, `/api/ui/reveal`, `/reader/snapshot`, `/reader/epub`, BBT, MCP)
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
     let fixture = TempLibraryFixture::seeded("t3-connector-gpui").expect("seed fixture");

@@ -55,6 +55,7 @@ use zn_wasm_runtime::{
 // 1. Library, Filtering, Sorting & Grouping
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
     let fixture = TempLibraryFixture::seeded("s1-lib").expect("seed fixture");
@@ -182,6 +183,7 @@ fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
     });
 }
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
     let fixture = TempLibraryFixture::seeded("s1-star-trash").expect("seed fixture");
@@ -273,6 +275,7 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
 // 2. Collections Customization, Saved Searches & Tags
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_guard() {
     let fixture = TempLibraryFixture::seeded("s2-cols").expect("seed fixture");
@@ -404,6 +407,7 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
     });
 }
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
     let fixture = TempLibraryFixture::seeded("s2-search-tags").expect("seed fixture");
@@ -587,6 +591,7 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
 // 3. ItemPane, Creators, Fuzzy Dates & Zotero v9 Rich Notes
 // =================================================================================================
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
     let fixture = TempLibraryFixture::seeded("s3-itempane").expect("seed fixture");

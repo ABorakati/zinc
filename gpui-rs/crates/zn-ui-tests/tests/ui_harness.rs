@@ -20,6 +20,7 @@ use zn_ui_tests::{
     run_headless_gpui_with_fixture, seed_keys,
 };
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
     run_headless_gpui(|cx| {
@@ -80,6 +81,7 @@ fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
     });
 }
 
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
 #[test]
 fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end() {
     let fixture = TempLibraryFixture::seeded("harness-lifecycle").expect("seed fixture");
