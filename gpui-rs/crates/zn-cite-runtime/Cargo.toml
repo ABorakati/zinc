@@ -16,6 +16,7 @@ serde_json.workspace = true
 zn-base.workspace = true
 zn-cite.workspace = true
 zn-bbt.workspace = true
+citeproc.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true

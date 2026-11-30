@@ -1,7 +1,7 @@
 //! Native QuickJS-NG Zotero Web Translator runtime (`translator_js`).
 //!
 //! Replaces the Bun `core/src/translate/` worker with an in-process, SSRF-guarded
-//! QuickJS-NG (`rquickjs` 0.15) sandbox featuring:
+//! QuickJS-NG (`rquickjs` 0.9) sandbox featuring:
 //! - Strict SSRF URL & DNS guard (`is_safe_public_url`) ported from `netguard.ts`
 //! - Lightweight HTML/XML DOM + CSS Selector + XPath shim in JS
 //! - Zotero web translator globals (`Zotero.Item`, `Zotero.Utilities` / `ZU`, `attr`, `text`,
@@ -14,13 +14,17 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context as _;
 use anyhow::{Result, anyhow};
 #[cfg(not(target_arch = "wasm32"))]
-use rquickjs::{CatchResultExt, Context, Function, Runtime, context::EvalOptions};
+use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime, context::EvalOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,12 +35,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::translators::extract_leading_json_object;
+use crate::translator_metadata::parse_context_object_kev;
+use crate::translator_metadata::{
+    apply_url_identifiers, extract_coins_metadata, extract_json_ld_metadata, merge_item_metadata,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::translators::{TranslatorCatalog, extract_leading_json_object};
 
 /// QuickJS-NG heap limit per translator run (64 MiB).
 pub const TRANSLATOR_QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// QuickJS-NG stack limit per translator run (4 MiB).
 pub const TRANSLATOR_QJS_STACK_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum HTTP requests allowed per translator run (matching Zotero/Bun worker).
+pub const DEFAULT_MAX_HTTP_REQUESTS: usize = 25;
+/// Maximum sub-translator nesting depth (`Zotero.loadTranslator` chaining guard).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SUBTRANSLATOR_DEPTH: u8 = 4;
 /// Maximum wall-clock execution time for a single translator run.
 #[cfg(not(target_arch = "wasm32"))]
 const TRANSLATOR_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -46,21 +60,108 @@ const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed by the host bridge.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_REDIRECTS: usize = 5;
-/// Maximum number of failing QuickJS microtask/Promise jobs recorded per drain phase.
+/// Maximum number of QuickJS microtask/Promise jobs drained per phase.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_JOBS: usize = 10_000;
 /// User-Agent sent by the translator HTTP bridge.
 #[cfg(not(target_arch = "wasm32"))]
 const TRANSLATOR_USER_AGENT: &str = "Mozilla/5.0 (compatible; Zinc/1.0; +https://zotero.org)";
 
-/// Output of executing a Zotero web translator against a page URL + HTML document.
+/// Choice entry returned when a multi-item web page invokes `Zotero.selectItems(items, cb)`
+/// during phase 1 (before the user picks specific items).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslatorChoice {
+    pub key: String,
+    pub title: String,
+}
+
+/// Output of executing a Zotero web, import, or search translator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsTranslatorResult {
     pub translator_id: String,
     pub translator_label: String,
     pub detected_type: Option<String>,
     pub items: Vec<Value>,
+    #[serde(default)]
+    pub choices: Vec<TranslatorChoice>,
     pub logs: Vec<String>,
+}
+
+/// Output of executing a Zotero export translator (`doExport`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsExportResult {
+    pub translator_id: String,
+    pub translator_label: String,
+    pub output: String,
+    pub logs: Vec<String>,
+}
+
+/// Cached HTTP response kept inside [`HttpSessionState`] so GET requests made during
+/// multi-item selection phase 1 or sub-translator chaining are not re-fetched.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct CachedHttpResponse {
+    pub status: u16,
+    pub url: String,
+    pub content_type: String,
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
+
+/// Per-run shared HTTP state: request counter, per-host cookie jar, and GET response cache.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+pub struct HttpSessionState {
+    pub request_count: usize,
+    pub cookies: HashMap<String, HashMap<String, String>>,
+    pub get_cache: HashMap<String, CachedHttpResponse>,
+}
+
+/// Execution options for QuickJS-NG web, import, export, and search translators.
+#[derive(Debug, Clone)]
+pub struct TranslatorRunOptions {
+    pub allow_network: bool,
+    /// When `true` (default), enforces public-internet SSRF protection (blocks loopback/RFC1918).
+    /// Tests against a local fixture server may set this to `false`.
+    pub public_only: bool,
+    /// Maximum HTTP requests allowed per run (default [`DEFAULT_MAX_HTTP_REQUESTS`] = 25).
+    pub max_requests: usize,
+    /// When `Some(keys)`, `Zotero.selectItems` filters choices to those keys and proceeds.
+    /// When `None` and a page presents `> 1` choices, the run pauses and returns `choices`.
+    pub selected_keys: Option<Vec<String>>,
+    /// Display/export options accessible via `Zotero.getOption(key)`.
+    pub display_options: Map<String, Value>,
+    /// Optional catalog enabling `Zotero.loadTranslator` to chain into other `.js` translators.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub catalog: Option<TranslatorCatalog>,
+    /// Optional shared HTTP session (cookie jar + GET cache + request budget).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub http_session: Option<Arc<Mutex<HttpSessionState>>>,
+    /// Current sub-translator nesting depth.
+    pub depth: u8,
+    /// The translator's `.js` file, when it was read from disk: its precompiled QuickJS bytecode
+    /// (`<file>.qbc`, written by `zinc-gpui --precompile-js`) is looked up next to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub source_path: Option<PathBuf>,
+}
+
+impl Default for TranslatorRunOptions {
+    fn default() -> Self {
+        Self {
+            allow_network: false,
+            public_only: true,
+            max_requests: DEFAULT_MAX_HTTP_REQUESTS,
+            selected_keys: None,
+            display_options: Map::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            http_session: None,
+            depth: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_path: None,
+        }
+    }
 }
 
 // ============================================================================
@@ -395,12 +496,122 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn host_http_request(
+fn decode_http_body(bytes: &[u8], content_type: &str) -> String {
+    let ct_lower = content_type.to_ascii_lowercase();
+    let wants_latin1 = ct_lower.contains("iso-8859-1")
+        || ct_lower.contains("latin1")
+        || ct_lower.contains("latin-1")
+        || ct_lower.contains("windows-1252")
+        || ct_lower.contains("cp1252");
+    if !wants_latin1 {
+        if let Ok(utf8) = std::str::from_utf8(bytes) {
+            return utf8.to_owned();
+        }
+    }
+    // Fallback: decode ISO-8859-1 / Windows-1252 byte-for-byte cleanly instead of U+FFFD spam.
+    bytes.iter().map(|&b| b as char).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_set_cookies(
+    session: &Arc<Mutex<HttpSessionState>>,
+    host: &str,
+    headers: &ureq::http::HeaderMap,
+) {
+    let mut guard = match session.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let jar = guard.cookies.entry(host.to_ascii_lowercase()).or_default();
+    for val in headers.get_all("set-cookie") {
+        if let Ok(s) = val.to_str() {
+            if let Some(first_pair) = s.split(';').next() {
+                if let Some((k, v)) = first_pair.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        jar.insert(key.to_owned(), v.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_cookie_header(session: &Arc<Mutex<HttpSessionState>>, host: &str) -> Option<String> {
+    let guard = session.lock().ok()?;
+    let jar = guard.cookies.get(&host.to_ascii_lowercase())?;
+    if jar.is_empty() {
+        return None;
+    }
+    let joined = jar
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(joined)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Deserialize)]
+struct HostHttpRequestPayload {
+    #[serde(default = "default_get_method")]
+    method: String,
+    url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_get_method() -> String {
+    "GET".to_owned()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_http_request_json(
+    req_json: &str,
+    allow_network: bool,
+    public_only: bool,
+    max_requests: usize,
+    session: &Arc<Mutex<HttpSessionState>>,
+) -> String {
+    let req: HostHttpRequestPayload = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "status": 0,
+                "url": "",
+                "error": format!("invalid host HTTP request JSON: {err}"),
+            })
+            .to_string();
+        }
+    };
+    host_http_request_session(
+        &req.method,
+        &req.url,
+        req.body.as_deref(),
+        &req.headers,
+        allow_network,
+        public_only,
+        max_requests,
+        session,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn host_http_request_session(
     method: &str,
     raw_url: &str,
     body: Option<&str>,
-    content_type: Option<&str>,
+    req_headers: &HashMap<String, String>,
     allow_network: bool,
+    public_only: bool,
+    max_requests: usize,
+    session: &Arc<Mutex<HttpSessionState>>,
 ) -> String {
     if !allow_network {
         return json!({
@@ -412,14 +623,75 @@ fn host_http_request(
         .to_string();
     }
 
-    match perform_guarded_http(method, raw_url, body, content_type) {
-        Ok((status, final_url, text)) => json!({
-            "ok": (200..300).contains(&status),
-            "status": status,
-            "url": final_url,
-            "body": text,
-        })
-        .to_string(),
+    let method_upper = method.to_ascii_uppercase();
+    let cacheable = method_upper == "GET" && req_headers.is_empty();
+    if cacheable {
+        if let Ok(guard) = session.lock() {
+            if let Some(cached) = guard.get_cache.get(raw_url) {
+                return json!({
+                    "ok": (200..300).contains(&cached.status),
+                    "status": cached.status,
+                    "url": cached.url,
+                    "contentType": cached.content_type,
+                    "headers": cached.headers,
+                    "body": cached.body,
+                    "cached": true,
+                })
+                .to_string();
+            }
+        }
+    }
+
+    // Enforce per-run HTTP request cap.
+    {
+        let mut guard = match session.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return json!({
+                    "ok": false,
+                    "status": 0,
+                    "url": raw_url,
+                    "error": "HTTP session lock poisoned"
+                })
+                .to_string();
+            }
+        };
+        if guard.request_count >= max_requests {
+            return json!({
+                "ok": false,
+                "status": 0,
+                "url": raw_url,
+                "error": format!("HTTP request limit exceeded (max {max_requests})")
+            })
+            .to_string();
+        }
+        guard.request_count += 1;
+    }
+
+    match perform_guarded_http_session(
+        &method_upper,
+        raw_url,
+        body,
+        req_headers,
+        public_only,
+        session,
+    ) {
+        Ok(resp) => {
+            if cacheable && (200..300).contains(&resp.status) {
+                if let Ok(mut guard) = session.lock() {
+                    guard.get_cache.insert(raw_url.to_owned(), resp.clone());
+                }
+            }
+            json!({
+                "ok": (200..300).contains(&resp.status),
+                "status": resp.status,
+                "url": resp.url,
+                "contentType": resp.content_type,
+                "headers": resp.headers,
+                "body": resp.body,
+            })
+            .to_string()
+        }
         Err(err) => json!({
             "ok": false,
             "status": 0,
@@ -431,12 +703,14 @@ fn host_http_request(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn perform_guarded_http(
+fn perform_guarded_http_session(
     initial_method: &str,
     initial_url: &str,
     initial_body: Option<&str>,
-    content_type: Option<&str>,
-) -> Result<(u16, String, String)> {
+    req_headers: &HashMap<String, String>,
+    public_only: bool,
+    session: &Arc<Mutex<HttpSessionState>>,
+) -> Result<CachedHttpResponse> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .user_agent(TRANSLATOR_USER_AGENT)
@@ -448,24 +722,68 @@ fn perform_guarded_http(
     let mut current_url = initial_url.to_owned();
     let mut method = initial_method.to_ascii_uppercase();
     let mut body_opt = initial_body.map(str::to_owned);
+    let initial_origin = parse_http_url(initial_url).map(|p| p.origin);
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
-        let _validated = validate_public_url_with_dns(&current_url)?;
+        let parsed = if public_only {
+            validate_public_url_with_dns(&current_url)?
+        } else {
+            parse_http_url(&current_url)
+                .ok_or_else(|| anyhow!("invalid HTTP(S) URL: {current_url}"))?
+        };
+        let same_origin = initial_origin
+            .as_deref()
+            .map(|o| o.eq_ignore_ascii_case(&parsed.origin))
+            .unwrap_or(false);
+        let cookie_hdr = build_cookie_header(session, &parsed.host);
 
         let mut response = match method.as_str() {
             "POST" => {
                 let mut req = agent.post(&current_url);
-                if let Some(ct) = content_type.filter(|s| !s.trim().is_empty()) {
-                    req = req.header("Content-Type", ct);
+                if let Some(c) = cookie_hdr.as_deref() {
+                    req = req.header("Cookie", c);
+                }
+                for (k, v) in req_headers {
+                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
                 }
                 match body_opt.as_deref() {
                     Some(b) => req.send(b.as_bytes()),
                     None => req.send_empty(),
                 }
             }
-            _ => agent.get(&current_url).call(),
+            "HEAD" => {
+                let mut req = agent.head(&current_url);
+                if let Some(c) = cookie_hdr.as_deref() {
+                    req = req.header("Cookie", c);
+                }
+                for (k, v) in req_headers {
+                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
+            _ => {
+                let mut req = agent.get(&current_url);
+                if let Some(c) = cookie_hdr.as_deref() {
+                    req = req.header("Cookie", c);
+                }
+                for (k, v) in req_headers {
+                    if !same_origin && k.eq_ignore_ascii_case("authorization") {
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
         }
         .map_err(|e| anyhow!("HTTP request failed: {e}"))?;
+
+        capture_set_cookies(session, &parsed.host, response.headers());
 
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -488,97 +806,599 @@ fn perform_guarded_http(
             }
         }
 
+        let mut resp_headers = HashMap::new();
+        for (k, v) in response.headers() {
+            if let Ok(vs) = v.to_str() {
+                resp_headers.insert(k.as_str().to_ascii_lowercase(), vs.to_owned());
+            }
+        }
+        let content_type = resp_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+
         let bytes = response
             .body_mut()
             .with_config()
             .limit(MAX_HTTP_BODY_BYTES as u64)
             .read_to_vec()
             .map_err(|e| anyhow!("failed reading HTTP body: {e}"))?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        return Ok((status, current_url, text));
+        let text = decode_http_body(&bytes, &content_type);
+        return Ok(CachedHttpResponse {
+            status,
+            url: current_url,
+            content_type,
+            headers: resp_headers,
+            body: text,
+        });
     }
 
     anyhow::bail!("too many HTTP redirects")
 }
 
 // ============================================================================
-// QuickJS-NG Web Translator Execution Engine
+// Sub-Translator Chaining Bridge (Native `zn-io` Fast Path + QuickJS Fallback)
 // ============================================================================
 
-/// Executes a Zotero web translator JS source in a fresh, memory- and stack-limited
-/// QuickJS-NG context against `(url, html)`.
-///
-/// Automatically strips the leading JSON metadata header block if present, evaluates
-/// `detectWeb(doc, url)` and (when detected) `doWeb(doc, url)`, draining any async
-/// Promises/microtasks, and collects all items completed via `item.complete()`.
+/// Known Zotero import translator UUIDs backed natively by pure-Rust `zn-io`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_web_translator_source(
-    source: &str,
-    translator_id: &str,
-    translator_label: &str,
-    url: &str,
-    html: &str,
-    allow_network: bool,
-) -> Result<JsTranslatorResult> {
-    run_web_translator_source_at(
-        source,
-        translator_id,
-        translator_label,
-        url,
-        html,
-        allow_network,
-        None,
-    )
+pub(crate) fn try_native_import_by_uuid(translator_id: &str, text: &str) -> Option<Vec<Value>> {
+    let raw_json = match translator_id.trim() {
+        // RIS
+        "32d59d2d-b65a-4da4-b0a3-bdd3cfb979e7" => zn_io::ris::parse_ris_json(text),
+        // BibTeX & BibLaTeX
+        "9cb70025-a888-4a29-a210-93ec52da40d4" | "b6e39b57-8942-4d11-8259-342c46ce395f" => {
+            zn_io::bibtex::parse_bibtex_json(text)
+        }
+        // CSL JSON
+        "bc03b4fe-436d-4a1f-ba59-de4d2d7a63f7" => zn_io::csljson::parse_csl_json(text),
+        // EndNote XML
+        "eb4b9a69-1457-46c0-828b-909100a23989" => zn_io::endnote::parse_endnote_xml_json(text),
+        // PubMed / MEDLINE NBIB
+        "3d827651-6044-456d-85f0-6c99335c39f9" | "fcf41bed-0cbc-3704-85c7-8062a0068a7a" => {
+            zn_io::pubmed::parse_nbib_json(text)
+        }
+        // Zotero RDF
+        "14763d24-8ba0-45df-8f52-b8d1108e7ac9" => zn_io::rdf::parse_zotero_rdf_json(text),
+        // MODS
+        "0e2235e7-babf-413c-9acf-f27cce5f059c" => zn_io::mods::parse_mods_json(text),
+        // Unspecified UUID: auto-detect with zn-io
+        "" => match zn_io::detect::detect_format(text)? {
+            "ris" => zn_io::ris::parse_ris_json(text),
+            "bibtex" => zn_io::bibtex::parse_bibtex_json(text),
+            "csljson" => zn_io::csljson::parse_csl_json(text),
+            "endnote-xml" => zn_io::endnote::parse_endnote_xml_json(text),
+            "pubmed-nbib" => zn_io::pubmed::parse_nbib_json(text),
+            "rdf" => zn_io::rdf::parse_zotero_rdf_json(text),
+            "mods" => zn_io::mods::parse_mods_json(text),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    flatten_zn_io_result(&raw_json)
 }
 
-/// Like [`run_web_translator_source`], for a translator read from `js_path`. The sandbox prelude
-/// and the translator body are loaded from QuickJS bytecode when a matching file exists (shipped
-/// `<file>.qbc` next to the translator, then the app cache folder); otherwise from source, after
-/// which the cache is written in the background. Bytecode never makes a run fail.
+/// Converts `zn-io`'s `{ "items": [{ "data": {...}, "notes": [...], "attachments": [...] }] }`
+/// envelope into flat Zotero translator item objects (`item.title`, `item.creators`, `item.tags`,
+/// `item.notes`, `item.attachments`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_web_translator_source_at(
-    source: &str,
-    translator_id: &str,
-    translator_label: &str,
-    url: &str,
-    html: &str,
-    allow_network: bool,
-    js_path: Option<&Path>,
-) -> Result<JsTranslatorResult> {
-    let code_body = strip_translator_header(source);
+fn flatten_zn_io_result(raw_json: &str) -> Option<Vec<Value>> {
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    let entries = parsed.get("items")?.as_array()?;
+    let mut out = Vec::with_capacity(entries.len());
 
+    for entry in entries {
+        let mut flat = if let Some(data) = entry.get("data").and_then(Value::as_object) {
+            data.clone()
+        } else if let Some(obj) = entry.as_object() {
+            obj.clone()
+        } else {
+            continue;
+        };
+
+        // Merge top-level `notes` / `attachments` arrays if present alongside `data`.
+        if let Some(notes) = entry.get("notes").and_then(Value::as_array) {
+            if !notes.is_empty() {
+                let normalized: Vec<Value> = notes
+                    .iter()
+                    .map(|n| match n {
+                        Value::String(s) => json!({ "note": s }),
+                        Value::Object(m) => {
+                            if let Some(text) = m.get("note").or_else(|| m.get("text")) {
+                                json!({ "note": text })
+                            } else {
+                                Value::Object(m.clone())
+                            }
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                flat.insert("notes".to_owned(), Value::Array(normalized));
+            }
+        }
+        if let Some(atts) = entry.get("attachments").and_then(Value::as_array) {
+            if !atts.is_empty() {
+                flat.insert("attachments".to_owned(), Value::Array(atts.clone()));
+            }
+        }
+        // Normalize tags to `[{ "tag": "..." }]`.
+        if let Some(tags) = flat.get("tags").and_then(Value::as_array).cloned() {
+            let norm_tags: Vec<Value> = tags
+                .into_iter()
+                .filter_map(|t| match t {
+                    Value::String(s) if !s.trim().is_empty() => Some(json!({ "tag": s })),
+                    Value::Object(m) if m.contains_key("tag") => Some(Value::Object(m)),
+                    _ => None,
+                })
+                .collect();
+            flat.insert("tags".to_owned(), Value::Array(norm_tags));
+        }
+
+        flat.entry("itemType".to_owned())
+            .or_insert_with(|| json!("journalArticle"));
+        flat.entry("creators".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        flat.entry("tags".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        flat.entry("notes".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        flat.entry("attachments".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        flat.entry("seeAlso".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+
+        out.push(Value::Object(flat));
+    }
+
+    Some(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Deserialize)]
+struct SubTranslateRequest {
+    kind: String,
+    #[serde(default)]
+    translator_id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    html: String,
+    #[serde(default)]
+    search: Option<Value>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_sub_translate(req_json: &str, parent_opts: &TranslatorRunOptions) -> String {
+    if parent_opts.depth >= MAX_SUBTRANSLATOR_DEPTH {
+        return json!({
+            "ok": false,
+            "items": [],
+            "error": format!("sub-translator nesting depth limit exceeded ({MAX_SUBTRANSLATOR_DEPTH})")
+        })
+        .to_string();
+    }
+
+    let req: SubTranslateRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "items": [],
+                "error": format!("invalid sub-translate request: {err}")
+            })
+            .to_string();
+        }
+    };
+
+    let mut child_opts = parent_opts.clone();
+    child_opts.depth = parent_opts.depth.saturating_add(1);
+    child_opts.selected_keys = None;
+    child_opts.source_path = None;
+
+    match req.kind.as_str() {
+        "import" => {
+            // 1. Prefer the real JS import translator from the catalog for 100% Zotero parity.
+            if let Some(catalog) = child_opts.catalog.clone() {
+                if !req.translator_id.is_empty() {
+                    if let (Some(meta), Ok(source)) = (
+                        catalog.find_by_id(&req.translator_id),
+                        catalog.read_source(&req.translator_id),
+                    ) {
+                        match run_import_translator_source(
+                            &source,
+                            &meta.translator_id,
+                            &meta.label,
+                            &req.text,
+                            child_opts,
+                        ) {
+                            Ok(res) => {
+                                return json!({ "ok": !res.items.is_empty(), "items": res.items, "logs": res.logs }).to_string();
+                            }
+                            Err(err) => {
+                                return json!({ "ok": false, "items": [], "error": err.to_string() }).to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Fallback: native `zn-io` parser when catalog is absent or translator ID is omitted.
+            if let Some(items) = try_native_import_by_uuid(&req.translator_id, &req.text) {
+                if !items.is_empty() {
+                    return json!({ "ok": true, "items": items }).to_string();
+                }
+            }
+            json!({ "ok": false, "items": [], "error": format!("no import sub-translator available for '{}'", req.translator_id) }).to_string()
+        }
+        "web" => {
+            // Embedded Metadata fast path if catalog doesn't have the JS file.
+            let is_embedded = req.translator_id == "951c027d-74ac-47d4-a107-9c3069ab7b48";
+            let is_coins = req.translator_id == "05d07af9-105a-4572-99f6-a8e231c0daef";
+            if let Some(catalog) = child_opts.catalog.clone() {
+                if !req.translator_id.is_empty() {
+                    if let (Some(meta), Ok(source)) = (
+                        catalog.find_by_id(&req.translator_id),
+                        catalog.read_source(&req.translator_id),
+                    ) {
+                        if let Ok(res) = run_web_translator_with_options(
+                            &source,
+                            &meta.translator_id,
+                            &meta.label,
+                            &req.url,
+                            &req.html,
+                            child_opts,
+                        ) {
+                            if !res.items.is_empty() {
+                                return json!({ "ok": true, "items": res.items, "logs": res.logs }).to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            if is_coins {
+                if let Some(item) = extract_coins_metadata(&req.url, &req.html) {
+                    return json!({ "ok": true, "items": [item] }).to_string();
+                }
+            }
+            if is_embedded || req.translator_id.is_empty() {
+                if let Some(item) = extract_embedded_metadata_fallback(&req.url, &req.html) {
+                    return json!({ "ok": true, "items": [item] }).to_string();
+                }
+            }
+            json!({ "ok": false, "items": [] }).to_string()
+        }
+        "search" => {
+            let search_item = req.search.unwrap_or_else(|| json!({}));
+            if let Some(catalog) = child_opts.catalog.clone() {
+                if !req.translator_id.is_empty() {
+                    if let (Some(meta), Ok(source)) = (
+                        catalog.find_by_id(&req.translator_id),
+                        catalog.read_source(&req.translator_id),
+                    ) {
+                        match run_search_translator_source(
+                            &source,
+                            &meta.translator_id,
+                            &meta.label,
+                            &search_item,
+                            child_opts,
+                        ) {
+                            Ok(res) => {
+                                return json!({ "ok": !res.items.is_empty(), "items": res.items, "logs": res.logs }).to_string();
+                            }
+                            Err(err) => {
+                                return json!({ "ok": false, "items": [], "error": err.to_string() }).to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            json!({ "ok": false, "items": [], "error": format!("no search sub-translator available for '{}'", req.translator_id) }).to_string()
+        }
+        other => json!({ "ok": false, "items": [], "error": format!("unsupported sub-translator kind: {other}") }).to_string(),
+    }
+}
+
+// ============================================================================
+// QuickJS-NG Translator Execution Engine (Web, Import, Export, Search)
+// ============================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WARM_RUNTIMES: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RUNS_PER_WARM_RUNTIME: usize = 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct ActiveRunHost {
+    allow_network: bool,
+    public_only: bool,
+    max_requests: usize,
+    session: Arc<Mutex<HttpSessionState>>,
+    sub_opts: TranslatorRunOptions,
+    catalog: Option<TranslatorCatalog>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmTranslatorRuntime {
+    rt: Runtime,
+    ctx: Context,
+    active_host: Arc<Mutex<Option<ActiveRunHost>>>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    vendor_loaded: bool,
+    run_count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WARM_RUNTIME_POOL: RefCell<Vec<WarmTranslatorRuntime>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmRuntimeLease {
+    runtime: Option<WarmTranslatorRuntime>,
+    healthy: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WarmRuntimeLease {
+    fn acquire(opts: &TranslatorRunOptions) -> Result<Self> {
+        let vendor_hint = opts.catalog.as_ref().and_then(|c| c.source_dir());
+        let want_vendor = crate::translator_vendor::vendor_core_bundle_js(vendor_hint).is_some();
+
+        let popped = WARM_RUNTIME_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.iter()
+                .rposition(|r| r.vendor_loaded == want_vendor)
+                .map(|idx| pool.swap_remove(idx))
+        });
+
+        let runtime = match popped {
+            Some(rt) => rt,
+            None => create_warm_runtime(vendor_hint)?,
+        };
+
+        let session = opts
+            .http_session
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(HttpSessionState::default())));
+        let mut sub_opts = opts.clone();
+        sub_opts.http_session = Some(Arc::clone(&session));
+
+        let host = ActiveRunHost {
+            allow_network: opts.allow_network,
+            public_only: opts.public_only,
+            max_requests: opts.max_requests,
+            session,
+            sub_opts,
+            catalog: opts.catalog.clone(),
+        };
+
+        if let Ok(mut g) = runtime.active_host.lock() {
+            *g = Some(host);
+        }
+        if let Ok(mut d) = runtime.deadline.lock() {
+            *d = Some(Instant::now() + TRANSLATOR_EXEC_TIMEOUT);
+        }
+
+        Ok(Self {
+            runtime: Some(runtime),
+            healthy: false,
+        })
+    }
+
+    fn rt(&self) -> &Runtime {
+        &self.runtime.as_ref().expect("lease active").rt
+    }
+
+    fn ctx(&self) -> &Context {
+        &self.runtime.as_ref().expect("lease active").ctx
+    }
+
+    fn mark_healthy(&mut self) {
+        self.healthy = true;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WarmRuntimeLease {
+    fn drop(&mut self) {
+        let Some(mut runtime) = self.runtime.take() else {
+            return;
+        };
+
+        if let Ok(mut d) = runtime.deadline.lock() {
+            *d = None;
+        }
+        if let Ok(mut g) = runtime.active_host.lock() {
+            *g = None;
+        }
+
+        if !self.healthy || runtime.run_count >= MAX_RUNS_PER_WARM_RUNTIME {
+            return;
+        }
+
+        // Scrub per-run JS state and any undeclared globals before returning to pool.
+        let cleaned = runtime.ctx.with(|ctx| -> bool {
+            let Ok(cleanup) = ctx.globals().get::<_, Function>("__znCleanupAfterRun") else {
+                return false;
+            };
+            cleanup.call::<_, ()>(()).is_ok()
+        });
+        if !cleaned {
+            return;
+        }
+
+        runtime.run_count += 1;
+        if runtime.run_count % 16 == 0 {
+            runtime.rt.run_gc();
+        }
+
+        let _ = WARM_RUNTIME_POOL.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                if pool.len() < MAX_WARM_RUNTIMES {
+                    pool.push(runtime);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_warm_runtime(vendor_hint: Option<&std::path::Path>) -> Result<WarmTranslatorRuntime> {
     let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
     rt.set_memory_limit(TRANSLATOR_QJS_MEMORY_LIMIT_BYTES);
     rt.set_max_stack_size(TRANSLATOR_QJS_STACK_LIMIT_BYTES);
 
-    let started = Instant::now();
+    let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let deadline_cb = Arc::clone(&deadline);
     rt.set_interrupt_handler(Some(Box::new(move || {
-        started.elapsed() > TRANSLATOR_EXEC_TIMEOUT
+        deadline_cb
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|dl| Instant::now() > dl)
     })));
 
     let ctx = Context::full(&rt).map_err(|e| anyhow!("QuickJS Context::full failed: {e}"))?;
+    let active_host: Arc<Mutex<Option<ActiveRunHost>>> = Arc::new(Mutex::new(None));
 
-    // 1. Register host HTTP bridges and install Zotero + DOM sandbox prelude.
+    let vendor_core = crate::translator_vendor::vendor_core_bundle_js(vendor_hint);
+    let vendor_loaded = vendor_core.is_some();
+
     ctx.with(|ctx| -> Result<()> {
+        let host_get = Arc::clone(&active_host);
         let http_get_fn = Function::new(ctx.clone(), move |target_url: String| -> String {
-            host_http_request("GET", &target_url, None, None, allow_network)
+            let host = host_get.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "status": 0, "url": target_url, "error": "no active translator host" }).to_string();
+            };
+            host_http_request_session(
+                "GET",
+                &target_url,
+                None,
+                &HashMap::new(),
+                host.allow_network,
+                host.public_only,
+                host.max_requests,
+                &host.session,
+            )
         })
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_http_get: {e}"))?;
 
+        let host_post = Arc::clone(&active_host);
         let http_post_fn = Function::new(
             ctx.clone(),
             move |target_url: String, body: String, content_type: String| -> String {
-                let ct = if content_type.is_empty() {
-                    None
-                } else {
-                    Some(content_type.as_str())
+                let host = host_post.lock().ok().and_then(|g| g.clone());
+                let Some(host) = host else {
+                    return json!({ "ok": false, "status": 0, "url": target_url, "error": "no active translator host" }).to_string();
                 };
-                host_http_request("POST", &target_url, Some(&body), ct, allow_network)
+                let mut headers = HashMap::new();
+                if !content_type.is_empty() {
+                    headers.insert("Content-Type".to_owned(), content_type);
+                }
+                host_http_request_session(
+                    "POST",
+                    &target_url,
+                    Some(&body),
+                    &headers,
+                    host.allow_network,
+                    host.public_only,
+                    host.max_requests,
+                    &host.session,
+                )
             },
         )
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_http_post: {e}"))?;
+
+        let host_req = Arc::clone(&active_host);
+        let http_req_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
+            let host = host_req.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "status": 0, "url": "", "error": "no active translator host" }).to_string();
+            };
+            host_http_request_json(
+                &req_json,
+                host.allow_network,
+                host.public_only,
+                host.max_requests,
+                &host.session,
+            )
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_http_request: {e}"))?;
+
+        let host_sub = Arc::clone(&active_host);
+        let sub_translate_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
+            let host = host_sub.lock().ok().and_then(|g| g.clone());
+            let Some(host) = host else {
+                return json!({ "ok": false, "items": [], "error": "no active translator host" }).to_string();
+            };
+            handle_sub_translate(&req_json, &host.sub_opts)
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_sub_translate: {e}"))?;
+
+        let host_src = Arc::clone(&active_host);
+        let read_source_fn = Function::new(ctx.clone(), move |translator_id: String| -> String {
+            let catalog = host_src
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|h| h.catalog.clone()));
+            let Some(catalog) = catalog else {
+                return json!({ "ok": false }).to_string();
+            };
+            let id = translator_id.trim();
+            if id.is_empty() {
+                return json!({ "ok": false }).to_string();
+            }
+            if let (Some(meta), Ok(source)) = (catalog.find_by_id(id), catalog.read_source(id)) {
+                let (min_version, data_mode, _) = extract_header_config(&source);
+                let code = strip_translator_header(&source);
+                return json!({
+                    "ok": true,
+                    "id": meta.translator_id,
+                    "label": meta.label,
+                    "code": code,
+                    "minVersion": min_version,
+                    "dataMode": data_mode,
+                })
+                .to_string();
+            }
+            json!({ "ok": false }).to_string()
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_read_translator_source: {e}"))?;
+
+        let host_rdf = Arc::clone(&active_host);
+        let ensure_rdf_fn = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> bool {
+            let catalog_dir = host_rdf
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|h| h.catalog.as_ref().and_then(|c| c.source_dir().map(std::path::Path::to_path_buf))));
+            let Some(rdf_js) = crate::translator_vendor::vendor_rdf_bundle_js(catalog_dir.as_deref()) else {
+                return false;
+            };
+            let mut rdf_opts = EvalOptions::default();
+            rdf_opts.global = true;
+            rdf_opts.strict = false;
+            ctx.eval_with_options::<(), _>(rdf_js, rdf_opts).is_ok()
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_ensure_rdf: {e}"))?;
+
+        let parse_co_fn = Function::new(ctx.clone(), move |kev: String| -> String {
+            match parse_context_object_kev(&kev) {
+                Some(v) => v.to_string(),
+                None => "null".to_owned(),
+            }
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_parse_context_object: {e}"))?;
 
         let globals = ctx.globals();
         globals
@@ -589,98 +1409,112 @@ pub fn run_web_translator_source_at(
             .set("__zn_http_post", http_post_fn)
             .catch(&ctx)
             .map_err(|e| anyhow!("failed to register __zn_http_post: {e}"))?;
+        globals
+            .set("__zn_http_request", http_req_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_http_request: {e}"))?;
+        globals
+            .set("__zn_sub_translate", sub_translate_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_sub_translate: {e}"))?;
+        globals
+            .set("__zn_read_translator_source", read_source_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_read_translator_source: {e}"))?;
+        globals
+            .set("__zn_ensure_rdf", ensure_rdf_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_ensure_rdf: {e}"))?;
+        globals
+            .set("__zn_parse_context_object", parse_co_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_parse_context_object: {e}"))?;
 
-        let mut opts = EvalOptions::default();
-        opts.global = true;
-        opts.strict = false;
+        let mut eval_opts = EvalOptions::default();
+        eval_opts.global = true;
+        eval_opts.strict = false;
 
         let prelude_ok = !bytecode_disabled_for_test()
-            && prelude_bytecode(js_path)
-            .map(|bc| js_bytecode::eval_global_bytecode(&ctx, bc).is_ok())
-            .unwrap_or(false);
+            && prelude_bytecode(vendor_hint)
+                .map(|bc| js_bytecode::eval_global_bytecode(&ctx, bc).is_ok())
+                .unwrap_or(false);
         if !prelude_ok {
-            ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, opts)
+            ctx.eval_with_options::<(), _>(ZOTERO_SANDBOX_PRELUDE_JS, eval_opts)
                 .catch(&ctx)
                 .map_err(|e| anyhow!("failed to initialize Zotero JS sandbox prelude: {e}"))?;
         }
 
-        // Initialize the page document and translator metadata inside JS.
-        let init_fn: Function = globals
-            .get("__znInitSession")
-            .catch(&ctx)
-            .map_err(|e| anyhow!("missing __znInitSession: {e}"))?;
-        init_fn
-            .call::<_, ()>((
-                translator_id.to_owned(),
-                translator_label.to_owned(),
-                url.to_owned(),
-                html.to_owned(),
-            ))
-            .catch(&ctx)
-            .map_err(|e| anyhow!("__znInitSession failed: {e}"))?;
-
-        // Evaluate the translator's own JS source in the global scope.
-        let body_ok = match js_path {
-            Some(path) => load_translator_bytecode(&ctx, path, translator_id, code_body),
-            None => false,
-        };
-        if !body_ok {
-            let mut trans_opts = EvalOptions::default();
-            trans_opts.global = true;
-            trans_opts.strict = false;
-            ctx.eval_with_options::<(), _>(code_body, trans_opts)
+        if let Some(vendor_js) = vendor_core {
+            let mut vendor_opts = EvalOptions::default();
+            vendor_opts.global = true;
+            vendor_opts.strict = false;
+            ctx.eval_with_options::<(), _>(vendor_js, vendor_opts)
                 .catch(&ctx)
-                .map_err(|e| anyhow!("translator '{translator_label}' evaluation failed: {e}"))?;
+                .map_err(|e| anyhow!("failed to initialize vendored Zotero utilities bundle: {e}"))?;
         }
 
+        let snap: Function = globals
+            .get("__znSnapshotGlobals")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znSnapshotGlobals: {e}"))?;
+        snap.call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znSnapshotGlobals failed: {e}"))?;
+
         Ok(())
     })?;
 
-    // 2. Run detectWeb(doc, url) and drain pending Promise jobs.
-    ctx.with(|ctx| -> Result<()> {
-        let run_detect: Function = ctx
-            .globals()
-            .get("__znRunDetectWeb")
-            .catch(&ctx)
-            .map_err(|e| anyhow!("missing __znRunDetectWeb: {e}"))?;
-        run_detect
-            .call::<_, ()>(())
-            .catch(&ctx)
-            .map_err(|e| anyhow!("detectWeb failed in '{translator_label}': {e}"))?;
-        Ok(())
-    })?;
-    drain_quickjs_jobs(&rt, &ctx)?;
+    Ok(WarmTranslatorRuntime {
+        rt,
+        ctx,
+        active_host,
+        deadline,
+        vendor_loaded,
+        run_count: 0,
+    })
+}
 
-    // 3. If detectWeb returned a truthy item type, run doWeb(doc, url) and drain Promise jobs.
-    let should_run_do_web = ctx.with(|ctx| -> Result<bool> {
-        let has_detect: Function = ctx
-            .globals()
-            .get("__znHasDetectedType")
-            .catch(&ctx)
-            .map_err(|e| anyhow!("missing __znHasDetectedType: {e}"))?;
-        has_detect
-            .call::<_, bool>(())
-            .catch(&ctx)
-            .map_err(|e| anyhow!("__znHasDetectedType failed: {e}"))
-    })?;
-
-    if should_run_do_web {
-        ctx.with(|ctx| -> Result<()> {
-            let run_do_web: Function = ctx
-                .globals()
-                .get("__znRunDoWeb")
-                .catch(&ctx)
-                .map_err(|e| anyhow!("missing __znRunDoWeb: {e}"))?;
-            run_do_web
-                .call::<_, ()>(())
-                .catch(&ctx)
-                .map_err(|e| anyhow!("doWeb failed in '{translator_label}': {e}"))?;
-            Ok(())
-        })?;
-        drain_quickjs_jobs(&rt, &ctx)?;
+#[cfg(not(target_arch = "wasm32"))]
+fn load_translator_code_in_ctx(
+    ctx: &Ctx<'_>,
+    code_body: &str,
+    err_prefix: &str,
+    translator_id: &str,
+    source_path: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = source_path {
+        if load_translator_bytecode(ctx, path, translator_id, code_body) {
+            return Ok(());
+        }
     }
+    let loader: Function = ctx
+        .globals()
+        .get("__znLoadTranslatorCode")
+        .catch(ctx)
+        .map_err(|e| anyhow!("missing __znLoadTranslatorCode: {e}"))?;
+    loader
+        .call::<_, ()>((code_body.to_owned(),))
+        .catch(ctx)
+        .map_err(|e| anyhow!("{err_prefix}: {e}"))
+}
 
-    // 4. Collect final result payload from JS.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Deserialize)]
+struct RawCollectedJsResult {
+    detected_type: Option<String>,
+    #[serde(default)]
+    items: Vec<Value>,
+    #[serde(default)]
+    choices: Vec<TranslatorChoice>,
+    #[serde(default)]
+    export_output: String,
+    #[serde(default)]
+    logs: Vec<String>,
+    error: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_js_result(ctx: &Context) -> Result<RawCollectedJsResult> {
     let payload_json: String = ctx.with(|ctx| -> Result<String> {
         let finalize: Function = ctx
             .globals()
@@ -693,17 +1527,138 @@ pub fn run_web_translator_source_at(
             .map_err(|e| anyhow!("__znCollectResult failed: {e}"))
     })?;
 
-    #[derive(Deserialize)]
-    struct RawJsResult {
-        detected_type: Option<String>,
-        items: Vec<Value>,
-        logs: Vec<String>,
-        error: Option<String>,
+    serde_json::from_str(&payload_json)
+        .with_context(|| format!("invalid JSON from __znCollectResult: {payload_json}"))
+}
+
+/// Executes a Zotero web translator JS source in a memory- and stack-limited
+/// QuickJS-NG context against `(url, html)`.
+pub fn run_web_translator_source(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    allow_network: bool,
+) -> Result<JsTranslatorResult> {
+    run_web_translator_source_at(source, translator_id, translator_label, url, html, allow_network, None)
+}
+
+/// Like [`run_web_translator_source`], for a translator read from `js_path`: the sandbox prelude
+/// and the translator are loaded from QuickJS bytecode when a matching file exists (shipped
+/// `<file>.qbc` next to the translator, then the app cache folder), otherwise from source, after
+/// which the cache is written in the background. Bytecode never makes a run fail.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_web_translator_source_at(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    allow_network: bool,
+    js_path: Option<&Path>,
+) -> Result<JsTranslatorResult> {
+    let mut opts = TranslatorRunOptions::default();
+    opts.allow_network = allow_network;
+    opts.source_path = js_path.map(Path::to_path_buf);
+    run_web_translator_with_options(source, translator_id, translator_label, url, html, opts)
+}
+
+/// Executes a Zotero web translator JS source with full [`TranslatorRunOptions`]
+/// (supporting catalog-backed `Zotero.loadTranslator` chaining, two-phase multi-item
+/// `Zotero.selectItems` choices, cookie jar, GET cache, and configurable SSRF/request limits).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_web_translator_with_options(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    url: &str,
+    html: &str,
+    opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    let code_body = strip_translator_header(source);
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
+
+    let selected_json = match &opts.selected_keys {
+        Some(keys) => serde_json::to_string(keys)?,
+        None => "null".to_owned(),
+    };
+    let display_opts_json = serde_json::to_string(&opts.display_options)?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let globals = ctx.globals();
+        let init_fn: Function = globals
+            .get("__znInitSession")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znInitSession: {e}"))?;
+        init_fn
+            .call::<_, ()>((
+                translator_id.to_owned(),
+                translator_label.to_owned(),
+                url.to_owned(),
+                html.to_owned(),
+                selected_json,
+                display_opts_json,
+            ))
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znInitSession failed: {e}"))?;
+
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("translator '{translator_label}' evaluation failed"),
+            translator_id,
+            opts.source_path.as_deref(),
+        )?;
+        Ok(())
+    })?;
+
+    // Run detectWeb(doc, url) and drain pending Promise jobs.
+    lease.ctx().with(|ctx| -> Result<()> {
+        let run_detect: Function = ctx
+            .globals()
+            .get("__znRunDetectWeb")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znRunDetectWeb: {e}"))?;
+        run_detect
+            .call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("detectWeb failed in '{translator_label}': {e}"))?;
+        Ok(())
+    })?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+
+    // If detectWeb returned a truthy item type, run doWeb(doc, url) and drain Promise jobs.
+    let should_run_do_web = lease.ctx().with(|ctx| -> Result<bool> {
+        let has_detect: Function = ctx
+            .globals()
+            .get("__znHasDetectedType")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znHasDetectedType: {e}"))?;
+        has_detect
+            .call::<_, bool>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znHasDetectedType failed: {e}"))
+    })?;
+
+    if should_run_do_web {
+        lease.ctx().with(|ctx| -> Result<()> {
+            let run_do_web: Function = ctx
+                .globals()
+                .get("__znRunDoWeb")
+                .catch(&ctx)
+                .map_err(|e| anyhow!("missing __znRunDoWeb: {e}"))?;
+            run_do_web
+                .call::<_, ()>(())
+                .catch(&ctx)
+                .map_err(|e| anyhow!("doWeb failed in '{translator_label}': {e}"))?;
+            Ok(())
+        })?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
     }
 
-    let raw: RawJsResult = serde_json::from_str(&payload_json)
-        .with_context(|| format!("invalid JSON from __znCollectResult: {payload_json}"))?;
-
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
     let mut logs = raw.logs;
     if let Some(err_msg) = raw.error {
         if !err_msg.is_empty() {
@@ -716,10 +1671,404 @@ pub fn run_web_translator_source_at(
         translator_label: translator_label.to_owned(),
         detected_type: raw.detected_type,
         items: raw.items,
+        choices: raw.choices,
         logs,
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_header_config(source: &str) -> (String, String, Map<String, Value>) {
+    let mut min_version = String::new();
+    let mut data_mode = String::new();
+    let mut display_defaults = Map::new();
+    let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if let Some(hdr) = extract_leading_json_object(trimmed) {
+        if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(hdr) {
+            if let Some(mv) = meta_obj.get("minVersion").and_then(Value::as_str) {
+                min_version = mv.to_owned();
+            }
+            if let Some(dm) = meta_obj
+                .get("configOptions")
+                .and_then(|c| c.get("dataMode"))
+                .and_then(Value::as_str)
+            {
+                data_mode = dm.to_owned();
+            }
+            if let Some(Value::Object(defaults)) = meta_obj.get("displayOptions") {
+                for (k, v) in defaults {
+                    display_defaults.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    (min_version, data_mode, display_defaults)
+}
+
+/// Executes a Zotero import translator JS source (`detectImport` + `doImport` with `Zotero.read`)
+/// in a sandboxed QuickJS-NG context against raw bibliographic `text`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_import_translator_source(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    text: &str,
+    opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    let (min_version, data_mode, mut merged_display) = extract_header_config(source);
+    for (k, v) in &opts.display_options {
+        merged_display.insert(k.clone(), v.clone());
+    }
+    let code_body = strip_translator_header(source);
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
+    let display_opts_json = serde_json::to_string(&merged_display)?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let globals = ctx.globals();
+        let init_fn: Function = globals
+            .get("__znInitImportSession")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znInitImportSession: {e}"))?;
+        init_fn
+            .call::<_, ()>((
+                translator_id.to_owned(),
+                translator_label.to_owned(),
+                text.to_owned(),
+                display_opts_json,
+                min_version,
+                data_mode,
+            ))
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znInitImportSession failed: {e}"))?;
+
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("import translator '{translator_label}' evaluation failed"),
+            translator_id,
+            opts.source_path.as_deref(),
+        )?;
+        Ok(())
+    })?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let run_detect: Function = ctx
+            .globals()
+            .get("__znRunDetectImport")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znRunDetectImport: {e}"))?;
+        run_detect
+            .call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("detectImport failed in '{translator_label}': {e}"))?;
+        Ok(())
+    })?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+
+    let detected = lease.ctx().with(|ctx| -> Result<bool> {
+        let has_detect: Function = ctx
+            .globals()
+            .get("__znHasDetectedType")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znHasDetectedType: {e}"))?;
+        has_detect
+            .call::<_, bool>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znHasDetectedType failed: {e}"))
+    })?;
+
+    if detected {
+        lease.ctx().with(|ctx| -> Result<()> {
+            let run_do_import: Function = ctx
+                .globals()
+                .get("__znRunDoImport")
+                .catch(&ctx)
+                .map_err(|e| anyhow!("missing __znRunDoImport: {e}"))?;
+            run_do_import
+                .call::<_, ()>(())
+                .catch(&ctx)
+                .map_err(|e| anyhow!("doImport failed in '{translator_label}': {e}"))?;
+            Ok(())
+        })?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+    }
+
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
+    let mut logs = raw.logs;
+    if let Some(err_msg) = raw.error {
+        if !err_msg.is_empty() {
+            logs.push(format!("translator error: {err_msg}"));
+        }
+    }
+
+    Ok(JsTranslatorResult {
+        translator_id: translator_id.to_owned(),
+        translator_label: translator_label.to_owned(),
+        detected_type: raw.detected_type,
+        items: raw.items,
+        choices: Vec::new(),
+        logs,
+    })
+}
+
+/// Executes a Zotero export translator JS source (`doExport` with `Zotero.nextItem` / `Zotero.write`
+/// / `Zotero.getOption`) in a sandboxed QuickJS-NG context against `items`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_export_translator_source(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    items: &[Value],
+    opts: TranslatorRunOptions,
+) -> Result<JsExportResult> {
+    let (min_version, data_mode, mut merged_display) = extract_header_config(source);
+    for (k, v) in &opts.display_options {
+        merged_display.insert(k.clone(), v.clone());
+    }
+
+    let code_body = strip_translator_header(source);
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
+    let items_json = serde_json::to_string(items)?;
+    let display_opts_json = serde_json::to_string(&merged_display)?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let globals = ctx.globals();
+        let init_fn: Function = globals
+            .get("__znInitExportSession")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znInitExportSession: {e}"))?;
+        init_fn
+            .call::<_, ()>((
+                translator_id.to_owned(),
+                translator_label.to_owned(),
+                items_json,
+                display_opts_json,
+                min_version,
+                data_mode,
+            ))
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znInitExportSession failed: {e}"))?;
+
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("export translator '{translator_label}' evaluation failed"),
+            translator_id,
+            opts.source_path.as_deref(),
+        )?;
+
+        let run_export: Function = globals
+            .get("__znRunDoExport")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znRunDoExport: {e}"))?;
+        run_export
+            .call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("doExport failed in '{translator_label}': {e}"))?;
+        Ok(())
+    })?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
+    let mut logs = raw.logs;
+    if let Some(err_msg) = raw.error {
+        if !err_msg.is_empty() {
+            logs.push(format!("translator error: {err_msg}"));
+        }
+    }
+
+    Ok(JsExportResult {
+        translator_id: translator_id.to_owned(),
+        translator_label: translator_label.to_owned(),
+        output: raw.export_output,
+        logs,
+    })
+}
+
+/// Executes a Zotero search translator JS source (`detectSearch` + `doSearch`)
+/// in a sandboxed QuickJS-NG context against a search query item (e.g. `{ "DOI": "...", "ISBN": "..." }`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_search_translator_source(
+    source: &str,
+    translator_id: &str,
+    translator_label: &str,
+    search_item: &Value,
+    opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    let code_body = strip_translator_header(source);
+    let mut lease = WarmRuntimeLease::acquire(&opts)?;
+    let search_json = serde_json::to_string(search_item)?;
+    let display_opts_json = serde_json::to_string(&opts.display_options)?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let globals = ctx.globals();
+        let init_fn: Function = globals
+            .get("__znInitSearchSession")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znInitSearchSession: {e}"))?;
+        init_fn
+            .call::<_, ()>((
+                translator_id.to_owned(),
+                translator_label.to_owned(),
+                search_json,
+                display_opts_json,
+            ))
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znInitSearchSession failed: {e}"))?;
+
+        load_translator_code_in_ctx(
+            &ctx,
+            code_body,
+            &format!("search translator '{translator_label}' evaluation failed"),
+            translator_id,
+            opts.source_path.as_deref(),
+        )?;
+        Ok(())
+    })?;
+
+    lease.ctx().with(|ctx| -> Result<()> {
+        let run_detect: Function = ctx
+            .globals()
+            .get("__znRunDetectSearch")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znRunDetectSearch: {e}"))?;
+        run_detect
+            .call::<_, ()>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("detectSearch failed in '{translator_label}': {e}"))?;
+        Ok(())
+    })?;
+    drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+
+    let detected = lease.ctx().with(|ctx| -> Result<bool> {
+        let has_detect: Function = ctx
+            .globals()
+            .get("__znHasDetectedType")
+            .catch(&ctx)
+            .map_err(|e| anyhow!("missing __znHasDetectedType: {e}"))?;
+        has_detect
+            .call::<_, bool>(())
+            .catch(&ctx)
+            .map_err(|e| anyhow!("__znHasDetectedType failed: {e}"))
+    })?;
+
+    if detected {
+        lease.ctx().with(|ctx| -> Result<()> {
+            let run_do_search: Function = ctx
+                .globals()
+                .get("__znRunDoSearch")
+                .catch(&ctx)
+                .map_err(|e| anyhow!("missing __znRunDoSearch: {e}"))?;
+            run_do_search
+                .call::<_, ()>(())
+                .catch(&ctx)
+                .map_err(|e| anyhow!("doSearch failed in '{translator_label}': {e}"))?;
+            Ok(())
+        })?;
+        drain_quickjs_jobs(lease.rt(), lease.ctx())?;
+    }
+
+    let raw = collect_js_result(lease.ctx())?;
+    lease.mark_healthy();
+    let mut logs = raw.logs;
+    if let Some(err_msg) = raw.error {
+        if !err_msg.is_empty() {
+            logs.push(format!("translator error: {err_msg}"));
+        }
+    }
+
+    Ok(JsTranslatorResult {
+        translator_id: translator_id.to_owned(),
+        translator_label: translator_label.to_owned(),
+        detected_type: raw.detected_type,
+        items: raw.items,
+        choices: Vec::new(),
+        logs,
+    })
+}
+
+/// WebAssembly counterparts — QuickJS-NG execution is unavailable on `wasm32-unknown-unknown`.
+#[cfg(target_arch = "wasm32")]
+pub fn run_web_translator_with_options(
+    _source: &str,
+    _translator_id: &str,
+    translator_label: &str,
+    _url: &str,
+    _html: &str,
+    _opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    Err(anyhow!(
+        "QuickJS web translator execution is unavailable on wasm32 ('{translator_label}')"
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_import_translator_source(
+    _source: &str,
+    _translator_id: &str,
+    translator_label: &str,
+    _text: &str,
+    _opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    Err(anyhow!(
+        "QuickJS import translator execution is unavailable on wasm32 ('{translator_label}')"
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_export_translator_source(
+    _source: &str,
+    _translator_id: &str,
+    translator_label: &str,
+    _items: &[Value],
+    _opts: TranslatorRunOptions,
+) -> Result<JsExportResult> {
+    Err(anyhow!(
+        "QuickJS export translator execution is unavailable on wasm32 ('{translator_label}')"
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_search_translator_source(
+    _source: &str,
+    _translator_id: &str,
+    translator_label: &str,
+    _search_item: &Value,
+    _opts: TranslatorRunOptions,
+) -> Result<JsTranslatorResult> {
+    Err(anyhow!(
+        "QuickJS search translator execution is unavailable on wasm32 ('{translator_label}')"
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
+    for _ in 0..MAX_PENDING_JOBS {
+        if !rt.is_job_pending() {
+            break;
+        }
+        match rt.execute_pending_job() {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(_) => {
+                // Record the uncaught async exception into the session log rather than
+                // discarding any items already completed before the rejection.
+                let _ = ctx.with(|ctx| {
+                    let caught = ctx.catch();
+                    let msg = format!("{caught:?}");
+                    if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
+                        let _ = log_fn.call::<_, ()>((msg,));
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strips the leading `{ "translatorID": ... }` JSON metadata block from a Zotero `.js`
+/// translator file so QuickJS can evaluate the remaining JavaScript body cleanly.
 // ============================================================================
 // QuickJS bytecode for the sandbox prelude and translators (see `js_bytecode`)
 // ============================================================================
@@ -755,15 +2104,15 @@ fn prelude_key() -> String {
 }
 
 /// Bytecode for [`ZOTERO_SANDBOX_PRELUDE_JS`], resolved once per process: shipped
-/// `_prelude.qbc` beside the translator, then the cache folder, then compiled in-process (and
+/// `_prelude.qbc` in the translators folder, then the cache folder, then compiled in-process (and
 /// cached). `None` means "use the source".
 #[cfg(not(target_arch = "wasm32"))]
-fn prelude_bytecode(js_path: Option<&Path>) -> Option<&'static Vec<u8>> {
+fn prelude_bytecode(translators_dir: Option<&Path>) -> Option<&'static Vec<u8>> {
     static PRELUDE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     PRELUDE
         .get_or_init(|| {
             let key = prelude_key();
-            if let Some(dir) = js_path.and_then(Path::parent) {
+            if let Some(dir) = translators_dir {
                 if let Some(bc) = js_bytecode::read_valid(&dir.join(PRELUDE_BYTECODE_FILE), &key) {
                     return Some(bc);
                 }
@@ -789,7 +2138,27 @@ fn prelude_bytecode(js_path: Option<&Path>) -> Option<&'static Vec<u8>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn translator_key(body: &str) -> String {
-    js_bytecode::cache_key(&[body.as_bytes()])
+    // The version tag invalidates bytecode of the bare body written before translators ran in
+    // their own function scope.
+    js_bytecode::cache_key(&[b"zinc-translator-scope-v1", body.as_bytes()])
+}
+
+/// The global script whose bytecode stands in for `__znLoadTranslatorCode(body)`: the body inside
+/// a zero-parameter function (its own scope, as `new Function` gives the source path), whose
+/// entry points are handed to the prelude.
+#[cfg(not(target_arch = "wasm32"))]
+fn scoped_translator_script(body: &str) -> String {
+    format!(
+        "__znSetRunEntry((function () {{\n{body}\nreturn {{\n\
+  detectWeb: typeof detectWeb === 'function' ? detectWeb : null,\n\
+  doWeb: typeof doWeb === 'function' ? doWeb : null,\n\
+  detectImport: typeof detectImport === 'function' ? detectImport : null,\n\
+  doImport: typeof doImport === 'function' ? doImport : null,\n\
+  doExport: typeof doExport === 'function' ? doExport : null,\n\
+  detectSearch: typeof detectSearch === 'function' ? detectSearch : null,\n\
+  doSearch: typeof doSearch === 'function' ? doSearch : null\n\
+}};\n}})());\n"
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -827,7 +2196,9 @@ fn load_translator_bytecode(
         let _ = std::thread::Builder::new()
             .name("zn-translator-bytecode".to_owned())
             .spawn(move || {
-                if let Ok(bc) = js_bytecode::compile_global_script(&body, "translator.js") {
+                if let Ok(bc) =
+                    js_bytecode::compile_global_script(&scoped_translator_script(&body), "translator.js")
+                {
                     let _ = js_bytecode::write_file_atomic(&file, &translator_key(&body), &bc);
                 }
             });
@@ -924,74 +2295,12 @@ pub fn precompile_vendor_js(vendor_dir: &Path) -> Result<String> {
 fn compile_one_translator(path: &Path) -> Result<u64> {
     let source = std::fs::read_to_string(path)?;
     let body = strip_translator_header(&source);
-    let bc = js_bytecode::compile_global_script(body, "translator.js")?;
+    let bc = js_bytecode::compile_global_script(&scoped_translator_script(body), "translator.js")?;
     let out = js_bytecode::shipped_path(path);
     js_bytecode::write_file_atomic(&out, &translator_key(body), &bc)?;
     Ok(bc.len() as u64)
 }
 
-/// WebAssembly counterpart for [`run_web_translator_source_at`] (the path is ignored).
-#[cfg(target_arch = "wasm32")]
-pub fn run_web_translator_source_at(
-    source: &str,
-    translator_id: &str,
-    translator_label: &str,
-    url: &str,
-    html: &str,
-    allow_network: bool,
-    _js_path: Option<&std::path::Path>,
-) -> Result<JsTranslatorResult> {
-    run_web_translator_source(source, translator_id, translator_label, url, html, allow_network)
-}
-
-/// WebAssembly counterpart for [`run_web_translator_source`].
-/// QuickJS-NG execution is unavailable on `wasm32-unknown-unknown`.
-#[cfg(target_arch = "wasm32")]
-pub fn run_web_translator_source(
-    _source: &str,
-    _translator_id: &str,
-    translator_label: &str,
-    _url: &str,
-    _html: &str,
-    _allow_network: bool,
-) -> Result<JsTranslatorResult> {
-    Err(anyhow!(
-        "QuickJS web translator execution is unavailable on wasm32 ('{translator_label}')"
-    ))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
-    // `Ctx::drain_jobs` runs the queue until it is empty and stops at the first job that throws;
-    // calling it again continues with the rest. Each failed job is recorded and draining goes on,
-    // so items completed before an async rejection are kept. Runaway job chains are cut off by
-    // the interrupt handler (`TRANSLATOR_EXEC_TIMEOUT`), which makes every later job throw.
-    for _ in 0..MAX_PENDING_JOBS {
-        if !rt.is_job_pending() {
-            break;
-        }
-        let done = ctx.with(|ctx| match ctx.drain_jobs() {
-            Ok(()) => true,
-            Err(err) => {
-                let msg = match err.into_value(&ctx) {
-                    Ok(caught) => format!("{caught:?}"),
-                    Err(e) => format!("{e}"),
-                };
-                if let Ok(log_fn) = ctx.globals().get::<_, Function>("__znRecordAsyncError") {
-                    let _ = log_fn.call::<_, ()>((msg,));
-                }
-                false
-            }
-        });
-        if done {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Strips the leading `{ "translatorID": ... }` JSON metadata block from a Zotero `.js`
-/// translator file so QuickJS can evaluate the remaining JavaScript body cleanly.
 #[cfg(not(target_arch = "wasm32"))]
 fn strip_translator_header(source: &str) -> &str {
     let trimmed = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
@@ -1006,13 +2315,33 @@ fn strip_translator_header(source: &str) -> &str {
 // Pure-Rust Fast Embedded Metadata Extractor (HighWire / Dublin Core / OG)
 // ============================================================================
 
-/// Fast, zero-JS fallback extractor for HighWire/Google Scholar `citation_*`,
-/// Dublin Core `DC.*`/`dcterms.*`, OpenGraph `og:*`/`article:*`, standard meta tags,
-/// and `<title>`.
+/// Fast, zero-JS fallback extractor combining:
+/// 1. HighWire / Google Scholar `citation_*`, PRISM, Dublin Core `DC.*`, OpenGraph `og:*`, `<title>`
+/// 2. Schema.org JSON-LD (`<script type="application/ld+json">`)
+/// 3. COinS / OpenURL KEV (`<span class="Z3988" title="...">`)
+/// 4. URL-embedded scholarly identifiers (DOI, arXiv, PMID, PMCID)
 ///
 /// Returns `Some(item_json)` whenever a title or scholarly metadata is present, or
 /// `None` if the HTML has no extractable metadata at all.
 pub fn extract_embedded_metadata_fallback(url: &str, html: &str) -> Option<Value> {
+    let mut primary = extract_meta_tag_item(url, html);
+    let json_ld = extract_json_ld_metadata(url, html);
+    let coins = extract_coins_metadata(url, html);
+
+    for candidate in [json_ld, coins].into_iter().flatten() {
+        match &mut primary {
+            Some(base) => merge_item_metadata(base, candidate),
+            None => primary = Some(candidate),
+        }
+    }
+
+    if let Some(ref mut item) = primary {
+        apply_url_identifiers(item, url);
+    }
+    primary
+}
+
+fn extract_meta_tag_item(url: &str, html: &str) -> Option<Value> {
     let metas = extract_meta_tags(html);
     let page_title = extract_html_title(html);
     let canonical_url = extract_canonical_link(html);
@@ -1600,6 +2929,15 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         doc: null,
         detectedType: null,
         items: [],
+        choices: [],
+        selectedKeys: null,
+        ioBuffer: "",
+        ioPos: 0,
+        exportItems: [],
+        exportCollections: [],
+        exportOutput: "",
+        displayOptions: {},
+        searchItem: null,
         logs: [],
         error: null,
         doneCalled: false,
@@ -1622,6 +2960,57 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.exports = {};
+
+    if (typeof global.TextEncoder !== "function") {
+        global.TextEncoder = class TextEncoder {
+            encode(input) {
+                const str = String(input == null ? "" : input);
+                const bytes = [];
+                for (let i = 0; i < str.length; i++) {
+                    let cp = str.charCodeAt(i);
+                    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+                        const lo = str.charCodeAt(++i);
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    }
+                    if (cp < 0x80) bytes.push(cp);
+                    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+                    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                }
+                return new Uint8Array(bytes);
+            }
+        };
+    }
+    if (typeof global.TextDecoder !== "function") {
+        global.TextDecoder = class TextDecoder {
+            constructor(label) { this.encoding = (label || "utf-8").toLowerCase(); }
+            decode(buf) {
+                if (!buf) return "";
+                const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf);
+                if (this.encoding.indexOf("iso-8859-1") !== -1 || this.encoding.indexOf("latin") !== -1) {
+                    let s = "";
+                    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+                    return s;
+                }
+                let out = "", i = 0;
+                while (i < u8.length) {
+                    const b0 = u8[i++];
+                    if (b0 < 0x80) out += String.fromCharCode(b0);
+                    else if ((b0 & 0xe0) === 0xc0 && i < u8.length) {
+                        out += String.fromCharCode(((b0 & 0x1f) << 6) | (u8[i++] & 0x3f));
+                    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < u8.length) {
+                        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f));
+                    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < u8.length) {
+                        const cp = ((b0 & 0x07) << 18) | ((u8[i++] & 0x3f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f);
+                        out += String.fromCodePoint(cp);
+                    } else {
+                        out += "\ufffd";
+                    }
+                }
+                return out;
+            }
+        };
+    }
 
     // ---------------- Base64 helpers ----------------
     const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
@@ -1947,6 +3336,8 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         get nodeValue() { return this._value; }
         set nodeValue(v) { this._value = v === null || v === undefined ? "" : String(v); }
+        get data() { return this._value || ""; }
+        set data(v) { this._value = v === null || v === undefined ? "" : String(v); }
         get textContent() {
             if (this.nodeType === 3 || this.nodeType === 2 || this.nodeType === 8) {
                 return this._value || "";
@@ -1988,7 +3379,19 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             return out;
         }
         set innerText(v) { this.textContent = v; }
+        _coerceNode(item) {
+            if (item && typeof item === "object" && typeof item.nodeType === "number") return item;
+            const doc = this.ownerDocument || (this.nodeType === 9 ? this : null);
+            const t = new Node(3, "#text", doc);
+            t._value = String(item);
+            return t;
+        }
         appendChild(child) {
+            if (child && child.nodeType === 11) {
+                const kids = child.childNodes.slice();
+                for (let i = 0; i < kids.length; i++) this.appendChild(kids[i]);
+                return child;
+            }
             if (child.parentNode) child.parentNode.removeChild(child);
             child.parentNode = this;
             this.childNodes.push(child);
@@ -1996,12 +3399,49 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         insertBefore(newNode, refNode) {
             if (!refNode) return this.appendChild(newNode);
+            if (newNode && newNode.nodeType === 11) {
+                const kids = newNode.childNodes.slice();
+                for (let i = 0; i < kids.length; i++) this.insertBefore(kids[i], refNode);
+                return newNode;
+            }
             if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
             const idx = this.childNodes.indexOf(refNode);
             if (idx === -1) return this.appendChild(newNode);
             newNode.parentNode = this;
             this.childNodes.splice(idx, 0, newNode);
             return newNode;
+        }
+        append() {
+            for (let i = 0; i < arguments.length; i++) {
+                this.appendChild(this._coerceNode(arguments[i]));
+            }
+        }
+        prepend() {
+            const first = this.firstChild;
+            for (let i = 0; i < arguments.length; i++) {
+                this.insertBefore(this._coerceNode(arguments[i]), first);
+            }
+        }
+        before() {
+            if (!this.parentNode) return;
+            for (let i = 0; i < arguments.length; i++) {
+                this.parentNode.insertBefore(this._coerceNode(arguments[i]), this);
+            }
+        }
+        after() {
+            if (!this.parentNode) return;
+            const ref = this.nextSibling;
+            for (let i = 0; i < arguments.length; i++) {
+                this.parentNode.insertBefore(this._coerceNode(arguments[i]), ref);
+            }
+        }
+        replaceWith() {
+            const parent = this.parentNode;
+            if (!parent) return;
+            for (let i = 0; i < arguments.length; i++) {
+                parent.insertBefore(this._coerceNode(arguments[i]), this);
+            }
+            parent.removeChild(this);
         }
         removeChild(child) {
             const idx = this.childNodes.indexOf(child);
@@ -2013,6 +3453,9 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
         remove() {
             if (this.parentNode) this.parentNode.removeChild(this);
+        }
+        hasChildNodes() {
+            return this.childNodes.length > 0;
         }
         contains(other) {
             let cur = other;
@@ -2045,36 +3488,93 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.Node = Node;
 
     class AttrNode extends Node {
-        constructor(name, value, ownerElement) {
+        constructor(name, value, ownerElement, explicitNs) {
             super(2, name, ownerElement ? ownerElement.ownerDocument : null);
             this.name = name;
             this._value = String(value);
             this.ownerElement = ownerElement || null;
+            const colon = name.indexOf(":");
+            if (name === "xmlns") {
+                this.prefix = null;
+                this.localName = "xmlns";
+                this.namespaceURI = "http://www.w3.org/2000/xmlns/";
+            } else if (colon >= 0) {
+                this.prefix = name.slice(0, colon);
+                this.localName = name.slice(colon + 1);
+                if (this.prefix === "xmlns") {
+                    this.namespaceURI = "http://www.w3.org/2000/xmlns/";
+                } else if (this.prefix === "xml") {
+                    this.namespaceURI = "http://www.w3.org/XML/1998/namespace";
+                } else if (explicitNs !== undefined) {
+                    this.namespaceURI = explicitNs;
+                } else {
+                    this.namespaceURI = ownerElement ? ownerElement.lookupNamespaceURI(this.prefix) : null;
+                }
+            } else {
+                this.prefix = null;
+                this.localName = name;
+                this.namespaceURI = explicitNs !== undefined ? explicitNs : null;
+            }
         }
         get value() { return this._value; }
         set value(v) { this._value = String(v); }
     }
 
     class Element extends Node {
-        constructor(rawTag, ownerDocument, isXml) {
+        constructor(rawTag, ownerDocument, isXml, explicitNs) {
             const cleanTag = String(rawTag || "div");
             const colon = cleanTag.indexOf(":");
-            const local = (colon >= 0 ? cleanTag.slice(colon + 1) : cleanTag).toLowerCase();
+            const prefix = colon >= 0 ? cleanTag.slice(0, colon) : null;
+            const rawLocal = colon >= 0 ? cleanTag.slice(colon + 1) : cleanTag;
+            const local = isXml ? rawLocal : rawLocal.toLowerCase();
             const nodeName = isXml ? cleanTag : cleanTag.toUpperCase();
             super(1, nodeName, ownerDocument);
             this._rawTag = cleanTag;
             this._isXml = !!isXml;
             this.tagName = nodeName;
+            this.prefix = prefix;
             this.localName = local;
-            this.namespaceURI = isXml ? null : "http://www.w3.org/1999/xhtml";
+            this._explicitNs = explicitNs !== undefined ? explicitNs : null;
             this._attrs = Object.create(null);
+            this._attrNs = Object.create(null);
             this._classList = null;
+        }
+        get namespaceURI() {
+            if (this._explicitNs !== null) return this._explicitNs;
+            if (!this._isXml) return "http://www.w3.org/1999/xhtml";
+            return this.lookupNamespaceURI(this.prefix);
+        }
+        set namespaceURI(v) {
+            this._explicitNs = v === undefined ? null : v;
+        }
+        lookupNamespaceURI(prefix) {
+            if (prefix === "xml") return "http://www.w3.org/XML/1998/namespace";
+            if (prefix === "xmlns") return "http://www.w3.org/2000/xmlns/";
+            let cur = this;
+            while (cur && cur.nodeType === 1) {
+                if (!prefix) {
+                    if (Object.prototype.hasOwnProperty.call(cur._attrs, "xmlns")) {
+                        return cur._attrs["xmlns"] || null;
+                    }
+                    if (cur._explicitNs && !cur.prefix) return cur._explicitNs;
+                } else {
+                    const attrKey = "xmlns:" + prefix;
+                    if (Object.prototype.hasOwnProperty.call(cur._attrs, attrKey)) {
+                        return cur._attrs[attrKey] || null;
+                    }
+                    if (cur._explicitNs && cur.prefix === prefix) return cur._explicitNs;
+                }
+                cur = cur.parentNode;
+            }
+            return null;
         }
         getAttribute(name) {
             const key = this._isXml ? String(name) : String(name).toLowerCase();
             if (Object.prototype.hasOwnProperty.call(this._attrs, key)) return this._attrs[key];
-            const lower = String(name).toLowerCase();
-            if (Object.prototype.hasOwnProperty.call(this._attrs, lower)) return this._attrs[lower];
+            if (!this._isXml) {
+                const lower = String(name).toLowerCase();
+                if (Object.prototype.hasOwnProperty.call(this._attrs, lower)) return this._attrs[lower];
+            }
             return null;
         }
         setAttribute(name, val) {
@@ -2087,12 +3587,99 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         removeAttribute(name) {
             const key = this._isXml ? String(name) : String(name).toLowerCase();
             delete this._attrs[key];
+            delete this._attrNs[key];
+        }
+        getAttributeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = null;
+                if (Object.prototype.hasOwnProperty.call(this._attrNs, k)) attrNs = this._attrNs[k];
+                else if (k === "xmlns" || pref === "xmlns") attrNs = "http://www.w3.org/2000/xmlns/";
+                else if (pref === "xml") attrNs = "http://www.w3.org/XML/1998/namespace";
+                else if (pref) attrNs = this.lookupNamespaceURI(pref);
+                if (attrNs === wantNs) return this._attrs[k];
+            }
+            return null;
+        }
+        hasAttributeNS(ns, localName) {
+            return this.getAttributeNS(ns, localName) !== null;
+        }
+        setAttributeNS(ns, qualifiedName, val) {
+            const key = String(qualifiedName);
+            this._attrs[key] = String(val);
+            this._attrNs[key] = ns || null;
+        }
+        removeAttributeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = Object.prototype.hasOwnProperty.call(this._attrNs, k)
+                    ? this._attrNs[k]
+                    : (pref ? this.lookupNamespaceURI(pref) : null);
+                if (attrNs === wantNs) {
+                    delete this._attrs[k];
+                    delete this._attrNs[k];
+                    return;
+                }
+            }
+        }
+        getAttributeNode(name) {
+            const key = this._isXml ? String(name) : String(name).toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(this._attrs, key)) {
+                return new AttrNode(
+                    key,
+                    this._attrs[key],
+                    this,
+                    Object.prototype.hasOwnProperty.call(this._attrNs, key) ? this._attrNs[key] : undefined
+                );
+            }
+            return null;
+        }
+        getAttributeNodeNS(ns, localName) {
+            const wantNs = ns || null;
+            const wantLocal = String(localName);
+            for (const k of Object.keys(this._attrs)) {
+                const colon = k.indexOf(":");
+                const pref = colon >= 0 ? k.slice(0, colon) : null;
+                const loc = colon >= 0 ? k.slice(colon + 1) : k;
+                if (loc !== wantLocal) continue;
+                let attrNs = null;
+                if (Object.prototype.hasOwnProperty.call(this._attrNs, k)) attrNs = this._attrNs[k];
+                else if (k === "xmlns" || pref === "xmlns") attrNs = "http://www.w3.org/2000/xmlns/";
+                else if (pref === "xml") attrNs = "http://www.w3.org/XML/1998/namespace";
+                else if (pref) attrNs = this.lookupNamespaceURI(pref);
+                if (attrNs === wantNs) {
+                    return new AttrNode(k, this._attrs[k], this, attrNs);
+                }
+            }
+            return null;
+        }
+        removeAttributeNode(attr) {
+            if (attr && attr.name) {
+                delete this._attrs[attr.name];
+                delete this._attrNs[attr.name];
+            }
+            return attr;
         }
         getAttributeNames() {
             return Object.keys(this._attrs);
         }
         get attributes() {
-            return Object.keys(this._attrs).map(k => ({ name: k, value: this._attrs[k], nodeName: k, nodeValue: this._attrs[k] }));
+            return Object.keys(this._attrs).map(k => new AttrNode(
+                k,
+                this._attrs[k],
+                this,
+                Object.prototype.hasOwnProperty.call(this._attrNs, k) ? this._attrNs[k] : undefined
+            ));
         }
         get id() { return this.getAttribute("id") || ""; }
         set id(v) { this.setAttribute("id", v); }
@@ -2123,6 +3710,55 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         get lang() { return this.getAttribute("lang") || ""; }
         get type() { return this.getAttribute("type") || ""; }
         get title() { return this.getAttribute("title") || ""; }
+        get style() {
+            const el = this;
+            function parseStyle() {
+                const map = Object.create(null);
+                const raw = el.getAttribute("style") || "";
+                const parts = raw.split(";");
+                for (let i = 0; i < parts.length; i++) {
+                    const idx = parts[i].indexOf(":");
+                    if (idx === -1) continue;
+                    const k = parts[i].slice(0, idx).trim().toLowerCase();
+                    const v = parts[i].slice(idx + 1).trim();
+                    if (k) map[k] = v;
+                }
+                return map;
+            }
+            function writeStyle(map) {
+                const out = [];
+                for (const k of Object.keys(map)) {
+                    if (map[k] !== "" && map[k] !== null && map[k] !== undefined) {
+                        out.push(k + ": " + map[k]);
+                    }
+                }
+                if (out.length) el.setAttribute("style", out.join("; ") + ";");
+                else el.removeAttribute("style");
+            }
+            function toKebab(prop) {
+                return String(prop).replace(/[A-Z]/g, m => "-" + m.toLowerCase());
+            }
+            return new Proxy({}, {
+                get: function(_t, prop) {
+                    if (prop === "cssText") return el.getAttribute("style") || "";
+                    if (prop === "getPropertyValue") return function(p) { return parseStyle()[String(p).toLowerCase()] || ""; };
+                    if (prop === "setProperty") return function(p, v) { const m = parseStyle(); m[String(p).toLowerCase()] = String(v); writeStyle(m); };
+                    if (prop === "removeProperty") return function(p) { const m = parseStyle(); const old = m[String(p).toLowerCase()] || ""; delete m[String(p).toLowerCase()]; writeStyle(m); return old; };
+                    if (typeof prop !== "string") return undefined;
+                    return parseStyle()[toKebab(prop)] || "";
+                },
+                set: function(_t, prop, val) {
+                    if (prop === "cssText") { el.setAttribute("style", String(val || "")); return true; }
+                    if (typeof prop !== "string") return true;
+                    const m = parseStyle();
+                    const k = toKebab(prop);
+                    if (val === "" || val === null || val === undefined) delete m[k];
+                    else m[k] = String(val);
+                    writeStyle(m);
+                    return true;
+                }
+            });
+        }
         get dataset() {
             const out = {};
             for (const k of Object.keys(this._attrs)) {
@@ -2159,7 +3795,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
         getElementById(id) { return findById(this, id); }
         getElementsByTagName(tag) { return findByTagName(this, tag); }
-        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(ns, tag) { return findByTagNameNS(this, ns, tag); }
         getElementsByName(name) { return findByAttr(this, "name", name); }
         getElementsByClassName(cls) { return findByClassName(this, cls); }
     }
@@ -2177,6 +3813,25 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             this.documentElement = null;
             this.head = null;
             this.body = null;
+            this.implementation = {
+                createDocument: function(ns, qualifiedName) {
+                    const d = new Document("", true);
+                    if (qualifiedName) {
+                        const root = d.createElementNS(ns, qualifiedName);
+                        if (ns) {
+                            const colon = qualifiedName.indexOf(":");
+                            if (colon >= 0) root.setAttribute("xmlns:" + qualifiedName.slice(0, colon), ns);
+                            else root.setAttribute("xmlns", ns);
+                        }
+                        d.appendChild(root);
+                        d.documentElement = root;
+                    }
+                    return d;
+                },
+                createHTMLDocument: function(title) {
+                    return parseDocument("<html><head><title>" + escapeHtml(title || "") + "</title></head><body></body></html>", "", false, false);
+                }
+            };
         }
         get title() {
             const t = this.querySelector("title");
@@ -2190,17 +3845,45 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             if (t) t.textContent = String(v);
         }
+        lookupNamespaceURI(prefix) {
+            return this.documentElement ? this.documentElement.lookupNamespaceURI(prefix) : null;
+        }
+        createNSResolver(node) {
+            const target = node || this.documentElement || this;
+            return {
+                lookupNamespaceURI: function(prefix) {
+                    if (target && typeof target.lookupNamespaceURI === "function") {
+                        return target.lookupNamespaceURI(prefix);
+                    }
+                    return null;
+                }
+            };
+        }
         createElement(tag) { return new Element(tag, this, this._isXml); }
+        createElementNS(ns, qualifiedName) { return new Element(qualifiedName, this, true, ns || null); }
         createTextNode(text) {
             const n = new Node(3, "#text", this);
             n._value = String(text);
             return n;
         }
+        createComment(text) {
+            const n = new Node(8, "#comment", this);
+            n._value = String(text);
+            return n;
+        }
+        createDocumentFragment() {
+            return new Node(11, "#document-fragment", this);
+        }
+        importNode(node, deep) {
+            const copy = node.cloneNode(!!deep);
+            copy.ownerDocument = this;
+            return copy;
+        }
         querySelector(selector) { return querySelectorFirst(this, selector); }
         querySelectorAll(selector) { return querySelectorAllNodes(this, selector); }
         getElementById(id) { return findById(this, id); }
         getElementsByTagName(tag) { return findByTagName(this, tag); }
-        getElementsByTagNameNS(_ns, tag) { return findByTagName(this, tag); }
+        getElementsByTagNameNS(ns, tag) { return findByTagNameNS(this, ns, tag); }
         getElementsByName(name) { return findByAttr(this, "name", name); }
         getElementsByClassName(cls) { return findByClassName(this, cls); }
         evaluate(expr, contextNode, nsResolver, type, _result) {
@@ -2244,27 +3927,45 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     ]);
     const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
 
-    function serializeNode(node) {
+    function serializeNode(node, inheritedNs) {
         if (!node) return "";
         if (node.nodeType === 3) return escapeHtml(node._value || "");
         if (node.nodeType === 8) return "<!--" + (node._value || "") + "-->";
         if (node.nodeType === 1) {
             const tag = node._isXml ? node._rawTag : node.localName;
             let s = "<" + tag;
+            let nextInherited = inheritedNs || Object.create(null);
+            if (node._isXml) {
+                nextInherited = Object.assign(Object.create(null), nextInherited);
+                const elNs = node.namespaceURI || null;
+                const nsAttrKey = node.prefix ? ("xmlns:" + node.prefix) : "xmlns";
+                if (elNs && !Object.prototype.hasOwnProperty.call(node._attrs, nsAttrKey) && nextInherited[nsAttrKey] !== elNs) {
+                    s += " " + nsAttrKey + '="' + escapeHtml(elNs) + '"';
+                    nextInherited[nsAttrKey] = elNs;
+                }
+                for (const k of Object.keys(node._attrs)) {
+                    if (k === "xmlns" || k.startsWith("xmlns:")) {
+                        nextInherited[k] = node._attrs[k];
+                    }
+                }
+            }
             for (const k of Object.keys(node._attrs)) {
                 s += " " + k + '="' + escapeHtml(node._attrs[k]) + '"';
             }
             if (!node._isXml && VOID_TAGS.has(node.localName)) {
                 return s + ">";
             }
+            if (node._isXml && node.childNodes.length === 0) {
+                return s + "/>";
+            }
             s += ">";
             for (let i = 0; i < node.childNodes.length; i++) {
-                s += serializeNode(node.childNodes[i]);
+                s += serializeNode(node.childNodes[i], nextInherited);
             }
             return s + "</" + tag + ">";
         }
         let out = "";
-        for (let i = 0; i < node.childNodes.length; i++) out += serializeNode(node.childNodes[i]);
+        for (let i = 0; i < node.childNodes.length; i++) out += serializeNode(node.childNodes[i], inheritedNs);
         return out;
     }
 
@@ -2316,10 +4017,33 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 i = close;
                 continue;
             }
-            // DOCTYPE / XML PI / declarations
+            // DOCTYPE / XML PI / declarations (handle DOCTYPE internal subset [...])
             if (src[i + 1] === "!" || src[i + 1] === "?") {
-                const gt = src.indexOf(">", i + 2);
-                i = gt === -1 ? len : gt + 1;
+                if (src[i + 1] === "?" ) {
+                    const endPi = src.indexOf("?>", i + 2);
+                    i = endPi === -1 ? len : endPi + 2;
+                    continue;
+                }
+                let k = i + 2;
+                let inSubset = false;
+                let quote = null;
+                while (k < len) {
+                    const ch = src[k];
+                    if (quote) {
+                        if (ch === quote) quote = null;
+                    } else if (ch === '"' || ch === "'") {
+                        quote = ch;
+                    } else if (ch === "[") {
+                        inSubset = true;
+                    } else if (ch === "]") {
+                        inSubset = false;
+                    } else if (ch === ">" && !inSubset) {
+                        k++;
+                        break;
+                    }
+                    k++;
+                }
+                i = k;
                 continue;
             }
             // Closing tag: </tag>
@@ -2327,11 +4051,23 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 const gt = src.indexOf(">", i + 2);
                 const rawClose = src.slice(i + 2, gt === -1 ? len : gt).trim();
                 const closeLower = rawClose.toLowerCase();
-                for (let s = stack.length - 1; s >= 1; s--) {
-                    const el = stack[s];
-                    if (el._rawTag.toLowerCase() === closeLower || el.localName === closeLower) {
-                        stack.length = s;
-                        break;
+                let matched = false;
+                if (isXml) {
+                    for (let s = stack.length - 1; s >= 1; s--) {
+                        if (stack[s]._rawTag === rawClose) {
+                            stack.length = s;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (let s = stack.length - 1; s >= 1; s--) {
+                        const el = stack[s];
+                        if (el._rawTag.toLowerCase() === closeLower || el.localName.toLowerCase() === closeLower) {
+                            stack.length = s;
+                            break;
+                        }
                     }
                 }
                 i = gt === -1 ? len : gt + 1;
@@ -2339,7 +4075,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             // Opening tag: <tag ...>
             let j = i + 1;
-            while (j < len && /[A-Za-z0-9_:\-]/.test(src[j])) j++;
+            while (j < len && /[A-Za-z0-9_:\-.]/.test(src[j])) j++;
             if (j === i + 1) {
                 // Lone '<' not starting a tag
                 const tn = doc.createTextNode("<");
@@ -2393,6 +4129,24 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
 
             stack[stack.length - 1].appendChild(el);
+            if (isXml) {
+                // Freeze element and attribute namespaceURIs at parse time per W3C DOM spec
+                // so mutations (e.g. RDFParser removing xmlns:* attributes) do not erase namespaces.
+                el._explicitNs = el.lookupNamespaceURI(el.prefix);
+                for (const ak of Object.keys(el._attrs)) {
+                    const ac = ak.indexOf(":");
+                    if (ak === "xmlns") {
+                        el._attrNs[ak] = "http://www.w3.org/2000/xmlns/";
+                    } else if (ac >= 0) {
+                        const ap = ak.slice(0, ac);
+                        if (ap === "xmlns") el._attrNs[ak] = "http://www.w3.org/2000/xmlns/";
+                        else if (ap === "xml") el._attrNs[ak] = "http://www.w3.org/XML/1998/namespace";
+                        else el._attrNs[ak] = el.lookupNamespaceURI(ap);
+                    } else {
+                        el._attrNs[ak] = null;
+                    }
+                }
+            }
             i = j;
 
             if (!selfClosing && (isXml || !VOID_TAGS.has(lowerTag))) {
@@ -2492,10 +4246,30 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     }
 
     function findByTagName(root, tag) {
-        const want = String(tag || "").toLowerCase();
+        const raw = String(tag || "");
+        const wantLower = raw.toLowerCase();
+        const isXml = !!(root && (root._isXml || (root.ownerDocument && root.ownerDocument._isXml)));
         const out = [];
         walkElements(root, el => {
-            if (want === "*" || el.localName === want || el._rawTag.toLowerCase() === want) out.push(el);
+            if (raw === "*") {
+                out.push(el);
+            } else if (isXml) {
+                if (el._rawTag === raw || el.localName === raw) out.push(el);
+            } else {
+                if (el.localName === wantLower || el._rawTag.toLowerCase() === wantLower) out.push(el);
+            }
+        });
+        return out;
+    }
+
+    function findByTagNameNS(root, ns, localName) {
+        const wantNs = ns === undefined || ns === "" ? null : ns;
+        const wantLocal = String(localName || "*");
+        const out = [];
+        walkElements(root, el => {
+            const nsOk = wantNs === "*" || el.namespaceURI === wantNs;
+            const localOk = wantLocal === "*" || el.localName === wantLocal || (!el._isXml && el.localName === wantLocal.toLowerCase());
+            if (nsOk && localOk) out.push(el);
         });
         return out;
     }
@@ -2673,7 +4447,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
 
     function matchesCompound(el, spec) {
         if (!el || el.nodeType !== 1) return false;
-        if (spec.tag !== null && el.localName !== spec.tag && el._rawTag.toLowerCase() !== spec.tag) return false;
+        if (spec.tag !== null && el.localName.toLowerCase() !== spec.tag && el._rawTag.toLowerCase() !== spec.tag) return false;
         if (spec.id !== null && el.getAttribute("id") !== spec.id) return false;
         for (let i = 0; i < spec.classes.length; i++) {
             if (!el.classList.contains(spec.classes[i])) return false;
@@ -2921,68 +4695,137 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         return parts;
     }
 
-    function evalXPathScalar(expr, node) {
+    function resolveNsPrefix(nsResolver, prefix) {
+        if (!prefix || !nsResolver) return null;
+        if (typeof nsResolver === "function") return nsResolver(prefix) || null;
+        if (typeof nsResolver.lookupNamespaceURI === "function") return nsResolver.lookupNamespaceURI(prefix) || null;
+        return nsResolver[prefix] || null;
+    }
+
+    function getAttrWithNs(node, attrExpr, nsResolver) {
+        if (!node || node.nodeType !== 1) return null;
+        const colon = attrExpr.indexOf(":");
+        if (colon >= 0) {
+            const pref = attrExpr.slice(0, colon);
+            const loc = attrExpr.slice(colon + 1);
+            const uri = resolveNsPrefix(nsResolver, pref);
+            if (uri) return node.getAttributeNS(uri, loc);
+            if (pref === "xml") return node.getAttributeNS("http://www.w3.org/XML/1998/namespace", loc);
+        }
+        return node.getAttribute(attrExpr);
+    }
+
+    function evalXPathValues(expr, node, index1, total, nsResolver) {
         const e = expr.trim();
         if ((e.startsWith('"') && e.endsWith('"')) || (e.startsWith("'") && e.endsWith("'"))) {
-            return e.slice(1, -1);
+            return { kind: "string", value: e.slice(1, -1) };
         }
-        if (/^-?\d+(?:\.\d+)?$/.test(e)) return Number(e);
-        if (e === "." || e === "text()") return node.textContent || "";
-        if (e === "local-name()") return node.localName || "";
-        if (e === "name()") return node.nodeName || "";
+        if (/^-?\d+(?:\.\d+)?$/.test(e)) return { kind: "number", value: Number(e) };
+        if (e === "position()") return { kind: "number", value: index1 || 1 };
+        if (e === "last()") return { kind: "number", value: total || 1 };
+        if (e === "." || e === "text()") return { kind: "string", value: node.textContent || "" };
+        if (e === "local-name()") return { kind: "string", value: node.localName || "" };
+        if (e === "name()") return { kind: "string", value: node.nodeName || "" };
+        if (e === "namespace-uri()") return { kind: "string", value: node.namespaceURI || "" };
         if (e.startsWith("@")) {
-            if (node.nodeType !== 1) return "";
-            const v = node.getAttribute(e.slice(1));
-            return v === null ? "" : v;
+            const v = getAttrWithNs(node, e.slice(1), nsResolver);
+            return v === null ? { kind: "nodeset", nodes: [] } : { kind: "nodeset", nodes: [new AttrNode(e.slice(1), v, node)] };
         }
         const fnMatch = /^([a-zA-Z_-]+)\(([\s\S]*)\)$/.exec(e);
         if (fnMatch) {
             const fn = fnMatch[1];
             const args = splitTopLevel(fnMatch[2], ",");
+            if (fn === "local-name") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].localName || "") : "" };
+            }
+            if (fn === "name") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].nodeName || "") : "" };
+            }
+            if (fn === "namespace-uri") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [node];
+                return { kind: "string", value: sub.length ? (sub[0].namespaceURI || "") : "" };
+            }
+            if (fn === "count") {
+                const sub = args.length ? evalXPathBranch(node.ownerDocument || node, node, args[0], nsResolver) : [];
+                return { kind: "number", value: sub.length };
+            }
+            if (fn === "boolean") {
+                return { kind: "boolean", value: args.length ? evalXPathPredicate(args[0], node, index1, total, nsResolver) : false };
+            }
+            if (fn === "number") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "number", value: Number(s.trim()) };
+            }
             if (fn === "normalize-space") {
-                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
-                return s.trim().replace(/\s+/g, " ");
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "string", value: s.trim().replace(/\s+/g, " ") };
             }
             if (fn === "string-length") {
-                const s = args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
-                return s.length;
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return { kind: "number", value: s.length };
             }
             if (fn === "substring") {
-                const s = String(evalXPathScalar(args[0] || "''", node));
-                const start = Math.round(evalXPathMath(args[1] || "1", node)) - 1;
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const start = Math.round(evalXPathMath(args[1] || "1", node, index1, total, nsResolver)) - 1;
                 if (args.length >= 3) {
-                    const count = Math.round(evalXPathMath(args[2], node));
-                    return s.substr(Math.max(0, start), Math.max(0, count));
+                    const count = Math.round(evalXPathMath(args[2], node, index1, total, nsResolver));
+                    return { kind: "string", value: s.substr(Math.max(0, start), Math.max(0, count)) };
                 }
-                return s.slice(Math.max(0, start));
+                return { kind: "string", value: s.slice(Math.max(0, start)) };
+            }
+            if (fn === "substring-before") {
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const idx = s.indexOf(needle);
+                return { kind: "string", value: idx === -1 ? "" : s.slice(0, idx) };
+            }
+            if (fn === "substring-after") {
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const idx = s.indexOf(needle);
+                return { kind: "string", value: idx === -1 ? "" : s.slice(idx + needle.length) };
             }
             if (fn === "translate") {
-                const s = String(evalXPathScalar(args[0] || "''", node));
-                const from = String(evalXPathScalar(args[1] || "''", node));
-                const to = String(evalXPathScalar(args[2] || "''", node));
+                const s = String(evalXPathScalar(args[0] || "''", node, index1, total, nsResolver));
+                const from = String(evalXPathScalar(args[1] || "''", node, index1, total, nsResolver));
+                const to = String(evalXPathScalar(args[2] || "''", node, index1, total, nsResolver));
                 let out = "";
                 for (let k = 0; k < s.length; k++) {
                     const idx = from.indexOf(s[k]);
                     if (idx === -1) out += s[k];
                     else if (idx < to.length) out += to[idx];
                 }
-                return out;
+                return { kind: "string", value: out };
             }
             if (fn === "concat") {
-                return args.map(a => String(evalXPathScalar(a, node))).join("");
+                return { kind: "string", value: args.map(a => String(evalXPathScalar(a, node, index1, total, nsResolver))).join("") };
             }
             if (fn === "string") {
-                return args.length ? String(evalXPathScalar(args[0], node)) : (node.textContent || "");
+                return { kind: "string", value: args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "") };
             }
         }
-        // Fallback: evaluate relative XPath against node
-        const sub = evalXPathBranch(node.ownerDocument || node, node, e);
-        return sub.length ? (sub[0].textContent || "") : "";
+        // Fallback: evaluate relative XPath union against node
+        const branches = splitXPathUnion(e);
+        const nodes = [];
+        for (let b = 0; b < branches.length; b++) {
+            const sub = evalXPathBranch(node.ownerDocument || node, node, branches[b], nsResolver);
+            for (let k = 0; k < sub.length; k++) nodes.push(sub[k]);
+        }
+        return { kind: "nodeset", nodes: nodes };
     }
 
-    function evalXPathMath(expr, node) {
+    function evalXPathScalar(expr, node, index1, total, nsResolver) {
+        const res = evalXPathValues(expr, node, index1, total, nsResolver);
+        if (res.kind === "nodeset") {
+            return res.nodes.length ? (res.nodes[0].textContent || "") : "";
+        }
+        return res.value;
+    }
+
+    function evalXPathMath(expr, node, index1, total, nsResolver) {
         const e = expr.trim();
-        // Handle simple `a - b` or `a + b` outside parens
         let depth = 0, quote = null;
         for (let i = e.length - 1; i >= 1; i--) {
             const ch = e[i];
@@ -2991,33 +4834,81 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             if (ch === ")") depth++;
             else if (ch === "(") depth--;
             else if (depth === 0 && (ch === "+" || ch === "-")) {
-                const lhs = evalXPathMath(e.slice(0, i), node);
-                const rhs = evalXPathMath(e.slice(i + 1), node);
+                // Avoid splitting on '-' inside identifier/tag names like `following-sibling` or `string-length`
+                const prev = e[i - 1];
+                const next = e[i + 1];
+                if (ch === "-" && /[A-Za-z0-9_]/.test(prev) && /[A-Za-z_]/.test(next)) continue;
+                const lhs = evalXPathMath(e.slice(0, i), node, index1, total, nsResolver);
+                const rhs = evalXPathMath(e.slice(i + 1), node, index1, total, nsResolver);
                 return ch === "+" ? (lhs + rhs) : (lhs - rhs);
             }
         }
-        return Number(evalXPathScalar(e, node));
+        return Number(evalXPathScalar(e, node, index1, total, nsResolver));
     }
 
-    function evalXPathPredicate(pred, node, index1, total) {
+    function compareXPathValues(lhs, rhs, op) {
+        function cmpPair(a, b) {
+            if (op === "=") return String(a) === String(b);
+            if (op === "!=") return String(a) !== String(b);
+            const na = Number(a), nb = Number(b);
+            if (op === "<") return na < nb;
+            if (op === "<=") return na <= nb;
+            if (op === ">") return na > nb;
+            if (op === ">=") return na >= nb;
+            return false;
+        }
+        if (lhs.kind === "nodeset" && rhs.kind === "nodeset") {
+            for (let i = 0; i < lhs.nodes.length; i++) {
+                const a = lhs.nodes[i].textContent || "";
+                for (let j = 0; j < rhs.nodes.length; j++) {
+                    if (cmpPair(a, rhs.nodes[j].textContent || "")) return true;
+                }
+            }
+            return false;
+        }
+        if (lhs.kind === "nodeset") {
+            for (let i = 0; i < lhs.nodes.length; i++) {
+                if (cmpPair(lhs.nodes[i].textContent || "", rhs.value)) return true;
+            }
+            return false;
+        }
+        if (rhs.kind === "nodeset") {
+            for (let j = 0; j < rhs.nodes.length; j++) {
+                if (cmpPair(lhs.value, rhs.nodes[j].textContent || "")) return true;
+            }
+            return false;
+        }
+        return cmpPair(lhs.value, rhs.value);
+    }
+
+    function evalXPathPredicate(pred, node, index1, total, nsResolver) {
         const p = pred.trim();
         if (!p) return true;
         if (/^\d+$/.test(p)) return index1 === parseInt(p, 10);
         if (p === "last()") return index1 === total;
 
         const orParts = splitLogical(p, "or");
-        if (orParts.length > 1) return orParts.some(part => evalXPathPredicate(part, node, index1, total));
+        if (orParts.length > 1) return orParts.some(part => evalXPathPredicate(part, node, index1, total, nsResolver));
         const andParts = splitLogical(p, "and");
-        if (andParts.length > 1) return andParts.every(part => evalXPathPredicate(part, node, index1, total));
+        if (andParts.length > 1) return andParts.every(part => evalXPathPredicate(part, node, index1, total, nsResolver));
 
         if (p.startsWith("(") && p.endsWith(")")) {
-            return evalXPathPredicate(p.slice(1, -1), node, index1, total);
+            // Only strip outer parens if they match each other (not `(a) and (b)` which was already split, or `(a)=(b)`)
+            let d = 0, q = null, wrapsAll = true;
+            for (let i = 0; i < p.length - 1; i++) {
+                const ch = p[i];
+                if (q) { if (ch === q) q = null; continue; }
+                if (ch === '"' || ch === "'") { q = ch; continue; }
+                if (ch === "(") d++;
+                else if (ch === ")") { d--; if (d === 0) { wrapsAll = false; break; } }
+            }
+            if (wrapsAll) return evalXPathPredicate(p.slice(1, -1), node, index1, total, nsResolver);
         }
         if (/^not\(([\s\S]*)\)$/.test(p)) {
-            return !evalXPathPredicate(p.slice(4, -1), node, index1, total);
+            return !evalXPathPredicate(p.slice(4, -1), node, index1, total, nsResolver);
         }
 
-        // Comparison operators (=, !=) outside quotes/parens/brackets
+        // Comparison operators (=, !=, <=, >=, <, >) outside quotes/parens/brackets
         let depthParen = 0, depthBrack = 0, quote = null;
         for (let i = 0; i < p.length; i++) {
             const ch = p[i];
@@ -3028,15 +4919,16 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             else if (ch === "[") depthBrack++;
             else if (ch === "]") depthBrack--;
             else if (depthParen === 0 && depthBrack === 0) {
-                if (ch === "!" && p[i + 1] === "=") {
-                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
-                    const rhs = String(evalXPathScalar(p.slice(i + 2), node));
-                    return lhs !== rhs;
+                if ((ch === "!" || ch === "<" || ch === ">") && p[i + 1] === "=") {
+                    const op = ch + "=";
+                    const lhs = evalXPathValues(p.slice(0, i), node, index1, total, nsResolver);
+                    const rhs = evalXPathValues(p.slice(i + 2), node, index1, total, nsResolver);
+                    return compareXPathValues(lhs, rhs, op);
                 }
-                if (ch === "=") {
-                    const lhs = String(evalXPathScalar(p.slice(0, i), node));
-                    const rhs = String(evalXPathScalar(p.slice(i + 1), node));
-                    return lhs === rhs;
+                if (ch === "=" || ch === "<" || ch === ">") {
+                    const lhs = evalXPathValues(p.slice(0, i), node, index1, total, nsResolver);
+                    const rhs = evalXPathValues(p.slice(i + 1), node, index1, total, nsResolver);
+                    return compareXPathValues(lhs, rhs, ch);
                 }
             }
         }
@@ -3046,54 +4938,151 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             const fn = fnMatch[1];
             const args = splitTopLevel(fnMatch[2], ",");
             if (fn === "contains" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.indexOf(needle) !== -1;
             }
             if (fn === "starts-with" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.startsWith(needle);
             }
             if (fn === "ends-with" && args.length >= 2) {
-                const hay = String(evalXPathScalar(args[0], node));
-                const needle = String(evalXPathScalar(args[1], node));
+                const hay = String(evalXPathScalar(args[0], node, index1, total, nsResolver));
+                const needle = String(evalXPathScalar(args[1], node, index1, total, nsResolver));
                 return hay.endsWith(needle);
+            }
+            if (fn === "boolean") {
+                return args.length ? evalXPathPredicate(args[0], node, index1, total, nsResolver) : false;
+            }
+            if (fn === "string-length") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return s.length > 0;
+            }
+            if (fn === "normalize-space") {
+                const s = args.length ? String(evalXPathScalar(args[0], node, index1, total, nsResolver)) : (node.textContent || "");
+                return s.trim().length > 0;
             }
         }
 
         if (p.startsWith("@")) {
-            return node.nodeType === 1 && node.hasAttribute(p.slice(1));
+            return getAttrWithNs(node, p.slice(1), nsResolver) !== null;
         }
 
         // Nested sub-path existence test (e.g. `a[contains(@id, "Abstract")]`)
-        const matches = evalXPathBranch(node.ownerDocument || node, node, p);
+        const matches = evalXPathBranch(node.ownerDocument || node, node, p, nsResolver);
         return matches.length > 0;
     }
 
-    function matchesNodeTest(node, test) {
+    function matchesNodeTest(node, test, nsResolver, isXml) {
         if (test === "node()") return true;
         if (test === "text()") return node.nodeType === 3;
+        if (test === "comment()") return node.nodeType === 8;
         if (node.nodeType !== 1) return false;
         if (test === "*") return true;
         const colon = test.indexOf(":");
-        const local = (colon >= 0 ? test.slice(colon + 1) : test).toLowerCase();
-        return node.localName === local || node._rawTag.toLowerCase() === test.toLowerCase();
+        if (colon >= 0) {
+            const pref = test.slice(0, colon);
+            const loc = test.slice(colon + 1);
+            const resolvedUri = resolveNsPrefix(nsResolver, pref);
+            const localOk = loc === "*" || (isXml ? node.localName === loc : node.localName === loc.toLowerCase());
+            if (!localOk) return false;
+            if (resolvedUri !== null) {
+                return node.namespaceURI === resolvedUri;
+            }
+            return node.prefix === pref;
+        }
+        if (isXml) {
+            if (node.localName !== test) return false;
+            // In XPath 1.0 over XML, unprefixed name tests match elements in no namespace
+            return !node.namespaceURI;
+        }
+        const lower = test.toLowerCase();
+        return node.localName === lower || node._rawTag.toLowerCase() === lower;
     }
 
-    function evalXPathBranch(doc, contextNode, branch) {
+    function evalXPathBranch(doc, contextNode, branch, nsResolver) {
+        const isXml = !!(doc && doc._isXml);
         let expr = String(branch || "").trim();
-        let outerIdx = null;
-        const grouped = /^\(([\s\S]+)\)\[(\d+)\]$/.exec(expr);
-        if (grouped) {
-            expr = grouped[1].trim();
-            outerIdx = parseInt(grouped[2], 10);
-        }
-        const parsed = parseXPathSteps(expr);
-        let current = [parsed.fromRoot ? doc : contextNode];
+        let current;
+        let steps;
 
-        for (let s = 0; s < parsed.steps.length; s++) {
-            const step = parsed.steps[s];
+        if (expr.startsWith("(")) {
+            // XPath 1.0 FilterExpr: '(' Expr ')' Predicate* (('/' | '//') RelativeLocationPath)?
+            let depth = 0, quote = null, closeIdx = -1;
+            for (let i = 0; i < expr.length; i++) {
+                const ch = expr[i];
+                if (quote) { if (ch === quote) quote = null; continue; }
+                if (ch === '"' || ch === "'") { quote = ch; continue; }
+                if (ch === "(") depth++;
+                else if (ch === ")") {
+                    depth--;
+                    if (depth === 0) { closeIdx = i; break; }
+                }
+            }
+            if (closeIdx > 0) {
+                const inner = expr.slice(1, closeIdx).trim();
+                const innerBranches = splitXPathUnion(inner);
+                current = [];
+                const seenInner = new Set();
+                for (let b = 0; b < innerBranches.length; b++) {
+                    const matched = evalXPathBranch(doc, contextNode, innerBranches[b], nsResolver);
+                    for (let m = 0; m < matched.length; m++) {
+                        if (!seenInner.has(matched[m])) {
+                            seenInner.add(matched[m]);
+                            current.push(matched[m]);
+                        }
+                    }
+                }
+                let pos = closeIdx + 1;
+                while (pos < expr.length) {
+                    while (pos < expr.length && /\s/.test(expr[pos])) pos++;
+                    if (expr[pos] !== "[") break;
+                    let bd = 0, bq = null, endBr = -1;
+                    for (let j = pos; j < expr.length; j++) {
+                        const ch = expr[j];
+                        if (bq) { if (ch === bq) bq = null; continue; }
+                        if (ch === '"' || ch === "'") { bq = ch; continue; }
+                        if (ch === "[") bd++;
+                        else if (ch === "]") {
+                            bd--;
+                            if (bd === 0) { endBr = j; break; }
+                        }
+                    }
+                    if (endBr < 0) break;
+                    const pred = expr.slice(pos + 1, endBr);
+                    const total = current.length;
+                    const filtered = [];
+                    for (let ci = 0; ci < total; ci++) {
+                        if (evalXPathPredicate(pred, current[ci], ci + 1, total, nsResolver)) {
+                            filtered.push(current[ci]);
+                        }
+                    }
+                    current = filtered;
+                    pos = endBr + 1;
+                }
+                const rest = expr.slice(pos).trim();
+                if (!rest) {
+                    return current;
+                }
+                if (rest.startsWith("//")) {
+                    steps = parseXPathSteps("." + rest).steps;
+                } else if (rest.startsWith("/")) {
+                    steps = parseXPathSteps(rest.slice(1)).steps;
+                } else {
+                    steps = [];
+                }
+            }
+        }
+
+        if (current === undefined) {
+            const parsed = parseXPathSteps(expr);
+            current = [parsed.fromRoot ? doc : contextNode];
+            steps = parsed.steps;
+        }
+
+        for (let s = 0; s < steps.length; s++) {
+            const step = steps[s];
             const next = [];
             const seen = new Set();
 
@@ -3109,27 +5098,28 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     if (node.parentNode) candidates.push(node.parentNode);
                 } else if (step.axis === "self" || step.test === ".") {
                     candidates.push(node);
-                } else if (step.test.startsWith("@")) {
-                    const attrName = step.test.slice(1);
+                } else if (step.test.startsWith("@") || step.axis === "attribute") {
+                    const attrName = step.test.startsWith("@") ? step.test.slice(1) : step.test;
                     if (node.nodeType === 1) {
                         if (attrName === "*") {
                             for (const k of Object.keys(node._attrs)) {
+                                if (k === "xmlns" || k.startsWith("xmlns:")) continue;
                                 candidates.push(new AttrNode(k, node._attrs[k], node));
                             }
                         } else {
-                            const val = node.getAttribute(attrName);
+                            const val = getAttrWithNs(node, attrName, nsResolver);
                             if (val !== null) candidates.push(new AttrNode(attrName, val, node));
                         }
                     }
                 } else if (step.axis === "descendant" || step.axis === "descendant-or-self") {
                     const stack = [];
-                    if (step.axis === "descendant-or-self" && matchesNodeTest(node, step.test)) {
+                    if (step.axis === "descendant-or-self" && matchesNodeTest(node, step.test, nsResolver, isXml)) {
                         candidates.push(node);
                     }
                     for (let k = node.childNodes.length - 1; k >= 0; k--) stack.push(node.childNodes[k]);
                     while (stack.length) {
                         const cur = stack.pop();
-                        if (matchesNodeTest(cur, step.test)) candidates.push(cur);
+                        if (matchesNodeTest(cur, step.test, nsResolver, isXml)) candidates.push(cur);
                         if (cur.childNodes && cur.childNodes.length) {
                             for (let k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);
                         }
@@ -3137,26 +5127,26 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 } else if (step.axis === "following-sibling") {
                     let sib = node.nextSibling;
                     while (sib) {
-                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        if (matchesNodeTest(sib, step.test, nsResolver, isXml)) candidates.push(sib);
                         sib = sib.nextSibling;
                     }
                 } else if (step.axis === "preceding-sibling") {
                     let sib = node.previousSibling;
                     while (sib) {
-                        if (matchesNodeTest(sib, step.test)) candidates.push(sib);
+                        if (matchesNodeTest(sib, step.test, nsResolver, isXml)) candidates.push(sib);
                         sib = sib.previousSibling;
                     }
                 } else if (step.axis === "ancestor" || step.axis === "ancestor-or-self") {
                     let anc = step.axis === "ancestor-or-self" ? node : node.parentNode;
                     while (anc) {
-                        if (matchesNodeTest(anc, step.test)) candidates.push(anc);
+                        if (matchesNodeTest(anc, step.test, nsResolver, isXml)) candidates.push(anc);
                         anc = anc.parentNode;
                     }
                 } else {
                     // child axis
                     for (let k = 0; k < node.childNodes.length; k++) {
                         const child = node.childNodes[k];
-                        if (matchesNodeTest(child, step.test)) candidates.push(child);
+                        if (matchesNodeTest(child, step.test, nsResolver, isXml)) candidates.push(child);
                     }
                 }
 
@@ -3166,7 +5156,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     const total = candidates.length;
                     const filtered = [];
                     for (let ci = 0; ci < total; ci++) {
-                        if (evalXPathPredicate(pred, candidates[ci], ci + 1, total)) {
+                        if (evalXPathPredicate(pred, candidates[ci], ci + 1, total, nsResolver)) {
                             filtered.push(candidates[ci]);
                         }
                     }
@@ -3177,18 +5167,26 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             current = next;
         }
-        if (outerIdx !== null) {
-            return outerIdx >= 1 && outerIdx <= current.length ? [current[outerIdx - 1]] : [];
-        }
         return current;
     }
 
-    function evaluateXPath(doc, expr, contextNode, _nsResolver, resultType) {
-        const branches = splitXPathUnion(String(expr || ""));
+    function evaluateXPath(doc, expr, contextNode, nsResolver, resultType) {
+        const trimmed = String(expr || "").trim();
+        // Direct scalar/boolean/number XPath expressions (e.g. `count(...)`, `string(...)`, `local-name(...)`)
+        if (resultType === XPathResult.NUMBER_TYPE || resultType === XPathResult.STRING_TYPE || resultType === XPathResult.BOOLEAN_TYPE) {
+            const ctx = contextNode || doc;
+            if (resultType === XPathResult.BOOLEAN_TYPE) {
+                const bv = evalXPathPredicate(trimmed, ctx, 1, 1, nsResolver);
+                return { resultType, snapshotLength: 0, snapshotItem: () => null, iterateNext: () => null, singleNodeValue: null, stringValue: String(bv), numberValue: bv ? 1 : 0, booleanValue: bv };
+            }
+            const sv = evalXPathScalar(trimmed, ctx, 1, 1, nsResolver);
+            return { resultType, snapshotLength: 0, snapshotItem: () => null, iterateNext: () => null, singleNodeValue: null, stringValue: String(sv), numberValue: Number(sv), booleanValue: Boolean(sv) };
+        }
+        const branches = splitXPathUnion(trimmed);
         const nodes = [];
         const seen = new Set();
         for (let i = 0; i < branches.length; i++) {
-            const matched = evalXPathBranch(doc, contextNode || doc, branches[i]);
+            const matched = evalXPathBranch(doc, contextNode || doc, branches[i], nsResolver);
             for (let j = 0; j < matched.length; j++) {
                 if (!seen.has(matched[j])) {
                     seen.add(matched[j]);
@@ -3227,39 +5225,113 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     }
 
     function serializeCompletedItem(item) {
+        const allowedObjects = { attachments: 1, creators: 1, tags: 1, notes: 1, relations: 1, seeAlso: 1 };
         const out = {};
         for (const k of Object.keys(item)) {
             if (k.startsWith("_")) continue;
             const v = item[k];
-            if (typeof v === "function" || v === undefined) continue;
+            if (typeof v === "function" || v === undefined || v === null || v === false || v === "") continue;
             if (k === "attachments" && Array.isArray(v)) {
-                out.attachments = v.map(att => {
+                out.attachments = v.filter(Boolean).map(att => {
                     if (!att || typeof att !== "object") return att;
                     const clean = {};
                     for (const ak of Object.keys(att)) {
                         if (ak === "document") {
-                            clean.url = clean.url || (att.document && att.document.URL) || __state.url;
+                            clean.url = clean.url || (att.document && (att.document.documentURI || att.document.URL)) || __state.url;
                             clean.mimeType = clean.mimeType || "text/html";
                             continue;
                         }
                         if (typeof att[ak] !== "function" && att[ak] !== undefined) clean[ak] = att[ak];
                     }
+                    if (typeof clean.url === "string" && clean.url && __state.url) {
+                        clean.url = resolveUrl(clean.url, __state.url);
+                    }
                     return clean;
                 });
+            } else if (k === "creators" && Array.isArray(v)) {
+                out.creators = v.filter(c => c && (c.firstName || c.lastName || c.name));
             } else if (k === "tags" && Array.isArray(v)) {
-                out.tags = v.filter(Boolean).map(t => typeof t === "string" ? { tag: t } : t);
+                const seenTags = Object.create(null);
+                const cleanTags = [];
+                for (let i = 0; i < v.length; i++) {
+                    const t = v[i];
+                    if (!t) continue;
+                    const tagStr = typeof t === "string" ? t.trim() : (typeof t === "object" && (t.tag || t.name) ? String(t.tag || t.name).trim() : "");
+                    if (!tagStr || seenTags[tagStr]) continue;
+                    seenTags[tagStr] = true;
+                    if (typeof t === "object") {
+                        const copy = Object.assign({}, t);
+                        copy.tag = tagStr;
+                        delete copy.name;
+                        cleanTags.push(copy);
+                    } else {
+                        cleanTags.push({ tag: tagStr });
+                    }
+                }
+                out.tags = cleanTags;
+            } else if (k === "notes" && Array.isArray(v)) {
+                out.notes = v.filter(Boolean).map(n => typeof n === "object" ? n : { note: String(n) });
+            } else if (typeof v === "string") {
+                const trimmed = v.trim();
+                if (trimmed) out[k] = trimmed;
+            } else if (typeof v === "object" && !allowedObjects[k]) {
+                const s = String(v).trim();
+                if (s) out[k] = s;
             } else {
                 out[k] = v;
             }
         }
-        if (!out.libraryCatalog && __state.translatorLabel) {
-            out.libraryCatalog = __state.translatorLabel;
+        if (!out.creators) out.creators = [];
+        if (!out.tags) out.tags = [];
+        if (!out.notes) out.notes = [];
+        if (!out.attachments) out.attachments = [];
+        if (!out.seeAlso) out.seeAlso = [];
+
+        if (!out.itemType && __state.mode === "web") {
+            out.itemType = "webpage";
+        }
+
+        // Schema-driven base-field mapping (e.g. publicationTitle -> bookTitle/proceedingsTitle,
+        // publisher -> university/institution, type -> thesisType/reportType) using Zotero.ItemFields.
+        if (Zotero.ItemTypes && Zotero.ItemFields && out.itemType) {
+            const typeId = Zotero.ItemTypes.getID(out.itemType);
+            if (typeId) {
+                const keys = Object.keys(out);
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    if (k === "itemType" || k === "creators" || k === "tags" || k === "notes" || k === "attachments" || k === "seeAlso" || k === "relations") continue;
+                    const fieldId = Zotero.ItemFields.getID(k);
+                    if (!fieldId) continue;
+                    const mappedId = Zotero.ItemFields.getFieldIDFromTypeAndBase(typeId, fieldId);
+                    if (mappedId && Number(mappedId) !== Number(fieldId)) {
+                        const mappedName = Zotero.ItemFields.getName(mappedId);
+                        if (mappedName) {
+                            out[mappedName] = out[k];
+                            delete out[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (__state.mode === "web") {
+            if (out.libraryCatalog === undefined && out.itemType !== "webpage" && __state.translatorLabel) {
+                let valid = true;
+                if (Zotero.ItemTypes && Zotero.ItemFields) {
+                    const typeId = Zotero.ItemTypes.getID(out.itemType);
+                    const fieldId = Zotero.ItemFields.getID("libraryCatalog");
+                    if (typeId && fieldId && !Zotero.ItemFields.isValidForType(fieldId, typeId)) {
+                        valid = false;
+                    }
+                }
+                if (valid) out.libraryCatalog = __state.translatorLabel;
+            }
         }
         return out;
     }
 
     function ZoteroItem(itemType) {
-        this.itemType = itemType || "webpage";
+        this.itemType = itemType;
         this.creators = [];
         this.tags = [];
         this.notes = [];
@@ -3432,43 +5504,39 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
             return items;
         },
-        doGet: function(urls, done, onDone) {
+        doGet: function(urls, done, onDone, _dontDelete, headers) {
             const list = Array.isArray(urls) ? urls : [urls];
+            const hdrs = (headers && typeof headers === "object") ? headers : {};
             for (let i = 0; i < list.length; i++) {
                 const target = resolveUrl(list[i], __state.url);
-                const raw = JSON.parse(global.__zn_http_get(target));
+                const raw = JSON.parse(global.__zn_http_request(JSON.stringify({ method: "GET", url: target, headers: hdrs })));
                 if (!raw.ok) {
                     __log("ZU.doGet blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
                     continue;
                 }
                 if (typeof done === "function") {
-                    done(raw.body || "", { status: raw.status, responseText: raw.body || "", responseURL: raw.url || target }, raw.url || target);
+                    done(raw.body || "", makeXhrLike(raw, target), raw.url || target);
                 }
             }
             if (typeof onDone === "function") onDone();
         },
         doPost: function(url, body, done, headers) {
             const target = resolveUrl(url, __state.url);
-            let ct = "application/x-www-form-urlencoded";
-            if (headers && typeof headers === "object") {
-                for (const k of Object.keys(headers)) {
-                    if (k.toLowerCase() === "content-type") ct = headers[k];
-                }
-            }
-            const raw = JSON.parse(global.__zn_http_post(target, String(body || ""), ct));
+            const hdrs = Object.assign({ "Content-Type": "application/x-www-form-urlencoded" }, (headers && typeof headers === "object") ? headers : {});
+            const raw = JSON.parse(global.__zn_http_request(JSON.stringify({ method: "POST", url: target, body: String(body || ""), headers: hdrs })));
             if (!raw.ok) {
                 __log("ZU.doPost blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
                 return;
             }
             if (typeof done === "function") {
-                done(raw.body || "", { status: raw.status, responseText: raw.body || "", responseURL: raw.url || target }, raw.url || target);
+                done(raw.body || "", makeXhrLike(raw, target), raw.url || target);
             }
         },
         processDocuments: function(urls, processor, onDone, onError) {
             const list = Array.isArray(urls) ? urls : [urls];
             for (let i = 0; i < list.length; i++) {
                 const target = resolveUrl(list[i], __state.url);
-                const raw = JSON.parse(global.__zn_http_get(target));
+                const raw = JSON.parse(global.__zn_http_request(JSON.stringify({ method: "GET", url: target })));
                 if (!raw.ok) {
                     __log("ZU.processDocuments blocked/failed (" + target + "): " + (raw.error || ("HTTP " + raw.status)));
                     if (typeof onError === "function") onError(new Error(raw.error || "HTTP error"));
@@ -3482,7 +5550,26 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         XRegExp: function(pattern, flags) {
             return new RegExp(pattern, flags || "");
         },
-        parseContextObject: function() {},
+        parseContextObject: function(co, item) {
+            if (!co) return false;
+            const kev = typeof co === "string" ? co : String(co);
+            const parsed = JSON.parse(global.__zn_parse_context_object(kev));
+            if (!parsed || typeof parsed !== "object") return false;
+            if (item && typeof item === "object") {
+                for (const k of Object.keys(parsed)) {
+                    if (k === "creators" && Array.isArray(parsed.creators)) {
+                        if (!Array.isArray(item.creators)) item.creators = [];
+                        for (const c of parsed.creators) item.creators.push(c);
+                    } else if (k === "tags" || k === "attachments" || k === "notes" || k === "seeAlso") {
+                        if (!Array.isArray(item[k])) item[k] = [];
+                        for (const v of parsed[k]) item[k].push(v);
+                    } else if (parsed[k] !== undefined && parsed[k] !== null && parsed[k] !== "") {
+                        item[k] = parsed[k];
+                    }
+                }
+            }
+            return true;
+        },
         resolveURL: function(url, base) {
             return resolveUrl(url, base || __state.url);
         },
@@ -3490,7 +5577,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             if (!dateObj || typeof dateObj !== "object") return "";
             const y = dateObj.year !== undefined ? String(dateObj.year) : "";
             const m = dateObj.month !== undefined ? pad2(Number(dateObj.month) + 1) : "";
-            const d = dateObj.day !== undefined ? pad2(dateObj.day) : "";
+            const d = dateObj.day !== undefined ? pad2(Number(dateObj.day)) : "";
             if (iso || true) {
                 if (y && m && d) return y + "-" + m + "-" + d;
                 if (y && m) return y + "-" + m;
@@ -3516,6 +5603,49 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
     ZU.httpGet = ZU.doGet;
     ZU.httpPost = ZU.doPost;
+
+    function makeXhrLike(raw, target) {
+        const hdrs = (raw && raw.headers && typeof raw.headers === "object") ? raw.headers : {};
+        return {
+            status: raw.status || 0,
+            responseText: raw.body || "",
+            response: raw.body || "",
+            responseURL: raw.url || target,
+            getResponseHeader: function(name) {
+                if (!name) return null;
+                const k = String(name).toLowerCase();
+                return Object.prototype.hasOwnProperty.call(hdrs, k) ? hdrs[k] : null;
+            },
+            getAllResponseHeaders: function() {
+                return Object.keys(hdrs).map(k => k + ": " + hdrs[k]).join("\r\n");
+            },
+        };
+    }
+
+    function hydrateZoteroItem(rawObj) {
+        const item = new ZoteroItem((rawObj && rawObj.itemType) || "webpage");
+        if (rawObj && typeof rawObj === "object") {
+            for (const k of Object.keys(rawObj)) {
+                if (k === "complete") continue;
+                item[k] = rawObj[k];
+            }
+            if (!Array.isArray(item.creators)) item.creators = [];
+            if (!Array.isArray(item.tags)) item.tags = [];
+            if (!Array.isArray(item.notes)) item.notes = [];
+            if (!Array.isArray(item.attachments)) item.attachments = [];
+            if (!Array.isArray(item.seeAlso)) item.seeAlso = [];
+        }
+        return item;
+    }
+
+    function ZoteroCollection() {
+        this.type = "collection";
+        this.name = "";
+        this.children = [];
+    }
+    ZoteroCollection.prototype.complete = function() {
+        // Collections collected cleanly; translators complete items independently.
+    };
 
     // Built-in lightweight Embedded Metadata extractor (for sub-translator delegation)
     function extractEmbeddedItemJs(doc, url) {
@@ -3580,7 +5710,16 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 RDF: {
                     addStatement: function(subj, pred, obj) {
                         statements.push([subj, pred, obj]);
-                    }
+                    },
+                    getTargets: function(subj, pred) {
+                        return statements.filter(s => s[0] === subj && s[1] === pred).map(s => s[2]);
+                    },
+                    getSources: function(pred, obj) {
+                        return statements.filter(s => s[1] === pred && s[2] === obj).map(s => s[0]);
+                    },
+                    getArcsOut: function(subj) {
+                        return statements.filter(s => s[0] === subj).map(s => s[1]);
+                    },
                 }
             },
             getNodes: function() {
@@ -3614,10 +5753,100 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         };
     }
 
+    const ZoteroHTTP = {
+        request: function(method, url, options) {
+            const opts = (options && typeof options === "object") ? options : {};
+            const target = resolveUrl(url, __state.url);
+            const raw = JSON.parse(global.__zn_http_request(JSON.stringify({
+                method: String(method || "GET").toUpperCase(),
+                url: target,
+                body: opts.body !== undefined ? String(opts.body) : undefined,
+                headers: (opts.headers && typeof opts.headers === "object") ? opts.headers : {},
+            })));
+            const xhr = makeXhrLike(raw, target);
+            if (!raw.ok) {
+                const err = new Error(raw.error || ("HTTP " + raw.status));
+                err.status = raw.status || 0;
+                err.xmlhttp = xhr;
+                return Promise.reject(err);
+            }
+            return Promise.resolve(xhr);
+        },
+        doGet: function(url, onDone, _charset) {
+            return ZoteroHTTP.request("GET", url).then(function(xhr) {
+                if (typeof onDone === "function") onDone(xhr);
+                return xhr;
+            });
+        },
+        doPost: function(url, body, onDone, headers) {
+            const hdrs = Object.assign({ "Content-Type": "application/x-www-form-urlencoded" }, headers || {});
+            return ZoteroHTTP.request("POST", url, { body: body, headers: hdrs }).then(function(xhr) {
+                if (typeof onDone === "function") onDone(xhr);
+                return xhr;
+            });
+        },
+        processDocuments: function(urls, processor, onDone, onError) {
+            ZU.processDocuments(urls, processor, onDone, onError);
+        },
+    };
+
+    const ZoteroDate = {
+        strToDate: ZU.strToDate,
+        strToISO: ZU.strToISO,
+        formatDate: ZU.formatDate,
+        dateToSQL: function(dateObj) {
+            const iso = ZU.formatDate(dateObj, true);
+            if (!iso) return "0000-00-00";
+            const parts = iso.split("-");
+            return (parts[0] || "0000") + "-" + (parts[1] || "00") + "-" + (parts[2] || "00");
+        },
+    };
+
+    let __baseRdfAjaw = null;
+    function __ensureRdfEngine() {
+        if (!Zotero.__rdfVendorLoaded && typeof global.__zn_ensure_rdf === "function") {
+            global.__zn_ensure_rdf();
+            if (Zotero.RDF && Zotero.RDF.AJAW) {
+                __baseRdfAjaw = Zotero.RDF.AJAW;
+            }
+            if (__baseGlobals && Object.prototype.hasOwnProperty.call(global, "$rdf")) {
+                __baseGlobals.add("$rdf");
+            }
+        } else if (Zotero.RDF && Zotero.RDF.AJAW && !__baseRdfAjaw) {
+            __baseRdfAjaw = Zotero.RDF.AJAW;
+        }
+    }
+
+    function __initRdfStore(parseInput) {
+        __ensureRdfEngine();
+        const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
+        if (!$rdf || !Zotero.Translate || !Zotero.Translate.IO || !Zotero.Translate.IO._RDFSandbox) {
+            return;
+        }
+        const ds = new $rdf.IndexedFormula();
+        const sandbox = new Zotero.Translate.IO._RDFSandbox(ds);
+        sandbox.AJAW = $rdf;
+        Zotero.RDF = sandbox;
+        if (parseInput && __state.ioBuffer && __state.ioBuffer.length > 0) {
+            if (__state.dataMode === "rdf/n3") {
+                const n3 = new $rdf.N3Parser(ds, ds, "", "", null, null, "", null);
+                n3.loadBuf(__state.ioBuffer);
+            } else {
+                const xml = Zotero.getXML();
+                const parser = new $rdf.RDFParser(ds);
+                parser.parse(xml, "");
+            }
+        }
+    }
+
     const Zotero = {
         Item: ZoteroItem,
+        Collection: ZoteroCollection,
         Utilities: ZU,
+        HTTP: ZoteroHTTP,
+        Date: ZoteroDate,
         debug: function(msg) { __log(msg); },
+        logError: function(err) { __log(err && err.message ? err.message : String(err)); },
         done: function(val) {
             __state.doneCalled = true;
             if (val !== undefined && val !== null && val !== false && __state.detectedType === null) {
@@ -3625,8 +5854,131 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             }
         },
         monitorDOMChanges: function() {},
+        setCharacterSet: function(_cs) {},
+        setProgress: function(_p) {},
+        // Import I/O (`detectImport` / `doImport`)
+        getXML: function() {
+            const raw = String(__state.ioBuffer || "");
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed[0] !== "<") {
+                throw new Error("Invalid XML input");
+            }
+            const xmlDoc = parseDocument(raw, "", true, false);
+            if (!xmlDoc.documentElement) {
+                throw new Error("XML document has no root element");
+            }
+            return xmlDoc;
+        },
+        read: function(amount) {
+            if ((__state.dataMode === "rdf" || __state.dataMode === "rdf/xml" || __state.dataMode === "rdf/n3") && __state.ioBuffer === "" && Zotero.RDF && typeof Zotero.RDF.serialize === "function") {
+                __state.ioBuffer = Zotero.RDF.serialize(__state.dataMode);
+            }
+            const buf = __state.ioBuffer;
+            if (__state.ioPos >= buf.length) return false;
+            if (amount === undefined || amount === null) {
+                // Line-oriented read when no byte/char count is given (matching Zotero's `Zotero.read()`).
+                let nl = buf.indexOf("\n", __state.ioPos);
+                if (nl === -1) {
+                    const rest = buf.slice(__state.ioPos);
+                    __state.ioPos = buf.length;
+                    return rest.replace(/\r$/, "");
+                }
+                const line = buf.slice(__state.ioPos, nl).replace(/\r$/, "");
+                __state.ioPos = nl + 1;
+                return line;
+            }
+            const n = Math.max(1, Number(amount) || 4096);
+            const chunk = buf.slice(__state.ioPos, __state.ioPos + n);
+            __state.ioPos += chunk.length;
+            return chunk;
+        },
+        // Export I/O (`doExport`)
+        nextItem: function() {
+            if (!__state.exportItems || __state.exportItems.length === 0) return false;
+            let next = __state.exportItems.shift();
+            if (next && typeof next === "object") {
+                if (!next.uri && next.key) {
+                    next.uri = next.key;
+                    delete next.key;
+                }
+                if (__state.legacyExport) {
+                    if (next.dateAdded && Zotero.Date && Zotero.Date.isoToSQL) next.dateAdded = Zotero.Date.isoToSQL(next.dateAdded);
+                    if (next.dateModified && Zotero.Date && Zotero.Date.isoToSQL) next.dateModified = Zotero.Date.isoToSQL(next.dateModified);
+                    if (next.accessDate && Zotero.Date && Zotero.Date.isoToSQL) next.accessDate = Zotero.Date.isoToSQL(next.accessDate);
+                    if (Zotero.Utilities && Zotero.Utilities.Item && Zotero.Utilities.Item.itemToLegacyExportFormat) {
+                        next = Zotero.Utilities.Item.itemToLegacyExportFormat(next);
+                    }
+                }
+                if (!Array.isArray(next.creators)) next.creators = [];
+                if (!Array.isArray(next.tags)) next.tags = [];
+                if (!Array.isArray(next.notes)) next.notes = [];
+                if (!Array.isArray(next.attachments)) next.attachments = [];
+                if (!Array.isArray(next.seeAlso)) next.seeAlso = [];
+                for (let i = 0; i < next.creators.length; i++) {
+                    const c = next.creators[i];
+                    if (c && c.name) {
+                        c.lastName = c.name;
+                        c.firstName = "";
+                        delete c.name;
+                        c.fieldMode = 1;
+                    }
+                }
+                next.itemID = ++__state.nextItemId;
+            }
+            return next;
+        },
+        nextCollection: function() {
+            if (!__state.exportCollections || __state.exportCollections.length === 0) return false;
+            return __state.exportCollections.shift();
+        },
+        write: function(str) {
+            if (str !== undefined && str !== null) {
+                __state.exportOutput += String(str);
+            }
+        },
+        getOption: function(opt) {
+            if (__state.displayOptions && Object.prototype.hasOwnProperty.call(__state.displayOptions, opt)) {
+                return __state.displayOptions[opt];
+            }
+            return undefined;
+        },
+        getHiddenOption: function(opt) {
+            return Zotero.getOption(opt);
+        },
+        // Two-phase multi-item selection (`{choices}` on phase 1, filtered subset on phase 2)
         selectItems: function(items, callback) {
-            const chosen = items || {};
+            const rawItems = items || {};
+            const isArr = Array.isArray(rawItems);
+            const entries = isArr
+                ? rawItems.map((it, idx) => [String(idx), (it && typeof it === "object") ? (it.title || String(idx)) : String(it)])
+                : Object.keys(rawItems).map(k => [String(k), String(rawItems[k])]);
+
+            // Phase 1: multiple items and caller hasn't selected keys yet -> record choices and pause.
+            if (__state.selectedKeys === null && entries.length > 1) {
+                __state.choices = entries.map(([key, title]) => ({ key: key, title: title }));
+                const empty = isArr ? [] : {};
+                if (typeof callback === "function") {
+                    callback(empty);
+                    return;
+                }
+                return Promise.resolve(empty);
+            }
+
+            // Phase 2 (or single-item choice): filter to requested keys.
+            let chosen;
+            if (__state.selectedKeys !== null) {
+                const allow = new Set(__state.selectedKeys.map(String));
+                if (isArr) {
+                    chosen = rawItems.filter((_, idx) => allow.has(String(idx)));
+                } else {
+                    chosen = {};
+                    for (const k of Object.keys(rawItems)) {
+                        if (allow.has(String(k))) chosen[k] = rawItems[k];
+                    }
+                }
+            } else {
+                chosen = rawItems;
+            }
             if (typeof callback === "function") {
                 callback(chosen);
                 return;
@@ -3634,41 +5986,223 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             return Promise.resolve(chosen);
         },
         loadTranslator: function(type) {
-            let targetId = "";
+            const kind = String(type || "import").toLowerCase();
+            let targetIds = [];
             let docRef = __state.doc;
+            let stringRef = "";
+            let searchRef = null;
             const handlers = {};
             const loader = {
-                type: type,
-                setTranslator: function(id) { targetId = String(id || ""); },
+                type: kind,
+                setTranslator: function(id) {
+                    const list = Array.isArray(id) ? id : [id];
+                    targetIds = [];
+                    for (let i = 0; i < list.length; i++) {
+                        const entry = list[i];
+                        if (entry && typeof entry === "object" && entry.translatorID) {
+                            targetIds.push(String(entry.translatorID));
+                        } else if (entry) {
+                            targetIds.push(String(entry));
+                        }
+                    }
+                },
                 setDocument: function(d) { docRef = d; },
-                setString: function() {},
-                setSearch: function() {},
+                setString: function(s) { stringRef = String(s == null ? "" : s); },
+                setSearch: function(s) { searchRef = s; },
                 setHandler: function(ev, fn) { handlers[ev] = fn; },
+                getTranslators: function() {
+                    const list = targetIds.map(id => ({ translatorID: id }));
+                    if (typeof handlers.translators === "function") {
+                        handlers.translators(loader, list);
+                    }
+                    return Promise.resolve(list);
+                },
                 getTranslatorObject: function(cb) {
+                    const targetId = targetIds[0] || "";
+                    let srcMeta = null;
+                    try {
+                        if (typeof global.__zn_read_translator_source === "function" && targetId) {
+                            const parsed = JSON.parse(global.__zn_read_translator_source(targetId));
+                            if (parsed && parsed.ok && parsed.code) srcMeta = parsed;
+                        }
+                    } catch (_) {}
+
+                    if (srcMeta) {
+                        let subPos = 0;
+                        const childZ = Object.create(Zotero);
+                        function ChildItem(itemType) {
+                            this.itemType = itemType;
+                            this.creators = [];
+                            this.tags = [];
+                            this.notes = [];
+                            this.attachments = [];
+                            this.seeAlso = [];
+                        }
+                        ChildItem.prototype.complete = function() {
+                            if (typeof handlers.itemDone === "function") {
+                                const parentItem = hydrateZoteroItem(serializeCompletedItem(this));
+                                handlers.itemDone(loader, parentItem);
+                            } else {
+                                __state.items.push(serializeCompletedItem(this));
+                            }
+                        };
+                        childZ.Item = ChildItem;
+                        childZ.read = function(amount) {
+                            const buf = stringRef;
+                            if (subPos >= buf.length) return false;
+                            if (amount === undefined || amount === null) {
+                                const nl = buf.indexOf("\n", subPos);
+                                if (nl === -1) {
+                                    const rest = buf.slice(subPos);
+                                    subPos = buf.length;
+                                    return rest.replace(/\r$/, "");
+                                }
+                                const line = buf.slice(subPos, nl).replace(/\r$/, "");
+                                subPos = nl + 1;
+                                return line;
+                            }
+                            const n = Math.max(1, Number(amount) || 4096);
+                            const chunk = buf.slice(subPos, subPos + n);
+                            subPos += chunk.length;
+                            return chunk;
+                        };
+                        childZ.getXML = function() {
+                            const raw = String(stringRef || "");
+                            const trimmed = raw.trim();
+                            if (!trimmed || trimmed[0] !== "<") throw new Error("Invalid XML input");
+                            const xmlDoc = parseDocument(raw, "", true, false);
+                            if (!xmlDoc.documentElement) throw new Error("XML document has no root element");
+                            return xmlDoc;
+                        };
+                        if (srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3") {
+                            __ensureRdfEngine();
+                            const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
+                            if ($rdf && Zotero.Translate && Zotero.Translate.IO && Zotero.Translate.IO._RDFSandbox) {
+                                const ds = new $rdf.IndexedFormula();
+                                const rdfBox = new Zotero.Translate.IO._RDFSandbox(ds);
+                                rdfBox.AJAW = $rdf;
+                                childZ.RDF = rdfBox;
+                                if (stringRef && stringRef.length > 0) {
+                                    try {
+                                        if (srcMeta.dataMode === "rdf/n3") {
+                                            new $rdf.N3Parser(ds, ds, "", "", null, null, "", null).loadBuf(stringRef);
+                                        } else {
+                                            new $rdf.RDFParser(ds).parse(childZ.getXML(), "");
+                                        }
+                                    } catch (_) {}
+                                }
+                            }
+                        }
+
+                        // Collect top-level function and var/let/const identifiers to expose as live properties
+                        const declNames = [];
+                        const seenDecl = Object.create(null);
+                        const declRe = /^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:var|let|const)\s+([A-Za-z_$][\w$]*)/gm;
+                        let dm;
+                        while ((dm = declRe.exec(srcMeta.code)) !== null) {
+                            const nm = dm[1] || dm[2];
+                            if (nm && !seenDecl[nm] && nm !== "testCases" && nm !== "Zotero" && nm !== "Z" && nm !== "ZU") {
+                                seenDecl[nm] = true;
+                                declNames.push(nm);
+                            }
+                        }
+                        let exportTail = "\nvar __out = { Zotero: Zotero, Z: Z, ZU: ZU };\n";
+                        for (let i = 0; i < declNames.length; i++) {
+                            const nm = declNames[i];
+                            exportTail += "try { Object.defineProperty(__out, " + JSON.stringify(nm) + ", { enumerable: true, configurable: true, get: function(){ return " + nm + "; }, set: function(v){ try { " + nm + " = v; } catch(_){} } }); } catch(_){}\n";
+                        }
+                        exportTail += "if (typeof exports === 'object' && exports) { for (var __ek in exports) { if (!(__ek in __out)) __out[__ek] = exports[__ek]; } }\n";
+                        exportTail += "return __out;\n";
+
+                        try {
+                            const factory = new Function(
+                                "Zotero", "Z", "ZU", "ZT", "ZW", "attr", "text", "requestText", "requestJSON", "requestDocument",
+                                srcMeta.code + exportTail
+                            );
+                            const childObj = factory(childZ, childZ, Zotero.Utilities, ZT, ZW, attr, text, requestText, requestJSON, requestDocument);
+                            if (typeof cb === "function") cb(childObj);
+                            return Promise.resolve(childObj);
+                        } catch (err) {
+                            __log("getTranslatorObject(" + targetId + ") eval failed: " + (err && err.message ? err.message : String(err)));
+                        }
+                    }
+
                     if (targetId === "5e3ad958-ac79-463d-812b-a86a9235c28f") {
                         const rdf = makeRdfSubTranslator(handlers);
                         if (typeof cb === "function") cb(rdf);
                         return Promise.resolve(rdf);
                     }
-                    const dummy = { doImport: function() {}, getNodes: function() { return []; } };
-                    if (typeof cb === "function") cb(dummy);
-                    return Promise.resolve(dummy);
+                    const proxy = {
+                        doWeb: function(d, u) {
+                            if (d) docRef = d;
+                            return loader.translate(u);
+                        },
+                        doImport: function() { return loader.translate(); },
+                        doSearch: function(s) {
+                            if (s) searchRef = s;
+                            return loader.translate();
+                        },
+                        getNodes: function() { return []; },
+                    };
+                    if (typeof cb === "function") cb(proxy);
+                    return Promise.resolve(proxy);
                 },
-                translate: function() {
-                    if (targetId === "951c027d-74ac-47d4-a107-9c3069ab7b48") {
-                        const item = extractEmbeddedItemJs(docRef || __state.doc, __state.url);
-                        if (handlers.itemDone) handlers.itemDone(loader, item);
-                        else item.complete();
-                        if (handlers.done) handlers.done(loader, true);
-                        return Promise.resolve([item]);
+                translate: function(overrideUrl) {
+                    const subDoc = docRef || __state.doc;
+                    const subUrl = overrideUrl || (subDoc && subDoc.URL) || __state.url || "";
+                    const subHtml = (kind === "web")
+                        ? (subDoc === __state.doc ? __state.html : (subDoc ? serializeNode(subDoc) : ""))
+                        : "";
+                    const candidates = targetIds.length ? targetIds : [""];
+                    let lastRes = null;
+                    let hydrated = [];
+                    for (let ci = 0; ci < candidates.length; ci++) {
+                        const tid = candidates[ci];
+                        const reqPayload = {
+                            kind: kind,
+                            translator_id: tid,
+                            text: stringRef,
+                            url: subUrl,
+                            html: subHtml,
+                            search: searchRef,
+                        };
+                        let res;
+                        try {
+                            res = JSON.parse(global.__zn_sub_translate(JSON.stringify(reqPayload)));
+                        } catch (err) {
+                            res = { ok: false, items: [], error: String(err) };
+                        }
+                        lastRes = res;
+                        if (res && Array.isArray(res.items) && res.items.length > 0) {
+                            hydrated = res.items.map(hydrateZoteroItem);
+                            break;
+                        }
+                        if (kind === "web" && tid === "951c027d-74ac-47d4-a107-9c3069ab7b48" && subDoc) {
+                            hydrated = [extractEmbeddedItemJs(subDoc, subUrl)];
+                            break;
+                        }
                     }
-                    if (handlers.done) handlers.done(loader, false);
+
+                    if (hydrated.length > 0) {
+                        for (const item of hydrated) {
+                            if (typeof handlers.itemDone === "function") {
+                                handlers.itemDone(loader, item);
+                            } else {
+                                item.complete();
+                            }
+                        }
+                        if (typeof handlers.done === "function") handlers.done(loader, true);
+                        return Promise.resolve(hydrated);
+                    }
+                    if (lastRes && lastRes.error) __log("loadTranslator(" + kind + ":" + candidates.join(",") + "): " + lastRes.error);
+                    if (typeof handlers.done === "function") handlers.done(loader, false);
                     return Promise.resolve([]);
                 }
             };
             return loader;
         },
         getHiddenBrowser: function() { return null; },
+        getHiddenPref: function(_pref) { return undefined; },
     };
 
     function attr(doc, selector, attrName, index) {
@@ -3687,31 +6221,51 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         const nodes = doc.querySelectorAll ? doc.querySelectorAll(selector) : [];
         const el = nodes[index || 0];
         if (!el) return "";
-        return ZU.trimInternal(el.textContent || "");
+        return Zotero.Utilities.trimInternal(el.textContent || "");
     }
 
-    function requestText(url) {
+    function requestRaw(url, options) {
+        const opts = (options && typeof options === "object") ? options : {};
         const target = resolveUrl(url, __state.url);
-        const raw = JSON.parse(global.__zn_http_get(target));
+        const method = String(opts.method || "GET").toUpperCase();
+        const hdrs = (opts.headers && typeof opts.headers === "object") ? opts.headers : {};
+        const raw = JSON.parse(global.__zn_http_request(JSON.stringify({
+            method: method,
+            url: target,
+            body: opts.body !== undefined ? String(opts.body) : undefined,
+            headers: hdrs,
+        })));
         if (!raw.ok) {
-            return Promise.reject(new Error(raw.error || ("HTTP " + raw.status)));
+            const err = new Error(raw.error || ("HTTP " + raw.status));
+            err.status = raw.status || 0;
+            return Promise.reject(err);
         }
-        return Promise.resolve(raw.body || "");
+        return Promise.resolve({
+            status: raw.status || 200,
+            responseURL: raw.url || target,
+            headers: raw.headers || {},
+            body: raw.body || "",
+        });
     }
 
-    function requestJSON(url) {
-        return requestText(url).then(t => JSON.parse(t));
+    function requestText(url, options) {
+        return requestRaw(url, options).then(r => r.body);
     }
 
-    function requestDocument(url) {
+    function requestJSON(url, options) {
+        return requestText(url, options).then(t => JSON.parse(t));
+    }
+
+    function requestDocument(url, options) {
         const target = resolveUrl(url, __state.url);
-        return requestText(target).then(html => parseDocument(html, target, false, false));
+        return requestRaw(target, options).then(r => parseDocument(r.body, r.responseURL || target, false, false));
     }
 
     const ZT = {
         attr: attr,
         text: text,
         getDocument: requestDocument,
+        request: requestRaw,
         requestText: requestText,
         requestJSON: requestJSON,
         requestDocument: requestDocument,
@@ -3723,6 +6277,11 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         strToISO: ZU.strToISO,
         trimInternal: ZU.trimInternal,
     };
+    ZU.HTTP = ZoteroHTTP;
+    ZU.request = requestRaw;
+    ZU.requestText = requestText;
+    ZU.requestJSON = requestJSON;
+    ZU.requestDocument = requestDocument;
     ZU.Translate = ZT;
     ZU.Web = ZW;
 
@@ -3736,28 +6295,160 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.requestText = requestText;
     global.requestJSON = requestJSON;
     global.requestDocument = requestDocument;
+    global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
+
+    let __baseGlobals = null;
+    let __runEntry = null;
+
+    global.__znSnapshotGlobals = function() {
+        __baseGlobals = new Set(Object.getOwnPropertyNames(global));
+        if (Zotero.RDF && Zotero.RDF.AJAW && !__baseRdfAjaw) {
+            __baseRdfAjaw = Zotero.RDF.AJAW;
+        }
+    };
+
+    // Bytecode of a translator (see `scoped_translator_script`) hands its entry points here.
+    global.__znSetRunEntry = function(entry) {
+        __runEntry = entry;
+    };
+
+    global.__znLoadTranslatorCode = function(code) {
+        __runEntry = null;
+        // Zero formal parameters so top-level `let`/`const` (e.g. `let text = ...`)
+        // never collide with parameter names while staying 100% isolated from globalThis.
+        const wrapper = new Function(
+            String(code || "") + "\n" +
+            "return {\n" +
+            "  detectWeb: typeof detectWeb === 'function' ? detectWeb : null,\n" +
+            "  doWeb: typeof doWeb === 'function' ? doWeb : null,\n" +
+            "  detectImport: typeof detectImport === 'function' ? detectImport : null,\n" +
+            "  doImport: typeof doImport === 'function' ? doImport : null,\n" +
+            "  doExport: typeof doExport === 'function' ? doExport : null,\n" +
+            "  detectSearch: typeof detectSearch === 'function' ? detectSearch : null,\n" +
+            "  doSearch: typeof doSearch === 'function' ? doSearch : null\n" +
+            "};\n"
+        );
+        __runEntry = wrapper();
+    };
+
+    global.__znCleanupAfterRun = function() {
+        __runEntry = null;
+        __state.doc = null;
+        __state.html = "";
+        __state.url = "";
+        __state.ioBuffer = "";
+        __state.ioPos = 0;
+        __state.exportItems = [];
+        __state.exportCollections = [];
+        __state.exportOutput = "";
+        __state.items = [];
+        __state.choices = [];
+        __state.selectedKeys = null;
+        __state.displayOptions = {};
+        __state.searchItem = null;
+        __state.logs = [];
+        __state.error = null;
+        __state.rdfInitError = null;
+        __state.detectedType = null;
+        __state.doneCalled = false;
+        global.document = null;
+        if (__baseRdfAjaw) {
+            Zotero.RDF = { AJAW: __baseRdfAjaw };
+        } else {
+            delete Zotero.RDF;
+        }
+        if (__baseGlobals) {
+            const names = Object.getOwnPropertyNames(global);
+            for (let i = 0; i < names.length; i++) {
+                const k = names[i];
+                if (!__baseGlobals.has(k)) {
+                    try { delete global[k]; } catch (_) {}
+                }
+            }
+        }
+    };
+
+    function __resetSession(id, label, displayOptsJson, mode, minVersion, dataMode) {
+        __runEntry = null;
+        __state.mode = mode || "web";
+        __state.translatorId = id || "";
+        __state.translatorLabel = label || "";
+        __state.minVersion = minVersion || "";
+        __state.dataMode = dataMode || "";
+        __state.legacyExport = !!(minVersion && Zotero.Utilities && Zotero.Utilities.semverCompare && Zotero.Utilities.semverCompare("4.0.27", minVersion) > 0);
+        __state.nextItemId = 0;
+        __state.url = "";
+        __state.html = "";
+        __state.doc = null;
+        __state.detectedType = null;
+        __state.items = [];
+        __state.choices = [];
+        __state.selectedKeys = null;
+        __state.ioBuffer = "";
+        __state.ioPos = 0;
+        __state.exportItems = [];
+        __state.exportCollections = [];
+        __state.exportOutput = "";
+        __state.displayOptions = displayOptsJson ? JSON.parse(displayOptsJson) : {};
+        __state.searchItem = null;
+        __state.logs = [];
+        __state.error = null;
+        __state.rdfInitError = null;
+        __state.doneCalled = false;
+        global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
+    }
 
     // ---------------- Host Entrypoints ----------------
-    global.__znInitSession = function(id, label, url, html) {
-        __state.translatorId = id;
-        __state.translatorLabel = label;
+    global.__znInitSession = function(id, label, url, html, selectedKeysJson, displayOptsJson) {
+        __resetSession(id, label, displayOptsJson, "web", "", "");
         __state.url = url;
         __state.html = html;
         __state.doc = parseDocument(html, url, false, false);
-        __state.detectedType = null;
-        __state.items = [];
-        __state.logs = [];
-        __state.error = null;
-        __state.doneCalled = false;
+        __state.selectedKeys = (selectedKeysJson && selectedKeysJson !== "null") ? JSON.parse(selectedKeysJson) : null;
         global.document = __state.doc;
     };
 
+    global.__znInitImportSession = function(id, label, textInput, displayOptsJson, minVersion, dataMode) {
+        __resetSession(id, label, displayOptsJson, "import", minVersion, dataMode);
+        __state.ioBuffer = String(textInput == null ? "" : textInput);
+        __state.ioPos = 0;
+        if (dataMode === "rdf" || dataMode === "rdf/xml" || dataMode === "rdf/n3") {
+            try {
+                __initRdfStore(true);
+            } catch (err) {
+                __state.rdfInitError = (err && err.message) ? err.message : String(err);
+            }
+        }
+    };
+
+    global.__znInitExportSession = function(id, label, itemsJson, displayOptsJson, minVersion, dataMode) {
+        __resetSession(id, label, displayOptsJson, "export", minVersion, dataMode);
+        __state.exportItems = itemsJson ? JSON.parse(itemsJson) : [];
+        __state.exportCollections = [];
+        __state.exportOutput = "";
+        if (dataMode === "rdf" || dataMode === "rdf/xml" || dataMode === "rdf/n3") {
+            __initRdfStore(false);
+        }
+    };
+
+    global.__znInitSearchSession = function(id, label, searchJson, displayOptsJson) {
+        __resetSession(id, label, displayOptsJson, "search", "", "");
+        __state.searchItem = searchJson ? JSON.parse(searchJson) : {};
+    };
+
+    function __getEntry(name) {
+        if (__runEntry && typeof __runEntry[name] === "function") return __runEntry[name];
+        if (typeof global[name] === "function") return global[name];
+        return null;
+    }
+
     global.__znRunDetectWeb = function() {
-        if (typeof global.detectWeb !== "function") {
+        const fn = __getEntry("detectWeb");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.detectWeb(__state.doc, __state.url);
+            const ret = fn(__state.doc, __state.url);
             if (ret && typeof ret.then === "function") {
                 ret.then(
                     function(v) {
@@ -3777,16 +6468,122 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
     };
 
+    global.__znRunDetectImport = function() {
+        __state.ioPos = 0;
+        if (__state.rdfInitError) {
+            return;
+        }
+        const fn = __getEntry("detectImport");
+        if (!fn) {
+            __state.detectedType = "import";
+            return;
+        }
+        try {
+            const ret = fn();
+            if (ret && typeof ret.then === "function") {
+                ret.then(
+                    function(v) {
+                        if (v) __state.detectedType = typeof v === "string" ? v : "import";
+                    },
+                    function(err) {
+                        __state.error = (err && err.message) ? err.message : String(err);
+                    }
+                );
+            } else if (ret) {
+                __state.detectedType = typeof ret === "string" ? ret : "import";
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znRunDoImport = function() {
+        __state.ioPos = 0;
+        const fn = __getEntry("doImport");
+        if (!fn) {
+            return;
+        }
+        try {
+            const ret = fn();
+            if (ret && typeof ret.then === "function") {
+                ret.catch(function(err) {
+                    __state.error = (err && err.message) ? err.message : String(err);
+                });
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znRunDoExport = function() {
+        const fn = __getEntry("doExport");
+        if (!fn) {
+            return;
+        }
+        try {
+            const ret = fn();
+            if (ret && typeof ret.then === "function") {
+                ret.catch(function(err) {
+                    __state.error = (err && err.message) ? err.message : String(err);
+                });
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znRunDetectSearch = function() {
+        const fn = __getEntry("detectSearch");
+        if (!fn) {
+            return;
+        }
+        try {
+            const ret = fn(__state.searchItem);
+            if (ret && typeof ret.then === "function") {
+                ret.then(
+                    function(v) {
+                        if (v) __state.detectedType = typeof v === "string" ? v : "search";
+                    },
+                    function(err) {
+                        __state.error = (err && err.message) ? err.message : String(err);
+                    }
+                );
+            } else if (ret) {
+                __state.detectedType = typeof ret === "string" ? ret : "search";
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
+    global.__znRunDoSearch = function() {
+        const fn = __getEntry("doSearch");
+        if (!fn) {
+            return;
+        }
+        try {
+            const ret = fn(__state.searchItem);
+            if (ret && typeof ret.then === "function") {
+                ret.catch(function(err) {
+                    __state.error = (err && err.message) ? err.message : String(err);
+                });
+            }
+        } catch (err) {
+            __state.error = (err && err.message) ? err.message : String(err);
+        }
+    };
+
     global.__znHasDetectedType = function() {
         return typeof __state.detectedType === "string" && __state.detectedType.length > 0;
     };
 
     global.__znRunDoWeb = function() {
-        if (typeof global.doWeb !== "function") {
+        const fn = __getEntry("doWeb");
+        if (!fn) {
             return;
         }
         try {
-            const ret = global.doWeb(__state.doc, __state.url);
+            const ret = fn(__state.doc, __state.url);
             if (ret && typeof ret.then === "function") {
                 ret.catch(function(err) {
                     __state.error = (err && err.message) ? err.message : String(err);
@@ -3802,9 +6599,20 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     global.__znCollectResult = function() {
+        if (__state.mode === "export" && !__state.error && __state.exportOutput === "" &&
+            (__state.dataMode === "rdf" || __state.dataMode === "rdf/xml" || __state.dataMode === "rdf/n3") &&
+            Zotero.RDF && typeof Zotero.RDF.serialize === "function") {
+            try {
+                __state.exportOutput = Zotero.RDF.serialize(__state.dataMode);
+            } catch (err) {
+                __state.error = (err && err.message) ? err.message : String(err);
+            }
+        }
         return JSON.stringify({
             detected_type: __state.detectedType,
             items: __state.items,
+            choices: __state.choices,
+            export_output: __state.exportOutput,
             logs: __state.logs,
             error: __state.error,
         });
