@@ -3737,7 +3737,14 @@ impl AppState {
                 self.toast("Could not read file", Some(path_str.to_owned()), ToastKind::Error, cx);
                 return;
             };
-            match zn_wasm_runtime::import_text_auto(&raw) {
+            let imported = match zn_wasm_runtime::import_text_auto(&raw) {
+                Ok(items) if !items.is_empty() => Ok(items),
+                native_res => match self.translators.import_text(&raw, None) {
+                    Ok(tr_res) if !tr_res.items.is_empty() => Ok(tr_res.items),
+                    _ => native_res,
+                },
+            };
+            match imported {
                 Ok(items) => {
                     let mut count = 0usize;
                     for item in items {
@@ -3809,7 +3816,13 @@ impl AppState {
                     items.push(Value::Object(det.data));
                 }
             }
-            zn_wasm_runtime::export_items(&items, format)
+            if self.translators.find_by_id(format).is_some() {
+                self.translators
+                    .export_with_translator(format, &items, Default::default())
+                    .map(|r| r.output)
+            } else {
+                zn_wasm_runtime::export_items(&items, format)
+            }
         };
         match exported {
             Ok(content) => {

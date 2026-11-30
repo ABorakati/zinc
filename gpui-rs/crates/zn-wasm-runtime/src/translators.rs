@@ -19,8 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::translator_js::run_web_translator_source;
-use crate::translator_js::{JsTranslatorResult, extract_embedded_metadata_fallback};
+use crate::translator_js::{
+    run_export_translator_source, run_import_translator_source, run_search_translator_source,
+    run_web_translator_with_options, try_native_import_by_uuid,
+};
+use crate::translator_js::{
+    JsExportResult, JsTranslatorResult, TranslatorRunOptions, extract_embedded_metadata_fallback,
+};
 
 /// Zotero translatorType bitmask: Import translator.
 pub const TRANSLATOR_IMPORT: u32 = 1;
@@ -299,6 +304,15 @@ pub struct TranslatorCatalog {
     data: CatalogData,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Clone for TranslatorCatalog {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
 impl Default for TranslatorCatalog {
     fn default() -> Self {
         Self::empty()
@@ -540,6 +554,33 @@ impl TranslatorCatalog {
             .collect()
     }
 
+    /// Lists all import translators, sorted by priority then label.
+    pub fn list_import(&self) -> Vec<&TranslatorMeta> {
+        self.wait_ready()
+            .translators
+            .iter()
+            .filter(|t| t.is_import())
+            .collect()
+    }
+
+    /// Lists all export translators, sorted by priority then label.
+    pub fn list_export(&self) -> Vec<&TranslatorMeta> {
+        self.wait_ready()
+            .translators
+            .iter()
+            .filter(|t| t.is_export())
+            .collect()
+    }
+
+    /// Lists all search translators, sorted by priority then label.
+    pub fn list_search(&self) -> Vec<&TranslatorMeta> {
+        self.wait_ready()
+            .translators
+            .iter()
+            .filter(|t| t.is_search())
+            .collect()
+    }
+
     /// Reads the full JavaScript source of a translator by ID.
     pub fn read_source(&self, id: &str) -> Result<String> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -556,13 +597,27 @@ impl TranslatorCatalog {
         }
     }
 
-    /// Executes a specific Zotero web translator (by UUID) in QuickJS-NG against `(url, html)`.
+    /// Executes a specific Zotero web translator (by UUID) in QuickJS-NG against `(url, html)`,
+    /// automatically wiring this catalog for `Zotero.loadTranslator` chaining.
     pub fn run_web_translator(
         &self,
         translator_id: &str,
         url: &str,
         html: &str,
         allow_network: bool,
+    ) -> Result<JsTranslatorResult> {
+        let mut opts = TranslatorRunOptions::default();
+        opts.allow_network = allow_network;
+        self.run_web_translator_with_options(translator_id, url, html, opts)
+    }
+
+    /// Executes a specific Zotero web translator (by UUID) with custom [`TranslatorRunOptions`].
+    pub fn run_web_translator_with_options(
+        &self,
+        translator_id: &str,
+        url: &str,
+        html: &str,
+        #[allow(unused_mut)] mut opts: TranslatorRunOptions,
     ) -> Result<JsTranslatorResult> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -571,18 +626,21 @@ impl TranslatorCatalog {
                 .with_context(|| format!("translator not found: {translator_id}"))?;
             let source = fs::read_to_string(&meta.path)
                 .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
-            run_web_translator_source(
+            if opts.catalog.is_none() {
+                opts.catalog = Some(self.clone());
+            }
+            run_web_translator_with_options(
                 &source,
                 &meta.translator_id,
                 &meta.label,
                 url,
                 html,
-                allow_network,
+                opts,
             )
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (url, html, allow_network);
+            let _ = (url, html, opts);
             anyhow::bail!("QuickJS web translator execution is unavailable on wasm32: {translator_id}")
         }
     }
@@ -596,6 +654,19 @@ impl TranslatorCatalog {
         html: &str,
         allow_network: bool,
     ) -> Result<JsTranslatorResult> {
+        let mut opts = TranslatorRunOptions::default();
+        opts.allow_network = allow_network;
+        self.detect_and_translate_page_with_options(url, html, opts)
+    }
+
+    /// Matches candidate web translators by `target` regex in priority order with custom
+    /// [`TranslatorRunOptions`] (including multi-item `{choices}` support and shared HTTP cache).
+    pub fn detect_and_translate_page_with_options(
+        &self,
+        url: &str,
+        html: &str,
+        #[allow(unused_mut)] mut opts: TranslatorRunOptions,
+    ) -> Result<JsTranslatorResult> {
         #[cfg(not(target_arch = "wasm32"))]
         let mut combined_logs = Vec::new();
         #[cfg(target_arch = "wasm32")]
@@ -607,6 +678,9 @@ impl TranslatorCatalog {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if opts.catalog.is_none() {
+                opts.catalog = Some(self.clone());
+            }
             let candidates = self.match_url(url);
             for meta in candidates {
                 let source = match fs::read_to_string(&meta.path) {
@@ -616,16 +690,16 @@ impl TranslatorCatalog {
                         continue;
                     }
                 };
-                match run_web_translator_source(
+                match run_web_translator_with_options(
                     &source,
                     &meta.translator_id,
                     &meta.label,
                     url,
                     html,
-                    allow_network,
+                    opts.clone(),
                 ) {
                     Ok(mut res) => {
-                        if !res.items.is_empty() {
+                        if !res.items.is_empty() || !res.choices.is_empty() {
                             return Ok(res);
                         }
                         if res.detected_type.is_some() && last_detected_type.is_none() {
@@ -641,7 +715,7 @@ impl TranslatorCatalog {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = allow_network;
+            let _ = opts;
         }
 
         if let Some(item) = extract_embedded_metadata_fallback(url, html) {
@@ -655,6 +729,7 @@ impl TranslatorCatalog {
                 translator_label: "Embedded Metadata".to_owned(),
                 detected_type: detected,
                 items: vec![item],
+                choices: Vec::new(),
                 logs: combined_logs,
             });
         }
@@ -664,8 +739,178 @@ impl TranslatorCatalog {
             translator_label: String::new(),
             detected_type: last_detected_type,
             items: Vec::new(),
+            choices: Vec::new(),
             logs: combined_logs,
         })
+    }
+
+    /// Imports bibliographic text using native `zn-io` first (when matching a supported format),
+    /// falling back to Zotero JS import translators (`detectImport` + `doImport`) in priority order.
+    pub fn import_text(
+        &self,
+        text: &str,
+        translator_id: Option<&str>,
+    ) -> Result<JsTranslatorResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // 1. Native `zn-io` fast path (zero JS overhead for RIS/BibTeX/CSL-JSON/EndNote/PubMed/RDF/MODS).
+            let uuid_key = translator_id.unwrap_or("");
+            if let Some(items) = try_native_import_by_uuid(uuid_key, text) {
+                if !items.is_empty() {
+                    let label = translator_id
+                        .and_then(|id| self.find_by_id(id).map(|m| m.label.clone()))
+                        .unwrap_or_else(|| "Native zn-io".to_owned());
+                    return Ok(JsTranslatorResult {
+                        translator_id: uuid_key.to_owned(),
+                        translator_label: label,
+                        detected_type: Some("import".to_owned()),
+                        items,
+                        choices: Vec::new(),
+                        logs: Vec::new(),
+                    });
+                }
+            }
+
+            let mut opts = TranslatorRunOptions::default();
+            opts.catalog = Some(self.clone());
+
+            // 2. Explicit JS import translator by UUID.
+            if let Some(id) = translator_id {
+                let meta = self
+                    .find_by_id(id)
+                    .with_context(|| format!("import translator not found: {id}"))?;
+                let source = fs::read_to_string(&meta.path)
+                    .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
+                return run_import_translator_source(
+                    &source,
+                    &meta.translator_id,
+                    &meta.label,
+                    text,
+                    opts,
+                );
+            }
+
+            // 3. Auto-detect across indexed JS import translators in priority order.
+            let mut logs = Vec::new();
+            for meta in self.list_import() {
+                let Ok(source) = fs::read_to_string(&meta.path) else {
+                    continue;
+                };
+                match run_import_translator_source(
+                    &source,
+                    &meta.translator_id,
+                    &meta.label,
+                    text,
+                    opts.clone(),
+                ) {
+                    Ok(res) if !res.items.is_empty() => return Ok(res),
+                    Ok(res) => logs.extend(res.logs),
+                    Err(err) => logs.push(format!("{} failed: {err}", meta.label)),
+                }
+            }
+
+            Ok(JsTranslatorResult {
+                translator_id: String::new(),
+                translator_label: String::new(),
+                detected_type: None,
+                items: Vec::new(),
+                choices: Vec::new(),
+                logs,
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (text, translator_id);
+            anyhow::bail!("QuickJS import translator execution is unavailable on wasm32")
+        }
+    }
+
+    /// Exports Zotero items using a specific Zotero JS export translator (by UUID).
+    pub fn export_with_translator(
+        &self,
+        translator_id: &str,
+        items: &[Value],
+        display_options: serde_json::Map<String, Value>,
+    ) -> Result<JsExportResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let meta = self
+                .find_by_id(translator_id)
+                .with_context(|| format!("export translator not found: {translator_id}"))?;
+            let source = fs::read_to_string(&meta.path)
+                .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
+            let mut opts = TranslatorRunOptions::default();
+            opts.display_options = display_options;
+            opts.catalog = Some(self.clone());
+            run_export_translator_source(&source, &meta.translator_id, &meta.label, items, opts)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (items, display_options);
+            anyhow::bail!("QuickJS export translator execution is unavailable on wasm32: {translator_id}")
+        }
+    }
+
+    /// Runs a Zotero JS search translator (`detectSearch` + `doSearch`) against a search query item.
+    pub fn run_search_translator(
+        &self,
+        search_item: &Value,
+        translator_id: Option<&str>,
+        allow_network: bool,
+    ) -> Result<JsTranslatorResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut opts = TranslatorRunOptions::default();
+            opts.allow_network = allow_network;
+            opts.catalog = Some(self.clone());
+
+            if let Some(id) = translator_id {
+                let meta = self
+                    .find_by_id(id)
+                    .with_context(|| format!("search translator not found: {id}"))?;
+                let source = fs::read_to_string(&meta.path)
+                    .with_context(|| format!("failed to read translator {}", meta.path.display()))?;
+                return run_search_translator_source(
+                    &source,
+                    &meta.translator_id,
+                    &meta.label,
+                    search_item,
+                    opts,
+                );
+            }
+
+            let mut logs = Vec::new();
+            for meta in self.list_search() {
+                let Ok(source) = fs::read_to_string(&meta.path) else {
+                    continue;
+                };
+                match run_search_translator_source(
+                    &source,
+                    &meta.translator_id,
+                    &meta.label,
+                    search_item,
+                    opts.clone(),
+                ) {
+                    Ok(res) if !res.items.is_empty() => return Ok(res),
+                    Ok(res) => logs.extend(res.logs),
+                    Err(err) => logs.push(format!("{} failed: {err}", meta.label)),
+                }
+            }
+
+            Ok(JsTranslatorResult {
+                translator_id: String::new(),
+                translator_label: String::new(),
+                detected_type: None,
+                items: Vec::new(),
+                choices: Vec::new(),
+                logs,
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (search_item, translator_id, allow_network);
+            anyhow::bail!("QuickJS search translator execution is unavailable on wasm32")
+        }
     }
 }
 

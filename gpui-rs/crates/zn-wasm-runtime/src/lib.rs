@@ -36,6 +36,7 @@ pub mod sandbox;
 pub mod sandbox;
 
 pub mod translator_js;
+pub mod translator_metadata;
 pub mod translators;
 
 pub use host_bridge::{
@@ -68,9 +69,17 @@ pub use sandbox::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sandbox::{component_val_to_json, json_to_component_val};
+#[cfg(not(target_arch = "wasm32"))]
+pub use translator_js::{CachedHttpResponse, HttpSessionState};
 pub use translator_js::{
-    JsTranslatorResult, extract_embedded_metadata_fallback, is_safe_public_url,
-    run_web_translator_source,
+    DEFAULT_MAX_HTTP_REQUESTS, JsExportResult, JsTranslatorResult, TranslatorChoice,
+    TranslatorRunOptions, extract_embedded_metadata_fallback, is_safe_public_url,
+    run_export_translator_source, run_import_translator_source, run_search_translator_source,
+    run_web_translator_source, run_web_translator_with_options,
+};
+pub use translator_metadata::{
+    UrlIdentifiers, extract_coins_metadata, extract_json_ld_metadata, extract_url_identifiers,
+    parse_context_object_kev,
 };
 pub use translators::{
     TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB, TranslatorCatalog,
