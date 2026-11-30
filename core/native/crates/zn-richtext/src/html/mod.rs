@@ -29,6 +29,14 @@ pub struct NoteMeta {
     pub extra_attrs: Vec<(String, String)>,
 }
 
+impl NoteMeta {
+    /// True when the note was written by a newer note editor than this one ([`SCHEMA_VERSION`]). Such a note may hold
+    /// constructs this editor does not know and would drop on save, so Zotero's editor opens it read-only; do the same.
+    pub fn is_newer_than_editor(&self) -> bool {
+        self.schema_version > SCHEMA_VERSION
+    }
+}
+
 /// Parse a Zotero note (the HTML stored in `itemNotes.note`) the way the note editor opens it.
 pub fn parse_note(html: &str) -> Result<(Document, NoteMeta), pm::Error> {
     let (v, meta) = parse_note_pm(html)?;
@@ -150,5 +158,17 @@ mod tests {
         let html = "<div data-schema-version=\"9\"><p>a <strong>b</strong></p>\n</div>";
         let (doc, meta) = parse_note(html).unwrap();
         assert_eq!(serialize_note(&doc, &meta), html);
+    }
+
+    #[test]
+    fn only_a_newer_schema_version_is_newer_than_the_editor() {
+        let version = |html: &str| parse_note(html).unwrap().1;
+        assert!(!version("<p>no wrapper</p>").is_newer_than_editor());
+        assert!(!version("<div data-schema-version=\"9\"><p>a</p></div>").is_newer_than_editor());
+        assert!(!version(&format!("<div data-schema-version=\"{SCHEMA_VERSION}\"><p>a</p></div>")).is_newer_than_editor());
+        let newer = version(&format!("<div data-schema-version=\"{}\"><p>a</p></div>", SCHEMA_VERSION + 1));
+        assert_eq!(newer.schema_version, SCHEMA_VERSION + 1);
+        assert!(newer.is_newer_than_editor());
+        assert!(!version("<div data-schema-version=\"abc\"><p>a</p></div>").is_newer_than_editor());
     }
 }
