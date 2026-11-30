@@ -323,6 +323,13 @@ fn main() {
                 )
                 .expect("failed to open Zinc GPUI window");
 
+            // Closing the window saves a note edit still waiting for its save delay (quitting is
+            // covered by the item pane itself).
+            let _ = window.update(cx, |view, window, cx| {
+                let pane = view.item_pane().downgrade();
+                zn_ui_itempane::ItemPaneView::save_note_edits_before_window_closes(pane, window, cx);
+            });
+
             // Wire live `subsecond` hot-reload handler via an atomic generation counter
             // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
             let patch_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));

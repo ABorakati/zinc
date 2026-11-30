@@ -560,3 +560,156 @@ fn unreadable_note_in_view_falls_back_to_the_old_renderer(cx: &mut TestAppContex
     assert!(r.cx.read(|cx| r.view.read(cx).test_native_failed()));
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_editing()));
 }
+
+/// Make the open library read-only (a group where this user may not edit), or writable again.
+fn set_read_only_library(r: &mut Rig<'_>, read_only: bool) {
+    r.state.update(r.cx, |s, _| {
+        if read_only {
+            s.libraries.push(zn_db::db::libraries::Library {
+                id: 99,
+                library_type: zn_db::db::libraries::LibraryType::Group,
+                group_id: Some(99),
+                name: "Shared".into(),
+                editable: false,
+                files_editable: false,
+                removed: false,
+            });
+            s.library_id = 99;
+        } else {
+            s.libraries.retain(|l| l.id != 99);
+            s.library_id = 1;
+        }
+    });
+}
+
+// 15. A refused save keeps the edit: not marked saved, kept in View, written once saving works again.
+#[gpui::test]
+fn refused_save_keeps_the_edit_until_it_can_be_written(cx: &mut TestAppContext) {
+    let html = wrap("<p>hello</p>");
+    let mut r = rig(cx, true, &[html.clone()]);
+    r.edit(0);
+    r.caret_end(0);
+    r.type_text(" kept");
+    set_read_only_library(&mut r, true);
+    r.wait_for_save();
+    assert_eq!(r.stored(0), html, "nothing written to a read-only library");
+    assert!(r.cx.read(|cx| r.view.read(cx).test_native_dirty()), "the edit is still unsaved");
+    assert!(
+        r.toast_titles().iter().any(|t| t == "Your note could not be saved"),
+        "{:?}",
+        r.toast_titles()
+    );
+    // Save (back to View) fails too; the editor keeps the edit instead of reloading the stored note.
+    r.click_save();
+    assert!(r.toast_titles().iter().all(|t| t != "Note saved"), "{:?}", r.toast_titles());
+    r.settle(0);
+    assert_eq!(r.with_editor(|ed, _| ed.document().plain_text()), "hello kept");
+    assert_eq!(r.stored(0), html);
+    // Once the library is writable again, the next save writes the kept edit.
+    set_read_only_library(&mut r, false);
+    r.edit(0);
+    r.click_save();
+    assert!(r.stored(0).contains("hello kept"), "{}", r.stored(0));
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_native_dirty()));
+}
+
+// 16. Quitting inside the save delay writes the pending edit.
+#[gpui::test]
+fn quitting_saves_the_pending_edit(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true, &[wrap("<p>before quit</p>")]);
+    r.edit(0);
+    r.caret_end(0);
+    r.type_text(" typed");
+    r.settle(100);
+    assert!(!r.stored(0).contains("typed"), "still inside the debounce window");
+    r.cx.quit();
+    assert!(r.stored(0).contains("before quit typed"), "{}", r.stored(0));
+}
+
+// 17. Closing the window inside the save delay writes the pending edit.
+#[gpui::test]
+fn closing_the_window_saves_the_pending_edit(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true, &[wrap("<p>before close</p>")]);
+    let pane = r.view.downgrade();
+    r.cx.update(|window, cx| ItemPaneView::save_note_edits_before_window_closes(pane, window, cx));
+    r.edit(0);
+    r.caret_end(0);
+    r.type_text(" typed");
+    r.settle(100);
+    assert!(!r.stored(0).contains("typed"), "still inside the debounce window");
+    assert!(r.cx.simulate_close(), "the window may close");
+    assert!(r.stored(0).contains("before close typed"), "{}", r.stored(0));
+}
+
+// 18. A note saved by a newer Zotero opens read-only, says why, and is never written.
+#[gpui::test]
+fn newer_schema_note_opens_read_only(cx: &mut TestAppContext) {
+    let newer = format!(
+        "<div data-schema-version=\"{}\"><p>from the future</p><future-block>kept</future-block></div>",
+        zn_richtext::html::SCHEMA_VERSION + 1
+    );
+    let mut r = rig(cx, true, &[newer.clone()]);
+    assert!(r.with_editor(|ed, _| ed.read_only));
+    r.edit(0);
+    r.settle(0);
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_editing()), "Edit was entered");
+    assert!(r.with_editor(|ed, _| ed.read_only), "but the editor stays read-only");
+    assert!(
+        r.toast_titles().iter().any(|t| t == "This note can only be viewed"),
+        "{:?}",
+        r.toast_titles()
+    );
+    r.caret_end(0);
+    r.type_text(" nope");
+    let ed = r.editor();
+    let ok = r.cx.update(|window, cx| ed.update(cx, |ed, cx| ed.run_command("toggleBold", &json!({}), window, cx)));
+    assert!(!ok, "formatting is refused");
+    r.wait_for_save();
+    r.click_save();
+    r.click_close();
+    assert_eq!(r.stored(0), newer, "stored note is untouched");
+    drop(r);
+    // A current note is still editable.
+    let mut r2 = rig(cx, true, &[wrap("<p>today</p>")]);
+    r2.edit(0);
+    assert!(!r2.with_editor(|ed, _| ed.read_only));
+}
+
+// 19. A note changed elsewhere while being edited is not overwritten: the edit becomes a second note.
+#[gpui::test]
+fn note_changed_elsewhere_keeps_both_versions(cx: &mut TestAppContext) {
+    let original = wrap("<p>original text</p>");
+    let mut r = rig(cx, true, &[original.clone()]);
+    r.edit(0);
+    r.caret_end(0);
+    r.type_text(" mine");
+    // Sync (another connection) changes the note inside the save delay.
+    let theirs = wrap("<p>their text</p>");
+    {
+        let db = r.fixture.open_db().expect("db");
+        let mut patch = Map::new();
+        patch.insert("note".into(), json!(theirs));
+        zn_db::db::items::patch_item(&db as &dyn SqlBackend, &r.keys[0], &patch).expect("external change");
+    }
+    r.wait_for_save();
+    assert_eq!(r.stored(0), theirs, "the other change is not overwritten");
+    assert!(
+        r.toast_titles().iter().any(|t| t == "This note was changed somewhere else"),
+        "{:?}",
+        r.toast_titles()
+    );
+    let copy_key = r
+        .cx
+        .read(|cx| r.state.read(cx).items.iter().map(|i| i.key.clone()).find(|k| k != &r.keys[0]))
+        .expect("a second note holds the edit");
+    let db = r.fixture.open_db().expect("db");
+    let copy = get_item_detail(&db as &dyn SqlBackend, &copy_key).unwrap().unwrap();
+    let copy_html = copy.data["note"].as_str().unwrap_or_default().to_owned();
+    assert!(copy_html.contains("original text mine"), "{copy_html}");
+    // The pane now shows the note as stored, and nothing more is written to it.
+    r.settle(0);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_native_note_key()).as_deref(), Some(r.keys[0].as_str()));
+    assert_eq!(r.with_editor(|ed, _| ed.document().plain_text()), "their text");
+    r.click_save();
+    assert_eq!(r.stored(0), theirs);
+}

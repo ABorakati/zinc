@@ -9,6 +9,8 @@ mod test_support;
 mod util;
 mod views;
 
+pub use native_note::NoteSaveOutcome;
+
 use std::path::Path;
 
 use gpui::{
@@ -151,6 +153,11 @@ impl ItemPaneView {
         let sub_bulk_tag = cx.subscribe(&bulk_tag_input, Self::on_bulk_tag_input_event);
 
         let initial_key = state.read(cx).primary_selected.clone();
+        // Edits made within the save delay are written before Zinc quits.
+        let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
+            this.flush_pending_note_edits(cx);
+            async {}
+        });
 
         Self {
             state,
@@ -186,6 +193,7 @@ impl ItemPaneView {
                 sub_rel,
                 sub_bulk_tag,
                 sub_link,
+                sub_quit,
             ],
         }
     }
@@ -702,11 +710,24 @@ impl ItemPaneView {
         });
         if let Some(nk) = target_key {
             if self.native_editing(&nk) {
-                self.flush_native_note(cx);
-                self.state.update(cx, |s, cx| {
-                    s.editing_note_key = None;
-                    s.toast("Note saved", None, ToastKind::Success, cx);
-                });
+                match self.flush_native_note(cx) {
+                    // The edits stay in the editor, and the failure has been reported.
+                    native_note::NoteSaveOutcome::Failed => {}
+                    // Already explained by its own message.
+                    native_note::NoteSaveOutcome::SavedAsCopy => {
+                        self.state.update(cx, |s, _| s.editing_note_key = None);
+                    }
+                    // A note that can only be viewed: nothing to save, so say nothing.
+                    native_note::NoteSaveOutcome::Nothing if self.native.newer_schema => {
+                        self.state.update(cx, |s, _| s.editing_note_key = None);
+                    }
+                    native_note::NoteSaveOutcome::Nothing | native_note::NoteSaveOutcome::Saved => {
+                        self.state.update(cx, |s, cx| {
+                            s.editing_note_key = None;
+                            s.toast("Note saved", None, ToastKind::Success, cx);
+                        });
+                    }
+                }
                 return;
             }
             let source = self.note_input.read(cx).text().to_owned();
