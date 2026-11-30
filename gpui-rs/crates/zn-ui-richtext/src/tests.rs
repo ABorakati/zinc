@@ -179,3 +179,77 @@ fn clicking_an_empty_editor_below_its_first_line_focuses_it(cx: &mut TestAppCont
     vcx.simulate_click(point(px(150.), px(280.)), gpui::Modifiers::default());
     vcx.update(|window, cx| assert!(editor.read(cx).focus.is_focused(window)));
 }
+
+/// Hosts the editor in a narrow column so long paragraphs wrap.
+struct Narrow(Entity<RichTextEditor>);
+
+impl Render for Narrow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(260.)).h(px(600.)).child(self.0.clone())
+    }
+}
+
+/// Real wrapping through the element, with a text system that returns
+/// right-to-left lines in visual order as the platforms do.
+#[test]
+fn rtl_paragraphs_wrap_in_reading_order() {
+    use crate::test_shaping::VisualOrderTextSystem;
+    let arabic = ["مرحبا"; 14].join(" ");
+    let mixed = "مرحبا بالعالم hello world 2026 كتاب جديد عن العلوم والتاريخ في المكتبة الكبيرة اليوم";
+    let mut app = gpui::TestApp::with_text_system(std::sync::Arc::new(VisualOrderTextSystem(gpui::NoopTextSystem::new())));
+    let editor_cell: Rc<RefCell<Option<Entity<RichTextEditor>>>> = Rc::new(RefCell::new(None));
+    let cell = editor_cell.clone();
+    let (a, m) = (arabic.clone(), mixed.to_string());
+    let mut win = app.open_window(move |window, cx| {
+        let editor = cx.new(|cx| RichTextEditor::new(doc(&[&a, &m, "plain left to right text that is long enough to wrap twice over"]), window, cx));
+        *cell.borrow_mut() = Some(editor.clone());
+        Narrow(editor)
+    });
+    win.draw();
+    let editor = editor_cell.borrow().clone().unwrap();
+    win.read(|_, cx| {
+        let ed = editor.read(cx);
+        let ids: Vec<_> = ed.core.units().iter().map(|u| u.id).collect();
+        let cache = ed.cache.borrow();
+        for (id, text) in ids.iter().zip([arabic.as_str(), mixed, "plain left to right text that is long enough to wrap twice over"]) {
+            let l = cache.get(id).expect("laid out");
+            assert!(l.rows.len() > 1, "{text:?} wraps");
+            assert_eq!(l.rows[0].range.start, 0, "the first row holds the start of {text:?}");
+            assert_eq!(l.rows.last().unwrap().range.end, text.len());
+            for w in l.rows.windows(2) {
+                assert_eq!(w[0].range.end, w[1].range.start, "rows are consecutive");
+            }
+            let rtl = crate::bidi::rtl_line(text);
+            for (ri, r) in l.rows.iter().enumerate() {
+                // Every caret stop of the row is found again by a click there.
+                let stops: Vec<usize> = (r.range.start..r.range.end).filter(|&i| text.is_char_boundary(i) && !text[i..].starts_with(' ')).collect();
+                for &i in &stops {
+                    let x = l.position_in_row(ri, i).x;
+                    assert!(x >= l.bounds.left() - px(0.5) && x <= l.bounds.right() + px(0.5), "caret {i} inside the box");
+                    // Just inside the glyph that starts at the caret; GPUI's own
+                    // left-to-right lookup takes the exact x.
+                    let nudge = match (rtl, text[i..].starts_with(|c: char| c.is_ascii_alphanumeric())) {
+                        (false, _) => px(0.),
+                        (true, false) => px(-1.),
+                        (true, true) => px(1.),
+                    };
+                    assert_eq!(l.caret_in_row(ri, x + nudge).0, i, "click finds caret {i} of {text:?}");
+                }
+                if rtl && text[r.range.start..].starts_with(crate::bidi::is_rtl) {
+                    // A row that opens with a right-to-left letter starts at its right edge.
+                    let x = l.position_in_row(ri, r.range.start).x;
+                    assert!((x - l.bounds.right()).abs() < px(0.5), "row {ri} of {text:?} starts at the right edge");
+                } else if !rtl {
+                    assert_eq!(l.position_in_row(ri, r.range.start).x, l.bounds.left());
+                }
+            }
+            if text == arabic {
+                // Within a row of Arabic the carets run right to left.
+                for (ri, r) in l.rows.iter().enumerate() {
+                    let xs: Vec<f32> = (r.range.start..r.range.end).filter(|&i| text.is_char_boundary(i)).map(|i| f32::from(l.position_in_row(ri, i).x)).collect();
+                    assert!(xs.windows(2).all(|w| w[0] >= w[1]), "row {ri}: {xs:?}");
+                }
+            }
+        }
+    });
+}

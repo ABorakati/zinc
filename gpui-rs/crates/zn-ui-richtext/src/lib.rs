@@ -19,6 +19,8 @@ mod keymap;
 mod render;
 mod text;
 #[cfg(test)]
+mod test_shaping;
+#[cfg(test)]
 mod tests;
 
 use serde_json::Value;

@@ -46,6 +46,12 @@
 //! steps every row by one line height, so such blocks paint the line once per
 //! row, each time clipped to its row (`paint_rows`).
 //!
+//! Right-to-left wrapping: the platform returns a right-to-left line's glyphs in
+//! visual order, so a line with such text is not wrapped from its shaped glyphs:
+//! `wrap_bidi` picks the breaks in reading order, shapes every row on its own and
+//! lays the rows end to end (`adjust_bidi_line`). Rows are then consecutive byte
+//! ranges, each drawn in its own visual order.
+//!
 //! Direction: stock GPUI has no forced direction. A block whose `dir` differs
 //! from its text's first strong letter gets a directional mark in the shaped
 //! string only; `TextLayout::pre` maps offsets back.
@@ -272,6 +278,20 @@ impl TextLayout {
             }
         }
         l.x_for_index(i)
+    }
+
+    /// Left edge of the atom at block offset `index` in row `r`: its stand-in
+    /// glyph. The caret before an atom in right-to-left text sits on its right
+    /// edge, so `x_in_row` would put the chip past its glyph.
+    fn atom_x(&self, r: &Row, index: usize) -> Pixels {
+        let (start, line) = &self.lines[r.hard];
+        let i = index.saturating_sub(*start) + self.pre[r.hard];
+        let l = &line.unwrapped_layout;
+        let glyph = l.runs.iter().flat_map(|run| run.glyphs.iter()).find(|g| g.index == i && g.position.x >= r.x0 && g.position.x < r.x1.max(r.x0 + px(0.01)));
+        match glyph {
+            Some(g) if bidi::has_rtl(&line.text) => g.position.x,
+            _ => self.x_in_row(r, index),
+        }
     }
 
     /// Row `ri` is followed by another row of the same hard line.
@@ -826,6 +846,8 @@ impl Element for RichTextElement {
             let row_w = wrap_width.or(known.width).map_or(f32::INFINITY, f32::from);
             let atoms: Vec<Rc<AtomGeom>> = atom_list.iter().map(|(ix, src)| Rc::new(atom_geom(*ix, src, &proto, row_w, window))).collect();
             let mut start = 0;
+            // Start of the hard line in the shaped string (which has the marks).
+            let mut shaped_start = 0;
             let mut out = vec![];
             let mut pres = vec![];
             let mut rows = vec![];
@@ -841,7 +863,15 @@ impl Element for RichTextElement {
                     .filter(|(r, _)| r.start >= start && r.end <= start + len)
                     .map(|(r, _)| r.start - start + pre..r.end - start + pre)
                     .collect();
-                adjust_line(&mut l, &line_atoms, &line_scripts, start, pre, wrap_width);
+                let shaped_len = l.len();
+                if bidi::has_rtl(&l.text) {
+                    // Scripts stay full size on such lines (`script_spans`).
+                    let line_runs = slice_runs(&runs, shaped_start, shaped_start + shaped_len);
+                    adjust_bidi_line(&mut l, &line_atoms, start, pre, wrap_width, &line_runs, font_size, window);
+                } else {
+                    adjust_line(&mut l, &line_atoms, &line_scripts, start, pre, wrap_width);
+                }
+                shaped_start += shaped_len + 1;
                 let layout = &l.unwrapped_layout;
                 let base = (line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
                 let mut cuts: Vec<usize> = row_starts(&l).into_iter().map(|r| r.0).collect();
@@ -919,7 +949,7 @@ impl Element for RichTextElement {
             let ri = layout.row_for(e.ix);
             let Some(r) = layout.rows.get(ri) else { continue };
             let l = &layout.lines[r.hard].1.unwrapped_layout;
-            let x = layout.x_in_row(r, e.ix) - r.x0 + r.align_dx;
+            let x = layout.atom_x(r, e.ix) - r.x0 + r.align_dx;
             let base = (lh - l.ascent - l.descent) / 2. + l.ascent;
             let line_top = bounds.top() + r.y + r.base_dy;
             let origin = point(bounds.left() + x, if e.ext.is_some() { line_top } else { line_top + base - px(BOX_MIDDLE * self.font_size()) });
@@ -1216,7 +1246,8 @@ fn with_shaping_marks(text: SharedString, runs: Vec<TextRun>, dir: bidi::Dir) ->
 /// line so each atom takes its box's advance, and squeeze sub/superscript runs
 /// to their small advance (`scripts`, line-local byte ranges), then redo the
 /// wrapping on the adjusted positions with `wrap_spaced`. `pre` is the length
-/// of the shaping mark in front of the line.
+/// of the shaping mark in front of the line. Byte order must run left to
+/// right here, so lines with right-to-left text use `adjust_bidi_line`.
 fn adjust_line(line: &mut WrappedLine, atoms: &[&AtomGeom], scripts: &[Range<usize>], start: usize, pre: usize, wrap_width: Option<Pixels>) {
     if atoms.is_empty() && scripts.is_empty() && wrap_width.is_none() {
         return;
@@ -1260,6 +1291,179 @@ fn adjust_line(line: &mut WrappedLine, atoms: &[&AtomGeom], scripts: &[Range<usi
     let wraps = wrap_width.map(|w| wrap_spaced(&text, &layout, w, &marks)).unwrap_or_default();
     let wrapped: &mut std::sync::Arc<WrappedLineLayout> = line;
     *wrapped = std::sync::Arc::new(WrappedLineLayout { unwrapped_layout: std::sync::Arc::new(layout), wrap_boundaries: wraps.into(), wrap_width });
+}
+
+/// The text runs covering bytes `start..end` of `runs`, cut to that range.
+fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
+    let mut out = vec![];
+    let mut pos = 0;
+    for r in runs {
+        let (lo, hi) = (pos.max(start), (pos + r.len).min(end));
+        if lo < hi {
+            out.push(TextRun { len: hi - lo, ..r.clone() });
+        }
+        pos += r.len;
+        if pos >= end {
+            break;
+        }
+    }
+    out
+}
+
+/// `adjust_line` for a hard line with right-to-left text. The platform shapes
+/// such a line in visual order, so wrapping the shaped glyphs would put the end
+/// of the paragraph on its first row. Instead the rows are chosen in reading
+/// order (`wrap_bidi`), each row is shaped on its own so the platform orders
+/// its glyphs, and the rows are laid end to end with a wrap boundary on each
+/// row's leftmost glyph, as `paint_rows` and `bidi` expect. `runs` are the text
+/// runs of the shaped line.
+#[allow(clippy::too_many_arguments)]
+fn adjust_bidi_line(line: &mut WrappedLine, atoms: &[&AtomGeom], start: usize, pre: usize, wrap_width: Option<Pixels>, runs: &[TextRun], font_size: Pixels, window: &mut Window) {
+    if atoms.is_empty() && wrap_width.is_none() {
+        return;
+    }
+    let text = line.text.clone();
+    let atoms: Vec<(usize, Pixels)> = atoms.iter().map(|e| (e.ix - start + pre, px(e.adv))).collect();
+    let (layout, wraps) = wrap_bidi(&text, &line.unwrapped_layout, &atoms, wrap_width, |row, mark| {
+        let mut s = String::with_capacity(row.len() + 3);
+        s.extend(mark);
+        s.push_str(&text[row.clone()]);
+        let mut row_runs = slice_runs(runs, row.start, row.end);
+        if let (Some(m), Some(first)) = (mark, row_runs.first().cloned()) {
+            row_runs.insert(0, TextRun { len: m.len_utf8(), color: transparent_black(), background_color: None, underline: None, strikethrough: None, ..first });
+        }
+        window.text_system().layout_line(SharedString::from(s), font_size, &row_runs, None)
+    });
+    let wrapped: &mut std::sync::Arc<WrappedLineLayout> = line;
+    *wrapped = std::sync::Arc::new(WrappedLineLayout { unwrapped_layout: std::sync::Arc::new(layout), wrap_boundaries: wraps.into(), wrap_width });
+}
+
+/// Lays out a hard line that contains right-to-left text in reading order.
+///
+/// `visual` is the line shaped whole, as the platform returns it: glyphs in
+/// visual order, so a right-to-left run has its byte indices running
+/// backwards. Each byte cluster's advance is taken from it and the breaks are
+/// chosen in byte order with `wrap_spaced` (same rules as other text). Every row
+/// is then shaped on its own by `shape(range, mark)`, which returns the layout of
+/// `mark` (if any) followed by `text[range]`, indices relative to that string;
+/// `mark` keeps the row in the paragraph's direction when its own first strong
+/// letter would pick the other one. Rows are laid end to end, each with its
+/// glyphs in the order drawn, and a wrap boundary sits on each later row's first
+/// (leftmost) glyph. A row's trailing spaces get no width, so they hang past
+/// the edge the row is aligned to, as in a browser.
+///
+/// `atoms` (line-local index, advance) widen their stand-in glyph, in the
+/// order the glyphs are drawn. Without a break the line keeps its glyphs.
+pub(crate) fn wrap_bidi(
+    text: &str,
+    visual: &LineLayout,
+    atoms: &[(usize, Pixels)],
+    wrap_width: Option<Pixels>,
+    mut shape: impl FnMut(Range<usize>, Option<char>) -> std::sync::Arc<LineLayout>,
+) -> (LineLayout, Vec<WrapBoundary>) {
+    let breaks = wrap_width.map(|w| logical_breaks(text, visual, atoms, w)).unwrap_or_default();
+    let mut out = LineLayout { font_size: visual.font_size, width: px(0.), ascent: visual.ascent, descent: visual.descent, runs: vec![], len: visual.len };
+    if breaks.is_empty() {
+        let (runs, width) = relay(visual, 0, 0, usize::MAX, atoms);
+        out.runs = runs;
+        out.width = width;
+        return (out, vec![]);
+    }
+    let para_rtl = bidi::rtl_line(text);
+    let mut wraps = vec![];
+    let starts: Vec<usize> = std::iter::once(0).chain(breaks).collect();
+    for (k, &a) in starts.iter().enumerate() {
+        let b = starts.get(k + 1).copied().unwrap_or(text.len());
+        if a >= b {
+            continue;
+        }
+        let hang = a + text[a..b].trim_end().len();
+        // A row of spaces alone shapes with its own direction.
+        let probe = if hang > a { &text[a..hang] } else { &text[a..b] };
+        let mark = (bidi::rtl_line(probe) != para_rtl).then_some(if para_rtl { '\u{200F}' } else { '\u{200E}' });
+        let shaped = shape(a..b, mark);
+        let skip = mark.map_or(0, char::len_utf8);
+        let (runs, width) = relay(&shaped, a, skip, if hang > a { hang } else { b }, atoms);
+        if k > 0 && !runs.is_empty() {
+            wraps.push(WrapBoundary { run_ix: out.runs.len(), glyph_ix: 0 });
+        }
+        let dx = out.width;
+        out.runs.extend(runs.into_iter().map(|mut r| {
+            for g in &mut r.glyphs {
+                g.position.x += dx;
+            }
+            r
+        }));
+        out.width += width;
+        out.ascent = out.ascent.max(shaped.ascent);
+        out.descent = out.descent.max(shaped.descent);
+    }
+    (out, wraps)
+}
+
+/// Break offsets for `wrap_spaced` with the glyphs of `visual` put back in
+/// byte order: each byte cluster at its advance in the shaped line (an atom at
+/// its box's advance).
+fn logical_breaks(text: &str, visual: &LineLayout, atoms: &[(usize, Pixels)], width: Pixels) -> Vec<usize> {
+    let Some(font_id) = visual.runs.first().map(|r| r.font_id) else { return vec![] };
+    let mut glyphs: Vec<(usize, Pixels)> = visual.runs.iter().flat_map(|r| r.glyphs.iter()).map(|g| (g.index, g.position.x)).collect();
+    glyphs.sort_by(|a, b| f32::from(a.1).total_cmp(&f32::from(b.1)));
+    let mut adv: std::collections::BTreeMap<usize, Pixels> = Default::default();
+    for (k, &(ix, x)) in glyphs.iter().enumerate() {
+        let next = glyphs.get(k + 1).map_or(visual.width, |g| g.1);
+        *adv.entry(ix).or_insert(px(0.)) += next - x;
+    }
+    for &(ix, a) in atoms {
+        if let Some(v) = adv.get_mut(&ix) {
+            *v = a;
+        }
+    }
+    let mut x = px(0.);
+    let logical: Vec<ShapedGlyph> = adv
+        .iter()
+        .map(|(&index, &a)| {
+            let g = ShapedGlyph { id: GlyphId(0), position: point(x, px(0.)), index, is_emoji: false };
+            x += a;
+            g
+        })
+        .collect();
+    let layout = LineLayout { font_size: visual.font_size, width: x, ascent: visual.ascent, descent: visual.descent, runs: vec![ShapedRun { font_id, glyphs: logical }], len: visual.len };
+    let marks: Vec<(usize, bool)> = atoms.iter().map(|a| (a.0, false)).collect();
+    wrap_spaced(text, &layout, width, &marks).iter().map(|b| layout.runs[0].glyphs[b.glyph_ix].index).collect()
+}
+
+/// The glyphs of `layout` in the order drawn, laid again from x = 0: glyphs of
+/// bytes below `skip` (a direction mark) are dropped, the rest move to index
+/// `index - skip + base`; an atom takes its box's advance and glyphs at or
+/// past `hang` (trailing spaces) take none. Returns the non-empty runs and the
+/// width.
+fn relay(layout: &LineLayout, base: usize, skip: usize, hang: usize, atoms: &[(usize, Pixels)]) -> (Vec<ShapedRun>, Pixels) {
+    let flat: Vec<&ShapedGlyph> = layout.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
+    let mut runs = vec![];
+    let mut x = px(0.);
+    let mut k = 0;
+    for r in &layout.runs {
+        let mut glyphs = vec![];
+        for g in &r.glyphs {
+            let natural = flat.get(k + 1).map_or(layout.width, |n| n.position.x) - g.position.x;
+            k += 1;
+            if g.index < skip {
+                continue;
+            }
+            let index = g.index - skip + base;
+            let a = if index >= hang {
+                px(0.)
+            } else {
+                atoms.iter().find(|e| e.0 == index).map_or(natural, |e| e.1)
+            };
+            glyphs.push(ShapedGlyph { position: point(x, g.position.y), index, ..g.clone() });
+            x += a;
+        }
+        if !glyphs.is_empty() {
+            runs.push(ShapedRun { font_id: r.font_id, glyphs });
+        }
+    }
+    (runs, x)
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1632,79 @@ mod tests {
         let w = wrap_spaced(text, &l, px(40.), &[]);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].glyph_ix, 3);
+    }
+
+    /// `wrap_bidi` over the test shaper (10px per character, visual order).
+    fn wrap_visual(text: &str, atoms: &[(usize, Pixels)], width: Option<f32>) -> (LineLayout, Vec<WrapBoundary>) {
+        use crate::test_shaping::shape_visual;
+        let shape = |r: Range<usize>, m: Option<char>| {
+            let s: String = m.into_iter().chain(text[r].chars()).collect();
+            Arc::new(shape_visual(&s, 10.))
+        };
+        wrap_bidi(text, &shape_visual(text, 10.), atoms, width.map(px), shape)
+    }
+
+    fn glyph_xs(l: &LineLayout) -> Vec<(usize, f32)> {
+        l.runs.iter().flat_map(|r| r.glyphs.iter()).map(|g| (g.index, f32::from(g.position.x))).collect()
+    }
+
+    #[test]
+    fn rtl_paragraph_wraps_in_reading_order() {
+        use crate::test_shaping::rows_drawn;
+        // Three Arabic words of three letters (2 bytes each); one word per row.
+        let text = "ابت ثجح خدذ";
+        let (l, wraps) = wrap_visual(text, &[], Some(35.));
+        // The first row holds the start of the text, each row drawn right to
+        // left with its trailing space hanging at the left.
+        assert_eq!(rows_drawn(&l, &wraps), [vec![6, 4, 2, 0], vec![13, 11, 9, 7], vec![18, 16, 14]]);
+        let starts: Vec<f32> = wraps.iter().map(|b| f32::from(l.runs[b.run_ix].glyphs[b.glyph_ix].position.x)).collect();
+        assert_eq!(starts, [30., 60.]);
+        assert_eq!(f32::from(l.width), 90.);
+        let rows = bidi::rows(&l, &wraps, text);
+        assert_eq!(rows.iter().map(|r| r.start..r.end).collect::<Vec<_>>(), [0..7, 7..14, 14..20]);
+        // Carets step right to left through every row, and clicks find them again.
+        for r in &rows {
+            let letters: Vec<usize> = (r.start..r.end).filter(|i| text.is_char_boundary(*i) && !text[*i..].starts_with(' ')).collect();
+            let xs: Vec<f32> = letters.iter().map(|&i| f32::from(bidi::caret_x(&l, text, r, i))).collect();
+            assert!(xs.windows(2).all(|w| w[0] > w[1]), "{xs:?}");
+            assert_eq!(xs[0], 30.);
+            for (&i, &x) in letters.iter().zip(&xs) {
+                assert_eq!(bidi::caret_index(&l, text, r, px(x - 2.)), i, "caret {i} in row {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn latin_word_inside_rtl_paragraph_keeps_its_order() {
+        use crate::test_shaping::rows_drawn;
+        // The middle row starts with a Latin word: it is still a right-to-left
+        // row (shaped behind a mark that is then dropped), "abc" left to right.
+        let text = "ابت abc ثجح";
+        let (l, wraps) = wrap_visual(text, &[], Some(35.));
+        assert_eq!(rows_drawn(&l, &wraps), [vec![6, 4, 2, 0], vec![10, 7, 8, 9], vec![15, 13, 11]]);
+        assert_eq!(f32::from(l.width), 90.);
+        let rows = bidi::rows(&l, &wraps, text);
+        assert_eq!(rows.iter().map(|r| r.start..r.end).collect::<Vec<_>>(), [0..7, 7..11, 11..17]);
+        assert_eq!(f32::from(bidi::caret_x(&l, text, &rows[1], 7)), 0.);
+        assert_eq!(f32::from(bidi::caret_x(&l, text, &rows[1], 9)), 20.);
+        // A row that fits keeps the platform's mixed order.
+        let (one, none) = wrap_visual(text, &[], Some(500.));
+        assert!(none.is_empty());
+        assert_eq!(glyph_xs(&one), glyph_xs(&crate::test_shaping::shape_visual(text, 10.)));
+    }
+
+    #[test]
+    fn rtl_paragraph_with_ltr_base_and_atoms() {
+        // A left-to-right paragraph with an Arabic word wraps in reading order too.
+        let text = "ab ابت cd";
+        let (l, wraps) = wrap_visual(text, &[], Some(35.));
+        assert_eq!(crate::test_shaping::rows_drawn(&l, &wraps), [vec![0, 1, 2], vec![7, 5, 3, 9], vec![10, 11]]);
+        // An atom (its stand-in "–") takes its box's advance where it is drawn.
+        let text = "ابت–ثج";
+        let (l, wraps) = wrap_visual(text, &[(6, px(50.))], None);
+        assert!(wraps.is_empty());
+        assert_eq!(glyph_xs(&l), [(11, 0.), (9, 10.), (6, 20.), (4, 70.), (2, 80.), (0, 90.)]);
+        assert_eq!(f32::from(l.width), 100.);
     }
 
     #[test]
