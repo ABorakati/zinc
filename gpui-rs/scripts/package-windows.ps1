@@ -326,7 +326,6 @@ VersionInfoDescription=Zinc Reference Manager Setup
 DefaultDirName={userpf}\Zinc
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
