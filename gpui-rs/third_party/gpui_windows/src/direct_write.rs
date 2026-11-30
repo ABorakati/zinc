@@ -572,6 +572,20 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
+            // Zinc: a line whose first strong character is right to left (a letter, or a
+            // direction mark put in front of the line to force its direction) reads right
+            // to left, so neutral characters and embedded left-to-right words take their
+            // places as on macOS (CoreText picks the paragraph direction from the text).
+            // A finite width keeps the run origins DirectWrite reports within the line.
+            let rtl_paragraph = paragraph_is_rtl(text);
+            if rtl_paragraph {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
+            }
+
             let mut runs = Vec::new();
             let mut renderer_context = RendererContext {
                 text_system: self,
@@ -580,6 +594,7 @@ impl DirectWriteState {
                 runs: &mut runs,
                 layout: &text_layout,
                 width: 0.0,
+                rtl_paragraph,
             };
             text_layout.Draw(
                 Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
@@ -588,6 +603,13 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            if rtl_paragraph {
+                // Zinc: runs left to right, as CoreText returns them.
+                runs.sort_by(|a, b| {
+                    let x = |r: &ShapedRun| r.glyphs.first().map_or(0., |g| g.position.x.as_f32());
+                    x(a).total_cmp(&x(b))
+                });
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -1192,6 +1214,32 @@ struct RendererContext<'t, 'a, 'b> {
     runs: &'b mut Vec<ShapedRun>,
     layout: &'b IDWriteTextLayout,
     width: f32,
+    /// Zinc: the line reads right to left; run origins come from DirectWrite.
+    rtl_paragraph: bool,
+}
+
+/// Zinc: characters of right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko
+/// and their presentation forms).
+fn is_rtl_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+    )
+}
+
+/// Zinc: whether the first character with a strong bidi class (a letter of any
+/// script, or the marks U+200E, U+200F and U+061C) is right to left. Digits and
+/// punctuation do not decide. A line's direction is forced by shaping it behind
+/// U+200E or U+200F.
+fn paragraph_is_rtl(text: &str) -> bool {
+    text.chars()
+        .find_map(|c| match c {
+            '\u{200E}' => Some(false),
+            '\u{200F}' | '\u{061C}' => Some(true),
+            c if c.is_alphabetic() => Some(is_rtl_char(c)),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug)]
@@ -1290,7 +1338,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1377,13 +1425,19 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context
                     .index_converter
                     .advance_to_utf16_ix(position as usize);
+                // Zinc: in a right-to-left line DirectWrite reports where the tab sits.
+                let tab_x = if context.rtl_paragraph { x } else { context.width };
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(u32::from(space)),
-                    position: point(px(context.width), px(0.0)),
+                    position: point(px(tab_x), px(0.0)),
                     index: context.index_converter.utf8_ix,
                     is_emoji: false,
                 });
-                context.width += metrics.width;
+                context.width = if context.rtl_paragraph {
+                    context.width.max(tab_x + metrics.width)
+                } else {
+                    context.width + metrics.width
+                };
             }
             if !glyphs.is_empty() {
                 context.runs.push(ShapedRun { font_id, glyphs });
@@ -1420,6 +1474,17 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
+            // Zinc: a right-to-left run lists its glyphs in reading order and advances
+            // them leftwards from its origin (its right edge); offsets point the reading
+            // way too. Place them left to right instead and return them in visual order.
+            let rtl_run = glyphrun.bidiLevel % 2 == 1;
+            let run_width: f32 = glyph_advances.iter().sum();
+            let run_left = match (context.rtl_paragraph, rtl_run) {
+                (false, _) => context.width,
+                (true, false) => baselineoriginx,
+                (true, true) => baselineoriginx - run_width,
+            };
+            let mut pen = if rtl_run { run_left + run_width } else { run_left };
             let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
             let mut utf16_idx = desc.textPosition as usize;
             let mut glyph_idx = 0;
@@ -1436,19 +1501,34 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let is_emoji =
                         color_font && is_color_glyph(font_face, id, &context.components.factory);
                     let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                    let offset = glyph_offsets[this_glyph_idx].advanceOffset;
+                    let x = if rtl_run {
+                        pen -= glyph_advances[this_glyph_idx];
+                        pen - offset
+                    } else {
+                        let x = pen + offset;
+                        pen += glyph_advances[this_glyph_idx];
+                        x
+                    };
                     glyphs.push(ShapedGlyph {
                         id,
-                        position: point(
-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                            px(-glyph_offsets[this_glyph_idx].ascenderOffset),
-                        ),
+                        position: point(px(x), px(-glyph_offsets[this_glyph_idx].ascenderOffset)),
                         index: context.index_converter.utf8_ix,
                         is_emoji,
                     });
-                    context.width += glyph_advances[this_glyph_idx];
                 }
                 glyph_idx += cluster_glyph_count;
             }
+            if rtl_run {
+                glyphs.reverse();
+            }
+            context.width = if context.rtl_paragraph {
+                context.width.max(run_left + run_width)
+            } else if rtl_run {
+                context.width + run_width
+            } else {
+                pen
+            };
             context.runs.push(ShapedRun { font_id, glyphs });
         }
         Ok(())
@@ -1804,6 +1884,55 @@ mod tests {
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
 
+    /// Zinc: glyphs of right-to-left runs come back left to right in visual order,
+    /// as CoreText and cosmic-text return them, within the line's native width.
+    #[test]
+    fn right_to_left_runs_in_visual_order() -> Result<()> {
+        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+        let font = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        for (text, expected) in [
+            // Hebrew line: reads right to left, so the last letter is leftmost.
+            ("אבג", vec![4, 2, 0]),
+            // Latin line with an embedded Hebrew word.
+            ("a אב b", vec![0, 1, 4, 2, 6, 7]),
+            // Hebrew line with an embedded Latin word, which keeps its own order.
+            ("אב cd גד", vec![10, 8, 7, 5, 6, 4, 2, 0]),
+            // A forced right-to-left line of Latin text.
+            ("\u{200F}ab", vec![3, 4]),
+        ] {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            let shaped = text_system.shape_line(text.into(), px(16.0), &runs, None);
+            let mut glyphs: Vec<(f32, usize)> = shaped
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| (glyph.position.x.as_f32(), glyph.index))
+                .collect();
+            let positions: Vec<f32> = glyphs.iter().map(|g| g.0).collect();
+            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                glyphs.iter().map(|g| g.0).collect::<Vec<_>>(),
+                positions,
+                "{text:?}: glyphs must come in visual order"
+            );
+            let indices: Vec<usize> = glyphs.iter().map(|g| g.1).collect();
+            // A zero-width mark may or may not get a glyph of its own.
+            let indices: Vec<usize> = indices.into_iter().filter(|&i| expected.contains(&i)).collect();
+            assert_eq!(indices, expected, "{text:?}");
+            assert!(positions.iter().all(|&x| x >= -0.5 && x <= shaped.width.as_f32() + 0.5), "{text:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
         let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
@@ -1844,9 +1973,8 @@ mod tests {
                     "a\tb\tc",
                     "é\t𐐀\tz",
                     "a \tb  ",
-                    "אב",
-                    "aאבb",
-                    "a\tאב\tb",
+                    // Zinc: right-to-left text is laid out in visual order, so its carets
+                    // do not advance in byte order; see `right_to_left_runs_in_visual_order`.
                 ] {
                     let mut native_metrics = DWRITE_TEXT_METRICS::default();
                     unsafe {
