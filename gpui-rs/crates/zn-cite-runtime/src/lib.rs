@@ -894,16 +894,58 @@ fn html_to_plain_text(html: &str) -> String {
         }
     }
 
-    let decoded = stripped
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ");
+    decode_html_entities(&stripped).trim().to_owned()
+}
 
-    decoded.trim().to_owned()
+/// Single-pass HTML entity decoder supporting named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&nbsp;`, `&ndash;`, `&mdash;`), decimal `&#...;`, and hex `&#x...;` / `&#X...;`.
+///
+/// Decodes in a single forward pass so `&amp;lt;` decodes to `&lt;` (never double-decoded to `<`).
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            if semi > 0 && semi <= 16 {
+                let entity = &after_amp[..semi];
+                if !entity.contains('&') {
+                    let decoded = match entity {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        "ndash" => Some('\u{2013}'),
+                        "mdash" => Some('\u{2014}'),
+                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        }
+                        _ if entity.starts_with('#') => {
+                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        rest = &after_amp[semi + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Normalize whitespace for cross-engine parity comparisons in `preview_all_engines`.
@@ -1658,5 +1700,22 @@ mod tests {
             assert!(preview.hayagriva.matches_js.is_some());
             assert!(preview.citeproc_rs.matches_js.is_some());
         }
+    }
+
+    #[test]
+    fn html_to_plain_text_decodes_hex_decimal_and_named_entities_in_single_pass() {
+        // Hex apostrophe emitted by HtmlWriter
+        assert_eq!(html_to_plain_text("<i>O&#x27;Connor</i>"), "O'Connor");
+        assert_eq!(html_to_plain_text("O&#X27;Connor"), "O'Connor");
+        // No double-decoding of escaped entities
+        assert_eq!(html_to_plain_text("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(html_to_plain_text("&amp;amp;"), "&amp;");
+        // Decimal, hex Unicode, and named entities
+        assert_eq!(
+            html_to_plain_text("pp. 10&ndash;20 &mdash; &#8220;Quote&#x201D; &amp; &#39;ok&#39;&nbsp;end"),
+            "pp. 10\u{2013}20 \u{2014} \u{201C}Quote\u{201D} & 'ok' end"
+        );
+        // Bare ampersand before a real entity and unknown/invalid entities preserved safely
+        assert_eq!(html_to_plain_text("A & B &lt; C &unknown; &#999999999;"), "A & B < C &unknown; &#999999999;");
     }
 }
