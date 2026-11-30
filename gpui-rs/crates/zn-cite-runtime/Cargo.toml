@@ -31,5 +31,8 @@ icu_locale_core.workspace = true
 v8 = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# citeproc-rs uses parking_lot 0.11, whose `instant` needs its browser clock on wasm32
+# (otherwise the final link fails with "undefined symbol: now").
+instant = { version = "0.1", features = ["wasm-bindgen"] }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
