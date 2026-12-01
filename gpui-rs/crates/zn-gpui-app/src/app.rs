@@ -13,7 +13,9 @@ use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{ActiveDialog, ActiveTab, AppState, MenuAction, SyncState, ToastKind};
 use zn_ui_theme::{ThemeTokens, format_number, hot_call, icon, mix_hsla, with_alpha};
-use zn_ui_webview::{WebTabKind, WebTabView, is_web_tab_content_type};
+use zn_ui_webview::{
+    ImageViewerView, WebTabKind, WebTabView, is_image_tab_content_type, is_web_tab_content_type,
+};
 
 use crate::layout_editor::{
     DockDropTarget, DockLayoutState, DragPanePayload, PaneLayoutPreset, PaneSlot, PaneStack,
@@ -114,6 +116,7 @@ pub struct ZincApp {
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
+    image_views: HashMap<String, Entity<ImageViewerView>>,
     focus_handle: FocusHandle,
     inspector_focus_handle: FocusHandle,
     last_focused_slot: Option<PaneSlot>,
@@ -168,6 +171,7 @@ impl ZincApp {
             overlay_host,
             reader_views: HashMap::new(),
             web_views: HashMap::new(),
+            image_views: HashMap::new(),
             focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             last_focused_slot: None,
@@ -186,11 +190,9 @@ impl ZincApp {
     fn sync_reader_views(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
         let (active_tab, tabs, connector_port, overlay_open) = {
             let st = state.read(cx);
-            let port = if st.service_status.connector_port > 0 {
-                st.service_status.connector_port
-            } else {
-                23119
-            };
+            // 0 = the local server has not bound a port yet. Web tabs then wait ("Loading")
+            // and pick up the real port when it is known; never guess a default port.
+            let port = st.service_status.connector_port;
             (
                 st.active_tab.clone(),
                 st.reader_tabs.clone(),
@@ -231,6 +233,24 @@ impl ZincApp {
         }
         self.web_views.retain(|k, _| open_web_ids.contains(k));
 
+        // Image tabs (PNG, JPEG, GIF, TIFF, WebP, BMP, SVG) use the simple image viewer.
+        let mut open_image_ids: HashSet<String> = HashSet::new();
+        for tab in &tabs {
+            if !open_web_ids.contains(&tab.id)
+                && is_image_tab_content_type(&tab.content_type, tab.file_path.as_deref())
+            {
+                open_image_ids.insert(tab.id.clone());
+                if !self.image_views.contains_key(&tab.id) {
+                    let st = state.clone();
+                    let (id, title, path) =
+                        (tab.id.clone(), tab.title.clone(), tab.file_path.clone());
+                    let iv = cx.new(|cx| ImageViewerView::new(id, title, path, st, cx));
+                    self.image_views.insert(tab.id.clone(), iv);
+                }
+            }
+        }
+        self.image_views.retain(|k, _| open_image_ids.contains(k));
+
         // Ensure native child WebViews are ONLY visible when their tab is active AND no popup/dialog is open.
         for (id, wv) in &self.web_views {
             let is_this_active = active_reader_id == Some(id.as_str()) && !overlay_open;
@@ -241,7 +261,8 @@ impl ZincApp {
 
         // Keep memory lean by releasing inactive PDF reader views (and their decoded page
         // bitmap caches); active PDF tabs restore their persisted ReaderSession on demand.
-        let active_pdf_id = active_reader_id.filter(|id| !open_web_ids.contains(*id));
+        let active_pdf_id = active_reader_id
+            .filter(|id| !open_web_ids.contains(*id) && !open_image_ids.contains(*id));
         self.reader_views
             .retain(|k, _| active_pdf_id == Some(k.as_str()));
 
@@ -1753,8 +1774,12 @@ impl ZincApp {
             ActiveTab::Reader(id) => self.web_views.get(id).cloned(),
             _ => None,
         };
+        let active_image_view = match &active_tab {
+            ActiveTab::Reader(id) => self.image_views.get(id).cloned(),
+            _ => None,
+        };
         let active_reader = match &active_tab {
-            ActiveTab::Reader(id) if active_web_view.is_none() => {
+            ActiveTab::Reader(id) if active_web_view.is_none() && active_image_view.is_none() => {
                 self.reader_views.get(id).cloned()
             }
             _ => None,
@@ -1986,6 +2011,19 @@ impl ZincApp {
                         .w_full()
                         .bg(theme.canvas)
                         .child(wv),
+                )
+            })
+            // Active image viewer tab
+            .when_some(active_image_view, |root, iv| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.canvas)
+                        .child(iv),
                 )
             })
             // Active PDF Reader tab

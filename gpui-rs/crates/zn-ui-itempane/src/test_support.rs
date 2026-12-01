@@ -8,6 +8,68 @@ use zn_ui_theme::ZnTextInput;
 use crate::{ItemPaneView, NoteViewMode, note_toolbar::NotePanel};
 
 impl ItemPaneView {
+    /// Start editing creator row `index` (or the new-creator row for `None`), as a click on its
+    /// last-name box (or first-name box when `focus_first_name`) does.
+    pub fn test_begin_creator_edit(
+        &mut self,
+        index: Option<usize>,
+        focus_first_name: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = index.map_or_else(|| "creator:new".to_owned(), |i| format!("creator:{i}"));
+        self.begin_creator_edit(&field, focus_first_name, window, cx);
+    }
+
+    /// What the open creator row shows: `(last name or full name, first name, two boxes?)`.
+    pub fn test_creator_inputs(&self, cx: &gpui::App) -> (String, String, bool) {
+        (
+            self.field_input.read(cx).text().to_owned(),
+            self.creator_first_input.read(cx).text().to_owned(),
+            self.creator_two_field,
+        )
+    }
+
+    /// Type into the open creator row's boxes.
+    pub fn test_set_creator_inputs(&mut self, last: &str, first: &str, cx: &mut Context<Self>) {
+        self.field_input.update(cx, |i, cx| i.set_text(last, cx));
+        self.creator_first_input.update(cx, |i, cx| i.set_text(first, cx));
+    }
+
+    /// Press the mode switch on creator row `index` (`None` for the new-creator row).
+    pub fn test_toggle_creator_mode(
+        &mut self,
+        item_key: &str,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_creator_mode(item_key, index, cx);
+    }
+
+    /// Press Enter in the open creator row.
+    pub fn test_commit_creator(&mut self, cx: &mut Context<Self>) {
+        self.commit_field_edit(cx);
+    }
+
+    /// Press Tab (or Shift-Tab) in the open creator row.
+    pub fn test_creator_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.creator_tab(shift, window, cx);
+    }
+
+    /// Press the creator-type button on row `index`; the menu opens in the app's pop-up menu.
+    pub fn test_click_creator_type(&mut self, item_key: &str, index: usize, cx: &mut Context<Self>) {
+        self.open_creator_menu(item_key, index, gpui::point(gpui::px(300.), gpui::px(200.)), cx);
+    }
+
+    /// The row being edited (`creator:N` / `creator:new`), if any.
+    pub fn test_editing_creator_field(&self, cx: &gpui::App) -> Option<String> {
+        self.state
+            .read(cx)
+            .editing_field
+            .clone()
+            .filter(|f| f.starts_with("creator:"))
+    }
+
     /// The rich editor, when the open note is being edited with it.
     pub fn test_native_editor(&self) -> Option<Entity<RichTextEditor>> {
         self.native.editor.clone()

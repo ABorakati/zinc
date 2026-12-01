@@ -1187,7 +1187,7 @@ pub fn render_multi_select(
                 .pt(px(20.))
                 .pb(px(14.))
                 .bg(theme.header_tint)
-                .rounded_t(px(14.))
+                .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(
@@ -1297,7 +1297,7 @@ pub fn render_note_pane(
                 .pt(px(20.))
                 .pb(px(16.))
                 .bg(theme.header_tint)
-                .rounded_t(px(14.))
+                .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(

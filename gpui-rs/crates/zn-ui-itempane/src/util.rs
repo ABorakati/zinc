@@ -67,6 +67,166 @@ pub fn creator_type_label(ty: &str) -> &'static str {
     }
 }
 
+/// One creator as shown and edited in the Info section: either two fields (last name + first name)
+/// or a single field (an organisation or other full name, Zotero's `fieldMode` 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatorRow {
+    pub creator_type: String,
+    pub two_field: bool,
+    /// Last name, or the whole name when `two_field` is false.
+    pub last: String,
+    /// First name; always empty when `two_field` is false.
+    pub first: String,
+}
+
+impl CreatorRow {
+    pub fn is_empty(&self) -> bool {
+        self.last.is_empty() && self.first.is_empty()
+    }
+}
+
+/// Reads a stored creator object. A creator saved with `name`, or with `fieldMode` 1 and only a
+/// last name, is single-field; everything else is two-field.
+pub fn creator_row_from_json(c: &Value) -> CreatorRow {
+    let text = |key: &str| {
+        c.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let creator_type = c
+        .get("creatorType")
+        .and_then(Value::as_str)
+        .unwrap_or("author")
+        .to_owned();
+    let name = text("name");
+    let first = text("firstName");
+    let last = text("lastName");
+    let field_mode_one = match c.get("fieldMode") {
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::String(s)) => s == "1",
+        _ => false,
+    };
+    if !name.is_empty() {
+        CreatorRow {
+            creator_type,
+            two_field: false,
+            last: name,
+            first: String::new(),
+        }
+    } else if field_mode_one && first.is_empty() {
+        CreatorRow {
+            creator_type,
+            two_field: false,
+            last,
+            first: String::new(),
+        }
+    } else {
+        CreatorRow {
+            creator_type,
+            two_field: true,
+            last,
+            first,
+        }
+    }
+}
+
+/// Builds the stored creator object. Two-field creators keep `firstName` and `lastName`;
+/// single-field creators keep only `name`. Returns `None` when there is nothing to store.
+pub fn creator_to_json(creator_type: &str, two_field: bool, last: &str, first: &str) -> Option<Value> {
+    let last = last.trim();
+    let first = first.trim();
+    if two_field {
+        if last.is_empty() && first.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "creatorType": creator_type,
+            "firstName": first,
+            "lastName": last,
+        }))
+    } else {
+        if last.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "creatorType": creator_type,
+            "name": last,
+        }))
+    }
+}
+
+/// Joins a first and last name into one name ("First Last") when switching to single-field mode.
+pub fn join_creator_name(first: &str, last: &str) -> String {
+    let first = first.trim();
+    let last = last.trim();
+    match (first.is_empty(), last.is_empty()) {
+        (false, false) => format!("{first} {last}"),
+        (false, true) => first.to_owned(),
+        (true, false) => last.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Splits a single name at its last space into `(first, last)` when switching to two-field mode.
+pub fn split_creator_name(full: &str) -> (String, String) {
+    let trimmed = full.trim();
+    match trimmed.rfind(char::is_whitespace) {
+        Some(pos) => (
+            trimmed[..pos].trim().to_owned(),
+            trimmed[pos..].trim().to_owned(),
+        ),
+        None => (String::new(), trimmed.to_owned()),
+    }
+}
+
+/// Valid creator types `(type, label)` for an item type, in Zotero's order and wording.
+pub fn valid_creator_types(item_type: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = zn_base::schema::get_schema()
+        .item_types
+        .iter()
+        .find(|t| t.item_type == item_type)
+        .map(|t| {
+            t.creator_types
+                .iter()
+                .map(|c| (c.creator_type.clone(), c.label.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if out.is_empty() {
+        for ty in ["author", "editor", "contributor", "translator"] {
+            out.push((ty.to_owned(), creator_type_label(ty).to_owned()));
+        }
+    }
+    out
+}
+
+/// The item type's main creator type (e.g. `author`, `director`, `inventor`).
+pub fn primary_creator_type(item_type: &str) -> String {
+    zn_base::schema::get_schema()
+        .item_types
+        .iter()
+        .find(|t| t.item_type == item_type)
+        .and_then(|t| {
+            t.creator_types
+                .iter()
+                .find(|c| c.primary)
+                .or_else(|| t.creator_types.first())
+                .map(|c| c.creator_type.clone())
+        })
+        .unwrap_or_else(|| "author".to_owned())
+}
+
+/// Display label for a creator type of the given item type.
+pub fn creator_label_for(item_type: &str, creator_type: &str) -> String {
+    valid_creator_types(item_type)
+        .into_iter()
+        .find(|(t, _)| t == creator_type)
+        .map(|(_, label)| label)
+        .unwrap_or_else(|| creator_type_label(creator_type).to_owned())
+}
+
 pub fn extract_creators(detail: &ItemDetail) -> Vec<CreatorDisplay> {
     let Some(arr) = detail.data.get("creators").and_then(Value::as_array) else {
         return Vec::new();
@@ -1055,6 +1215,36 @@ mod tests {
             has_file: true,
             annotation_count: 0,
         }
+    }
+
+    #[test]
+    fn creator_names_join_split_and_round_trip_modes() {
+        assert_eq!(join_creator_name("Jane", "Smith"), "Jane Smith");
+        assert_eq!(join_creator_name("", "Smith"), "Smith");
+        assert_eq!(
+            split_creator_name("Mary Jane Watson"),
+            ("Mary Jane".to_owned(), "Watson".to_owned())
+        );
+        assert_eq!(split_creator_name("Aristotle"), (String::new(), "Aristotle".to_owned()));
+
+        let two = creator_row_from_json(&json!({"creatorType": "editor", "firstName": "A", "lastName": "B"}));
+        assert!(two.two_field && two.first == "A" && two.last == "B" && two.creator_type == "editor");
+        let named = creator_row_from_json(&json!({"creatorType": "author", "name": "WHO"}));
+        assert!(!named.two_field && named.last == "WHO");
+        let flagged = creator_row_from_json(&json!({"creatorType": "author", "lastName": "ACME", "fieldMode": 1}));
+        assert!(!flagged.two_field && flagged.last == "ACME");
+
+        assert_eq!(
+            creator_to_json("author", false, "WHO", ""),
+            Some(json!({"creatorType": "author", "name": "WHO"}))
+        );
+        assert_eq!(
+            creator_to_json("author", true, "Smith", "Jane"),
+            Some(json!({"creatorType": "author", "firstName": "Jane", "lastName": "Smith"}))
+        );
+        assert_eq!(creator_to_json("author", true, " ", ""), None);
+        assert!(valid_creator_types("journalArticle").iter().any(|(t, _)| t == "editor"));
+        assert_eq!(primary_creator_type("patent"), "inventor");
     }
 
     #[test]

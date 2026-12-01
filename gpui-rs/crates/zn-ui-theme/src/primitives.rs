@@ -7,13 +7,26 @@ use crate::assets::icon;
 use crate::tokens::{ThemeTokens, with_alpha};
 
 /// Raised 14px rounded card matching `const CARD = "min-w-0 rounded-[14px] bg-background shadow-raised"`.
+///
+/// The shadow's 1px ring is only ~5% opaque, so the card also draws a real 1px
+/// stroke in the theme border colour; it follows the rounded corners.
 pub fn card_surface(theme: &ThemeTokens) -> Div {
     div()
         .min_w_0()
-        .rounded(px(14.))
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(theme.border)
         .bg(theme.background)
-        .shadow(theme.raised_shadow())
+        .shadow(theme.card_shadow())
 }
+
+/// Outer corner radius of a pane card.
+pub const CARD_RADIUS: f32 = 14.;
+/// Border width of a pane card.
+pub const CARD_BORDER_WIDTH: f32 = 1.;
+/// Corner radius for a child that paints a background in a pane card's corner. GPUI clips
+/// to rectangles only, so such a child must follow the card's inner (inside the border) curve.
+pub const CARD_INNER_RADIUS: f32 = CARD_RADIUS - CARD_BORDER_WIDTH;
 
 /// 1px hairline divider (`border-soft`).
 pub fn divider(theme: &ThemeTokens) -> Div {

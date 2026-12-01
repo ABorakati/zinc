@@ -6,11 +6,13 @@
 //! cleanly whenever a tab is inactive or a GPUI modal/menu overlay is open.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
 use gpui::{Bounds, Pixels, Window};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
@@ -81,6 +83,131 @@ pub struct NativeWebViewHost {
     visible: bool,
     zoom_factor: f64,
     meta: Arc<Mutex<WebViewMeta>>,
+    /// A creation request has been queued or is running; do not queue another.
+    creating: bool,
+    pending_create: Option<CreateRequest>,
+    create_hook: Option<CreateHook>,
+    /// Set when a test hook stood in for the real native view and finished.
+    hook_ready: bool,
+    /// The address changed while the native view was being built; load the new one afterwards.
+    retarget_after_create: bool,
+}
+
+/// Stand-in for the native view creation step, used only by tests. Receives the tab id and the
+/// address and returns `Ok(())` when the pretend view is ready.
+#[doc(hidden)]
+pub type CreateHook = Rc<dyn Fn(&str, &str) -> Result<(), String>>;
+
+/// The parent window's raw handle, kept so the view can be built later without borrowing GPUI.
+struct ParentWindow(RawWindowHandle);
+
+impl HasWindowHandle for ParentWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        // SAFETY: the handle came from the live GPUI window, which outlives the tab that asked
+        // for the view; creation is queued right after the handle was read.
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+/// Everything needed to build the native view without touching GPUI state.
+pub struct CreateRequest {
+    tab_id: String,
+    url: String,
+    bounds: LogicalBounds,
+    parent: Option<ParentWindow>,
+    meta: Arc<Mutex<WebViewMeta>>,
+    hook: Option<CreateHook>,
+}
+
+/// Result of [`CreateRequest::run`], applied back to the host with `finish_create`.
+pub struct CreateOutcome {
+    bounds: LogicalBounds,
+    result: Result<Option<(WebView, WebContext)>, String>,
+}
+
+impl CreateRequest {
+    /// Build the native view. This can run a nested Windows message loop for a moment, so it must
+    /// never be called while GPUI or the host cell is borrowed.
+    pub fn run(self) -> CreateOutcome {
+        let bounds = self.bounds;
+        let result = if let Some(hook) = self.hook.as_ref() {
+            hook(&self.tab_id, &self.url).map(|()| None)
+        } else {
+            match self.parent.as_ref() {
+                Some(parent) => build_native_webview(
+                    parent,
+                    &self.tab_id,
+                    &self.url,
+                    bounds,
+                    &self.meta,
+                )
+                .map(Some),
+                None => Err(GENERIC_VIEW_ERROR.to_owned()),
+            }
+        };
+        CreateOutcome { bounds, result }
+    }
+}
+
+const GENERIC_VIEW_ERROR: &str =
+    "This page couldn't be displayed inside the app. You can still view it in your browser.";
+
+/// Queue the native view creation on GPUI's foreground executor, outside any App borrow.
+///
+/// Call this after the paint pass that made the host ask for a view. Creating a WebView2 child
+/// runs a nested Windows message loop; if that happened while GPUI held its App borrow, window
+/// messages (hover, timers, queued tasks) would re-enter GPUI and abort the process.
+/// `on_done` runs after the host has been updated so the caller can repaint.
+pub fn spawn_pending_create(
+    host: &Rc<RefCell<NativeWebViewHost>>,
+    cx: &mut gpui::App,
+    on_done: impl FnOnce(&mut gpui::AsyncApp) + 'static,
+) {
+    let Some(request) = host.borrow_mut().take_pending_create() else {
+        return;
+    };
+    let weak: Weak<RefCell<NativeWebViewHost>> = Rc::downgrade(host);
+    cx.spawn(async move |cx| {
+        if weak.upgrade().is_none() {
+            return;
+        }
+        // No host or GPUI borrow is held while the view is built.
+        let outcome = request.run();
+        match weak.upgrade() {
+            Some(host) => {
+                host.borrow_mut().finish_create(outcome);
+                on_done(cx);
+            }
+            // The tab closed while the view was being built; drop it here, outside any borrow.
+            None => drop(outcome),
+        }
+    })
+    .detach();
+}
+
+fn parent_window(window: &Window) -> Result<ParentWindow, String> {
+    let raw_handle = HasWindowHandle::window_handle(window).map_err(|err| {
+        log::warn!("zn-ui-webview: unable to obtain parent window handle: {err}");
+        GENERIC_VIEW_ERROR.to_owned()
+    })?;
+    match raw_handle.as_raw() {
+        #[cfg(target_os = "windows")]
+        raw @ RawWindowHandle::Win32(_) => Ok(ParentWindow(raw)),
+        #[cfg(target_os = "macos")]
+        raw @ RawWindowHandle::AppKit(_) => Ok(ParentWindow(raw)),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        raw @ RawWindowHandle::Xlib(_) => Ok(ParentWindow(raw)),
+        other => {
+            log::warn!(
+                "zn-ui-webview: embedded view not supported for window handle {:?}",
+                other
+            );
+            Err(
+                "Embedded pages aren't available in this display session yet. Use Open in Browser instead."
+                    .to_owned(),
+            )
+        }
+    }
 }
 
 impl NativeWebViewHost {
@@ -100,6 +227,78 @@ impl NativeWebViewHost {
             visible: false,
             zoom_factor: 1.0,
             meta,
+            creating: false,
+            pending_create: None,
+            create_hook: None,
+            hook_ready: false,
+            retarget_after_create: false,
+        }
+    }
+
+    /// Point the view at a new address (for example once the local server's port is known).
+    /// A view that already exists navigates there; one that is still waiting or being built
+    /// uses the new address when it is created.
+    pub fn retarget(&mut self, url: Option<String>) {
+        self.initial_url = url.clone();
+        self.init_error = None;
+        if let (Ok(mut meta), Some(u)) = (self.meta.lock(), url.as_ref()) {
+            meta.current_url = u.clone();
+        }
+        if let (Some(req), Some(u)) = (self.pending_create.as_mut(), url.as_ref()) {
+            req.url = u.clone();
+        }
+        if self.creating && self.pending_create.is_none() {
+            self.retarget_after_create = true;
+        }
+        if let (Some(wv), Some(u)) = (self.webview.as_ref(), url.as_ref()) {
+            if let Err(err) = wv.load_url(u) {
+                log::debug!("zn-ui-webview: load_url failed for {}: {err}", self.tab_id);
+            }
+        }
+    }
+
+    /// Replace the real native view creation with `hook` (tests only).
+    #[doc(hidden)]
+    pub fn set_create_hook(&mut self, hook: CreateHook) {
+        self.create_hook = Some(hook);
+    }
+
+    /// Whether the embedded view exists (or a test hook stood in for it).
+    #[doc(hidden)]
+    pub fn is_ready(&self) -> bool {
+        self.webview.is_some() || self.hook_ready
+    }
+
+    /// Take the creation request queued by `sync_with_window`, if any.
+    pub fn take_pending_create(&mut self) -> Option<CreateRequest> {
+        self.pending_create.take()
+    }
+
+    /// Store the outcome of [`CreateRequest::run`].
+    pub fn finish_create(&mut self, outcome: CreateOutcome) {
+        self.creating = false;
+        match outcome.result {
+            Ok(built) => {
+                match built {
+                    Some((webview, web_context)) => {
+                        if (self.zoom_factor - 1.0).abs() > f64::EPSILON {
+                            let _ = webview.zoom(self.zoom_factor);
+                        }
+                        if self.retarget_after_create {
+                            self.retarget_after_create = false;
+                            if let Some(u) = self.initial_url.as_deref() {
+                                let _ = webview.load_url(u);
+                            }
+                        }
+                        self.webview = Some(webview);
+                        self._web_context = Some(web_context);
+                    }
+                    None => self.hook_ready = true,
+                }
+                self.last_bounds = Some(outcome.bounds);
+                self.visible = true;
+            }
+            Err(user_msg) => self.init_error = Some(user_msg),
         }
     }
 
@@ -150,9 +349,10 @@ impl NativeWebViewHost {
             return false;
         };
 
-        // Lazily create the child webview the first time it is visible inside valid bounds.
-        if self.webview.is_none() {
-            if !desired_visible || self.init_error.is_some() {
+        // Ask for the child webview the first time it is visible inside valid bounds. The view is
+        // built later by `spawn_pending_create`, never here: this runs inside GPUI's paint.
+        if self.webview.is_none() && !self.hook_ready {
+            if !desired_visible || self.init_error.is_some() || self.creating {
                 return false;
             }
             let Some(url) = self.initial_url.clone() else {
@@ -161,12 +361,26 @@ impl NativeWebViewHost {
                 );
                 return true;
             };
-            if let Err(user_msg) = self.create_child_webview(window, &url, logical_bounds) {
-                self.init_error = Some(user_msg);
-                return true;
-            }
-            self.last_bounds = Some(logical_bounds);
-            self.visible = true;
+            let parent = if self.create_hook.is_some() {
+                None
+            } else {
+                match parent_window(window) {
+                    Ok(parent) => Some(parent),
+                    Err(user_msg) => {
+                        self.init_error = Some(user_msg);
+                        return true;
+                    }
+                }
+            };
+            self.creating = true;
+            self.pending_create = Some(CreateRequest {
+                tab_id: self.tab_id.clone(),
+                url,
+                bounds: logical_bounds,
+                parent,
+                meta: Arc::clone(&self.meta),
+                hook: self.create_hook.clone(),
+            });
             return false;
         }
 
@@ -244,37 +458,18 @@ impl NativeWebViewHost {
         clamped
     }
 
-    fn create_child_webview(
-        &mut self,
-        window: &Window,
-        url: &str,
-        bounds: LogicalBounds,
-    ) -> Result<(), String> {
-        let raw_handle = HasWindowHandle::window_handle(window).map_err(|err| {
-            log::warn!("zn-ui-webview: unable to obtain parent window handle: {err}");
-            "This page couldn't be displayed inside the app. You can still view it in your browser."
-                .to_owned()
-        })?;
+}
 
-        match raw_handle.as_raw() {
-            #[cfg(target_os = "windows")]
-            RawWindowHandle::Win32(_) => {}
-            #[cfg(target_os = "macos")]
-            RawWindowHandle::AppKit(_) => {}
-            #[cfg(all(unix, not(target_os = "macos")))]
-            RawWindowHandle::Xlib(_) => {}
-            other => {
-                log::warn!(
-                    "zn-ui-webview: embedded view not supported for window handle {:?}",
-                    other
-                );
-                return Err(
-                    "Embedded pages aren't available in this display session yet. Use Open in Browser instead."
-                        .to_owned(),
-                );
-            }
-        }
-
+/// Build the native child view. May run a nested message loop: call it with no GPUI or host
+/// borrow held (see [`spawn_pending_create`]).
+fn build_native_webview(
+    parent: &ParentWindow,
+    tab_id: &str,
+    url: &str,
+    bounds: LogicalBounds,
+    meta: &Arc<Mutex<WebViewMeta>>,
+) -> Result<(WebView, WebContext), String> {
+    {
         let profile_dir = webview_profile_dir();
         if let Err(err) = std::fs::create_dir_all(&profile_dir) {
             log::warn!(
@@ -284,13 +479,12 @@ impl NativeWebViewHost {
         }
 
         let mut web_context = WebContext::new(Some(profile_dir));
-        let load_meta = Arc::clone(&self.meta);
-        let title_meta = Arc::clone(&self.meta);
-        let tab_id = self.tab_id.clone();
+        let load_meta = Arc::clone(meta);
+        let title_meta = Arc::clone(meta);
 
         let built = catch_unwind(AssertUnwindSafe(|| {
             WebViewBuilder::new_with_web_context(&mut web_context)
-                .with_id(&tab_id)
+                .with_id(tab_id)
                 .with_url(url)
                 .with_bounds(bounds.to_wry_rect())
                 .with_visible(true)
@@ -331,37 +525,22 @@ impl NativeWebViewHost {
                         NewWindowResponse::Deny
                     }
                 })
-                .build_as_child(window)
+                .build_as_child(parent)
         }));
 
         match built {
-            Ok(Ok(webview)) => {
-                if (self.zoom_factor - 1.0).abs() > f64::EPSILON {
-                    let _ = webview.zoom(self.zoom_factor);
-                }
-                self.webview = Some(webview);
-                self._web_context = Some(web_context);
-                Ok(())
-            }
+            Ok(Ok(webview)) => Ok((webview, web_context)),
             Ok(Err(err)) => {
                 log::warn!(
-                    "zn-ui-webview: failed to initialize embedded view for {}: {err}",
-                    self.tab_id
+                    "zn-ui-webview: failed to initialize embedded view for {tab_id}: {err}"
                 );
-                Err(
-                    "This page couldn't be displayed inside the app. You can still view it in your browser."
-                        .to_owned(),
-                )
+                Err(GENERIC_VIEW_ERROR.to_owned())
             }
             Err(_) => {
                 log::warn!(
-                    "zn-ui-webview: embedded view initialization panicked for {}",
-                    self.tab_id
+                    "zn-ui-webview: embedded view initialization panicked for {tab_id}"
                 );
-                Err(
-                    "This page couldn't be displayed inside the app. You can still view it in your browser."
-                        .to_owned(),
-                )
+                Err(GENERIC_VIEW_ERROR.to_owned())
             }
         }
     }

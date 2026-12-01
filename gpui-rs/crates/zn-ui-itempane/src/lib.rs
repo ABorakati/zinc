@@ -14,12 +14,12 @@ pub use native_note::NoteSaveOutcome;
 use std::path::Path;
 
 use gpui::{
-    Context, Entity, Focusable, IntoElement, Render, ScrollHandle, Subscription, Window, div,
-    prelude::*, px,
+    Context, Entity, Focusable, IntoElement, Pixels, Point, Render, ScrollHandle, Subscription,
+    Window, div, prelude::*, px,
 };
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
-use zn_ui_state::{AppState, MenuAction, ToastKind};
+use zn_ui_state::{AppState, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
 use crate::note_toolbar::NotePanel;
@@ -30,7 +30,11 @@ use crate::sections::{
     render_info_section, render_notes_section, render_plugin_sections, render_related_section,
     render_tags_section,
 };
-use crate::util::{data_str, infer_content_type_from_path};
+use crate::util::{
+    creator_label_for, creator_row_from_json, creator_to_json, data_str,
+    infer_content_type_from_path, join_creator_name, primary_creator_type, split_creator_name,
+    valid_creator_types,
+};
 use crate::views::{render_empty_state, render_multi_select, render_note_pane};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +101,11 @@ pub struct ItemPaneView {
     pub(crate) native: native_note::NativeNote,
     pub(crate) native_panel: NotePanel,
     pub(crate) link_input: Entity<ZnTextInput>,
+    /// First-name box of the creator row being edited (`field_input` holds the last name, or the
+    /// whole name for a single-field creator).
+    pub(crate) creator_first_input: Entity<ZnTextInput>,
+    /// Whether the creator row being edited has separate last/first name boxes.
+    pub(crate) creator_two_field: bool,
     active_edit: Option<(String, String, String)>,
     last_item_key: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -142,6 +151,12 @@ impl ItemPaneView {
                 .with_font_size(12.0)
         });
         let sub_link = cx.subscribe(&link_input, Self::on_link_input_event);
+        let creator_first_input = cx.new(|cx| {
+            ZnTextInput::new("First name", cx)
+                .with_transparent_bg()
+                .with_font_size(13.0)
+        });
+        let sub_creator_first = cx.subscribe(&creator_first_input, Self::on_field_input_event);
 
         let sub_state = cx.observe(&state, Self::on_state_changed);
         let sub_field = cx.subscribe(&field_input, Self::on_field_input_event);
@@ -181,9 +196,12 @@ impl ItemPaneView {
             native: native_note::NativeNote::default(),
             native_panel: NotePanel::None,
             link_input,
+            creator_first_input,
+            creator_two_field: true,
             active_edit: None,
             last_item_key: initial_key,
             _subscriptions: vec![
+                sub_creator_first,
                 sub_state,
                 sub_field,
                 sub_tag,
@@ -237,16 +255,16 @@ impl ItemPaneView {
 
             if let Some((edit_item_key, edit_field, initial_val)) = pending {
                 if prev_key.as_deref() == Some(edit_item_key.as_str()) {
-                    let typed = self.field_input.read(cx).text().to_owned();
-                    if should_autosave_edit(&typed, &initial_val) {
+                    let typed = self.edit_snapshot(&edit_field, cx);
+                    if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
                         self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
                     }
                 }
             }
         } else if cur_editing_field.is_none() && self.active_edit.is_some() {
             if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
-                let typed = self.field_input.read(cx).text().to_owned();
-                if should_autosave_edit(&typed, &initial_val) {
+                let typed = self.edit_snapshot(&edit_field, cx);
+                if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
                     self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
                 }
             }
@@ -390,8 +408,8 @@ impl ItemPaneView {
         // Auto-save any previously open inline edit before switching to another field.
         if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
             if prev_field != field {
-                let typed = self.field_input.read(cx).text().to_owned();
-                if should_autosave_edit(&typed, &prev_initial) {
+                let typed = self.edit_snapshot(&prev_field, cx);
+                if should_autosave_snapshot(&prev_field, &typed, &prev_initial) {
                     self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
                 }
             }
@@ -479,39 +497,10 @@ impl ItemPaneView {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if field_name == "creator:new" {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            let mut creators = self.load_creators_array(item_key, cx);
-            creators.push(parse_creator_name_to_json(trimmed, "author"));
-            self.state.update(cx, |s, cx| {
-                s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
-            });
+        if field_name.starts_with("creator:") {
+            // Creator rows are saved from the last-name and first-name boxes, not from `value`.
+            self.apply_creator_edit(item_key, field_name, cx);
             return;
-        }
-        if let Some(idx_str) = field_name.strip_prefix("creator:") {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                let mut creators = self.load_creators_array(item_key, cx);
-                let trimmed = value.trim();
-                if idx < creators.len() {
-                    if trimmed.is_empty() {
-                        creators.remove(idx);
-                    } else {
-                        let role = creators[idx]
-                            .get("creatorType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("author")
-                            .to_owned();
-                        creators[idx] = parse_creator_name_to_json(trimmed, &role);
-                    }
-                    self.state.update(cx, |s, cx| {
-                        s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
-                    });
-                }
-                return;
-            }
         }
 
         let api_field = field_name.strip_prefix("header:").unwrap_or(field_name);
@@ -522,26 +511,350 @@ impl ItemPaneView {
         });
     }
 
-    pub(crate) fn cycle_creator_role(
+    /// Text that identifies the in-progress edit of `field`, used to tell whether it changed.
+    /// A creator row has two boxes (last and first name) plus a mode, so all three are included.
+    fn edit_snapshot(&self, field: &str, cx: &Context<Self>) -> String {
+        if field.starts_with("creator:") {
+            format!(
+                "{}\u{1}{}\u{1}{}",
+                self.field_input.read(cx).text(),
+                self.creator_first_input.read(cx).text(),
+                u8::from(self.creator_two_field)
+            )
+        } else {
+            self.field_input.read(cx).text().to_owned()
+        }
+    }
+
+    fn item_type_of(&self, item_key: &str, cx: &Context<Self>) -> String {
+        let s = self.state.read(cx);
+        if let Some(det) = s.selected_detail.as_ref() {
+            if data_str(det, "key") == item_key {
+                return data_str(det, "itemType").to_owned();
+            }
+        }
+        zn_db::db::items::get_item_detail(s.db(), item_key)
+            .ok()
+            .flatten()
+            .and_then(|d| {
+                d.data
+                    .get("itemType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+
+    fn focus_creator_input(&mut self, first_name: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let fh = if first_name {
+            self.creator_first_input.read(cx).focus_handle(cx)
+        } else {
+            self.field_input.read(cx).focus_handle(cx)
+        };
+        window.focus(&fh, cx);
+    }
+
+    fn set_creator_inputs(&mut self, two_field: bool, last: String, first: String, cx: &mut Context<Self>) {
+        self.creator_two_field = two_field;
+        self.field_input.update(cx, |inp, cx| {
+            inp.font_size = 13.0;
+            inp.set_placeholder(if two_field { "Last name" } else { "Name" }, cx);
+            inp.set_text(last, cx);
+        });
+        self.creator_first_input.update(cx, |inp, cx| {
+            inp.font_size = 13.0;
+            inp.set_text(first, cx);
+        });
+    }
+
+    /// Start editing a creator row (`creator:N`) or the new-creator row (`creator:new`), with the
+    /// cursor in the last-name box (or the first-name box when `focus_first_name`).
+    pub(crate) fn begin_creator_edit(
+        &mut self,
+        field: &str,
+        focus_first_name: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item_key = self
+            .last_item_key
+            .clone()
+            .or_else(|| self.state.read(cx).primary_selected.clone());
+        let Some(item_key) = item_key else {
+            return;
+        };
+        let already_editing = self
+            .active_edit
+            .as_ref()
+            .is_some_and(|(_, f, _)| f == field);
+        if !already_editing {
+            // Save a different row that is still open before switching to this one.
+            if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
+                let typed = self.edit_snapshot(&prev_field, cx);
+                if should_autosave_snapshot(&prev_field, &typed, &prev_initial) {
+                    self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
+                }
+            }
+            let creators = self.load_creators_array(&item_key, cx);
+            let row = match field
+                .strip_prefix("creator:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                Some(idx) => match creators.get(idx) {
+                    Some(c) => creator_row_from_json(c),
+                    None => return,
+                },
+                None => {
+                    // New creators start in the same mode as the row above them.
+                    let two_field = creators
+                        .last()
+                        .map(|c| creator_row_from_json(c).two_field)
+                        .unwrap_or(true);
+                    util::CreatorRow {
+                        creator_type: String::new(),
+                        two_field,
+                        last: String::new(),
+                        first: String::new(),
+                    }
+                }
+            };
+            self.set_creator_inputs(row.two_field, row.last, row.first, cx);
+            let snapshot = self.edit_snapshot(field, cx);
+            self.active_edit = Some((item_key, field.to_owned(), snapshot));
+            self.state.update(cx, |s, cx| {
+                s.editing_field = Some(field.to_owned());
+                cx.notify();
+            });
+        }
+        let to_first = focus_first_name && self.creator_two_field;
+        self.focus_creator_input(to_first, window, cx);
+    }
+
+    /// Save the creator row being edited from its last-name and first-name boxes. Empty rows are
+    /// dropped. Returns `true` when an existing row was removed.
+    fn apply_creator_edit(&mut self, item_key: &str, field_name: &str, cx: &mut Context<Self>) -> bool {
+        let last = self.field_input.read(cx).text().to_owned();
+        let first = self.creator_first_input.read(cx).text().to_owned();
+        let two_field = self.creator_two_field;
+        let mut creators = self.load_creators_array(item_key, cx);
+        if field_name == "creator:new" {
+            let role = match creators
+                .last()
+                .and_then(|c| c.get("creatorType"))
+                .and_then(Value::as_str)
+            {
+                Some(r) => r.to_owned(),
+                None => primary_creator_type(&self.item_type_of(item_key, cx)),
+            };
+            let Some(creator) = creator_to_json(&role, two_field, &last, &first) else {
+                return false;
+            };
+            creators.push(creator);
+            self.state.update(cx, |s, cx| {
+                s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+            });
+            return false;
+        }
+        let Some(idx) = field_name
+            .strip_prefix("creator:")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        if idx >= creators.len() {
+            return false;
+        }
+        let role = creators[idx]
+            .get("creatorType")
+            .and_then(Value::as_str)
+            .unwrap_or("author")
+            .to_owned();
+        let removed = match creator_to_json(&role, two_field, &last, &first) {
+            Some(creator) => {
+                creators[idx] = creator;
+                false
+            }
+            None => {
+                creators.remove(idx);
+                true
+            }
+        };
+        self.state.update(cx, |s, cx| {
+            s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+        });
+        removed
+    }
+
+    /// Switch a creator between two boxes (last/first) and one box (full or organisation name).
+    /// Two to one joins "First Last"; one to two splits at the last space. `index` is `None` for
+    /// the new-creator row.
+    pub(crate) fn toggle_creator_mode(
+        &mut self,
+        item_key: &str,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let field = index.map_or_else(|| "creator:new".to_owned(), |i| format!("creator:{i}"));
+        let editing_this = self
+            .active_edit
+            .as_ref()
+            .is_some_and(|(k, f, _)| k == item_key && *f == field);
+        if editing_this {
+            let last = self.field_input.read(cx).text().to_owned();
+            let first = self.creator_first_input.read(cx).text().to_owned();
+            let (two_field, new_last, new_first) = if self.creator_two_field {
+                (false, join_creator_name(&first, &last), String::new())
+            } else {
+                let (f, l) = split_creator_name(&last);
+                (true, l, f)
+            };
+            let has_text = !new_last.is_empty() || !new_first.is_empty();
+            self.set_creator_inputs(two_field, new_last, new_first, cx);
+            if index.is_some() && has_text {
+                self.apply_creator_edit(item_key, &field, cx);
+                let snapshot = self.edit_snapshot(&field, cx);
+                self.active_edit = Some((item_key.to_owned(), field, snapshot));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(idx) = index else {
+            return;
+        };
+        let mut creators = self.load_creators_array(item_key, cx);
+        let Some(current) = creators.get(idx) else {
+            return;
+        };
+        let row = creator_row_from_json(current);
+        let (two_field, last, first) = if row.two_field {
+            (false, join_creator_name(&row.first, &row.last), String::new())
+        } else {
+            let (f, l) = split_creator_name(&row.last);
+            (true, l, f)
+        };
+        if let Some(creator) = creator_to_json(&row.creator_type, two_field, &last, &first) {
+            creators[idx] = creator;
+            self.state.update(cx, |s, cx| {
+                s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+            });
+        }
+    }
+
+    /// Tab / Shift-Tab inside a creator row: last name -> first name -> next row.
+    pub(crate) fn creator_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((item_key, field, _)) = self.active_edit.clone() else {
+            return;
+        };
+        if !field.starts_with("creator:") {
+            return;
+        }
+        let in_first = self
+            .creator_first_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if self.creator_two_field {
+            if !shift && !in_first {
+                self.focus_creator_input(true, window, cx);
+                return;
+            }
+            if shift && in_first {
+                self.focus_creator_input(false, window, cx);
+                return;
+            }
+        }
+        let idx = field
+            .strip_prefix("creator:")
+            .and_then(|s| s.parse::<usize>().ok());
+        if shift && idx == Some(0) {
+            return;
+        }
+        // Leave this row: save it, then open the neighbouring one.
+        self.active_edit = None;
+        let removed = self.apply_creator_edit(&item_key, &field, cx);
+        self.state.update(cx, |s, cx| {
+            s.editing_field = None;
+            cx.notify();
+        });
+        let count = self.load_creators_array(&item_key, cx).len();
+        let target = match (idx, shift) {
+            (Some(i), false) => Some(if removed { i } else { i + 1 }),
+            (Some(i), true) => Some(i - 1),
+            (None, true) => count.checked_sub(1),
+            (None, false) => None,
+        };
+        if let Some(t) = target.filter(|t| *t < count) {
+            self.begin_creator_edit(&format!("creator:{t}"), shift, window, cx);
+        }
+    }
+
+    /// Open the creator-type menu (types valid for this item type, with the current one ticked,
+    /// plus Move up / Move down / Move to top) as the app's shared pop-up menu.
+    pub(crate) fn open_creator_menu(
         &mut self,
         item_key: &str,
         index: usize,
+        position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let mut creators = self.load_creators_array(item_key, cx);
-        let Some(entry) = creators.get_mut(index) else {
+        // Save an open creator edit first so the menu acts on what is stored.
+        if self
+            .active_edit
+            .as_ref()
+            .is_some_and(|(_, f, _)| f.starts_with("creator:"))
+        {
+            self.commit_field_edit(cx);
+        }
+        let creators = self.load_creators_array(item_key, cx);
+        let Some(current) = creators.get(index) else {
             return;
         };
-        if let Some(obj) = entry.as_object_mut() {
-            let cur = obj
-                .get("creatorType")
-                .and_then(Value::as_str)
-                .unwrap_or("author");
-            let next = next_creator_role(cur);
-            obj.insert("creatorType".into(), Value::String(next.to_owned()));
+        let current_type = creator_row_from_json(current).creator_type;
+        let item_type = self.item_type_of(item_key, cx);
+        let mut types = valid_creator_types(&item_type);
+        if !types.iter().any(|(t, _)| *t == current_type) {
+            let label = creator_label_for(&item_type, &current_type);
+            types.insert(0, (current_type.clone(), label));
+        }
+        let mut items: Vec<PopupMenuItem> = types
+            .into_iter()
+            .map(|(creator_type, label)| PopupMenuItem::Action {
+                label,
+                icon: None,
+                shortcut: None,
+                checked: creator_type == current_type,
+                danger: false,
+                disabled: false,
+                action: MenuAction::SetCreatorType {
+                    item_key: item_key.to_owned(),
+                    index,
+                    creator_type,
+                },
+            })
+            .collect();
+        items.push(PopupMenuItem::Separator);
+        let last_index = creators.len().saturating_sub(1);
+        for (label, icon, target, disabled) in [
+            ("Move up", "arrow-up", index.saturating_sub(1), index == 0),
+            ("Move down", "arrow-down", index + 1, index >= last_index),
+            ("Move to top", "chevron-up", 0, index == 0),
+        ] {
+            items.push(PopupMenuItem::Action {
+                label: label.to_owned(),
+                icon: Some(icon.to_owned()),
+                shortcut: None,
+                checked: false,
+                danger: false,
+                disabled,
+                action: MenuAction::MoveCreator {
+                    item_key: item_key.to_owned(),
+                    index,
+                    target,
+                },
+            });
         }
         self.state.update(cx, |s, cx| {
-            s.patch_item_field(item_key, "creators", Value::Array(creators), cx);
+            s.open_popup_menu(position, 200.0, items, cx);
         });
     }
 
@@ -1171,47 +1484,15 @@ pub(crate) fn should_autosave_edit(typed: &str, initial: &str) -> bool {
     !typed.trim().is_empty() && typed != initial
 }
 
-pub(crate) fn next_creator_role(current: &str) -> &'static str {
-    match current {
-        "author" => "editor",
-        "editor" => "translator",
-        "translator" => "contributor",
-        _ => "author",
+/// Like [`should_autosave_edit`], for the text returned by `edit_snapshot`. A creator row's
+/// snapshot covers both name boxes and the mode, so a change to any of them counts, and an edit
+/// that was never opened (empty starting snapshot) is never saved.
+pub(crate) fn should_autosave_snapshot(field: &str, typed: &str, initial: &str) -> bool {
+    if field.starts_with("creator:") {
+        !initial.is_empty() && typed != initial
+    } else {
+        should_autosave_edit(typed, initial)
     }
-}
-
-/// Parse a free-text creator string into a Zotero creator JSON object:
-/// - `"Last, First"` -> `{ creatorType, firstName: "First", lastName: "Last" }`
-/// - `"First Last"` -> `{ creatorType, firstName: "First", lastName: "Last" }`
-/// - Single token (`"Aristotle"`, `"WHO"`) -> `{ creatorType, name: "..." }`
-pub(crate) fn parse_creator_name_to_json(raw: &str, creator_type: &str) -> Value {
-    let trimmed = raw.trim();
-    if let Some((last, first)) = trimmed.split_once(',') {
-        let l = last.trim();
-        let f = first.trim();
-        if !l.is_empty() && !f.is_empty() {
-            return json!({
-                "creatorType": creator_type,
-                "firstName": f,
-                "lastName": l,
-            });
-        }
-    }
-    if let Some(split_pos) = trimmed.rfind(char::is_whitespace) {
-        let first = trimmed[..split_pos].trim();
-        let last = trimmed[split_pos..].trim();
-        if !first.is_empty() && !last.is_empty() {
-            return json!({
-                "creatorType": creator_type,
-                "firstName": first,
-                "lastName": last,
-            });
-        }
-    }
-    json!({
-        "creatorType": creator_type,
-        "name": trimmed,
-    })
 }
 
 #[cfg(test)]
@@ -1231,24 +1512,13 @@ mod tests {
     }
 
     #[test]
-    fn creator_role_cycles_and_name_parses_cleanly() {
-        assert_eq!(next_creator_role("author"), "editor");
-        assert_eq!(next_creator_role("editor"), "translator");
-        assert_eq!(next_creator_role("translator"), "contributor");
-        assert_eq!(next_creator_role("contributor"), "author");
-        assert_eq!(next_creator_role("bookAuthor"), "author");
-
-        assert_eq!(
-            parse_creator_name_to_json("Ada Lovelace", "author"),
-            json!({ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" })
-        );
-        assert_eq!(
-            parse_creator_name_to_json("Curie, Marie", "editor"),
-            json!({ "creatorType": "editor", "firstName": "Marie", "lastName": "Curie" })
-        );
-        assert_eq!(
-            parse_creator_name_to_json("Aristotle", "translator"),
-            json!({ "creatorType": "translator", "name": "Aristotle" })
-        );
+    fn creator_snapshot_guard_notices_any_box_or_mode_change() {
+        let before = "Smith\u{1}Jane\u{1}1";
+        assert!(!should_autosave_snapshot("creator:0", before, before));
+        assert!(should_autosave_snapshot("creator:0", "Smith\u{1}Janet\u{1}1", before));
+        assert!(should_autosave_snapshot("creator:0", "Jane Smith\u{1}\u{1}0", before));
+        // A creator edit with no recorded starting point is never auto-saved.
+        assert!(!should_autosave_snapshot("creator:0", before, ""));
+        assert!(should_autosave_snapshot("title", "New", "Old"));
     }
 }

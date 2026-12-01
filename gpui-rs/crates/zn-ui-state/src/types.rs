@@ -419,6 +419,10 @@ pub enum MenuAction {
     OpenZoteroSignIn,
     FindFullText(String),
     PinCitekey(String),
+    /// Change the creator type (Author, Editor, ...) of the creator at `index` on an item.
+    SetCreatorType { item_key: String, index: usize, creator_type: String },
+    /// Move the creator at `index` to position `target` in the item's creator list.
+    MoveCreator { item_key: String, index: usize, target: usize },
     RunPluginAction { plugin_id: String, action_id: String },
     Noop,
 

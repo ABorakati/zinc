@@ -411,6 +411,16 @@ impl TempLibraryFixture {
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+                // `create_item` does not store an attachment's file path, so record the demo PDF
+                // on the attachment row itself; opening it must find a real file (there is no
+                // demo-PDF fallback outside the demo library).
+                if let Some(ref p) = demo_pdf {
+                    db.execute(
+                        "UPDATE attachments SET path = ? WHERE item_key = ?",
+                        &[SqlValue::Text(p.clone()), SqlValue::Text(att_key.to_owned())],
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
             }
         }
 

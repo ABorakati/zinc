@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, Div, Element,
     ElementId, Entity, FocusHandle, Focusable, FontWeight, GlobalElementId, InspectorElementId,
-    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
+    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
+    MouseDownEvent, NavigationDirection, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
     ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled, StyledImage,
     Subscription, WeakEntity, Window, div, img, point, px, relative, rgba,
 };
@@ -52,6 +52,34 @@ use crate::session_and_ops::{
     ReaderSession, load_reader_session, save_reader_session, summarize_pdf_pages,
 };
 use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with_controls};
+
+mod reading_hover;
+pub use reading_hover::ReadingViewProbe;
+
+/// Most places Back can walk through.
+const NAV_HISTORY_LIMIT: usize = 100;
+
+/// A place in the document the reader can come back to.
+#[derive(Clone, Copy, Debug)]
+struct NavLocation {
+    /// Display page.
+    page: usize,
+    /// Scroll offset in px (used when `y_frac` is `None`).
+    scroll_y: f32,
+    /// Fraction down `page` when the place was a queued jump not yet laid out.
+    y_frac: Option<f32>,
+    /// Whether Reading View was showing.
+    reading_view: bool,
+}
+
+impl NavLocation {
+    fn same_place(&self, other: &NavLocation) -> bool {
+        self.page == other.page
+            && self.reading_view == other.reading_view
+            && self.y_frac.map(|f| (f * 1000.0) as i32) == other.y_frac.map(|f| (f * 1000.0) as i32)
+            && (self.scroll_y - other.scroll_y).abs() < 1.0
+    }
+}
 
 const CSS_PER_PT: f32 = 96.0 / 72.0;
 const MIN_ZOOM: f32 = 0.4;
@@ -487,6 +515,13 @@ pub struct ReaderView {
     popover_hit_hovered: bool,
     popover_card_hovered: bool,
     popover_hide_gen: u64,
+    /// Navigation history (like Zotero's reader): places the reader jumped away from.
+    nav_back: Vec<NavLocation>,
+    /// Places Back came from, so Forward can return to them. Cleared by any new jump.
+    nav_forward: Vec<NavLocation>,
+    /// Briefly highlighted bibliography entry after "Go to reference": (raw page, rect).
+    jump_highlight: Option<(usize, NormalizedRect)>,
+    jump_highlight_gen: u64,
 
     // Live per-page ops (per-page rotations & deleted pages)
     page_order: Vec<usize>,
@@ -516,6 +551,11 @@ pub struct ReaderView {
     canvas_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     reading_scroll: ScrollHandle,
+    /// Window position of the Reading View hover card, and the enlarged figure, if any.
+    reading_popover_anchor: Option<(f32, f32)>,
+    reading_lightbox: Option<crate::reading_view::ReadingLightbox>,
+    /// Window bounds of each reference-list row in the Reading View (filled while painting).
+    reading_ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     last_scroll_y: f32,
     pending_scroll_target: Option<(usize, f32)>,
 
@@ -870,6 +910,10 @@ impl ReaderView {
             popover_hit_hovered: false,
             popover_card_hovered: false,
             popover_hide_gen: 0,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            jump_highlight: None,
+            jump_highlight_gen: 0,
             page_order: Vec::new(),
             page_rotations: HashMap::new(),
             page_ops_menu_open: false,
@@ -892,6 +936,9 @@ impl ReaderView {
             canvas_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             reading_scroll: ScrollHandle::new(),
+            reading_popover_anchor: None,
+            reading_lightbox: None,
+            reading_ref_bounds: Rc::new(RefCell::new(HashMap::new())),
             last_scroll_y: 0.0,
             pending_scroll_target: None,
             _subscriptions: vec![
@@ -1183,6 +1230,8 @@ impl ReaderView {
                 self.popup_editing_comment = false;
                 cx.stop_propagation();
                 cx.notify();
+            } else if self.close_reading_lightbox(cx) {
+                cx.stop_propagation();
             } else if self.active_popover.is_some() {
                 self.close_popover(cx);
                 cx.stop_propagation();
@@ -1193,6 +1242,11 @@ impl ReaderView {
                 self.close_find(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        if self.try_nav_shortcut(key, mods, cx) {
+            cx.stop_propagation();
             return;
         }
 
@@ -1254,7 +1308,8 @@ impl ReaderView {
         let hide_gen = self.popover_hide_gen;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(240))
+                // Long enough to move the mouse across the gap onto the card's buttons.
+                .timer(std::time::Duration::from_millis(450))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.popover_hide_gen == hide_gen
@@ -1931,6 +1986,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.push_nav_history();
         self.go_to_page(page_index, cx);
         if self.editing_annotation_id.as_deref() == Some(ann_id.as_str()) {
             return;
@@ -2258,9 +2314,7 @@ impl ReaderView {
                 cx.notify();
             }
             RightPanelAction::JumpToPage(page) => {
-                self.reading_view = false;
-                self.go_to_page(page, cx);
-                self.persist_session();
+                self.jump_to_pdf_page(page, cx);
             }
             RightPanelAction::OpenLibraryItem(key) => {
                 self.state.update(cx, |s, cx| {
@@ -2315,14 +2369,16 @@ impl ReaderView {
                 self.persist_session();
                 cx.notify();
             }
+            PopoverAction::GoToReference(idx) => {
+                self.go_to_reference(idx, cx);
+            }
             PopoverAction::JumpToPage(page) => {
                 self.close_popover(cx);
-                self.reading_view = false;
-                self.go_to_page(page, cx);
-                self.persist_session();
+                self.jump_to_pdf_page(page, cx);
             }
             PopoverAction::JumpToPageAt { page, y_frac } => {
                 self.close_popover(cx);
+                self.push_nav_history();
                 self.reading_view = false;
                 self.go_to_page_at(page, y_frac, cx);
                 self.persist_session();
@@ -2332,6 +2388,7 @@ impl ReaderView {
                 if let Some(hit) = self.doc_intel.first_citation_for_ref(ref_idx) {
                     let target_page = hit.page_index;
                     let y_frac = (hit.rect.y - 0.16).clamp(0.0, 0.85);
+                    self.push_nav_history();
                     self.reading_view = false;
                     self.go_to_page_at(target_page, y_frac, cx);
                     self.persist_session();
@@ -2356,6 +2413,322 @@ impl ReaderView {
                 self.open_external_url(&url, cx);
             }
         }
+    }
+
+    /// Scroll the PDF to where reference `ref_index` sits in the paper's own reference list,
+    /// highlight it briefly, and remember where the reader was so "Back" can return.
+    fn go_to_reference(&mut self, ref_index: usize, cx: &mut Context<Self>) {
+        self.close_popover(cx);
+        let Some(entry) = self
+            .doc_analysis
+            .references
+            .iter()
+            .find(|r| r.index == ref_index)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(page) = entry.page_index else {
+            // Position in the reference list is unknown: fall back to the References panel.
+            self.right_panel_open = true;
+            self.right_panel_tab = RightPanelTab::References;
+            self.expanded_ref_index = Some(ref_index);
+            self.persist_session();
+            cx.notify();
+            return;
+        };
+        self.push_nav_history();
+        self.reading_view = false;
+        let y = entry.rect.map(|r| r.y).unwrap_or(0.0);
+        self.go_to_page_at(page, (y - 0.12).clamp(0.0, 0.92), cx);
+        self.jump_highlight = entry.rect.map(|r| (page, r));
+        self.jump_highlight_gen = self.jump_highlight_gen.wrapping_add(1);
+        let gen_at_start = self.jump_highlight_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.jump_highlight_gen == gen_at_start && view.jump_highlight.is_some() {
+                    view.jump_highlight = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Where the reader is right now, for the navigation history.
+    fn current_nav_location(&self) -> NavLocation {
+        match self.pending_scroll_target {
+            // A jump is queued but not yet laid out: that queued place is where the reader is.
+            Some((page, y_frac)) => NavLocation {
+                page,
+                scroll_y: self.last_scroll_y,
+                y_frac: Some(y_frac),
+                reading_view: self.reading_view,
+            },
+            None => NavLocation {
+                page: self.current_page,
+                scroll_y: self.last_scroll_y,
+                y_frac: None,
+                reading_view: self.reading_view,
+            },
+        }
+    }
+
+    /// Record the current place before a navigation jump, and drop the Forward trail.
+    /// Ordinary scrolling never calls this.
+    pub(crate) fn push_nav_history(&mut self) {
+        let here = self.current_nav_location();
+        self.nav_forward.clear();
+        if self.nav_back.last().is_some_and(|last| last.same_place(&here)) {
+            return;
+        }
+        self.nav_back.push(here);
+        if self.nav_back.len() > NAV_HISTORY_LIMIT {
+            self.nav_back.remove(0);
+        }
+    }
+
+    /// Jump to a page (and place on it), remembering where the reader was.
+    fn jump_to_page_at(&mut self, page: usize, y_frac: f32, cx: &mut Context<Self>) {
+        self.push_nav_history();
+        self.go_to_page_at(page, y_frac, cx);
+    }
+
+    /// Jump to a page, leaving Reading View, remembering where the reader was.
+    fn jump_to_pdf_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.push_nav_history();
+        self.reading_view = false;
+        self.go_to_page(page, cx);
+        self.persist_session();
+    }
+
+    fn restore_nav_location(&mut self, loc: NavLocation, cx: &mut Context<Self>) {
+        self.jump_highlight = None;
+        self.reading_view = loc.reading_view;
+        self.current_page = loc.page.min(self.page_count().saturating_sub(1));
+        match loc.y_frac {
+            Some(y_frac) => {
+                self.pending_scroll_target = Some((self.current_page, y_frac));
+            }
+            None => {
+                self.pending_scroll_target = None;
+                self.last_scroll_y = loc.scroll_y;
+                self.canvas_scroll
+                    .set_offset(point(px(0.), px(-loc.scroll_y.max(0.0))));
+            }
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Back: return to the place before the last jump (Alt+Left, mouse Back, "Back" pill).
+    fn go_back_from_reference(&mut self, cx: &mut Context<Self>) {
+        let Some(loc) = self.nav_back.pop() else {
+            return;
+        };
+        let here = self.current_nav_location();
+        self.nav_forward.push(here);
+        self.restore_nav_location(loc, cx);
+    }
+
+    /// Forward: undo a Back (Alt+Right, mouse Forward).
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        let Some(loc) = self.nav_forward.pop() else {
+            return;
+        };
+        let here = self.current_nav_location();
+        self.nav_back.push(here);
+        self.restore_nav_location(loc, cx);
+    }
+
+    /// Alt+Left / Alt+Right. Returns true when the key was a navigation shortcut.
+    fn try_nav_shortcut(&mut self, key: &str, mods: &Modifiers, cx: &mut Context<Self>) -> bool {
+        if !mods.alt || mods.control || mods.platform || mods.shift {
+            return false;
+        }
+        match key {
+            "left" => {
+                self.go_back_from_reference(cx);
+                true
+            }
+            "right" => {
+                self.go_forward(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Test hook: press Alt+Left / Alt+Right (or the same keys without Alt, which must do nothing).
+    #[doc(hidden)]
+    pub fn press_nav_shortcut_for_test(&mut self, key: &str, alt: bool, cx: &mut Context<Self>) -> bool {
+        let mods = Modifiers {
+            alt,
+            ..Default::default()
+        };
+        self.try_nav_shortcut(key, &mods, cx)
+    }
+
+    /// Test hook: press the Forward control.
+    #[doc(hidden)]
+    pub fn press_forward_for_test(&mut self, cx: &mut Context<Self>) {
+        self.go_forward(cx);
+    }
+
+    /// Test hook: whether Forward is available.
+    #[doc(hidden)]
+    pub fn can_go_forward_for_test(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    /// Test hook: follow an internal PDF link as if its link box were clicked.
+    #[doc(hidden)]
+    pub fn follow_internal_link_for_test(&mut self, page: usize, y_frac: f32, cx: &mut Context<Self>) {
+        self.jump_to_page_at(page, y_frac, cx);
+    }
+
+    /// Test hook: simulate the user scrolling to `scroll_y` px on `page` (not a history entry).
+    #[doc(hidden)]
+    pub fn scroll_to_for_test(&mut self, page: usize, scroll_y: f32) {
+        self.pending_scroll_target = None;
+        self.current_page = page.min(self.page_count().saturating_sub(1));
+        self.last_scroll_y = scroll_y;
+    }
+
+    /// Test hook: where the reader is: `(page, scroll offset px, Reading View on)`.
+    #[doc(hidden)]
+    pub fn nav_location_for_test(&self) -> (usize, f32, bool) {
+        (self.current_page, self.last_scroll_y, self.reading_view)
+    }
+
+    /// Test hook: how many places Back can walk through.
+    #[doc(hidden)]
+    pub fn back_depth_for_test(&self) -> usize {
+        self.nav_back.len()
+    }
+
+    /// Test hook: the first in-text citation whose matched reference has a known position in the
+    /// bibliography, as `(page, index within page, reference numbers)`.
+    #[doc(hidden)]
+    pub fn first_jumpable_citation_for_test(&self) -> Option<(usize, usize, Vec<usize>)> {
+        for page in 0..self.page_count() {
+            for (c_idx, hit) in self.doc_intel.citations_on_page(page).iter().enumerate() {
+                let has_target = hit.ref_indices.iter().any(|i| {
+                    self.doc_analysis
+                        .references
+                        .iter()
+                        .any(|r| r.index == *i && r.page_index.is_some() && r.rect.is_some())
+                });
+                if has_target {
+                    return Some((page, c_idx, hit.ref_indices.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Test hook: true once the document, its references and in-text citations are analysed.
+    #[doc(hidden)]
+    pub fn is_ready_for_test(&self) -> bool {
+        self.doc.is_some() && !self.loading
+    }
+
+    /// Test hook: behaves exactly like hovering citation `c_idx` on `page`.
+    #[doc(hidden)]
+    pub fn hover_citation_for_test(&mut self, page: usize, c_idx: usize, cx: &mut Context<Self>) -> bool {
+        let Some(hit) = self.doc_intel.citations_on_page(page).get(c_idx) else {
+            return false;
+        };
+        let popover = ActiveReaderPopover::Citation {
+            page_index: page,
+            anchor_rect: hit.rect,
+            raw_text: hit.raw_text.clone(),
+            ref_indices: hit.ref_indices.clone(),
+        };
+        self.open_hover_popover(format!("cite:{page}:{c_idx}"), popover, cx);
+        true
+    }
+
+    /// Test hook: references the open citation card offers a "Go to reference" button for, as
+    /// `(reference number, page of its entry in the bibliography)`.
+    #[doc(hidden)]
+    pub fn popover_go_to_reference_targets_for_test(&self) -> Vec<(usize, Option<usize>)> {
+        match &self.active_popover {
+            Some(ActiveReaderPopover::Citation { ref_indices, .. }) => self
+                .resolve_popover_refs(ref_indices)
+                .into_iter()
+                .map(|r| (r.index, r.bib_page))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Test hook: press the card's "Go to reference" button for reference `ref_index`.
+    #[doc(hidden)]
+    pub fn press_go_to_reference_for_test(&mut self, ref_index: usize, cx: &mut Context<Self>) {
+        self.handle_popover_action(PopoverAction::GoToReference(ref_index), cx);
+    }
+
+    /// Test hook: press the "Back" pill shown after a jump.
+    #[doc(hidden)]
+    pub fn press_back_from_reference_for_test(&mut self, cx: &mut Context<Self>) {
+        self.go_back_from_reference(cx);
+    }
+
+    /// Test hook: `(page, index)` of the reference entry's page in the bibliography.
+    #[doc(hidden)]
+    pub fn reference_location_for_test(&self, ref_index: usize) -> Option<(usize, f32)> {
+        let r = self
+            .doc_analysis
+            .references
+            .iter()
+            .find(|r| r.index == ref_index)?;
+        Some((r.page_index?, r.rect?.y))
+    }
+
+    /// Test hook: page the next render will scroll to, with the vertical fraction on that page.
+    #[doc(hidden)]
+    pub fn pending_scroll_target_for_test(&self) -> Option<(usize, f32)> {
+        self.pending_scroll_target
+    }
+
+    /// Test hook: the current (display) page.
+    #[doc(hidden)]
+    pub fn current_page_for_test(&self) -> usize {
+        self.current_page
+    }
+
+    /// Test hook: whether a bibliography entry is currently highlighted, and on which page.
+    #[doc(hidden)]
+    pub fn jump_highlight_page_for_test(&self) -> Option<usize> {
+        self.jump_highlight.map(|(p, _)| p)
+    }
+
+    /// Test hook: whether the "Back" pill is available.
+    #[doc(hidden)]
+    pub fn can_go_back_for_test(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    /// Test hook: whether a hover card is open.
+    #[doc(hidden)]
+    pub fn has_open_popover_for_test(&self) -> bool {
+        self.active_popover.is_some()
+    }
+
+    /// Test hook: simulate the mouse leaving the citation and entering the card's button area,
+    /// then check the card is still there after the hide timer's generation check.
+    #[doc(hidden)]
+    pub fn move_mouse_onto_card_for_test(&mut self, cx: &mut Context<Self>) {
+        self.popover_hit_hovered = false;
+        self.schedule_unpinned_popover_hide(cx);
+        self.popover_card_hovered = true;
+        self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
     }
 
     fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
@@ -2388,44 +2761,20 @@ impl ReaderView {
                 cx.notify();
             }
             ReadingViewAction::ClickFigureMention { label, page_index } => {
-                let matched = self
-                    .doc_analysis
-                    .figures
-                    .iter()
-                    .find(|f| f.id.eq_ignore_ascii_case(&label));
-                let (caption, target_page, anchor_rect) = matched
-                    .map(|f| (f.caption.clone(), f.page_index, f.rect))
-                    .unwrap_or_else(|| {
-                        (
-                            format!("{label} in document"),
-                            page_index,
-                            NormalizedRect {
-                                x: 0.15,
-                                y: 0.25,
-                                w: 0.50,
-                                h: 0.04,
-                            },
-                        )
-                    });
-                self.reading_view = false;
-                self.go_to_page_at(target_page, (anchor_rect.y - 0.15).clamp(0.0, 0.8), cx);
-                self.pin_popover(
-                    format!("rv-fig:{label}"),
-                    ActiveReaderPopover::FigureMention {
-                        page_index: target_page,
-                        anchor_rect,
-                        label,
-                        caption,
-                        target_page,
-                    },
-                    cx,
-                );
-                self.persist_session();
+                // Stay in Reading View and enlarge the figure in place.
+                self.open_reading_figure(&label, page_index, cx);
+            }
+            hover_or_figure @ (ReadingViewAction::HoverCitation { .. }
+            | ReadingViewAction::HoverFigure { .. }
+            | ReadingViewAction::HoverEnd
+            | ReadingViewAction::CardHover(_)
+            | ReadingViewAction::Popover(_)
+            | ReadingViewAction::OpenFigure { .. }
+            | ReadingViewAction::CloseFigure) => {
+                self.handle_reading_overlay_action(hover_or_figure, cx);
             }
             ReadingViewAction::JumpToPdfPage(page) => {
-                self.reading_view = false;
-                self.go_to_page(page, cx);
-                self.persist_session();
+                self.jump_to_pdf_page(page, cx);
             }
         }
     }
@@ -4088,6 +4437,23 @@ impl ReaderView {
                     );
                 }
 
+                // Brief highlight on the bibliography entry reached via "Go to reference"
+                if let Some((_, hl_rect)) = self.jump_highlight.filter(|(p, _)| *p == page_idx) {
+                    let r = hl_rect.rotate(rot);
+                    sheet = sheet.child(
+                        div()
+                            .absolute()
+                            .left(px((r.x * disp_w - 3.0).max(0.0)))
+                            .top(px((r.y * disp_h - 2.0).max(0.0)))
+                            .w(px((r.w * disp_w + 6.0).max(16.0)))
+                            .h(px((r.h * disp_h + 4.0).max(12.0)))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(with_alpha(theme.amber, 0.95))
+                            .bg(with_alpha(theme.amber, 0.28)),
+                    );
+                }
+
                 // Clickable & hoverable inline citations ([1], [1, 2], (Smith et al., 2020)) — visible blue tint at rest
                 for (c_idx, hit) in self.doc_intel.citations_on_page(page_idx).iter().enumerate() {
                     let r = hit.rect.rotate(rot);
@@ -4372,7 +4738,7 @@ impl ReaderView {
                                     let pg = first.page_index;
                                     let yf = (first.rect.y - 0.16).clamp(0.0, 0.85);
                                     this.close_popover(cx);
-                                    this.go_to_page_at(pg, yf, cx);
+                                    this.jump_to_page_at(pg, yf, cx);
                                 } else {
                                     this.pin_popover(
                                         key.clone(),
@@ -4412,7 +4778,7 @@ impl ReaderView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(pg) = target_page {
-                                    this.go_to_page_at(pg, target_y.unwrap_or(0.0), cx);
+                                    this.jump_to_page_at(pg, target_y.unwrap_or(0.0), cx);
                                 } else {
                                     this.open_external_url(&url, cx);
                                 }
@@ -4812,6 +5178,81 @@ impl ReaderView {
         if let Some(pop) = citation_popover {
             wrapper = wrapper.child(pop);
         }
+        if !self.nav_back.is_empty() || !self.nav_forward.is_empty() {
+            let back_hover = theme.muted;
+            let fwd_hover = theme.muted;
+            let has_back = !self.nav_back.is_empty();
+            let has_forward = !self.nav_forward.is_empty();
+            wrapper = wrapper.child(
+                div()
+                    .absolute()
+                    .bottom(px(16.))
+                    .left(px(16.))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .when(has_forward, |d| {
+                        d.child(
+                            div()
+                                .id("reader-forward")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded_full()
+                                .bg(theme.card)
+                                .border_1()
+                                .border_color(theme.border)
+                                .shadow(theme.primary_shadow())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(fwd_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.go_forward(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .child("Forward"),
+                                )
+                                .child(icon("arrow-right", 13., theme.foreground)),
+                        )
+                    })
+                    .when(has_back, |d| d.child(
+                        div()
+                            .id("reader-back-from-reference")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(theme.card)
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow(theme.primary_shadow())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(back_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.go_back_from_reference(cx);
+                            }))
+                            .child(icon("arrow-left", 13., theme.foreground))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .whitespace_nowrap()
+                                    .child("Back"),
+                            ),
+                    )),
+            );
+        }
         if let Some(ann_pop) = annotation_popup_el {
             wrapper = wrapper.child(ann_pop);
         }
@@ -4826,6 +5267,8 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Reading View hover cards / enlarged figures never outlive the Reading View.
+        self.drop_stale_reading_overlays();
         // Focus deferred inputs once they are mounted in the element tree.
         if self.find_open && self.needs_find_focus {
             let fh = self.find_input.read(cx).focus_handle(cx);
@@ -4940,6 +5383,7 @@ impl ReaderView {
                         image: self.figure_thumbs.get(&f.id).cloned(),
                     })
                     .collect();
+                let reading_overlay = self.reading_overlay();
                 row = row.child(render_reading_view(
                     &self.title,
                     self.doc.as_deref(),
@@ -4951,6 +5395,7 @@ impl ReaderView {
                     &self.reading_options,
                     &theme,
                     &rd_scroll,
+                    &reading_overlay,
                     move |act, _win, cx| {
                         entity.update(cx, |this, cx| this.handle_reading_view_action(act, cx));
                     },
@@ -4991,6 +5436,14 @@ impl ReaderView {
             .id("reader-view-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_back_from_reference(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_forward(cx)),
+            )
             .flex()
             .flex_col()
             .size_full()

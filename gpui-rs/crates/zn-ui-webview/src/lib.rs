@@ -3,6 +3,16 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
+mod image_viewer;
+
+pub use image_viewer::{ImageViewerView, clamp_image_zoom, fit_scale};
+pub use zn_ui_state::{AttachmentKind, classify_attachment};
+
+/// Returns `true` if an attachment opens in the in-app image viewer (PNG, JPEG, GIF, TIFF,
+/// WebP, BMP, SVG), judged by content type first, then file extension.
+pub fn is_image_tab_content_type(content_type: &str, file_path: Option<&str>) -> bool {
+    zn_ui_state::image_mime_for(content_type, file_path).is_some()
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
@@ -107,10 +117,16 @@ pub fn percent_encode_query_value(raw: &str) -> String {
 }
 
 /// Compute the initial URL loaded by the embedded webview for a [`WebTabKind`].
+///
+/// `connector_port` is the port the local server actually bound; `0` means it is not up yet,
+/// and tabs that need the server get no address until it is (never a guessed default port).
 pub fn build_web_tab_url(kind: &WebTabKind, connector_port: u16) -> Option<String> {
     match kind {
         WebTabKind::Snapshot { file_path, url, .. } => {
             if let Some(path) = file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if connector_port == 0 {
+                    return None;
+                }
                 Some(format!(
                     "http://127.0.0.1:{connector_port}/reader/snapshot?path={}",
                     percent_encode_query_value(path)
@@ -124,7 +140,7 @@ pub fn build_web_tab_url(kind: &WebTabKind, connector_port: u16) -> Option<Strin
         }
         WebTabKind::Epub { file_path, .. } => {
             let trimmed = file_path.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || connector_port == 0 {
                 None
             } else {
                 Some(format!(
@@ -141,6 +157,17 @@ pub fn build_web_tab_url(kind: &WebTabKind, connector_port: u16) -> Option<Strin
                 Some(trimmed.to_owned())
             }
         }
+    }
+}
+
+/// Whether the tab is served by the local server (saved file or e-book) and so needs its port.
+pub fn web_tab_needs_local_server(kind: &WebTabKind) -> bool {
+    match kind {
+        WebTabKind::Snapshot { file_path, .. } => file_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty()),
+        WebTabKind::Epub { file_path, .. } => !file_path.trim().is_empty(),
+        WebTabKind::InstitutionalSignIn { .. } => false,
     }
 }
 
@@ -183,6 +210,10 @@ pub struct WebTabView {
     tab_id: String,
     kind: WebTabKind,
     target_url: Option<String>,
+    /// Port of the local server this tab's address was built from (`0` = not known yet).
+    connector_port: u16,
+    /// The tab needs the local server, which has not bound a port yet: show "loading".
+    awaiting_port: bool,
     state: Entity<AppState>,
     #[cfg(not(target_arch = "wasm32"))]
     host: Rc<RefCell<NativeWebViewHost>>,
@@ -201,6 +232,7 @@ impl WebTabView {
         cx: &mut Context<Self>,
     ) -> Self {
         let target_url = build_web_tab_url(&kind, connector_port);
+        let awaiting_port = web_tab_needs_local_server(&kind) && connector_port == 0;
         let overlay_open = {
             let st = state.read(cx);
             st.open_dialog.is_some() || st.open_menu.is_some()
@@ -214,6 +246,12 @@ impl WebTabView {
         let state_subscription = cx.observe(&state, |this, state_entity, cx| {
             let st = state_entity.read(cx);
             let now_overlay = st.open_dialog.is_some() || st.open_menu.is_some();
+            let bound_port = st.service_status.connector_port;
+            // The local server may finish starting (or move to another port) after this tab
+            // opened: rebuild the address from the port it actually uses.
+            if this.set_connector_port(bound_port) {
+                cx.notify();
+            }
             if this.overlay_open != now_overlay {
                 this.overlay_open = now_overlay;
                 this.apply_visibility();
@@ -225,6 +263,8 @@ impl WebTabView {
             tab_id,
             kind,
             target_url,
+            connector_port,
+            awaiting_port,
             state,
             #[cfg(not(target_arch = "wasm32"))]
             host,
@@ -232,6 +272,40 @@ impl WebTabView {
             overlay_open,
             _state_subscription: state_subscription,
         }
+    }
+
+    /// Use the port the local server is bound to. Rebuilds the tab's address and, for a tab that
+    /// is already showing a page, reloads it from the new address. `0` (not bound yet) is ignored.
+    /// Returns `true` when the address changed.
+    pub fn set_connector_port(&mut self, port: u16) -> bool {
+        if port == 0 || port == self.connector_port || !web_tab_needs_local_server(&self.kind) {
+            return false;
+        }
+        self.connector_port = port;
+        self.awaiting_port = false;
+        self.target_url = build_web_tab_url(&self.kind, port);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.host.borrow_mut().retarget(self.target_url.clone());
+        true
+    }
+
+    /// The address this tab loads, or `None` while the local server is not up yet.
+    pub fn target_url(&self) -> Option<&str> {
+        self.target_url.as_deref()
+    }
+
+    /// Replace the native view creation step with `hook` (tests only).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn set_native_create_hook_for_test(&self, hook: crate::host::CreateHook) {
+        self.host.borrow_mut().set_create_hook(hook);
+    }
+
+    /// Whether the embedded view has been created (or a test hook stood in for it).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn native_view_ready_for_test(&self) -> bool {
+        self.host.borrow().is_ready()
     }
 
     /// Show or hide the native child webview when switching tabs (or opening modal overlays).
@@ -615,6 +689,19 @@ impl Render for WebTabView {
                                 ),
                         ),
                 )
+        } else if self.awaiting_port {
+            // The local server that serves saved pages and books is still starting; the page
+            // opens by itself as soon as it is ready.
+            div()
+                .flex()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(theme.canvas)
+                .text_size(px(13. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("Loading…")
         } else {
             let host_rc = Rc::clone(&self.host);
             let desired_visible = self.desired_visible();
@@ -640,6 +727,13 @@ impl Render for WebTabView {
                                     let _ = weak.update(cx, |_, cx| cx.notify());
                                 });
                             }
+                            // Building the native view runs a nested Windows message loop, so it
+                            // is queued on the foreground executor and runs outside this paint.
+                            let weak = weak_self.clone();
+                            crate::host::spawn_pending_create(&host_rc, cx, move |cx| {
+                                // The tab may have closed meanwhile; nothing to repaint then.
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            });
                         },
                     )
                     .size_full(),

@@ -767,7 +767,7 @@ pub fn render_header(
         .pt(px(20.))
         .pb(px(16.))
         .bg(theme.header_tint)
-        .rounded_t(px(14.))
+        .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
         .border_b_1()
         .border_color(theme.border_soft)
         .child(div().flex().items_start().child(type_badge))

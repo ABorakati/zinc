@@ -1352,6 +1352,7 @@ fn render_find_results_body(
                     .when(is_active, |d| d.bg(active_bg))
                     .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.push_nav_history();
                         this.jump_to_find_match(idx, cx);
                     }))
                     .child(

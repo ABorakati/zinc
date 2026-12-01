@@ -9,6 +9,7 @@ gpui.workspace = true
 serde_json.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-base.workspace = true
 zn-db.workspace = true
 zn-notes.workspace = true
 zn-richtext.workspace = true

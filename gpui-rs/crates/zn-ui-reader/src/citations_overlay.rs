@@ -223,6 +223,9 @@ pub struct PopoverRefView {
 pub enum PopoverAction {
     Close,
     ShowInReferences(usize),
+    /// Scroll the PDF to where this reference (by 1-based index) sits in the paper's own
+    /// reference list and briefly highlight it.
+    GoToReference(usize),
     JumpToPage(usize),
     JumpToPageAt { page: usize, y_frac: f32 },
     JumpToFirstCitation(usize),
@@ -2008,8 +2011,24 @@ fn render_ref_entry(
         ));
     }
 
-    let show_cb = on_action.clone();
+    // "Go to reference" comes first: it scrolls the PDF to this entry in the paper's own list.
+    // It is offered for every matched reference; when the entry's position could not be found
+    // the reader falls back to the References panel.
+    let goto_cb = on_action.clone();
     let ref_index = r.index;
+    let goto_label = match r.bib_page {
+        Some(bib_page) => format!("Go to reference (p. {})", bib_page + 1),
+        None => "Go to reference".to_owned(),
+    };
+    actions = actions.child(popover_outline_btn(
+        SharedString::from(format!("reader-popover-goto-ref-{row_idx}")),
+        goto_label,
+        "corner-down-right",
+        theme,
+        move |window, cx| goto_cb(PopoverAction::GoToReference(ref_index), window, cx),
+    ));
+
+    let show_cb = on_action;
     actions = actions.child(popover_outline_btn(
         SharedString::from(format!("reader-popover-show-refs-{row_idx}")),
         "Show in References",
@@ -2017,17 +2036,6 @@ fn render_ref_entry(
         theme,
         move |window, cx| show_cb(PopoverAction::ShowInReferences(ref_index), window, cx),
     ));
-
-    if let Some(bib_page) = r.bib_page {
-        let jump_cb = on_action;
-        actions = actions.child(popover_outline_btn(
-            SharedString::from(format!("reader-popover-jump-bib-{row_idx}")),
-            format!("Jump to p. {}", bib_page + 1),
-            "corner-down-right",
-            theme,
-            move |window, cx| jump_cb(PopoverAction::JumpToPage(bib_page), window, cx),
-        ));
-    }
 
     entry.child(actions)
 }

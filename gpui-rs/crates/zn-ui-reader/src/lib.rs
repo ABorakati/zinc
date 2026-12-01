@@ -24,7 +24,7 @@ pub use pdf_engine::{
     PdfLinkTarget, ReaderAnnotation, SearchMatch, TextWord, lookup_memory_pdf, register_memory_pdf,
     unregister_memory_pdf,
 };
-pub use reader_view::ReaderView;
+pub use reader_view::{ReaderView, ReadingViewProbe};
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};
 pub use references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,

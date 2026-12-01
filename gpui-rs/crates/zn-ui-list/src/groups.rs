@@ -24,7 +24,11 @@ pub fn compute_groups(st: &AppState) -> Vec<DisplayGroup> {
     }
 
     let sum: i64 = st.groups.iter().map(|g| g.count).sum();
-    if !st.groups.is_empty() && sum as usize == st.items.len() {
+    // Aligned when the buckets cover exactly the loaded items, or while the rest of the view is
+    // still loading in the background (buckets cover the full total; items are a sorted prefix).
+    let aligned = sum as usize == st.items.len()
+        || (sum == st.total_items && sum as usize > st.items.len());
+    if !st.groups.is_empty() && aligned {
         let mut out = Vec::with_capacity(st.groups.len());
         let mut cursor = 0usize;
         for g in &st.groups {
@@ -114,8 +118,10 @@ fn item_group_value(item: &ItemSummary, by: GroupBy) -> Option<String> {
 }
 
 fn month_prefix(iso: &str) -> Option<String> {
-    if iso.len() >= 7 {
-        Some(iso[..7].to_owned())
+    // Count characters, not bytes: the text may hold non-ASCII characters.
+    let prefix: String = iso.chars().take(7).collect();
+    if prefix.chars().count() == 7 {
+        Some(prefix)
     } else {
         None
     }

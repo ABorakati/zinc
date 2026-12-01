@@ -15,7 +15,7 @@ use zn_ui_state::{
 use zn_ui_theme::{
     TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
+    card_surface, collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -366,16 +366,16 @@ impl SidebarView {
         let handle_hover = theme.primary;
         let is_dragging_split = self.split_drag.is_some();
 
-        div()
+        card_surface(&theme)
             .flex()
             .flex_col()
             .h_full()
             .w_full()
             .min_h_0()
+            .overflow_hidden()
             .px(px(10.))
             .pt(px(6.))
             .pb(px(4.))
-            .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))

@@ -23,6 +23,36 @@ use crate::groups::{compute_groups, webpage_of};
 use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
 use crate::toolbar::{render_duplicates_banner, render_sort_bar, render_toolbar};
 
+/// Group headings as shown in the list: `(label, count)` in display order.
+/// Empty when the list is not grouped. Used by tests and diagnostics.
+pub fn displayed_groups(st: &AppState) -> Vec<(String, i64)> {
+    compute_groups(st)
+        .into_iter()
+        .map(|g| (g.label, g.count))
+        .collect()
+}
+
+/// Rows the scrolling list lays out: `(group header rows, item rows)`, honouring collapsed
+/// groups. The list is a single virtualised scroller over all of these rows.
+pub fn displayed_row_counts(st: &AppState) -> (usize, usize) {
+    let mut headers = 0usize;
+    let mut items = 0usize;
+    for row in crate::cards::build_card_rows(st) {
+        match row {
+            CardListRow::GroupHeader { .. } => headers += 1,
+            CardListRow::Item { .. } => items += 1,
+            CardListRow::Child { .. } => {}
+        }
+    }
+    (headers, items)
+}
+
+/// Vertical padding `(top, bottom)` in pixels inside a group header row at the given UI scale.
+/// Always symmetric so the label, count badge and chevron sit in the middle of the row.
+pub fn group_header_padding(scale: f32) -> (f32, f32) {
+    crate::cards::group_header_padding(scale)
+}
+
 const PAGE_STEP: usize = 15;
 
 /// Center library pane: toolbar (quick search, List/Classic toggle, Tools, Add),
@@ -677,7 +707,7 @@ impl ItemsPaneView {
                 .min_h_0()
                 .w_full()
                 .bg(theme.card)
-                .rounded_b(px(14.))
+                .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
                 .overflow_hidden()
                 .key_context("ItemsPane")
                 .track_focus(&self.focus_handle)

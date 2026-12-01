@@ -390,6 +390,16 @@ impl ThemeTokens {
         }
     }
 
+    /// Pane card elevation: the soft drop shadows of [`Self::raised_shadow`] without the
+    /// 1px spread ring. Cards draw a real 1px border, and GPUI grows a spread shadow's
+    /// bounds without growing its corner radius, so the ring would draw a second,
+    /// slightly differently curved line just outside the card's rounded corners.
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        let mut shadows = self.raised_shadow();
+        shadows.retain(|s| s.spread_radius == px(0.));
+        shadows
+    }
+
     /// Sidebar selected treeitem shadow matching `pill-shadow` in `theme.ts`.
     pub fn pill_shadow(&self) -> Vec<BoxShadow> {
         if self.dark {

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, AsyncApp, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable,
-    FontWeight, Hsla, ObjectFit, PathPromptOptions, SharedString, Stateful, WeakEntity, div, img,
-    prelude::*, px,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
+    SharedString, Stateful, WeakEntity, div, img, point, prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
@@ -221,6 +221,229 @@ fn render_meta_row(
         .child(div().flex_1().min_w_0().child(value_el))
 }
 
+/// Creator-type drop-down button ("Author ⇕"). Pressing it opens the creator-type menu.
+fn creator_role_pill(
+    index: usize,
+    label: String,
+    item_key: &str,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Stateful<Div> {
+    let key = item_key.to_owned();
+    let hover = theme.accent;
+    div()
+        .id(SharedString::from(format!("ip-creator-role-{index}")))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(3.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.background)
+        .px(px(5.))
+        .py(px(1.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let position = point(
+                    (ev.position.x - px(8.)).max(px(8.)),
+                    ev.position.y + px(14.),
+                );
+                this.open_creator_menu(&key, index, position, cx);
+            }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(icon("chevrons-up-down", 10., theme.muted_foreground))
+}
+
+/// One read-only creator name box (click to edit, with the cursor in this box).
+#[allow(clippy::too_many_arguments)]
+fn creator_name_cell(
+    id: SharedString,
+    text: &str,
+    placeholder: &'static str,
+    field_id: String,
+    focus_first_name: bool,
+    item_lang: Option<&str>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Stateful<Div> {
+    let empty = text.is_empty();
+    let rtl = !empty && field_direction("creator", None, item_lang).resolve(text) == Dir::Rtl;
+    let shown: String = if empty {
+        placeholder.to_owned()
+    } else if rtl {
+        bidi_isolate(text, Dir::Rtl)
+    } else {
+        text.to_owned()
+    };
+    let hover = with_alpha(theme.muted, 0.6);
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .rounded(px(4.))
+        .px(px(6.))
+        .py(px(3.))
+        .cursor(CursorStyle::IBeam)
+        .hover(move |s| s.bg(hover))
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            this.begin_creator_edit(&field_id, focus_first_name, window, cx);
+        }))
+        .child(
+            div()
+                .text_size(px(13. * theme.scale))
+                .line_height(px(18. * theme.scale))
+                .text_color(if empty {
+                    with_alpha(theme.muted_foreground, 0.7)
+                } else {
+                    theme.foreground
+                })
+                .when(rtl, |d| d.text_right())
+                .child(shown),
+        )
+}
+
+fn creator_input_box(input: impl IntoElement, theme: &ThemeTokens) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.ring)
+        .bg(theme.background)
+        .px(px(6.))
+        .py(px(2.))
+        .child(input)
+}
+
+/// The name boxes of one creator: last name then first name (Zotero's order), or one box for a
+/// single-field (organisation) name, with the mode switch and, on saved rows, a remove button.
+/// `row` is `None` for the new-creator row. While `editing`, the boxes are live text inputs.
+#[allow(clippy::too_many_arguments)]
+fn creator_fields_row(
+    view: &ItemPaneView,
+    field_id: &str,
+    item_key: &str,
+    index: Option<usize>,
+    editing: bool,
+    two_field: bool,
+    row: Option<&crate::util::CreatorRow>,
+    item_lang: Option<&str>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let n = index.map_or_else(|| "new".to_owned(), |i| i.to_string());
+    let (last, first) = row
+        .map(|r| (r.last.as_str(), r.first.as_str()))
+        .unwrap_or(("", ""));
+
+    let mut fields = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .w_full()
+        .when(!editing, |d| d.border_b_1().border_color(theme.border_soft))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            if editing && ev.keystroke.key == "tab" {
+                cx.stop_propagation();
+                this.creator_tab(ev.keystroke.modifiers.shift, window, cx);
+            }
+        }));
+
+    if editing {
+        fields = fields.child(creator_input_box(view.field_input.clone(), theme));
+        if two_field {
+            fields = fields.child(creator_input_box(
+                view.creator_first_input.clone(),
+                theme,
+            ));
+        }
+    } else if two_field {
+        fields = fields
+            .child(creator_name_cell(
+                SharedString::from(format!("ip-creator-name-{n}")),
+                last,
+                "Last name",
+                field_id.to_owned(),
+                false,
+                item_lang,
+                theme,
+                cx,
+            ))
+            .child(creator_name_cell(
+                SharedString::from(format!("ip-creator-first-{n}")),
+                first,
+                "First name",
+                field_id.to_owned(),
+                true,
+                item_lang,
+                theme,
+                cx,
+            ));
+    } else {
+        fields = fields.child(creator_name_cell(
+            SharedString::from(format!("ip-creator-name-{n}")),
+            last,
+            "Name",
+            field_id.to_owned(),
+            false,
+            item_lang,
+            theme,
+            cx,
+        ));
+    }
+
+    let key_mode = item_key.to_owned();
+    fields = fields.child(
+        icon_button(
+            SharedString::from(format!("ip-creator-mode-{n}")),
+            "arrow-left-right",
+            18.,
+            11.,
+            false,
+            false,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            cx.stop_propagation();
+            this.toggle_creator_mode(&key_mode, index, cx);
+        })),
+    );
+
+    if let Some(i) = index {
+        let key_rm = item_key.to_owned();
+        fields = fields.child(
+            icon_button(
+                SharedString::from(format!("ip-creator-rm-{i}")),
+                "x",
+                18.,
+                11.,
+                false,
+                false,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.remove_creator(&key_rm, i, cx);
+            })),
+        );
+    }
+    fields
+}
+
 // ---------------------------------------------------------------------------
 // 1. Details (Info)
 // ---------------------------------------------------------------------------
@@ -258,7 +481,8 @@ pub fn render_info_section(
         let l = data_str(detail, "language").trim();
         (!l.is_empty()).then_some(l)
     };
-    let raw_creators: Vec<(usize, crate::util::CreatorDisplay)> = detail
+    let item_type_id = data_str(detail, "itemType").to_owned();
+    let raw_creators: Vec<(usize, crate::util::CreatorRow)> = detail
         .data
         .get("creators")
         .and_then(Value::as_array)
@@ -266,43 +490,8 @@ pub fn render_info_section(
             arr.iter()
                 .enumerate()
                 .filter_map(|(idx, c)| {
-                    let ctype = c
-                        .get("creatorType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("author")
-                        .to_owned();
-                    let full_name = if let Some(name) = c.get("name").and_then(Value::as_str) {
-                        name.trim().to_owned()
-                    } else {
-                        let first = c
-                            .get("firstName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        let last = c
-                            .get("lastName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        match (first.is_empty(), last.is_empty()) {
-                            (false, false) => format!("{first} {last}"),
-                            (false, true) => first.to_owned(),
-                            (true, false) => last.to_owned(),
-                            (true, true) => String::new(),
-                        }
-                    };
-                    if full_name.is_empty() {
-                        return None;
-                    }
-                    let label = crate::util::creator_type_label(&ctype).to_owned();
-                    Some((
-                        idx,
-                        crate::util::CreatorDisplay {
-                            creator_type: ctype,
-                            label,
-                            full_name,
-                        },
-                    ))
+                    let row = crate::util::creator_row_from_json(c);
+                    (!row.is_empty()).then_some((idx, row))
                 })
                 .collect()
         })
@@ -524,117 +713,29 @@ pub fn render_info_section(
 
             for (raw_idx, creator) in raw_creators.iter().take(limit) {
                 let raw_idx = *raw_idx;
-                let role_label = &creator.label;
-                let full_name = &creator.full_name;
+                let role_label =
+                    crate::util::creator_label_for(&item_type_id, &creator.creator_type);
                 let edit_field_id = format!("creator:{raw_idx}");
                 let is_editing_creator = editing_field.as_deref() == Some(edit_field_id.as_str());
-                let key_role = item_key.clone();
-                let key_rm = item_key.clone();
-                let role_hover = theme.accent;
-                let name_hover = with_alpha(theme.muted, 0.6);
-
-                let role_pill = div()
-                    .id(SharedString::from(format!("ip-creator-role-{raw_idx}")))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(3.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.background)
-                    .px(px(5.))
-                    .py(px(1.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(role_hover))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.cycle_creator_role(&key_role, raw_idx, cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(role_label.clone()),
-                    )
-                    .child(icon("chevrons-up-down", 10., theme.muted_foreground));
-
-                let value_el: AnyElement = if is_editing_creator {
-                    div()
-                        .w_full()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(theme.ring)
-                        .bg(theme.background)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .child(view.field_input.clone())
-                        .into_any_element()
+                let two_field = if is_editing_creator {
+                    view.creator_two_field
                 } else {
-                    let c_dir = field_direction("creator", None, item_lang).resolve(full_name);
-                    let c_rtl = c_dir == Dir::Rtl;
-                    let display_name = if c_rtl {
-                        bidi_isolate(full_name, Dir::Rtl)
-                    } else {
-                        full_name.clone()
-                    };
-                    let edit_name = full_name.clone();
-                    let edit_key = edit_field_id.clone();
-
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .w_full()
-                        .border_b_1()
-                        .border_color(theme.border_soft)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("ip-creator-name-{raw_idx}")))
-                                .flex_1()
-                                .min_w_0()
-                                .rounded(px(4.))
-                                .px(px(6.))
-                                .py(px(3.))
-                                .cursor(CursorStyle::IBeam)
-                                .hover(move |s| s.bg(name_hover))
-                                .on_click(cx.listener(move |this, _ev, window, cx| {
-                                    this.begin_field_edit(
-                                        &edit_key,
-                                        edit_name.clone(),
-                                        13.0,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(13. * theme.scale))
-                                        .line_height(px(18. * theme.scale))
-                                        .text_color(theme.foreground)
-                                        .when(c_rtl, |d| d.text_right())
-                                        .child(display_name),
-                                ),
-                        )
-                        .child(
-                            icon_button(
-                                SharedString::from(format!("ip-creator-rm-{raw_idx}")),
-                                "x",
-                                18.,
-                                11.,
-                                false,
-                                false,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.remove_creator(&key_rm, raw_idx, cx);
-                            })),
-                        )
-                        .into_any_element()
+                    creator.two_field
                 };
+
+                let role_pill = creator_role_pill(raw_idx, role_label, &item_key, theme, cx);
+                let fields = creator_fields_row(
+                    view,
+                    &edit_field_id,
+                    &item_key,
+                    Some(raw_idx),
+                    is_editing_creator,
+                    two_field,
+                    Some(creator),
+                    item_lang,
+                    theme,
+                    cx,
+                );
 
                 col = col.child(
                     div()
@@ -653,7 +754,7 @@ pub fn render_info_section(
                                 .overflow_hidden()
                                 .child(role_pill),
                         )
-                        .child(div().flex_1().min_w_0().child(value_el)),
+                        .child(div().flex_1().min_w_0().child(fields)),
                 );
             }
 
@@ -686,25 +787,34 @@ pub fn render_info_section(
             }
 
             if is_adding_creator {
+                let new_role = crate::util::creator_label_for(
+                    &item_type_id,
+                    &raw_creators
+                        .last()
+                        .map(|(_, r)| r.creator_type.clone())
+                        .unwrap_or_else(|| crate::util::primary_creator_type(&item_type_id)),
+                );
+                let fields = creator_fields_row(
+                    view,
+                    "creator:new",
+                    &item_key,
+                    None,
+                    true,
+                    view.creator_two_field,
+                    None,
+                    item_lang,
+                    theme,
+                    cx,
+                );
                 col = col.child(render_meta_row(
-                    "Author",
+                    &new_role,
                     None,
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(5.))
                         .w_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(theme.ring)
-                                .bg(theme.background)
-                                .px(px(6.))
-                                .py(px(2.))
-                                .child(view.field_input.clone()),
-                        )
+                        .child(fields)
                         .child(
                             div()
                                 .flex()
@@ -774,7 +884,7 @@ pub fn render_info_section(
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_add))
                         .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.begin_field_edit("creator:new", String::new(), 13.0, window, cx);
+                            this.begin_creator_edit("creator:new", false, window, cx);
                         }))
                         .child(icon("plus", 12., theme.primary))
                         .child(
@@ -1376,6 +1486,13 @@ fn resolve_attachment_path_and_url(
 
     if path.is_none() || url.is_none() {
         if let Ok(Some(det)) = get_item_detail(st.db(), att_key) {
+            if path.is_none() && row.as_ref().is_some_and(|r| r.link_mode != "linked_url") {
+                path = zn_ui_state::backend::locate_stored_attachment_file(
+                    &st.db_path,
+                    att_key,
+                    det.data.get("filename").and_then(Value::as_str),
+                );
+            }
             if path.is_none() {
                 path = det
                     .data

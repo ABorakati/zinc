@@ -225,6 +225,15 @@ pub struct AppState {
     boot_generation: u64,
     #[cfg(not(target_arch = "wasm32"))]
     bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
+    /// Tells the running background load to stop (set when the view changes under it).
+    #[cfg(not(target_arch = "wasm32"))]
+    bg_hydrate_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Number of background pages applied since the last view change (tests and diagnostics).
+    #[doc(hidden)]
+    pub bg_hydrate_batches: u32,
+    /// Replaces the operating system's "open with default app" step (tests only).
+    #[doc(hidden)]
+    pub external_open_hook: Option<ExternalOpenHook>,
     #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
@@ -252,14 +261,25 @@ pub struct AppState {
     export_collection_key: Option<String>,
 }
 
+/// Stand-in for opening a file with the operating system's default app (tests only).
+pub type ExternalOpenHook = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
 #[cfg(not(target_arch = "wasm32"))]
 enum BgHydrateMsg {
-    ItemsAndGroups {
+    /// Exact group buckets of the view, sent first so group headers show correct counts while
+    /// the rows are still arriving.
+    Groups {
         library_id: i64,
         boot_gen: u64,
+        groups: Vec<ItemGroup>,
+    },
+    /// One page of rows of the view, starting at row `offset`.
+    Page {
+        library_id: i64,
+        boot_gen: u64,
+        offset: usize,
         items: Vec<ItemSummary>,
         total: i64,
-        groups: Vec<ItemGroup>,
     },
 }
 
@@ -616,7 +636,8 @@ impl AppState {
             plugins: PluginUiRegistry::default(),
             service_status: ServiceStatus {
                 connector_running: svc_st.running,
-                connector_port: svc_st.port.unwrap_or(23119),
+                // 0 = the local server has not bound a port yet.
+                connector_port: svc_st.port.unwrap_or(0),
                 mcp_enabled: svc_st.running,
                 translator_count,
                 citeproc_ready,
@@ -630,6 +651,10 @@ impl AppState {
             boot_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             bg_hydrate_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bg_hydrate_cancel: None,
+            bg_hydrate_batches: 0,
+            external_open_hook: None,
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1047,44 +1072,79 @@ impl AppState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Stop the running background load (if any); its results would be for a view that is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_background_hydration(&mut self) {
+        if let Some(flag) = self.bg_hydrate_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_hydration(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
         if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
             return;
         }
+        // A newer load supersedes any load still running.
+        self.cancel_background_hydration();
+        self.bg_hydrate_batches = 0;
         let db_path = self.db_path.clone();
         let lib_id = self.library_id;
         let boot_gen = self.boot_generation;
-        let list_opts = self.build_list_options(500, 0);
+        let mut list_opts = self.build_list_options(ITEM_PAGE_SIZE, 0);
         let group_by_key = self.group_by.api_key();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-hydrate".into())
             .spawn(move || {
+                let cancelled = || cancel_for_thread.load(Ordering::Relaxed);
+                if cancelled() {
+                    return;
+                }
                 let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
                     return;
                 };
 
-                // Hydrate full 500-item page + exact group buckets (tags & duplicates stay lazy until opened).
+                // Hydrate the WHOLE current view page by page, sending each page as it loads so
+                // the list fills in. Exact group buckets go first so grouped lists show correct
+                // counts from the start (tags & duplicates stay lazy until opened).
                 let _span = TraceSpan::start("bg_items_groups", "");
-                if let Ok(list) = list_items(&ro_db, &list_opts) {
-                    let groups = if let Some(by) = group_by_key {
-                        list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
-                            .map(|g| g.groups)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let _ = tx.send(BgHydrateMsg::ItemsAndGroups {
+                if let Some(by) = group_by_key {
+                    let groups = list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
+                        .map(|g| g.groups)
+                        .unwrap_or_default();
+                    if cancelled()
+                        || tx
+                            .send(BgHydrateMsg::Groups {
+                                library_id: lib_id,
+                                boot_gen,
+                                groups,
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                list_item_pages(&ro_db, &mut list_opts, |offset, items, total| {
+                    if cancelled() {
+                        return false;
+                    }
+                    tx.send(BgHydrateMsg::Page {
                         library_id: lib_id,
                         boot_gen,
-                        items: list.items,
-                        total: list.total,
-                        groups,
-                    });
-                }
+                        offset: offset as usize,
+                        items,
+                        total,
+                    })
+                    .is_ok()
+                });
             });
         if spawned.is_ok() {
             self.bg_hydrate_rx = Some(rx);
+            self.bg_hydrate_cancel = Some(cancel);
         }
     }
 
@@ -1118,7 +1178,7 @@ impl AppState {
                 self.sync_services_selection();
                 let svc_st = self.services.status();
                 self.service_status.connector_running = svc_st.running;
-                self.service_status.connector_port = svc_st.port.unwrap_or(23119);
+                self.service_status.connector_port = svc_st.port.unwrap_or(0);
                 self.service_status.mcp_enabled = svc_st.running;
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
@@ -1153,21 +1213,37 @@ impl AppState {
         if let Some(rx) = self.bg_hydrate_rx.as_ref() {
             loop {
                 match rx.try_recv() {
-                    Ok(BgHydrateMsg::ItemsAndGroups {
+                    Ok(BgHydrateMsg::Groups {
                         library_id,
                         boot_gen,
-                        items,
-                        total,
                         groups,
                     }) => {
                         if library_id == self.library_id && boot_gen == self.boot_generation {
-                            let loaded_len = items.len();
-                            self.items = items;
-                            self.total_items = total;
                             self.groups = groups;
+                            changed = true;
+                        }
+                    }
+                    Ok(BgHydrateMsg::Page {
+                        library_id,
+                        boot_gen,
+                        offset,
+                        items,
+                        total,
+                    }) => {
+                        if library_id == self.library_id && boot_gen == self.boot_generation {
+                            if offset == 0 {
+                                self.items = items;
+                            } else if offset == self.items.len() {
+                                self.items.extend(items);
+                            } else {
+                                // Out of step with what is shown; the next view change reloads.
+                                continue;
+                            }
+                            self.total_items = total;
+                            self.bg_hydrate_batches += 1;
                             trace_mark(
-                                "bg_items_ready",
-                                &format!("loaded={loaded_len} total={total}"),
+                                "bg_items_page",
+                                &format!("loaded={} total={total}", self.items.len()),
                             );
                             changed = true;
                         }
@@ -1192,6 +1268,8 @@ impl AppState {
 
     pub fn reload_items_sync(&mut self) {
         self.boot_generation = self.boot_generation.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cancel_background_hydration();
         if self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty() {
             let res = search_items(
                 &*self.db,
@@ -1222,11 +1300,25 @@ impl AppState {
             _ => None,
         };
         let needs_client_filter = active_saved_search.is_some() || self.tag_filter.len() > 1;
-        let fetch_limit = if needs_client_filter { 2000 } else { 500 };
+        // Small first page keeps the UI responsive; the rest of the view is hydrated on a
+        // background connection (file-backed libraries only). Everything else loads fully now.
+        #[cfg(not(target_arch = "wasm32"))]
+        let background_ok = !self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:";
+        #[cfg(target_arch = "wasm32")]
+        let background_ok = false;
+        let load_everything_now = needs_client_filter || !background_ok;
 
-        let opts = self.build_list_options(fetch_limit, 0);
-        if let Ok(list) = list_items(&*self.db, &opts) {
-            let mut items = list.items;
+        let mut opts = self.build_list_options(
+            if load_everything_now { ITEM_PAGE_SIZE } else { FIRST_PAGE_ITEMS },
+            0,
+        );
+        let loaded = if load_everything_now {
+            list_all_items(&*self.db, &mut opts)
+        } else {
+            list_items(&*self.db, &opts).ok().map(|l| (l.items, l.total))
+        };
+        if let Some((all_items, list_total)) = loaded {
+            let mut items = all_items;
             if let Some(ref def) = active_saved_search {
                 items = evaluate_saved_search(def, &items);
             }
@@ -1246,7 +1338,7 @@ impl AppState {
                 self.groups = compute_groups_from_items(&self.items, self.group_by);
                 return;
             }
-            self.total_items = list.total;
+            self.total_items = list_total;
             self.items = items;
         }
         if let Some(by) = self.group_by.api_key() {
@@ -1257,6 +1349,12 @@ impl AppState {
             }
         } else {
             self.groups.clear();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if background_ok && (self.items.len() as i64) < self.total_items {
+                self.spawn_background_hydration();
+            }
         }
     }
 
@@ -2601,6 +2699,40 @@ impl AppState {
         }
     }
 
+    /// Open a file with the computer's default app. Programs, scripts and installers are never
+    /// launched from here. Shows a plain-language message when the file cannot be opened.
+    pub fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = if zn_ui_theme::platform::is_executable_or_installer_path(path) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("This file");
+            Err(format!(
+                "For your safety, Zinc won't open \"{name}\" automatically because it is a program, script, or installer. Show it in your file manager if you want to run it."
+            ))
+        } else if let Some(hook) = self.external_open_hook.clone() {
+            hook(path)
+        } else {
+            zn_ui_theme::platform::open_file_with_default_app(path)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let result: Result<(), String> = {
+            let _ = path;
+            Err("Opening files in another app isn't available in the browser version.".to_owned())
+        };
+        match result {
+            Ok(()) => {
+                cx.notify();
+                true
+            }
+            Err(msg) => {
+                self.toast("Couldn't open this file", Some(msg), ToastKind::Error, cx);
+                false
+            }
+        }
+    }
+
     pub fn open_attachment_tab(&mut self, att_key: &str, title: &str, item_key: &str, cx: &mut Context<Self>) {
         if self.reader_tabs.iter().any(|t| t.id == att_key) {
             self.active_tab = ActiveTab::Reader(att_key.to_owned());
@@ -2610,10 +2742,104 @@ impl AppState {
         let att = get_attachment_with_base(&*self.db, att_key, self.attachments_base_dir.as_deref())
             .ok()
             .flatten();
-        let file_path = att.as_ref().and_then(|a| a.path.clone()).or_else(find_sample_pdf);
-        let content_type = att
-            .and_then(|a| a.content_type)
-            .unwrap_or_else(|| "application/pdf".into());
+        let mut file_path = att
+            .as_ref()
+            .and_then(|a| a.path.clone())
+            .filter(|p| !p.trim().is_empty());
+        // Saved web pages (and files brought in from other managers) often have no path in the
+        // database: their file lives in this library's own `storage/<key>/` folder.
+        let file_missing = file_path
+            .as_deref()
+            .map_or(true, |p| !Path::new(p).exists());
+        // The recorded file name tells the type apart when the row has neither a path nor a
+        // content type.
+        let mut filename_hint: Option<String> = None;
+        if file_missing {
+            let filename = get_item_detail(&*self.db, att_key)
+                .ok()
+                .flatten()
+                .and_then(|d| {
+                    d.data
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            if let Some(found) =
+                locate_stored_attachment_file(&self.db_path, att_key, filename.as_deref())
+            {
+                file_path = Some(found);
+            }
+            filename_hint = filename;
+        }
+        let stored_type = att
+            .as_ref()
+            .and_then(|a| a.content_type.clone())
+            .unwrap_or_default();
+        let type_hint_path: Option<String> = file_path.clone().or(filename_hint);
+        let kind =
+            crate::attachment_kind::classify_attachment(&stored_type, type_hint_path.as_deref());
+
+        // Only PDFs, e-books, saved pages and images open inside Zinc; everything else goes to
+        // the computer's default app.
+        #[cfg(not(target_arch = "wasm32"))]
+        let file_exists = file_path.as_deref().is_some_and(|p| Path::new(p).exists());
+        #[cfg(target_arch = "wasm32")]
+        let file_exists = true;
+        if kind != crate::attachment_kind::AttachmentKind::Web && !file_exists {
+            if self.is_demo && kind == crate::attachment_kind::AttachmentKind::Pdf {
+                // Placeholder article for demo items that have no file of their own.
+                file_path = find_sample_pdf();
+            } else {
+                let expected = file_path
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        Path::new(&self.db_path)
+                            .parent()
+                            .map(|d| d.join("storage").join(att_key))
+                            .unwrap_or_else(|| PathBuf::from("storage").join(att_key))
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                self.toast(
+                    "File not found",
+                    Some(format!(
+                        "Zinc could not find this file. It should be at: {expected}"
+                    )),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
+        }
+        if kind == crate::attachment_kind::AttachmentKind::External {
+            if let Some(path) = file_path.as_deref() {
+                self.open_with_default_app(Path::new(path), cx);
+            }
+            return;
+        }
+        let content_type = if kind == crate::attachment_kind::AttachmentKind::Image {
+            crate::attachment_kind::image_mime_for(&stored_type, type_hint_path.as_deref())
+                .unwrap_or("image/png")
+                .to_owned()
+        } else {
+            Some(stored_type.clone())
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| {
+                    file_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).extension())
+                        .and_then(|e| e.to_str())
+                        .and_then(|e| match e.to_ascii_lowercase().as_str() {
+                            "html" | "htm" => Some("text/html".to_owned()),
+                            "xhtml" | "xht" => Some("application/xhtml+xml".to_owned()),
+                            "epub" => Some("application/epub+zip".to_owned()),
+                            _ => None,
+                        })
+                })
+                .unwrap_or_else(|| "application/pdf".into())
+        };
         self.reader_tabs.push(ReaderTabInfo {
             id: att_key.to_owned(),
             item_key: item_key.to_owned(),
@@ -3214,6 +3440,35 @@ impl AppState {
         }
     }
 
+    fn stored_creators(&self, key: &str) -> Vec<Value> {
+        get_item_detail(&*self.db, key)
+            .ok()
+            .flatten()
+            .and_then(|d| d.data.get("creators").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Change the creator type of the creator at `index` (the item pane's creator-type menu).
+    pub fn set_creator_type(&mut self, key: &str, index: usize, creator_type: &str, cx: &mut Context<Self>) {
+        let mut creators = self.stored_creators(key);
+        let Some(obj) = creators.get_mut(index).and_then(Value::as_object_mut) else {
+            return;
+        };
+        obj.insert("creatorType".to_owned(), Value::String(creator_type.to_owned()));
+        self.patch_item_field(key, "creators", Value::Array(creators), cx);
+    }
+
+    /// Move the creator at `index` to position `target` (Move up / Move down / Move to top).
+    pub fn move_creator(&mut self, key: &str, index: usize, target: usize, cx: &mut Context<Self>) {
+        let mut creators = self.stored_creators(key);
+        if index >= creators.len() || target >= creators.len() || index == target {
+            return;
+        }
+        let moved = creators.remove(index);
+        creators.insert(target, moved);
+        self.patch_item_field(key, "creators", Value::Array(creators), cx);
+    }
+
     pub fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         self.open_menu = None;
         match action {
@@ -3492,6 +3747,12 @@ impl AppState {
             MenuAction::OpenSyncStatus => {
                 self.open_dialog = Some(ActiveDialog::SyncStatus);
                 cx.notify();
+            }
+            MenuAction::SetCreatorType { item_key, index, creator_type } => {
+                self.set_creator_type(&item_key, index, &creator_type, cx);
+            }
+            MenuAction::MoveCreator { item_key, index, target } => {
+                self.move_creator(&item_key, index, target, cx);
             }
             MenuAction::Noop => {
                 cx.notify();
@@ -4381,6 +4642,63 @@ fn load_prefs() -> PersistedPrefs {
     PersistedPrefs::default()
 }
 
+/// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
+/// library database). Tries the recorded file name first, then the only web page, e-book or PDF
+/// in that folder.
+#[cfg(target_arch = "wasm32")]
+pub fn locate_stored_attachment_file(
+    _db_path: &str,
+    _key: &str,
+    _filename: Option<&str>,
+) -> Option<String> {
+    None
+}
+
+/// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
+/// library database). Tries the recorded file name first, then the only web page, e-book or PDF
+/// in that folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn locate_stored_attachment_file(
+    db_path: &str,
+    key: &str,
+    filename: Option<&str>,
+) -> Option<String> {
+    let db_path = db_path.trim();
+    if db_path.is_empty() || db_path == ":memory:" || key.is_empty() {
+        return None;
+    }
+    let dir = Path::new(db_path).parent()?.join("storage").join(key);
+    if let Some(name) = filename.map(str::trim).filter(|n| !n.is_empty()) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    files.sort();
+    let wanted = ["html", "htm", "xhtml", "xht", "mhtml", "mht", "epub", "pdf"];
+    let pick = files
+        .iter()
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| wanted.contains(&e.to_ascii_lowercase().as_str()))
+        })
+        .or_else(|| files.first())?;
+    Some(pick.to_string_lossy().into_owned())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn find_sample_pdf() -> Option<String> {
     None
@@ -4638,6 +4956,52 @@ pub fn evaluate_saved_search(def: &SavedSearchDef, items: &[ItemSummary]) -> Vec
         .filter(|it| item_matches_saved_search(it, def))
         .cloned()
         .collect()
+}
+
+/// `list_items` caps one request at 1,000 rows, so full loads walk the view in pages.
+const ITEM_PAGE_SIZE: i64 = 1000;
+/// First synchronous page when the rest of the view is loaded in the background.
+const FIRST_PAGE_ITEMS: i64 = 500;
+
+/// Walk the view described by `opts` page by page, handing each page (with its starting row and
+/// the reported total) to `on_page`; stop early when it returns `false`. Returns the reported
+/// total, or `None` when the first page fails. A failing later page ends the walk quietly.
+fn list_item_pages(
+    db: &dyn SqlBackend,
+    opts: &mut ListOptions,
+    mut on_page: impl FnMut(i64, Vec<ItemSummary>, i64) -> bool,
+) -> Option<i64> {
+    opts.limit = Some(ITEM_PAGE_SIZE);
+    let mut total = 0i64;
+    let mut offset = 0i64;
+    loop {
+        opts.offset = Some(offset);
+        let page = match list_items(db, opts) {
+            Ok(p) => p,
+            Err(_) if offset > 0 => return Some(total),
+            Err(_) => return None,
+        };
+        total = page.total;
+        let n = page.items.len() as i64;
+        if !on_page(offset, page.items, total) {
+            return Some(total);
+        }
+        offset += n;
+        if n == 0 || offset >= total {
+            return Some(total);
+        }
+    }
+}
+
+/// Load every item of the view described by `opts` (all pages). Returns the items and the
+/// reported total, or `None` when the first page fails. A failing later page keeps what loaded.
+fn list_all_items(db: &dyn SqlBackend, opts: &mut ListOptions) -> Option<(Vec<ItemSummary>, i64)> {
+    let mut items: Vec<ItemSummary> = Vec::new();
+    let total = list_item_pages(db, opts, |_, page, _| {
+        items.extend(page);
+        true
+    })?;
+    Some((items, total))
 }
 
 fn compute_groups_from_items(items: &[ItemSummary], group_by: GroupBy) -> Vec<ItemGroup> {

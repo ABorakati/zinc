@@ -1,16 +1,20 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, ObjectFit,
+    Anchor, App, Bounds, Div, FontWeight, Pixels, anchored, deferred, HighlightStyle, Hsla, InteractiveElement, InteractiveText, ObjectFit,
     ParentElement, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, StyledText, UnderlineStyle, Window, div, img, px, rgb,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
 
+use crate::citations_overlay::{
+    ActiveReaderPopover, PopoverAction, PopoverRefView, render_citation_popover,
+};
 use crate::pdf_engine::{PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord};
 
 /// Cropped rasterized figure or table asset passed in from the Reader view for inline display.
@@ -112,8 +116,58 @@ pub enum ReadingViewAction {
     SetFontSize(f32),
     SetMeasure(f32),
     ClickCitation(usize),
+    /// Clicking a "Figure N" / "Table N" mention keeps the reader in Reading View and enlarges
+    /// the figure (or shows its card when no picture is available).
     ClickFigureMention { label: String, page_index: usize },
+    /// Explicit "Open in PDF" control: the only action that leaves Reading View.
     JumpToPdfPage(usize),
+    /// Mouse is over an in-text citation; `x`/`y` are window coordinates of the pointer.
+    HoverCitation {
+        ref_indices: Vec<usize>,
+        raw_text: String,
+        x: f32,
+        y: f32,
+    },
+    /// Mouse is over a figure / table mention.
+    HoverFigure {
+        label: String,
+        page_index: usize,
+        x: f32,
+        y: f32,
+    },
+    /// Mouse left every hoverable span.
+    HoverEnd,
+    /// Mouse entered (`true`) or left (`false`) the floating hover card itself.
+    CardHover(bool),
+    /// Button pressed inside the floating hover card.
+    Popover(PopoverAction),
+    /// Enlarge a figure or table picture in place.
+    OpenFigure { label: String, page_index: usize },
+    /// Close the enlarged figure.
+    CloseFigure,
+}
+
+/// Enlarged figure shown over the Reading View.
+#[derive(Debug, Clone)]
+pub struct ReadingLightbox {
+    pub label: String,
+    pub caption: String,
+    pub page_index: usize,
+    pub image: Option<Arc<RenderImage>>,
+}
+
+/// Transient overlays and shared layout state owned by the reader and drawn on top of the
+/// Reading View (hover card for citations / figure mentions, enlarged figure).
+pub struct ReadingOverlay<'a> {
+    pub popover: Option<&'a ActiveReaderPopover>,
+    pub popover_anchor: Option<(f32, f32)>,
+    pub popover_pinned: bool,
+    pub resolved_refs: Vec<PopoverRefView>,
+    pub popover_thumb: Option<Arc<RenderImage>>,
+    pub lightbox: Option<ReadingLightbox>,
+    /// Filled while painting: window bounds of each reference-list row, keyed by reference
+    /// number, so the reader can scroll to a reference.
+    pub ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1564,7 +1618,7 @@ struct InlineSpanLayout {
     click_targets: Vec<(Range<usize>, InlineClickTarget)>,
 }
 
-fn canonical_figure_key(label: &str) -> Option<String> {
+pub(crate) fn canonical_figure_key(label: &str) -> Option<String> {
     let trimmed = label.trim().to_ascii_lowercase();
     let (kind, rest) = if let Some(r) = trimmed.strip_prefix("figures ") {
         ("figure", r)
@@ -2125,6 +2179,7 @@ fn render_rich_inline_text(
     );
 
     if !layout.click_targets.is_empty() {
+        let hover_text = text.clone();
         // Preserve `text` verbatim so InteractiveText clickable byte ranges stay 100% exact;
         // right-align the container when the paragraph is RTL.
         let styled = if layout.highlights.is_empty() {
@@ -2135,9 +2190,55 @@ fn render_rich_inline_text(
         let ranges: Vec<Range<usize>> = layout.click_targets.iter().map(|(r, _)| r.clone()).collect();
         let targets: Vec<InlineClickTarget> =
             layout.click_targets.into_iter().map(|(_, t)| t).collect();
+        let hover_ranges = ranges.clone();
+        let hover_targets = targets.clone();
+        let hover_cb = Rc::clone(dispatch);
         let cb = Rc::clone(dispatch);
         div().when(rtl, |d| d.text_right()).child(
-            InteractiveText::new(SharedString::from(element_id), styled).on_click(
+            InteractiveText::new(SharedString::from(element_id), styled)
+                .on_hover(move |ix, ev, window, cx| {
+                    let hit = ix
+                        .and_then(|i| hover_ranges.iter().position(|r| r.contains(&i)))
+                        .and_then(|h| hover_targets.get(h).map(|t| (h, t)));
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
+                    match hit {
+                        Some((h, InlineClickTarget::Citation(first))) => {
+                            let raw = hover_text
+                                .get(hover_ranges[h].clone())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let mut refs = extract_inline_citations(&raw);
+                            if refs.is_empty() {
+                                refs.push(*first);
+                            }
+                            hover_cb(
+                                ReadingViewAction::HoverCitation {
+                                    ref_indices: refs,
+                                    raw_text: raw,
+                                    x,
+                                    y,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        Some((_, InlineClickTarget::FigureMention { label, page_index })) => {
+                            hover_cb(
+                                ReadingViewAction::HoverFigure {
+                                    label: label.clone(),
+                                    page_index: *page_index,
+                                    x,
+                                    y,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        None => hover_cb(ReadingViewAction::HoverEnd, window, cx),
+                    }
+                })
+                .on_click(
                 ranges,
                 move |range_idx, window, cx| {
                     if let Some(target) = targets.get(range_idx) {
@@ -2374,6 +2475,7 @@ pub fn render_reading_view(
     options: &ReadingViewOptions,
     theme: &ThemeTokens,
     scroll_handle: &ScrollHandle,
+    overlay: &ReadingOverlay<'_>,
     on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
 ) -> Div {
     let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
@@ -2597,13 +2699,20 @@ pub fn render_reading_view(
     } else {
         let mut references_section_started = false;
         let mut refs_container: Option<Div> = None;
+        let mut refs_order: Vec<usize> = Vec::new();
+        let mut refs_header = false;
         let mut used_assets: HashSet<usize> = HashSet::new();
 
         for (item_idx, item) in render_items.into_iter().enumerate() {
             match item {
                 RenderItem::InjectedAsset(asset) => {
                     if let Some(rc) = refs_container.take() {
-                        article = article.child(rc);
+                        article = article.child(attach_ref_bounds(
+                            rc,
+                            std::mem::take(&mut refs_order),
+                            refs_header,
+                            &overlay.ref_bounds,
+                        ));
                     }
                     article = article.child(render_inline_figure_block(
                         item_idx,
@@ -2634,7 +2743,12 @@ pub fn render_reading_view(
                     let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
                     if !is_ref_item {
                         if let Some(rc) = refs_container.take() {
-                            article = article.child(rc);
+                            article = article.child(attach_ref_bounds(
+                                rc,
+                                std::mem::take(&mut refs_order),
+                                refs_header,
+                                &overlay.ref_bounds,
+                            ));
                         }
                     }
 
@@ -2815,8 +2929,10 @@ pub fn render_reading_view(
                             index,
                             text,
                         } => {
+                            refs_order.push(index);
                             let container = refs_container.get_or_insert_with(|| {
                                 let mut c = div().flex().flex_col().w_full().gap(px(10.));
+                                refs_header = !references_section_started;
                                 if !references_section_started {
                                     references_section_started = true;
                                     c = c.pt(px(20.)).border_t_1().border_color(rule_color).child(
@@ -2917,7 +3033,7 @@ pub fn render_reading_view(
                                         .text_size(px(10.5 * theme.scale))
                                         .text_color(muted_ink)
                                         .whitespace_nowrap()
-                                        .child(format!("p. {}", page_index + 1)),
+                                        .child(format!("PDF p. {}", page_index + 1)),
                                 );
 
                             *container = std::mem::replace(container, div()).child(row);
@@ -2928,7 +3044,12 @@ pub fn render_reading_view(
         }
 
         if let Some(rc) = refs_container.take() {
-            article = article.child(rc);
+            article = article.child(attach_ref_bounds(
+                rc,
+                std::mem::take(&mut refs_order),
+                refs_header,
+                &overlay.ref_bounds,
+            ));
         }
     }
 
@@ -3030,7 +3151,7 @@ pub fn render_reading_view(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted_ink)
                             .whitespace_nowrap()
-                            .child(format!("p. {}", page_index + 1)),
+                            .child(format!("PDF p. {}", page_index + 1)),
                     ),
             );
         }
@@ -3052,7 +3173,8 @@ pub fn render_reading_view(
         .child(article);
 
     // Seamless full-viewport Quiet Paper surface: sticky 1px-hairline top bar + continuous scroll canvas.
-    div()
+    let mut root = div()
+        .relative()
         .flex()
         .flex_1()
         .flex_col()
@@ -3061,7 +3183,178 @@ pub fn render_reading_view(
         .min_h_0()
         .bg(paper_bg)
         .child(typography_bar)
-        .child(scroll_canvas)
+        .child(scroll_canvas);
+
+    // Floating hover card for citations and figure / table mentions (same card as the PDF view).
+    if let (Some(pop), Some((ax, ay))) = (overlay.popover, overlay.popover_anchor) {
+        let action_dispatch = Rc::clone(&dispatch);
+        let card = render_citation_popover(
+            pop,
+            &overlay.resolved_refs,
+            overlay.popover_thumb.clone(),
+            overlay.popover_pinned,
+            theme,
+            move |act, window, cx| {
+                action_dispatch(ReadingViewAction::Popover(act), window, cx);
+            },
+        );
+        let hover_dispatch = Rc::clone(&dispatch);
+        let host = div()
+            .id("reading-hover-card")
+            .on_hover(move |hovered: &bool, window, cx| {
+                hover_dispatch(ReadingViewAction::CardHover(*hovered), window, cx);
+            })
+            .child(card);
+        root = root.child(deferred(
+            anchored()
+                .position(gpui::point(px(ax - 12.0), px(ay + 8.0)))
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(host),
+        ));
+    }
+
+    // Enlarged figure: stays inside Reading View; "Show in PDF" is an explicit, labelled control.
+    if let Some(lb) = overlay.lightbox.clone() {
+        let scrim_cb = Rc::clone(&dispatch);
+        let close_cb = Rc::clone(&dispatch);
+        let pdf_cb = Rc::clone(&dispatch);
+        let page_index = lb.page_index;
+        let mut panel = div()
+            .id("reading-lightbox-panel")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .max_w(px(1040.))
+            .max_h_full()
+            .p(px(16.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rule_color)
+            .bg(paper_bg)
+            .shadow(theme.raised_shadow())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(14. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child(lb.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("reading-lightbox-pdf")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        pdf_cb(
+                                            ReadingViewAction::JumpToPdfPage(page_index),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.primary)
+                                    .child(format!("Show in PDF p.{}", page_index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .id("reading-lightbox-close")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        close_cb(ReadingViewAction::CloseFigure, window, cx);
+                                    })
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(muted_ink)
+                                    .child("Close"),
+                            ),
+                    ),
+            );
+        if let Some(image) = lb.image.as_ref() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(figure_frame_bg)
+                    .p(px(10.))
+                    .child(
+                        img(image.clone())
+                            .w_full()
+                            .max_h(px(560.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+        }
+        if !lb.caption.trim().is_empty() {
+            panel = panel.child(
+                div()
+                    .font_family(body_font.clone())
+                    .text_size(px((font_size - 2.0).max(12.5)))
+                    .line_height(px(((font_size - 2.0).max(12.5) * 1.5).round()))
+                    .text_color(muted_ink)
+                    .child(lb.caption.trim().to_owned()),
+            );
+        }
+        root = root.child(
+            div()
+                .id("reading-lightbox")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(32.))
+                .bg(with_alpha(rgb(0x000000).into(), 0.62))
+                .on_click(move |_, window, cx| {
+                    scrim_cb(ReadingViewAction::CloseFigure, window, cx);
+                })
+                .child(panel),
+        );
+    }
+
+    root
+}
+
+/// Record the window bounds of each reference-list row after layout so the reader can scroll
+/// the Reading View to a reference.
+fn attach_ref_bounds(
+    container: Div,
+    order: Vec<usize>,
+    has_header: bool,
+    sink: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+) -> Div {
+    let sink = Rc::clone(sink);
+    container.on_children_prepainted(move |bounds, _, _| {
+        let skip = usize::from(has_header);
+        let mut map = sink.borrow_mut();
+        for (i, idx) in order.iter().enumerate() {
+            if let Some(b) = bounds.get(i + skip) {
+                map.insert(*idx, *b);
+            }
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3103,8 +3396,11 @@ fn render_inline_figure_block(
         .gap(px(10.));
 
     if let Some(render_img) = image {
+        let zoom_cb = Rc::clone(dispatch);
+        let zoom_label = label.to_owned();
         block = block.child(
             div()
+                .id(SharedString::from(format!("reading-fig-zoom-{item_idx}")))
                 .flex()
                 .flex_col()
                 .w_full()
@@ -3115,6 +3411,19 @@ fn render_inline_figure_block(
                 .border_color(rule_color)
                 .bg(figure_frame_bg)
                 .p(px(12.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                // Enlarge in place; never leaves Reading View.
+                .on_click(move |_, window, cx| {
+                    zoom_cb(
+                        ReadingViewAction::OpenFigure {
+                            label: zoom_label.clone(),
+                            page_index,
+                        },
+                        window,
+                        cx,
+                    );
+                })
                 .child(
                     img(render_img.clone())
                         .w_full()

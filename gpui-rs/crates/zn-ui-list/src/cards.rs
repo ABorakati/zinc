@@ -47,6 +47,11 @@ pub(crate) enum CardListRow {
     },
 }
 
+/// Vertical padding `(top, bottom)` of a group header row; always equal so content is centred.
+pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
+    (10.0, 10.0)
+}
+
 pub(crate) fn card_row_height(compact: bool, show_abstract: bool, scale: f32) -> f32 {
     let base = if compact { 92.0 } else { 132.0 };
     let abstract_extra = if show_abstract {
@@ -299,7 +304,7 @@ fn render_cards_range(
                 *count,
                 group_key,
                 *collapsed,
-                header_h,
+                uniform_height.then_some(header_h),
                 &theme,
             )
             .into_any_element(),
@@ -366,21 +371,25 @@ fn render_group_header(
     count: i64,
     group_key: &str,
     collapsed: bool,
-    row_h: f32,
+    fixed_h: Option<f32>,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
     let gkey = group_key.to_owned();
     let hover_bg = with_alpha(theme.accent, 0.55);
+    let (pad_top, pad_bottom) = group_header_padding(theme.scale);
 
+    // Natural height (padding + content) unless a uniform row height is required. A fixed,
+    // bottom-anchored box used to clip the top padding and push the label above centre.
     div()
         .flex()
         .flex_col()
         .flex_none()
-        .h(px(row_h))
         .w_full()
-        .justify_end()
-        .overflow_hidden()
+        .justify_center()
+        .when(fixed_h.is_some(), |d| {
+            d.h(px(fixed_h.unwrap_or(0.))).overflow_hidden()
+        })
         .child(
             div()
                 .id(("card-group-hdr", row_idx))
@@ -394,7 +403,8 @@ fn render_group_header(
                 .border_color(with_alpha(theme.border, 0.60))
                 .bg(with_alpha(theme.muted, 0.55))
                 .px(px(20.))
-                .py(px(10.))
+                .pt(px(pad_top))
+                .pb(px(pad_bottom))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
