@@ -1,0 +1,461 @@
+//! Headless end-to-end tests for Classic (table) view horizontal scrolling,
+//! synchronized header/body scrolling, horizontal scrollbar dragging, and column
+//! header right-click autofit / fit-to-window actions.
+//!
+//! Never touches `data/library.sqlite`; uses an isolated throwaway library and
+//! `EnvIsolationGuard`.
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext as _, Entity, IntoElement, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
+    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+};
+use zn_ui_list::ItemsPaneView;
+use zn_ui_state::{AppState, GroupBy, MenuAction, PersistedPrefs, PopupMenuItem, ViewMode};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_large_library};
+
+const ITEMS: usize = 120;
+
+struct Rig<'a> {
+    cx: &'a mut VisualTestContext,
+    view: Entity<ItemsPaneView>,
+    state: Entity<AppState>,
+    fixture: TempLibraryFixture,
+    _env: EnvIsolationGuard,
+}
+
+fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
+    let fixture = seed_large_library(ITEMS).expect("seed temp library");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    let mut r = Rig {
+        cx: vcx,
+        view,
+        state,
+        fixture,
+        _env: env,
+    };
+    r.wait_for_full_load();
+    r.state.update(r.cx, |st, cx| {
+        st.view_mode = ViewMode::Table;
+        st.set_group_by(GroupBy::Year, cx);
+    });
+    r.wait_for_full_load();
+    r.settle();
+    r
+}
+
+fn wide_column_set() -> Vec<String> {
+    vec![
+        "title".into(),
+        "creator".into(),
+        "year".into(),
+        "publicationTitle".into(),
+        "itemType".into(),
+        "citationKey".into(),
+        "DOI".into(),
+        "tags".into(),
+        "publisher".into(),
+        "dateAdded".into(),
+    ]
+}
+
+/// The test window is about 1,900 px wide, wider than the columns' default total: make every
+/// column but Title 300 px so the table really overflows sideways.
+fn widen_beyond_window(st: &mut zn_ui_state::AppState) {
+    for id in wide_column_set().into_iter().filter(|id| id != "title") {
+        st.column_widths.insert(id, 300.0);
+    }
+}
+
+impl Rig<'_> {
+    fn wait_for_full_load(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.state
+                .update(self.cx, |st, cx| st.poll_service_events(cx));
+            let (loaded, total) = self.cx.read(|cx| {
+                let st = self.state.read(cx);
+                (st.items.len() as i64, st.total_items)
+            });
+            if total > 0 && loaded == total {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "list never finished loading: {loaded} of {total}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn redraw(&mut self) {
+        let v = self.view.clone();
+        self.cx.draw(
+            point(px(0.), px(0.)),
+            size(px(1000.), px(800.)),
+            move |_, _| v.into_element(),
+        );
+    }
+
+    fn settle(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
+        self.redraw();
+        self.redraw();
+    }
+
+    fn hscroll(&self) -> (f32, f32) {
+        self.cx.read(|cx| self.view.read(cx).table_horizontal_scroll())
+    }
+
+    fn header_scroll_x(&self) -> f32 {
+        self.cx.read(|cx| self.view.read(cx).table_header_scroll_x())
+    }
+
+    fn hscrollbar(&self) -> Option<zn_ui_list::ScrollbarGeometry> {
+        self.cx
+            .read(|cx| self.view.read(cx).table_hscrollbar_geometry())
+    }
+
+    fn header_bounds(&self) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.cx.read(|cx| self.view.read(cx).table_header_bounds())
+    }
+
+    fn viewport_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.cx
+            .read(|cx| self.view.read(cx).table_viewport_bounds())
+    }
+
+    fn col_width(&self, id: &str) -> f32 {
+        self.cx.read(|cx| {
+            self.view
+                .read(cx)
+                .table_column_widths()
+                .into_iter()
+                .find(|(cid, _)| cid == id)
+                .map(|(_, w)| w)
+                .unwrap_or_else(|| panic!("column {id} not found"))
+        })
+    }
+
+    fn mouse_move(&mut self, p: gpui::Point<gpui::Pixels>, pressed: bool) {
+        self.cx.simulate_mouse_move(
+            p,
+            pressed.then_some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        self.settle();
+    }
+}
+
+#[gpui::test]
+fn horizontal_scrolling_moves_header_and_body_together_and_reaches_last_column(
+    cx: &mut TestAppContext,
+) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.visible_columns = wide_column_set();
+        widen_beyond_window(st);
+        cx.notify();
+    });
+    r.settle();
+
+    // Title keeps its default width instead of being squeezed to fit.
+    assert!(
+        (r.col_width("title") - 360.0).abs() < 1.0,
+        "title width should stay 360px, got {}",
+        r.col_width("title")
+    );
+
+    let (at0, max_x) = r.hscroll();
+    assert_eq!(at0, 0.0);
+    assert!(
+        max_x > 400.0,
+        "10 columns in a 1000px window must overflow horizontally, max_x={max_x}"
+    );
+    let vp = r.viewport_bounds();
+    let headers0 = r.header_bounds();
+    assert_eq!(headers0.len(), 10);
+    assert!(
+        headers0.last().unwrap().right() > vp.right() + px(100.0),
+        "last column starts off-screen to the right"
+    );
+    let first_x0 = f32::from(headers0[0].origin.x);
+
+    // 1. Trackpad / horizontal wheel scrolling moves both body and header together.
+    let body_centre = vp.center();
+    r.cx.simulate_event(ScrollEvent {
+        position: body_centre,
+        delta: ScrollDelta::Pixels(point(px(-200.0), px(0.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    r.settle();
+
+    let (at1, _) = r.hscroll();
+    let hdr_x1 = r.header_scroll_x();
+    // GPUI's own wheel handling decides the distance (a simulated 200 px event moves 400 px in
+    // the test platform); what matters here is that it scrolls right and the header follows.
+    assert!(
+        at1 > 50.0,
+        "horizontal wheel should scroll the body to the right, got {at1}"
+    );
+    assert!(
+        (at1 + hdr_x1).abs() < 1.0,
+        "header scroll ({hdr_x1}) must match body scroll (-{at1})"
+    );
+    let headers1 = r.header_bounds();
+    let first_shift = first_x0 - f32::from(headers1[0].origin.x);
+    assert!(
+        (first_shift - at1).abs() < 2.0,
+        "header cell moved by {first_shift}, expected {at1}"
+    );
+
+    // 2. Shift + vertical wheel scrolls horizontally without scrolling vertically.
+    let vfrac_before = r
+        .cx
+        .read(|cx| r.view.read(cx).scroll_fraction())
+        .unwrap_or(0.0);
+    r.cx.simulate_event(ScrollEvent {
+        position: body_centre,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-220.0))),
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    r.settle();
+
+    let (at2, _) = r.hscroll();
+    let hdr_x2 = r.header_scroll_x();
+    let vfrac_after = r
+        .cx
+        .read(|cx| r.view.read(cx).scroll_fraction())
+        .unwrap_or(0.0);
+    assert!(
+        at2 > at1 + 150.0,
+        "shift+wheel should scroll further right: before={at1}, after={at2}"
+    );
+    assert!(
+        (at2 + hdr_x2).abs() < 1.0,
+        "header ({hdr_x2}) and body (-{at2}) stay synchronized after shift+wheel"
+    );
+    assert!(
+        (vfrac_after - vfrac_before).abs() < 0.005,
+        "shift+wheel must not scroll vertically: before={vfrac_before}, after={vfrac_after}"
+    );
+
+    // 3. Dragging the horizontal scrollbar thumb to the right end reaches the last column.
+    let hg = r
+        .hscrollbar()
+        .expect("horizontal scrollbar must appear while overflowing");
+    let grab = hg.thumb.center();
+    r.mouse_move(grab, false);
+    r.cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+    r.settle();
+    let far_right = hg.track.right() - px(2.0);
+    r.mouse_move(point(far_right, grab.y), true);
+    r.cx.simulate_mouse_up(
+        point(far_right, grab.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    r.settle();
+
+    let (at_end, max_end) = r.hscroll();
+    let hdr_end = r.header_scroll_x();
+    assert!(
+        (max_end - at_end).abs() < 2.0,
+        "dragging horizontal thumb to right end must reach max_x={max_end}, got {at_end}"
+    );
+    assert!(
+        (at_end + hdr_end).abs() < 1.0,
+        "header ({hdr_end}) and body (-{at_end}) stay synchronized at right end"
+    );
+    let headers_end = r.header_bounds();
+    let last_hdr = headers_end.last().unwrap();
+    assert!(
+        last_hdr.right() <= vp.right() + px(2.0) && last_hdr.left() >= vp.left() - px(1.0),
+        "last column header ({last_hdr:?}) must be visible inside viewport ({vp:?})"
+    );
+}
+
+#[gpui::test]
+fn fit_columns_to_window_removes_horizontal_overflow(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.visible_columns = wide_column_set();
+        widen_beyond_window(st);
+        cx.notify();
+    });
+    r.settle();
+
+    let (_, max_before) = r.hscroll();
+    assert!(max_before > 400.0, "starts overflowing horizontally");
+    assert!(r.hscrollbar().is_some(), "horizontal scrollbar visible before fit");
+
+    // Right-click a column header and confirm the context menu offers the sizing actions.
+    let first_hdr_center = r.header_bounds()[0].center();
+    r.cx.simulate_mouse_down(first_hdr_center, MouseButton::Right, Modifiers::default());
+    r.settle();
+
+    let menu_labels: Vec<String> = r.cx.read(|cx| {
+        r.state
+            .read(cx)
+            .open_menu
+            .as_ref()
+            .expect("right-clicking a column header opens the column menu")
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PopupMenuItem::Action { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(menu_labels.iter().any(|l| l == "Autofit this column"));
+    assert!(menu_labels.iter().any(|l| l == "Autofit all columns"));
+    assert!(menu_labels.iter().any(|l| l == "Fit columns to window"));
+
+    // Run "Fit columns to window".
+    r.state.update(r.cx, |st, cx| {
+        st.run_menu_action(MenuAction::FitColumnsToWindow, cx);
+    });
+    r.settle();
+
+    let (at_after, max_after) = r.hscroll();
+    assert!(
+        max_after < 1.0,
+        "Fit columns to window must remove horizontal overflow, got max_x={max_after}"
+    );
+    assert_eq!(at_after, 0.0);
+    assert!(
+        r.hscrollbar().is_none(),
+        "horizontal scrollbar hides once columns fit"
+    );
+    let vp = r.viewport_bounds();
+    let headers_after = r.header_bounds();
+    assert!(
+        headers_after.last().unwrap().right() <= vp.right() + px(2.0),
+        "all columns fit inside the pane width"
+    );
+}
+
+#[gpui::test]
+fn autofit_this_column_changes_width_and_saves_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.visible_columns = vec![
+            "title".into(),
+            "creator".into(),
+            "year".into(),
+            "DOI".into(),
+        ];
+        // Deliberately make Year far too wide and DOI far too narrow.
+        st.column_widths.insert("year".into(), 420.0);
+        st.column_widths.insert("DOI".into(), 56.0);
+        cx.notify();
+    });
+    r.settle();
+
+    assert!((r.col_width("year") - 420.0).abs() < 0.5);
+    assert!((r.col_width("DOI") - 56.0).abs() < 0.5);
+
+    // Right-click the Year column header and verify its Autofit action targets "year".
+    let year_hdr = r.header_bounds()[2];
+    r.cx.simulate_mouse_down(year_hdr.center(), MouseButton::Right, Modifiers::default());
+    r.settle();
+
+    let autofit_action = r.cx.read(|cx| {
+        r.state
+            .read(cx)
+            .open_menu
+            .as_ref()
+            .expect("column menu opened")
+            .items
+            .iter()
+            .find_map(|it| match it {
+                PopupMenuItem::Action { label, action, .. } if label == "Autofit this column" => {
+                    Some(action.clone())
+                }
+                _ => None,
+            })
+            .expect("Autofit this column entry present")
+    });
+    assert!(
+        matches!(&autofit_action, MenuAction::AutofitColumn(col) if col == "year"),
+        "expected AutofitColumn(\"year\"), got {autofit_action:?}"
+    );
+
+    // Execute Autofit on Year.
+    r.state.update(r.cx, |st, cx| {
+        st.run_menu_action(autofit_action, cx);
+    });
+    r.settle();
+
+    let fitted_year = r.col_width("year");
+    assert!(
+        fitted_year < 200.0 && fitted_year >= 48.0,
+        "autofit should shrink oversized Year column (420px -> {fitted_year}px)"
+    );
+    let stored_year = r
+        .cx
+        .read(|cx| r.state.read(cx).column_widths.get("year").copied())
+        .expect("year width stored in AppState::column_widths");
+    assert!((stored_year - fitted_year).abs() < 0.5);
+
+    // Verify the autofit width was saved to prefs and survives reopening AppState.
+    if let Some(prefs_file) = zn_ui_state::backend::prefs_path() {
+        let raw = std::fs::read_to_string(&prefs_file)
+            .unwrap_or_else(|e| panic!("prefs file not written at {prefs_file:?}: {e}"));
+        let parsed: PersistedPrefs = serde_json::from_str(&raw).expect("valid prefs JSON");
+        let saved_year = parsed
+            .column_widths
+            .get("year")
+            .copied()
+            .expect("year width persisted in prefs.json");
+        assert!(
+            (saved_year - fitted_year).abs() < 0.5,
+            "persisted width ({saved_year}) must match autofit width ({fitted_year})"
+        );
+    }
+    let reopened =
+        AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("reopen");
+    assert!(
+        (reopened.column_widths.get("year").copied().unwrap_or(0.0) - fitted_year).abs() < 0.5,
+        "reopened AppState must restore saved autofit width"
+    );
+
+    // Execute Autofit on the undersized DOI column and verify it widens to fit DOI strings.
+    r.state.update(r.cx, |st, cx| {
+        st.run_menu_action(MenuAction::AutofitColumn("DOI".into()), cx);
+    });
+    r.settle();
+    let fitted_doi = r.col_width("DOI");
+    assert!(
+        fitted_doi > 100.0 && fitted_doi <= 640.0,
+        "autofit should widen undersized DOI column (56px -> {fitted_doi}px)"
+    );
+
+    // Execute Autofit all columns and verify all widths remain valid.
+    r.state.update(r.cx, |st, cx| {
+        st.run_menu_action(MenuAction::AutofitAllColumns, cx);
+    });
+    r.settle();
+    for (id, w) in r.cx.read(|cx| r.view.read(cx).table_column_widths()) {
+        assert!(
+            (48.0..=640.0).contains(&w),
+            "autofit-all produced out-of-range width {w} for column {id}"
+        );
+    }
+}

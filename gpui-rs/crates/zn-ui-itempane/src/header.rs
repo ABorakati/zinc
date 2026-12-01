@@ -1,6 +1,8 @@
+use std::rc::Rc;
+
 use gpui::{
-    Context, CursorStyle, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString, Window,
-    div, point, prelude::*, px,
+    AnyView, App, Context, CursorStyle, Div, FontWeight, HighlightStyle, Hsla, MouseButton,
+    MouseDownEvent, Render, SharedString, StyledText, Window, div, point, prelude::*, px,
 };
 use zn_ui_state::{ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
@@ -13,6 +15,34 @@ use crate::util::{
     data_str, has_pdf_attachment, header_authors, open_external_url, primary_attachment,
     reader_button_label, venue_rest_parts,
 };
+
+struct SimpleTooltip(SharedString);
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .max_w(px(320.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) fn text_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| SimpleTooltip(text.clone())).into()
+}
 
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("info", "Details", "info"),
@@ -202,17 +232,22 @@ pub fn render_header(
             .into_any_element()
     };
 
-    // Creators line (up to 6 + `+N` link)
+    // Creators line (up to 6 + "+N more" pill that expands/collapses all authors inline)
     let creators_block = if !authors.is_empty() {
-        let shown: Vec<&str> = authors
-            .iter()
-            .take(MAX_HEADER_AUTHORS)
-            .map(String::as_str)
-            .collect();
         let extra = authors.len().saturating_sub(MAX_HEADER_AUTHORS);
-        let primary_color = theme.primary;
-        let primary_deep = theme.primary_deep;
+        let header_expanded = view.header_authors_expanded && extra > 0;
+        let shown: Vec<&str> = if header_expanded || extra == 0 {
+            authors.iter().map(String::as_str).collect()
+        } else {
+            authors
+                .iter()
+                .take(MAX_HEADER_AUTHORS)
+                .map(String::as_str)
+                .collect()
+        };
         let authors_joined = shown.join(", ");
+        *view.rendered_header_authors.borrow_mut() = Some(authors_joined.clone());
+
         let authors_dir = field_direction("creator", None, item_lang).resolve(&authors_joined);
         let authors_rtl = authors_dir == Dir::Rtl;
         let authors_display = if authors_rtl {
@@ -221,16 +256,69 @@ pub fn render_header(
             authors_joined
         };
 
+        let more_pill = if extra > 0 {
+            let pill_label = if header_expanded {
+                "Show fewer".to_owned()
+            } else {
+                format!("+{extra} more")
+            };
+            let tooltip_text = if header_expanded {
+                "Show fewer authors".to_owned()
+            } else if extra == 1 {
+                "1 more author".to_owned()
+            } else {
+                format!("{extra} more authors")
+            };
+            *view.rendered_header_more_label.borrow_mut() = Some(pill_label.clone());
+            let hover_bg = theme.primary_tint;
+            Some(
+                div()
+                    .id("ip-header-more-creators")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_soft)
+                    .px(px(8.))
+                    .py(px(1.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(text_tooltip(tooltip_text))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.header_authors_expanded = !this.header_authors_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(16. * theme.scale))
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(pill_label),
+                    ),
+            )
+        } else {
+            None
+        };
+
         Some(
             div()
                 .mt(px(10.))
                 .px(px(6.))
                 .flex()
-                .items_start()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(6.))
+                .gap_y(px(4.))
                 .w_full()
+                .min_w_0()
+                .when(authors_rtl, |d| d.justify_end())
                 .child(
                     div()
-                        .flex_1()
+                        .max_w_full()
                         .min_w_0()
                         .text_size(px(13. * theme.scale))
                         .line_height(px(19. * theme.scale))
@@ -238,30 +326,13 @@ pub fn render_header(
                         .when(authors_rtl, |d| d.text_right())
                         .child(authors_display),
                 )
-                .when(extra > 0, |row| {
-                    row.child(
-                        div()
-                            .id("ip-header-more-creators")
-                            .ml(px(6.))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(19. * theme.scale))
-                            .text_color(primary_color)
-                            .hover(move |s| s.text_color(primary_deep))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.expanded_creators = true;
-                                this.jump_to_section("info", cx);
-                            }))
-                            .child(format!("+{extra}")),
-                    )
-                }),
+                .when_some(more_pill, |row, pill| row.child(pill)),
         )
     } else {
         None
     };
 
-    // Publication / venue line
+    // Publication / venue line (wraps naturally instead of clipping long journal names)
     let venue_block = if !venue.is_empty() || !venue_rest.is_empty() {
         let has_venue = !venue.is_empty();
         let venue_dir = field_direction("publicationTitle", None, item_lang).resolve(&venue);
@@ -271,57 +342,56 @@ pub fn render_header(
         } else {
             venue.clone()
         };
+
+        let mut text = String::new();
+        let mut highlights = Vec::new();
+        if has_venue {
+            let start = text.len();
+            text.push_str(&venue_display);
+            let end = text.len();
+            highlights.push((
+                start..end,
+                HighlightStyle {
+                    color: Some(theme.journal),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            ));
+        }
+        for (i, part) in venue_rest.iter().enumerate() {
+            let prefix = if i > 0 || has_venue { " ·\u{00A0}" } else { "" };
+            text.push_str(prefix);
+            if venue_rtl {
+                text.push_str(&bidi_isolate(part, Dir::Ltr));
+            } else {
+                text.push_str(part);
+            }
+        }
+
+        let styled = if highlights.is_empty() {
+            StyledText::new(text)
+        } else {
+            StyledText::new(text).with_highlights(highlights)
+        };
+
         Some(
             div()
                 .mt(px(10.))
                 .px(px(6.))
-                .flex()
-                .flex_wrap()
-                .items_baseline()
                 .w_full()
-                .when(venue_rtl, |row| row.justify_end())
-                .when(has_venue, |row| {
-                    row.child(
-                        div()
-                            .text_size(px(13. * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(px(19. * theme.scale))
-                            .text_color(theme.journal)
-                            .when(venue_rtl, |d| d.text_right())
-                            .child(venue_display),
-                    )
-                })
-                .children(venue_rest.iter().enumerate().map(|(i, part)| {
-                    let prefix = if i > 0 || has_venue { " · " } else { "" };
-                    let part_display = if venue_rtl {
-                        format!("{prefix}{}", bidi_isolate(part, Dir::Ltr))
-                    } else {
-                        format!("{prefix}{part}")
-                    };
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .line_height(px(19. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(part_display)
-                })),
+                .min_w_0()
+                .text_size(px(13. * theme.scale))
+                .line_height(px(19. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .when(venue_rtl, |d| d.text_right())
+                .child(styled),
         )
     } else {
         None
     };
 
-    // Action buttons row
-    let mut actions_row = div()
-        .mt(px(14.))
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .flex_row()
-        .items_center()
-        .gap(px(8.));
-
-    // 1. Primary Open PDF / EPUB / snapshot button
-    if let Some(att) = reader_att {
+    // Action buttons row (fits on one line at normal pane widths; wraps the last button and "..." together when narrow)
+    let open_reader_btn = reader_att.map(|att| {
         let label = reader_button_label(&att);
         let att_key = att.key.clone();
         let tab_title = if !title.is_empty() {
@@ -334,76 +404,70 @@ pub fn render_header(
         let parent_key = item_key.clone();
         let hover_bg = with_alpha(theme.primary, 0.92);
 
-        actions_row = actions_row.child(
-            div()
-                .id("ip-action-open-reader")
-                .flex()
-                .flex_none()
-                .h(px(32.))
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .rounded(px(7.))
-                .px(px(14.))
-                .bg(theme.primary)
-                .shadow(theme.primary_shadow())
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.state.update(cx, |s, cx| {
-                        s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
-                    });
-                }))
-                .child(icon("book-open", 14., theme.primary_foreground))
-                .child(
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary_foreground)
-                        .whitespace_nowrap()
-                        .child(label),
-                ),
-        );
-    }
+        div()
+            .id("ip-action-open-reader")
+            .flex()
+            .flex_none()
+            .h(px(30.))
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .rounded(px(7.))
+            .px(px(9.))
+            .bg(theme.primary)
+            .shadow(theme.primary_shadow())
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
+                });
+            }))
+            .child(icon("book-open", 13., theme.primary_foreground))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary_foreground)
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+    });
 
-    // 2. Outlined Cite button
-    {
+    let cite_btn = {
         let cite_key = item_key.clone();
         let hover_bg = theme.muted;
-        actions_row = actions_row.child(
-            div()
-                .id("ip-action-cite")
-                .flex()
-                .flex_none()
-                .h(px(32.))
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .rounded(px(7.))
-                .px(px(12.))
-                .border_1()
-                .border_color(theme.input)
-                .bg(theme.background)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.state.update(cx, |s, cx| {
-                        s.copy_citation(&cite_key, false, cx);
-                    });
-                }))
-                .child(icon("quote", 14., theme.foreground))
-                .child(
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .text_color(theme.foreground)
-                        .whitespace_nowrap()
-                        .child("Cite"),
-                ),
-        );
-    }
+        div()
+            .id("ip-action-cite")
+            .flex()
+            .flex_none()
+            .h(px(30.))
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(7.))
+            .px(px(8.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.background)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.copy_citation(&cite_key, false, cx);
+                });
+            }))
+            .child(icon("quote", 13., theme.foreground))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.foreground)
+                    .whitespace_nowrap()
+                    .child("Cite"),
+            )
+    };
 
-    // 3. Locate / OpenURL Engine Menu button
-    {
+    let locate_btn = {
         let hover_bg = if locate_open {
             theme.primary_tint
         } else {
@@ -425,169 +489,202 @@ pub fn render_header(
             theme.foreground
         };
 
-        actions_row = actions_row.child(
-            div()
-                .id("ip-action-locate")
-                .flex()
-                .flex_none()
-                .h(px(32.))
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .rounded(px(7.))
-                .px(px(11.))
-                .border_1()
-                .border_color(btn_border)
-                .bg(btn_bg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.locate_menu_open = !this.locate_menu_open;
-                    cx.notify();
-                }))
-                .child(icon("compass", 14., btn_fg))
-                .child(
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .text_color(btn_fg)
-                        .whitespace_nowrap()
-                        .child("Locate"),
-                )
-                .child(icon(
-                    if locate_open {
-                        "chevron-up"
-                    } else {
-                        "chevron-down"
-                    },
-                    12.,
-                    theme.muted_foreground,
-                )),
-        );
-    }
+        div()
+            .id("ip-action-locate")
+            .flex()
+            .flex_none()
+            .h(px(30.))
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(7.))
+            .px(px(8.))
+            .border_1()
+            .border_color(btn_border)
+            .bg(btn_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.locate_menu_open = !this.locate_menu_open;
+                cx.notify();
+            }))
+            .child(icon("compass", 13., btn_fg))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(btn_fg)
+                    .whitespace_nowrap()
+                    .child("Locate"),
+            )
+            .child(icon(
+                if locate_open {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                },
+                11.,
+                theme.muted_foreground,
+            ))
+    };
 
-    // 4. Tinted "Find full text" button when no PDF exists
-    if !has_pdf {
+    let find_fulltext_btn = (!has_pdf).then(|| {
         let find_key = item_key.clone();
         let hover_bg = theme.primary_tint;
-        actions_row = actions_row.child(
-            div()
-                .id("ip-action-find-fulltext")
-                .flex()
-                .flex_none()
-                .h(px(32.))
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .rounded(px(7.))
-                .px(px(12.))
-                .border_1()
-                .border_color(theme.primary_line)
-                .bg(theme.primary_soft)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.state.update(cx, |s, cx| {
-                        s.find_full_text_for_item(&find_key, cx);
-                    });
-                }))
-                .child(icon("download", 14., theme.primary_deep))
-                .child(
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .text_color(theme.primary_deep)
-                        .whitespace_nowrap()
-                        .child("Find full text"),
-                ),
-        );
-    }
+        div()
+            .id("ip-action-find-fulltext")
+            .flex()
+            .flex_none()
+            .h(px(30.))
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(7.))
+            .px(px(8.))
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.primary_soft)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.find_full_text_for_item(&find_key, cx);
+                });
+            }))
+            .child(icon("download", 13., theme.primary_deep))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.primary_deep)
+                    .whitespace_nowrap()
+                    .child("Find full text"),
+            )
+    });
 
-    // 5. Square 32x32 ellipsis More button opening PopupMenuItem menu
-    {
+    let more_btn = {
         let more_key = item_key.clone();
         let more_doi = doi.clone();
         let hover_bg = theme.muted;
 
-        actions_row = actions_row.child(
+        div()
+            .id("ip-action-more")
+            .flex()
+            .flex_none()
+            .size(px(30.))
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.background)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(text_tooltip("More actions"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
+                    cx.stop_propagation();
+                    let menu_items = vec![
+                        PopupMenuItem::Action {
+                            label: "Copy Bibliography".into(),
+                            icon: Some("list".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::CopyBibliography(more_key.clone()),
+                        },
+                        PopupMenuItem::Action {
+                            label: "Copy DOI".into(),
+                            icon: Some("copy".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: more_doi.is_empty(),
+                            action: MenuAction::CopyDoi(more_doi.clone()),
+                        },
+                        PopupMenuItem::Action {
+                            label: "Find Full Text".into(),
+                            icon: Some("file-search".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::FindFullText(more_key.clone()),
+                        },
+                        PopupMenuItem::Separator,
+                        PopupMenuItem::Action {
+                            label: if is_starred {
+                                "Remove Star".into()
+                            } else {
+                                "Star Item".into()
+                            },
+                            icon: Some("star".into()),
+                            shortcut: None,
+                            checked: is_starred,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::ToggleStar(more_key.clone()),
+                        },
+                        PopupMenuItem::Separator,
+                        PopupMenuItem::Action {
+                            label: "Move to Trash".into(),
+                            icon: Some("trash-2".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: true,
+                            disabled: false,
+                            action: MenuAction::MoveItemsToTrash(vec![more_key.clone()]),
+                        },
+                    ];
+                    let pos = point(
+                        (ev.position.x - px(188.)).max(px(8.)),
+                        ev.position.y + px(12.),
+                    );
+                    this.state.update(cx, |s, cx| {
+                        s.open_popup_menu(pos, 212.0, menu_items, cx);
+                    });
+                }),
+            )
+            .child(icon("ellipsis", 14., theme.foreground))
+    };
+
+    let action_bounds = Rc::clone(&view.action_row_bounds);
+    let mut actions_row = div()
+        .mt(px(14.))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .on_children_prepainted(move |bounds, _window, _cx| {
+            *action_bounds.borrow_mut() = bounds;
+        });
+
+    if let Some(btn) = open_reader_btn {
+        actions_row = actions_row.child(btn);
+    }
+    actions_row = actions_row.child(cite_btn);
+    if let Some(find_btn) = find_fulltext_btn {
+        actions_row = actions_row.child(locate_btn).child(
             div()
-                .id("ip-action-more")
                 .flex()
                 .flex_none()
-                .size(px(32.))
                 .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme.input)
-                .bg(theme.background)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
-                        cx.stop_propagation();
-                        let menu_items = vec![
-                            PopupMenuItem::Action {
-                                label: "Copy Bibliography".into(),
-                                icon: Some("list".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::CopyBibliography(more_key.clone()),
-                            },
-                            PopupMenuItem::Action {
-                                label: "Copy DOI".into(),
-                                icon: Some("copy".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: more_doi.is_empty(),
-                                action: MenuAction::CopyDoi(more_doi.clone()),
-                            },
-                            PopupMenuItem::Action {
-                                label: "Find Full Text".into(),
-                                icon: Some("file-search".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::FindFullText(more_key.clone()),
-                            },
-                            PopupMenuItem::Separator,
-                            PopupMenuItem::Action {
-                                label: if is_starred {
-                                    "Remove Star".into()
-                                } else {
-                                    "Star Item".into()
-                                },
-                                icon: Some("star".into()),
-                                shortcut: None,
-                                checked: is_starred,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::ToggleStar(more_key.clone()),
-                            },
-                            PopupMenuItem::Separator,
-                            PopupMenuItem::Action {
-                                label: "Move to Trash".into(),
-                                icon: Some("trash-2".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: true,
-                                disabled: false,
-                                action: MenuAction::MoveItemsToTrash(vec![more_key.clone()]),
-                            },
-                        ];
-                        let pos = point(
-                            (ev.position.x - px(188.)).max(px(8.)),
-                            ev.position.y + px(12.),
-                        );
-                        this.state.update(cx, |s, cx| {
-                            s.open_popup_menu(pos, 212.0, menu_items, cx);
-                        });
-                    }),
-                )
-                .child(icon("ellipsis", 14., theme.foreground)),
+                .gap(px(6.))
+                .child(find_btn)
+                .child(more_btn),
+        );
+    } else {
+        actions_row = actions_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(locate_btn)
+                .child(more_btn),
         );
     }
 
@@ -658,6 +755,8 @@ pub fn render_header(
             .flex()
             .flex_col()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
@@ -680,6 +779,13 @@ pub fn render_header(
                 with_alpha(theme.muted_foreground, 0.45)
             };
             let hint_str = hint.map(str::to_owned);
+            let hint_tooltip = if slug == "doi" && !doi.is_empty() {
+                Some(doi.clone())
+            } else if slug == "openurl" && !openurl_resolver.trim().is_empty() {
+                Some(openurl_resolver.trim().to_owned())
+            } else {
+                None
+            };
             let eng_label = label.to_owned();
 
             let mut row = div()
@@ -687,6 +793,8 @@ pub fn render_header(
                 .flex()
                 .items_center()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(28.))
                 .rounded(px(5.))
                 .px(px(8.))
@@ -694,9 +802,7 @@ pub fn render_header(
                 .child(icon(ic, 13., ic_fg))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
+                        .flex_none()
                         .whitespace_nowrap()
                         .text_size(px(12. * theme.scale))
                         .text_color(row_fg)
@@ -705,14 +811,16 @@ pub fn render_header(
                 .when_some(hint_str, |d, h| {
                     d.child(
                         div()
-                            .max_w(px(120.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
                             .text_size(px(10.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(h),
                     )
-                });
+                })
+                .when_some(hint_tooltip, |d, tip| d.tooltip(text_tooltip(tip)));
 
             if let Some(url) = url_opt {
                 row = row

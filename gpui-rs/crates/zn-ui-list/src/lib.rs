@@ -72,6 +72,11 @@ pub struct ItemsPaneView {
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_cols: Vec<TableCol>,
+    pub(crate) table_total_width: f32,
+    pub(crate) table_header_scroll_x: f32,
+    pub(crate) table_header_cell_bounds:
+        std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>,
+    pub(crate) table_hscroll: crate::table::TableHScrollState,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
     _subscriptions: Vec<Subscription>,
@@ -173,6 +178,10 @@ impl ItemsPaneView {
             table_scroll_handle,
             table_rows: Vec::new(),
             table_cols: Vec::new(),
+            table_total_width: 0.0,
+            table_header_scroll_x: 0.0,
+            table_header_cell_bounds: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            table_hscroll: Default::default(),
             resizing_col: None,
             scrollbar: Default::default(),
             _subscriptions: vec![sub_input, sub_state],
@@ -659,7 +668,7 @@ impl ItemsPaneView {
 
     fn render_inner(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
@@ -688,7 +697,7 @@ impl ItemsPaneView {
         } else {
             match view_mode {
                 ViewMode::Cards => render_cards_view(self, &theme, cx),
-                ViewMode::Table => render_table_view(self, &theme, cx),
+                ViewMode::Table => render_table_view(self, &theme, window, cx),
             }
         };
 
@@ -701,15 +710,24 @@ impl ItemsPaneView {
             .text_color(theme.foreground)
             .on_mouse_move(cx.listener(Self::on_col_resize_move))
             .on_mouse_move(cx.listener(|this, ev, _w, cx| this.on_scrollbar_move(ev, cx)))
+            .on_mouse_move(cx.listener(|this, ev, _w, cx| this.on_table_hscroll_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_col_resize_end))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _w, cx| this.end_scrollbar_drag(cx)),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| this.end_table_hscroll_drag(cx)),
+            )
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_col_resize_end))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _w, cx| this.end_scrollbar_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| this.end_table_hscroll_drag(cx)),
             )
             .child(toolbar);
 

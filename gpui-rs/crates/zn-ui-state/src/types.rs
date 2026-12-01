@@ -379,6 +379,15 @@ pub struct ToastMessage {
     pub kind: ToastKind,
 }
 
+/// Column sizing action requested from the Classic table header context menu
+/// and applied by `ItemsPaneView` using the window's text system and pane width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableColumnAction {
+    AutofitColumn(String),
+    AutofitAllColumns,
+    FitColumnsToWindow,
+}
+
 #[derive(Debug, Clone)]
 pub enum MenuAction {
     SetQuickSearchMode(QuickSearchMode),
@@ -388,6 +397,9 @@ pub enum MenuAction {
     RemoveSortLevel { index: usize },
     ToggleColumn(String),
     RestoreColumnOrder,
+    AutofitColumn(String),
+    AutofitAllColumns,
+    FitColumnsToWindow,
     OpenNewItemDialog(String),
     OpenAddByIdentifierDialog,
     OpenNewCollectionDialog(Option<String>),

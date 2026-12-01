@@ -394,9 +394,13 @@ impl ThemeTokens {
     /// 1px spread ring. Cards draw a real 1px border, and GPUI grows a spread shadow's
     /// bounds without growing its corner radius, so the ring would draw a second,
     /// slightly differently curved line just outside the card's rounded corners.
+    ///
+    /// Only the small 4px shadow is kept: the wide 32px one blurred well past the 14px corner
+    /// radius and showed as a faint square halo behind each card's rounded top corners. Cards
+    /// already have a real 1px border, so they stay distinct without it.
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         let mut shadows = self.raised_shadow();
-        shadows.retain(|s| s.spread_radius == px(0.));
+        shadows.retain(|s| s.spread_radius == px(0.) && s.blur_radius <= px(4.));
         shadows
     }
 

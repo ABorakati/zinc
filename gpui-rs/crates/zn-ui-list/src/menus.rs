@@ -504,8 +504,42 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
     out
 }
 
-pub fn column_picker_menu(visible_columns: &[String]) -> Vec<PopupMenuItem> {
-    let mut out = vec![PopupMenuItem::Heading("Visible Columns".into())];
+pub fn column_picker_menu(
+    visible_columns: &[String],
+    clicked_column: Option<&str>,
+) -> Vec<PopupMenuItem> {
+    let mut out = Vec::new();
+    if let Some(col_id) = clicked_column {
+        out.push(action_item(
+            "Autofit this column",
+            None,
+            None,
+            false,
+            false,
+            false,
+            MenuAction::AutofitColumn(col_id.to_owned()),
+        ));
+    }
+    out.push(action_item(
+        "Autofit all columns",
+        None,
+        None,
+        false,
+        false,
+        false,
+        MenuAction::AutofitAllColumns,
+    ));
+    out.push(action_item(
+        "Fit columns to window",
+        None,
+        None,
+        false,
+        false,
+        false,
+        MenuAction::FitColumnsToWindow,
+    ));
+    out.push(PopupMenuItem::Separator);
+    out.push(PopupMenuItem::Heading("Visible Columns".into()));
     for &(id, label) in TABLE_PICKER_COLUMNS {
         let matched = visible_columns
             .iter()

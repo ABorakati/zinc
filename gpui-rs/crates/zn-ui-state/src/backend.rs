@@ -170,6 +170,7 @@ pub struct AppState {
     pub collapsed_groups: HashSet<String>,
     pub visible_columns: Vec<String>,
     pub column_widths: HashMap<String, f32>,
+    pub pending_table_column_action: Option<TableColumnAction>,
     pub pending_reader_jump: Option<(String, usize, Option<String>)>,
 
     // Items & selection
@@ -607,6 +608,7 @@ impl AppState {
             collapsed_groups: HashSet::new(),
             visible_columns,
             column_widths: col_widths,
+            pending_table_column_action: None,
             pending_reader_jump: None,
             items: Vec::new(),
             total_items: 0,
@@ -3573,6 +3575,18 @@ impl AppState {
                 self.visible_columns = default_visible_columns();
                 self.column_widths = default_column_widths();
                 self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::AutofitColumn(col) => {
+                self.pending_table_column_action = Some(TableColumnAction::AutofitColumn(col));
+                cx.notify();
+            }
+            MenuAction::AutofitAllColumns => {
+                self.pending_table_column_action = Some(TableColumnAction::AutofitAllColumns);
+                cx.notify();
+            }
+            MenuAction::FitColumnsToWindow => {
+                self.pending_table_column_action = Some(TableColumnAction::FitColumnsToWindow);
                 cx.notify();
             }
             MenuAction::OpenNewItemDialog(ty) => {

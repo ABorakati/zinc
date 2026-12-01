@@ -298,10 +298,12 @@ fn render_cards_range(
     } else {
         38.0 * theme.scale
     };
+    // tall enough for the child row's icon box and two lines of text plus its padding (they
+    // were 36 px and the content spilled into the next row)
     let child_h = if uniform_height {
         row_h
     } else {
-        36.0 * theme.scale
+        crate::scrollbar::card_child_height(compact, theme.scale)
     };
     let mut out = Vec::with_capacity(range.len());
 
@@ -1324,7 +1326,7 @@ fn render_card_child_row(
         .bg(with_alpha(theme.muted, 0.30))
         .pl(px(14.))
         .pr(px(12.))
-        .py(px(if compact { 6. } else { 10. }))
+        .py(px(if compact { 4. } else { 7. }))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1333,6 +1335,11 @@ fn render_card_child_row(
                 st.select_item(p_key.clone(), parent_index, false, false, cx);
                 if ev.click_count() >= 2 && child_type == "attachment" {
                     st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
+                } else if child_type == "note" {
+                    // open the note in the item pane, as creating a note does (selecting the
+                    // parent above clears it first)
+                    st.editing_note_key = Some(child_key.clone());
+                    cx.notify();
                 }
             });
         })
@@ -1441,7 +1448,8 @@ fn render_card_child_row(
         .items_center()
         .pl(px(40.))
         .pr(px(18.))
-        .py(px(if compact { 6. } else { 10. }))
+        // a small gap between child rows; the row height (CARD_CHILD_H) fits the content
+        .py(px(3.))
         .overflow_hidden()
         .when(is_last, |d| {
             d.border_b_1().border_color(with_alpha(theme.border, 0.60))
@@ -1450,7 +1458,7 @@ fn render_card_child_row(
             div()
                 .flex_none()
                 .w(px(2.))
-                .h(px(if compact { 36. } else { 48. }))
+                .h_full()
                 .mr(px(10.))
                 .rounded_full()
                 .bg(with_alpha(theme.primary, 0.25)),

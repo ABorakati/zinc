@@ -32,7 +32,13 @@ fn card_shadow_has_no_spread_ring_but_keeps_soft_shadows() {
             raised.iter().any(|s| s.spread_radius != px(0.)),
             "{mode:?}: raised shadow no longer has a ring; revisit card_shadow"
         );
-        assert_eq!(shadows.len() + 1, raised.len(), "{mode:?}: only the ring is dropped");
+        // the ring and the wide 32px blur are dropped: the blur showed as a square halo behind
+        // the rounded top corners
+        assert_eq!(shadows.len() + 2, raised.len(), "{mode:?}: only the ring and the wide blur are dropped");
+        assert!(
+            shadows.iter().all(|s| s.blur_radius <= px(4.)),
+            "{mode:?}: a card shadow blurs further than its corners are rounded"
+        );
     }
 }
 

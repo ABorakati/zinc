@@ -435,6 +435,44 @@ fn render_meta_row(
         .child(div().flex_1().min_w_0().child(value_el))
 }
 
+/// Drag payload for reordering creator rows in the Info section.
+#[derive(Debug, Clone)]
+struct DragCreatorPayload {
+    item_key: String,
+    index: usize,
+    label: String,
+}
+
+/// Floating pill following the pointer while dragging a creator row.
+struct CreatorDragGhost(SharedString);
+
+impl Render for CreatorDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>().clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.primary)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .child(icon("grip-vertical", 12., theme.primary))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .whitespace_nowrap()
+                    .child(self.0.clone()),
+            )
+    }
+}
+
 /// Creator-type drop-down button ("Author ⇕"). Pressing it opens the creator-type menu.
 fn creator_role_pill(
     index: usize,
@@ -448,7 +486,7 @@ fn creator_role_pill(
     div()
         .id(SharedString::from(format!("ip-creator-role-{index}")))
         .flex()
-        .flex_none()
+        .min_w_0()
         .items_center()
         .gap(px(3.))
         .rounded(px(4.))
@@ -475,6 +513,7 @@ fn creator_role_pill(
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
                 .child(label),
@@ -937,6 +976,46 @@ pub fn render_info_section(
                     creator.two_field
                 };
 
+                let drag_label = {
+                    let name = if creator.two_field {
+                        crate::util::join_creator_name(&creator.first, &creator.last)
+                    } else {
+                        creator.last.clone()
+                    };
+                    if name.is_empty() {
+                        role_label.clone()
+                    } else {
+                        name
+                    }
+                };
+                let row_group = SharedString::from(format!("ip-creator-grp-{raw_idx}"));
+                let grip_hover = with_alpha(theme.foreground, 0.08);
+                let grip = div()
+                    .id(SharedString::from(format!("ip-creator-grip-{raw_idx}")))
+                    .flex()
+                    .flex_none()
+                    .w(px(16.))
+                    .h(px(20.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .cursor(CursorStyle::OpenHand)
+                    .opacity(0.45)
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(grip_hover))
+                    .tooltip(crate::header::text_tooltip("Drag to reorder"))
+                    .on_drag(
+                        DragCreatorPayload {
+                            item_key: item_key.clone(),
+                            index: raw_idx,
+                            label: drag_label,
+                        },
+                        |payload: &DragCreatorPayload, _pos, _w, cx| {
+                            cx.new(|_| CreatorDragGhost(SharedString::from(payload.label.clone())))
+                        },
+                    )
+                    .child(icon("grip-vertical", 12., theme.muted_foreground));
+
                 let role_pill = creator_role_pill(raw_idx, role_label, &item_key, theme, cx);
                 let fields = creator_fields_row(
                     view,
@@ -951,21 +1030,45 @@ pub fn render_info_section(
                     cx,
                 );
 
+                let bar = theme.primary;
+                let drag_key = item_key.clone();
+                let drop_key = item_key.clone();
+
                 col = col.child(
                     div()
+                        .id(SharedString::from(format!("ip-creator-row-{raw_idx}")))
+                        .group(row_group)
                         .flex()
                         .items_start()
                         .gap_x(px(12.))
                         .py(px(2.))
                         .w_full()
+                        .drag_over::<DragCreatorPayload>(move |style, dragged, _w, _cx| {
+                            if dragged.item_key != drag_key || dragged.index == raw_idx {
+                                style
+                            } else if dragged.index < raw_idx {
+                                style.border_b_2().border_color(bar)
+                            } else {
+                                style.border_t_2().border_color(bar)
+                            }
+                        })
+                        .on_drop::<DragCreatorPayload>(cx.listener(
+                            move |this, payload: &DragCreatorPayload, _w, cx| {
+                                if payload.item_key == drop_key && payload.index != raw_idx {
+                                    this.move_creator_row(&drop_key, payload.index, raw_idx, cx);
+                                }
+                            },
+                        ))
                         .child(
                             div()
                                 .w(px(104.))
                                 .flex()
                                 .flex_none()
                                 .items_center()
+                                .gap(px(2.))
                                 .pt(px(2.))
                                 .overflow_hidden()
+                                .child(grip)
                                 .child(role_pill),
                         )
                         .child(div().flex_1().min_w_0().child(fields)),

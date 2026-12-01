@@ -1,14 +1,19 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, ClickEvent, Context, CursorStyle, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity,
+    FocusHandle, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior, Hsla,
+    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle, Window, canvas, div,
+    point, px, relative, size, uniform_list,
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
-    SortDir, SortLevel, ViewMode,
+    SortDir, SortLevel, TableColumnAction, ViewMode,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
@@ -29,6 +34,65 @@ const HEADER_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
 pub const MIN_COL_WIDTH: f32 = 48.0;
 pub const MAX_COL_WIDTH: f32 = 640.0;
+
+/// Horizontal scrollbar geometry matching the vertical scrollbar in `scrollbar.rs`.
+const HSCROLL_STRIP_H: f32 = 14.0;
+const HSCROLL_THUMB_IDLE_H: f32 = 4.0;
+const HSCROLL_THUMB_ACTIVE_H: f32 = 8.0;
+const HSCROLL_MIN_THUMB: f32 = 28.0;
+/// Maximum number of items sampled when autofitting columns so large libraries stay instant.
+const AUTOFIT_SAMPLE_CAP: usize = 200;
+
+/// Horizontal scrollbar drag & hover state for the Classic table.
+#[derive(Default)]
+pub(crate) struct TableHScrollState {
+    /// Distance from the left edge of the thumb to where it was grabbed, while dragging.
+    drag_grab: Option<f32>,
+    hovered: bool,
+    /// Space reserved on the right when the vertical scrollbar is also visible.
+    right_inset: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HThumb {
+    left: f32,
+    len: f32,
+    travel: f32,
+    max_offset: f32,
+}
+
+fn hthumb_geometry(content: f32, viewport: f32, offset: f32, track: f32) -> Option<HThumb> {
+    if !(content.is_finite() && viewport.is_finite() && offset.is_finite() && track.is_finite()) {
+        return None;
+    }
+    if track <= 0.0 || viewport <= 0.0 || content <= viewport + 0.5 {
+        return None;
+    }
+    let len = (track * viewport / content).clamp(HSCROLL_MIN_THUMB.min(track), track);
+    let travel = (track - len).max(0.0);
+    let max_offset = content - viewport;
+    let frac = (offset / max_offset).clamp(0.0, 1.0);
+    Some(HThumb {
+        left: frac * travel,
+        len,
+        travel,
+        max_offset,
+    })
+}
+
+fn hoffset_for_thumb_left(thumb: &HThumb, thumb_left: f32) -> f32 {
+    if thumb.travel <= 0.0 {
+        return 0.0;
+    }
+    (thumb_left / thumb.travel).clamp(0.0, 1.0) * thumb.max_offset
+}
+
+struct HScrollMetrics {
+    viewport: Bounds<Pixels>,
+    content_w: f32,
+    track_w: f32,
+    offset_x: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColAlign {
@@ -469,11 +533,688 @@ fn cell_text(col: &TableCol, item: &ItemSummary) -> String {
     }
 }
 
-pub(crate) fn render_table_view(
+fn measure_text_width(
+    window: &mut Window,
+    text: &str,
+    font_family: &SharedString,
+    font_size: f32,
+    weight: FontWeight,
+    color: Hsla,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let font = Font {
+        family: font_family.clone(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight,
+        style: FontStyle::Normal,
+    };
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(font_size),
+        &[run],
+        None,
+    );
+    f32::from(line.width)
+}
+
+fn sample_item_indices_for_autofit(
+    rows: &[TableRow],
+    total_items: usize,
+    scroll_top: f32,
+    viewport_h: f32,
+) -> Vec<usize> {
+    if total_items == 0 {
+        return Vec::new();
+    }
+    if total_items <= AUTOFIT_SAMPLE_CAP {
+        return (0..total_items).collect();
+    }
+    let mut seen: HashSet<usize> = HashSet::with_capacity(AUTOFIT_SAMPLE_CAP);
+    let mut out: Vec<usize> = Vec::with_capacity(AUTOFIT_SAMPLE_CAP);
+
+    // Always include currently visible item rows first.
+    if !rows.is_empty() {
+        let vh = if viewport_h > 0.0 { viewport_h } else { 600.0 };
+        let first = (scroll_top.max(0.0) / ROW_H).floor() as usize;
+        let count = (vh / ROW_H).ceil() as usize + 6;
+        let end = first.saturating_add(count).min(rows.len());
+        for row in &rows[first.min(rows.len())..end] {
+            if let TableRow::Item(idx) = *row {
+                if idx < total_items && seen.insert(idx) {
+                    out.push(idx);
+                    if out.len() >= AUTOFIT_SAMPLE_CAP {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fill the remaining budget with an evenly spaced sample across loaded items.
+    let remaining = AUTOFIT_SAMPLE_CAP.saturating_sub(out.len());
+    if remaining > 0 {
+        let stride = (total_items / remaining).max(1);
+        let mut idx = 0usize;
+        while idx < total_items && out.len() < AUTOFIT_SAMPLE_CAP {
+            if seen.insert(idx) {
+                out.push(idx);
+            }
+            idx += stride;
+        }
+        if out.len() < AUTOFIT_SAMPLE_CAP && seen.insert(total_items - 1) {
+            out.push(total_items - 1);
+        }
+    }
+    out
+}
+
+fn autofit_column_width(
+    col: &TableCol,
+    items: &[ItemSummary],
+    sample_indices: &[usize],
+    theme: &ThemeTokens,
+    window: &mut Window,
+) -> f32 {
+    let header_font_size = 12.0 * theme.scale;
+    let body_font_size = 13.0 * theme.scale;
+
+    // Header width: pl(8) + pr(10) + border(1) + sort indicator room.
+    let header_w = if col.header_icon.is_some() {
+        14.0 + 18.0 + 1.0 + if col.sort_key.is_some() { 14.0 } else { 0.0 }
+    } else {
+        let label_w = measure_text_width(
+            window,
+            &col.label,
+            &theme.font_sans,
+            header_font_size,
+            FontWeight::MEDIUM,
+            theme.muted_foreground,
+        );
+        label_w + 18.0 + 1.0 + if col.sort_key.is_some() { 18.0 } else { 6.0 }
+    };
+
+    // Widest cell content across the sampled rows.
+    let canon = canonical_column_id(&col.id);
+    let mut max_cell_w = 0.0f32;
+    let mut seen_texts: HashSet<String> = HashSet::new();
+
+    for &idx in sample_indices {
+        let Some(item) = items.get(idx) else {
+            continue;
+        };
+        let cell_w = match canon {
+            "title" => {
+                let txt = cell_text(col, item);
+                if !seen_texts.insert(txt.clone()) {
+                    continue;
+                }
+                let text_w = measure_text_width(
+                    window,
+                    &txt,
+                    &theme.font_sans,
+                    body_font_size,
+                    FontWeight::NORMAL,
+                    theme.foreground,
+                );
+                // px(8)*2 (16) + twisty (14) + gap (6) + icon (14) + gap (6) + slack (6)
+                text_w + 62.0
+            }
+            "attachmentCount" => {
+                if item.attachment_count > 1 {
+                    let count_str = item.attachment_count.to_string();
+                    if !seen_texts.insert(count_str.clone()) {
+                        continue;
+                    }
+                    let num_w = measure_text_width(
+                        window,
+                        &count_str,
+                        &theme.font_sans,
+                        11.0 * theme.scale,
+                        FontWeight::NORMAL,
+                        theme.muted_foreground,
+                    );
+                    // cell px(4)*2 + btn px(4)*2 + icon(14) + gap(3) + slack(4)
+                    37.0 + num_w
+                } else if item.attachment_count == 1 {
+                    34.0
+                } else {
+                    0.0
+                }
+            }
+            "tags" => {
+                let visible_tags: Vec<&str> = item
+                    .tags
+                    .as_ref()
+                    .map(|tags| {
+                        tags.iter()
+                            .filter(|t| t.tag != STAR_TAG)
+                            .map(|t| t.tag.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if visible_tags.is_empty() {
+                    0.0
+                } else {
+                    let shown = visible_tags.len().min(3);
+                    let mut w = 16.0; // px(8)*2
+                    for (t_idx, tag_name) in visible_tags.iter().take(shown).enumerate() {
+                        if t_idx > 0 {
+                            w += 4.0;
+                        }
+                        let tw = measure_text_width(
+                            window,
+                            tag_name,
+                            &theme.font_sans,
+                            10.5 * theme.scale,
+                            FontWeight::MEDIUM,
+                            theme.foreground,
+                        );
+                        // pill px(6)*2 + border(2) = 14, capped at max_w(84)
+                        w += (tw + 14.0).min(84.0);
+                    }
+                    if visible_tags.len() > shown {
+                        let extra = format!("+{}", visible_tags.len() - shown);
+                        let ew = measure_text_width(
+                            window,
+                            &extra,
+                            &theme.font_sans,
+                            10.5 * theme.scale,
+                            FontWeight::NORMAL,
+                            theme.muted_foreground,
+                        );
+                        w += 4.0 + ew;
+                    }
+                    w + 6.0
+                }
+            }
+            _ => {
+                let txt = cell_text(col, item);
+                if txt.is_empty() || !seen_texts.insert(txt.clone()) {
+                    continue;
+                }
+                let text_w = measure_text_width(
+                    window,
+                    &txt,
+                    &theme.font_sans,
+                    body_font_size,
+                    FontWeight::NORMAL,
+                    theme.foreground,
+                );
+                // px(8)*2 (16) + slack (6)
+                text_w + 22.0
+            }
+        };
+        if cell_w > max_cell_w {
+            max_cell_w = cell_w;
+        }
+    }
+
+    clamp_col_width(header_w.max(max_cell_w).ceil())
+}
+
+/// Distribute `pane_width` across `cols` proportionally to their current widths,
+/// keeping every column within `[MIN_COL_WIDTH, MAX_COL_WIDTH]` and the total
+/// width `<= pane_width` whenever `cols.len() * MIN_COL_WIDTH <= pane_width`.
+pub(crate) fn fit_columns_to_window_widths(cols: &[TableCol], pane_width: f32) -> Vec<(String, f32)> {
+    if cols.is_empty() || !pane_width.is_finite() || pane_width <= 0.0 {
+        return Vec::new();
+    }
+    let n = cols.len();
+    let target = pane_width.floor();
+
+    if (n as f32) * MIN_COL_WIDTH >= target {
+        return cols.iter().map(|c| (c.id.clone(), MIN_COL_WIDTH)).collect();
+    }
+
+    let weights: Vec<f32> = cols.iter().map(|c| c.width.max(MIN_COL_WIDTH)).collect();
+    let mut locked = vec![false; n];
+    let mut result = vec![0.0f32; n];
+    let mut remaining = target;
+
+    for _ in 0..=n {
+        let unlocked_weight: f32 = (0..n).filter(|&i| !locked[i]).map(|i| weights[i]).sum();
+        if unlocked_weight <= 0.0 {
+            break;
+        }
+
+        let mut hit_min = false;
+        for i in 0..n {
+            if !locked[i] {
+                let share = remaining * weights[i] / unlocked_weight;
+                if share < MIN_COL_WIDTH {
+                    locked[i] = true;
+                    result[i] = MIN_COL_WIDTH;
+                    remaining -= MIN_COL_WIDTH;
+                    hit_min = true;
+                }
+            }
+        }
+        if hit_min {
+            continue;
+        }
+
+        let mut hit_max = false;
+        for i in 0..n {
+            if !locked[i] {
+                let share = remaining * weights[i] / unlocked_weight;
+                if share > MAX_COL_WIDTH {
+                    locked[i] = true;
+                    result[i] = MAX_COL_WIDTH;
+                    remaining -= MAX_COL_WIDTH;
+                    hit_max = true;
+                }
+            }
+        }
+        if hit_max {
+            continue;
+        }
+
+        let mut floored_sum = 0.0f32;
+        let mut unlocked_indices = Vec::new();
+        for i in 0..n {
+            if !locked[i] {
+                let w = (remaining * weights[i] / unlocked_weight)
+                    .floor()
+                    .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                result[i] = w;
+                floored_sum += w;
+                unlocked_indices.push(i);
+            }
+        }
+        unlocked_indices.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]));
+        let mut leftover = (remaining - floored_sum).floor().max(0.0) as usize;
+        for idx in unlocked_indices {
+            if leftover == 0 {
+                break;
+            }
+            if result[idx] + 1.0 <= MAX_COL_WIDTH {
+                result[idx] += 1.0;
+                leftover -= 1;
+            }
+        }
+        break;
+    }
+
+    cols.iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.clone(), clamp_col_width(result[i])))
+        .collect()
+}
+
+impl ItemsPaneView {
+    fn table_hscroll_metrics(&self) -> Option<HScrollMetrics> {
+        let handle = self.table_scroll_handle.0.borrow();
+        let viewport = handle.base_handle.bounds();
+        let vw = f32::from(viewport.size.width);
+        if vw <= 0.0 {
+            return None;
+        }
+        let real_max = f32::from(handle.base_handle.max_offset().x);
+        let content_w = self.table_total_width.max(vw + real_max);
+        if content_w <= vw + 0.5 {
+            return None;
+        }
+        let max_offset = (content_w - vw).max(0.0);
+        let offset_x = (-f32::from(handle.base_handle.offset().x)).clamp(0.0, max_offset);
+        let track_w = (vw - self.table_hscroll.right_inset).max(0.0);
+        Some(HScrollMetrics {
+            viewport,
+            content_w,
+            track_w,
+            offset_x,
+        })
+    }
+
+    fn set_table_scroll_x(&self, positive_offset: f32) {
+        let handle = self.table_scroll_handle.0.borrow();
+        let vw = f32::from(handle.base_handle.bounds().size.width);
+        let max_x = f32::from(handle.base_handle.max_offset().x)
+            .max((self.table_total_width - vw).max(0.0));
+        let clamped = positive_offset.clamp(0.0, max_x);
+        let cur_y = handle.base_handle.offset().y;
+        handle.base_handle.set_offset(point(px(-clamped), cur_y));
+    }
+
+    fn scroll_table_by_x(&mut self, delta_x: f32, cx: &mut Context<Self>) {
+        let moved = {
+            let handle = self.table_scroll_handle.0.borrow();
+            let vw = f32::from(handle.base_handle.bounds().size.width);
+            let max_x = f32::from(handle.base_handle.max_offset().x)
+                .max((self.table_total_width - vw).max(0.0));
+            if max_x <= 0.5 {
+                false
+            } else {
+                let cur = handle.base_handle.offset();
+                let next_x = (f32::from(cur.x) + delta_x).clamp(-max_x, 0.0);
+                if (next_x - f32::from(cur.x)).abs() > 0.01 {
+                    handle.base_handle.set_offset(point(px(next_x), cur.y));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if moved {
+            cx.notify();
+        }
+    }
+
+    fn on_table_hscroll_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(m) = self.table_hscroll_metrics() else {
+            return;
+        };
+        let vw = f32::from(m.viewport.size.width);
+        let Some(thumb) = hthumb_geometry(m.content_w, vw, m.offset_x, m.track_w) else {
+            return;
+        };
+        let x = f32::from(ev.position.x - m.viewport.origin.x);
+        let grab = if x >= thumb.left && x <= thumb.left + thumb.len {
+            x - thumb.left
+        } else {
+            let grab = thumb.len / 2.0;
+            let off = hoffset_for_thumb_left(&thumb, x - grab);
+            self.set_table_scroll_x(off);
+            grab
+        };
+        self.table_hscroll.drag_grab = Some(grab);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn on_table_hscroll_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(grab) = self.table_hscroll.drag_grab else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.end_table_hscroll_drag(cx);
+            return;
+        }
+        let Some(m) = self.table_hscroll_metrics() else {
+            return;
+        };
+        let vw = f32::from(m.viewport.size.width);
+        let Some(thumb) = hthumb_geometry(m.content_w, vw, m.offset_x, m.track_w) else {
+            return;
+        };
+        let x = f32::from(ev.position.x - m.viewport.origin.x);
+        let off = hoffset_for_thumb_left(&thumb, x - grab);
+        self.set_table_scroll_x(off);
+        cx.notify();
+    }
+
+    pub(crate) fn end_table_hscroll_drag(&mut self, cx: &mut Context<Self>) {
+        if self.table_hscroll.drag_grab.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn apply_table_column_action(
+        &mut self,
+        action: TableColumnAction,
+        theme: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reset_hscroll = matches!(action, TableColumnAction::FitColumnsToWindow);
+        let (cols, rows, scroll_top, viewport_w, viewport_h) = {
+            let st = self.state.read(cx);
+            let cols = resolve_columns(st);
+            let rows = if self.table_rows.is_empty() {
+                build_table_rows(st)
+            } else {
+                self.table_rows.clone()
+            };
+            let handle = self.table_scroll_handle.0.borrow();
+            let bounds = handle.base_handle.bounds();
+            let vw = f32::from(bounds.size.width);
+            let vh = f32::from(bounds.size.height);
+            let st_y = (-f32::from(handle.base_handle.offset().y)).max(0.0);
+            (cols, rows, st_y, vw, vh)
+        };
+
+        let updates: Vec<(String, f32)> = match action {
+            TableColumnAction::AutofitColumn(target_id) => {
+                let target_canon = canonical_column_id(&target_id);
+                let st = self.state.read(cx);
+                let sample =
+                    sample_item_indices_for_autofit(&rows, st.items.len(), scroll_top, viewport_h);
+                cols.iter()
+                    .find(|c| c.id == target_id || canonical_column_id(&c.id) == target_canon)
+                    .map(|col| {
+                        let w = autofit_column_width(col, &st.items, &sample, theme, window);
+                        vec![(col.id.clone(), w)]
+                    })
+                    .unwrap_or_default()
+            }
+            TableColumnAction::AutofitAllColumns => {
+                let st = self.state.read(cx);
+                let sample =
+                    sample_item_indices_for_autofit(&rows, st.items.len(), scroll_top, viewport_h);
+                cols.iter()
+                    .map(|col| {
+                        let w = autofit_column_width(col, &st.items, &sample, theme, window);
+                        (col.id.clone(), w)
+                    })
+                    .collect()
+            }
+            TableColumnAction::FitColumnsToWindow => {
+                let pane_w = if viewport_w > 0.0 {
+                    viewport_w
+                } else {
+                    f32::from(window.viewport_size().width)
+                };
+                fit_columns_to_window_widths(&cols, pane_w)
+            }
+        };
+
+        self.state.update(cx, |st, _cx| {
+            st.pending_table_column_action = None;
+            for (id, w) in updates {
+                st.column_widths.insert(id, w);
+            }
+            st.save_prefs_now();
+        });
+
+        if reset_hscroll {
+            let handle = self.table_scroll_handle.0.borrow();
+            let cur_y = handle.base_handle.offset().y;
+            handle.base_handle.set_offset(point(px(0.), cur_y));
+        }
+    }
+
+    // --- diagnostics for tests ---------------------------------------------------------------
+
+    /// Track and thumb rectangles of the table's horizontal scrollbar in window coordinates,
+    /// `None` when all visible columns fit without horizontal overflow.
+    pub fn table_hscrollbar_geometry(&self) -> Option<crate::ScrollbarGeometry> {
+        let m = self.table_hscroll_metrics()?;
+        let vw = f32::from(m.viewport.size.width);
+        let thumb = hthumb_geometry(m.content_w, vw, m.offset_x, m.track_w)?;
+        let top = m.viewport.origin.y + m.viewport.size.height - px(HSCROLL_STRIP_H);
+        Some(crate::ScrollbarGeometry {
+            track: Bounds {
+                origin: point(m.viewport.origin.x, top),
+                size: size(px(m.track_w), px(HSCROLL_STRIP_H)),
+            },
+            thumb: Bounds {
+                origin: point(m.viewport.origin.x + px(thumb.left), top),
+                size: size(px(thumb.len), px(HSCROLL_STRIP_H)),
+            },
+        })
+    }
+
+    /// Current horizontal scroll `(offset_px, max_offset_px)` of the Classic table (`>= 0.0`).
+    pub fn table_horizontal_scroll(&self) -> (f32, f32) {
+        let handle = self.table_scroll_handle.0.borrow();
+        let max_x = f32::from(handle.base_handle.max_offset().x).max(0.0);
+        let at_x = (-f32::from(handle.base_handle.offset().x)).clamp(0.0, max_x);
+        (at_x, max_x)
+    }
+
+    /// Horizontal offset (`<= 0.0`) currently applied to the table header strip.
+    pub fn table_header_scroll_x(&self) -> f32 {
+        self.table_header_scroll_x
+    }
+
+    /// Painted window bounds of every visible table column header cell, in display order.
+    pub fn table_header_bounds(&self) -> Vec<Bounds<Pixels>> {
+        self.table_header_cell_bounds.borrow().clone()
+    }
+
+    /// Viewport bounds of the Classic table body in window coordinates.
+    pub fn table_viewport_bounds(&self) -> Bounds<Pixels> {
+        self.table_scroll_handle.0.borrow().base_handle.bounds()
+    }
+
+    /// Resolved `(column_id, width_px)` pairs for the currently visible Classic table columns.
+    pub fn table_column_widths(&self) -> Vec<(String, f32)> {
+        self.table_cols.iter().map(|c| (c.id.clone(), c.width)).collect()
+    }
+}
+
+fn shift_wheel_interceptor(
+    scroll_handle: UniformListScrollHandle,
+    total_col_width: f32,
+) -> impl IntoElement {
+    canvas(
+        |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_bounds, hitbox, window, _cx| {
+            let current_view = window.current_view();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                if !event.modifiers.shift {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(window.line_height());
+                if delta.x != px(0.) || delta.y == px(0.) {
+                    return;
+                }
+                let (intercepted, moved) = {
+                    let handle = scroll_handle.0.borrow();
+                    let vw = f32::from(handle.base_handle.bounds().size.width);
+                    let max_x = f32::from(handle.base_handle.max_offset().x)
+                        .max((total_col_width - vw).max(0.0));
+                    if max_x <= 0.5 {
+                        (false, false)
+                    } else {
+                        let cur = handle.base_handle.offset();
+                        let next_x = (f32::from(cur.x) + f32::from(delta.y)).clamp(-max_x, 0.0);
+                        let moved = (next_x - f32::from(cur.x)).abs() > 0.01;
+                        if moved {
+                            handle.base_handle.set_offset(point(px(next_x), cur.y));
+                        }
+                        (true, moved)
+                    }
+                };
+                if moved {
+                    cx.notify(current_view);
+                }
+                if intercepted {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn render_table_hscrollbar(
     this: &mut ItemsPaneView,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
+) -> Option<AnyElement> {
+    let m = this.table_hscroll_metrics()?;
+    let vw = f32::from(m.viewport.size.width);
+    let Some(thumb) = hthumb_geometry(m.content_w, vw, m.offset_x, m.track_w) else {
+        this.table_hscroll.drag_grab = None;
+        return None;
+    };
+
+    let dragging = this.table_hscroll.drag_grab.is_some();
+    let active = dragging || this.table_hscroll.hovered;
+    let thumb_h = if active {
+        HSCROLL_THUMB_ACTIVE_H
+    } else {
+        HSCROLL_THUMB_IDLE_H
+    };
+    let thumb_alpha = if dragging {
+        0.75
+    } else if active {
+        0.55
+    } else {
+        0.32
+    };
+    let track_tint = if active {
+        with_alpha(theme.muted_foreground, 0.08)
+    } else {
+        gpui::transparent_black()
+    };
+
+    let strip = div()
+        .id("zn-table-hscrollbar")
+        .absolute()
+        .left_0()
+        .right(px(this.table_hscroll.right_inset))
+        .bottom_0()
+        .h(px(HSCROLL_STRIP_H))
+        .bg(track_tint)
+        .block_mouse_except_scroll()
+        .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+            if this.table_hscroll.hovered != *hovered {
+                this.table_hscroll.hovered = *hovered;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _w, cx| this.on_table_hscroll_down(ev, cx)),
+        )
+        .on_mouse_move(
+            cx.listener(|this, ev: &MouseMoveEvent, _w, cx| this.on_table_hscroll_move(ev, cx)),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseUpEvent, _w, cx| this.end_table_hscroll_drag(cx)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(thumb.left))
+                .w(px(thumb.len))
+                .bottom(px(3.0))
+                .h(px(thumb_h))
+                .rounded_full()
+                .bg(with_alpha(theme.muted_foreground, thumb_alpha)),
+        );
+
+    Some(strip.into_any_element())
+}
+
+pub(crate) fn render_table_view(
+    this: &mut ItemsPaneView,
+    theme: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
+    let pending_action = this.state.read(cx).pending_table_column_action.clone();
+    if let Some(action) = pending_action {
+        this.apply_table_column_action(action, theme, window, cx);
+    }
+
     let (cols, rows, is_empty, empty_msg, footer_text, sort_levels) = {
         let st = this.state.read(cx);
         let cols = resolve_columns(st);
@@ -508,12 +1249,41 @@ pub(crate) fn render_table_view(
         )
     };
 
+    let total_col_width: f32 = cols.iter().map(|c| c.width).sum::<f32>().max(1.0);
+    this.table_total_width = total_col_width;
+
+    let (viewport_w, raw_scroll_x) = {
+        let handle = this.table_scroll_handle.0.borrow();
+        let vw = f32::from(handle.base_handle.bounds().size.width);
+        let sx = f32::from(handle.base_handle.offset().x);
+        (vw, sx)
+    };
+    let max_scroll_x = if viewport_w > 0.0 {
+        (total_col_width - viewport_w).max(0.0)
+    } else {
+        0.0
+    };
+    let scroll_x = if is_empty || max_scroll_x <= 0.0 {
+        0.0
+    } else {
+        raw_scroll_x.clamp(-max_scroll_x, 0.0)
+    };
+    if !is_empty && viewport_w > 0.0 && (scroll_x - raw_scroll_x).abs() > 0.01 {
+        let handle = this.table_scroll_handle.0.borrow();
+        let cur_y = handle.base_handle.offset().y;
+        handle.base_handle.set_offset(point(px(scroll_x), cur_y));
+    }
+    this.table_header_scroll_x = scroll_x;
+
     let active_resize_col = this.resizing_col.as_ref().map(|(k, _, _)| k.clone());
     let header = render_table_header(
         &this.state,
         &sort_levels,
         &cols,
+        total_col_width,
+        scroll_x,
         active_resize_col.as_deref(),
+        this.table_header_cell_bounds.clone(),
         theme,
         cx,
     );
@@ -523,6 +1293,7 @@ pub(crate) fn render_table_view(
     let row_count = this.table_rows.len();
 
     let body = if is_empty {
+        this.table_hscroll.drag_grab = None;
         div()
             .flex()
             .flex_1()
@@ -547,6 +1318,7 @@ pub(crate) fn render_table_view(
                 render_table_range(this, range, cx)
             }),
         )
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .size_full()
         .track_scroll(&scroll_handle);
 
@@ -564,6 +1336,12 @@ pub(crate) fn render_table_view(
         };
         this.scrollbar.model = crate::scrollbar::table_model(&this.table_rows, row_h, unloaded);
         let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Table, theme, cx);
+        this.table_hscroll.right_inset = if scrollbar.is_some() {
+            crate::scrollbar::STRIP_W
+        } else {
+            0.0
+        };
+        let hscrollbar = render_table_hscrollbar(this, theme, cx);
 
         div()
             .relative()
@@ -575,6 +1353,7 @@ pub(crate) fn render_table_view(
             .overflow_hidden()
             .child(list)
             .children(scrollbar)
+            .children(hscrollbar)
             .into_any_element()
     };
 
@@ -595,14 +1374,29 @@ pub(crate) fn render_table_view(
                 .child(footer_text),
         );
 
+    let mut table_area = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden();
+    if !is_empty {
+        table_area = table_area.child(shift_wheel_interceptor(
+            this.table_scroll_handle.clone(),
+            total_col_width,
+        ));
+    }
+    table_area = table_area.child(header).child(body);
+
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(header)
-        .child(body)
+        .child(table_area)
         .child(footer)
         .into_any_element()
 }
@@ -614,6 +1408,7 @@ fn render_table_range(
 ) -> Vec<gpui::AnyElement> {
     let theme = cx.global::<ThemeTokens>().clone();
     let st = this.state.read(cx);
+    let total_width = this.table_total_width;
     let mut out = Vec::with_capacity(range.len());
 
     for row_idx in range {
@@ -633,6 +1428,7 @@ fn render_table_range(
                 *count,
                 group_key,
                 *collapsed,
+                total_width,
                 &theme,
             )
             .into_any_element(),
@@ -645,12 +1441,17 @@ fn render_table_range(
                         *item_idx,
                         row_idx,
                         &this.table_cols,
+                        total_width,
                         &this.focus_handle,
                         &theme,
                     )
                     .into_any_element()
                 } else {
-                    div().h(px(ROW_H)).w_full().into_any_element()
+                    div()
+                        .h(px(ROW_H))
+                        .w(px(total_width))
+                        .min_w(relative(1.))
+                        .into_any_element()
                 }
             }
             TableRow::Child {
@@ -663,6 +1464,7 @@ fn render_table_range(
                 *parent_index,
                 child,
                 row_idx,
+                total_width,
                 &this.focus_handle,
                 &theme,
             )
@@ -674,11 +1476,15 @@ fn render_table_range(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table_header(
     state: &Entity<AppState>,
     sort_levels: &[SortLevel],
     cols: &[TableCol],
+    total_width: f32,
+    scroll_x: f32,
     active_resize_col: Option<&str>,
+    header_cell_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> impl IntoElement + use<> {
@@ -689,27 +1495,18 @@ fn render_table_header(
     let resize_active = theme.primary;
     let state_ctx = state.clone();
 
-    let mut row = div()
-        .id("table-header")
+    let mut strip = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(scroll_x))
+        .w(px(total_width))
+        .min_w(relative(1.))
         .flex()
-        .flex_none()
-        .h(px(HEADER_H))
-        .w_full()
         .items_center()
-        .bg(theme.background)
-        .border_b_1()
-        .border_color(theme.border)
-        .overflow_hidden()
-        .on_mouse_down(
-            MouseButton::Right,
-            move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_ctx.update(cx, |st, cx| {
-                    let menu = column_picker_menu(&st.visible_columns);
-                    st.open_popup_menu(ev.position, 224., menu, cx);
-                });
-            },
-        );
+        .on_children_prepainted(move |children_bounds, _window, _cx| {
+            *header_cell_bounds.borrow_mut() = children_bounds;
+        });
 
     for (c_idx, col) in cols.iter().enumerate() {
         let sort_match = col.sort_key.as_deref().and_then(|sk| {
@@ -735,6 +1532,7 @@ fn render_table_header(
             label: col.label.clone(),
         };
         let target_key = col.id.clone();
+        let col_id_ctx = col.id.clone();
         let state_cell_ctx = state.clone();
         let is_resizing_this = active_resize_col == Some(col.id.as_str());
 
@@ -781,7 +1579,7 @@ fn render_table_header(
                 move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     state_cell_ctx.update(cx, |st, cx| {
-                        let menu = column_picker_menu(&st.visible_columns);
+                        let menu = column_picker_menu(&st.visible_columns, Some(&col_id_ctx));
                         st.open_popup_menu(ev.position, 224., menu, cx);
                     });
                 },
@@ -859,10 +1657,41 @@ fn render_table_header(
                 }),
         );
 
-        row = row.child(cell);
+        strip = strip.child(cell);
     }
 
-    row
+    div()
+        .id("table-header")
+        .relative()
+        .flex_none()
+        .h(px(HEADER_H))
+        .w_full()
+        .bg(theme.background)
+        .border_b_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+            let delta = ev.delta.pixel_delta(window.line_height());
+            let dx = if delta.x != px(0.) {
+                f32::from(delta.x)
+            } else if ev.modifiers.shift && delta.y != px(0.) {
+                f32::from(delta.y)
+            } else {
+                return;
+            };
+            this.scroll_table_by_x(dx, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                state_ctx.update(cx, |st, cx| {
+                    let menu = column_picker_menu(&st.visible_columns, None);
+                    st.open_popup_menu(ev.position, 224., menu, cx);
+                });
+            },
+        )
+        .child(strip)
 }
 
 fn sort_by_column(
@@ -921,6 +1750,7 @@ fn sort_by_column(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table_group_row(
     state: &Entity<AppState>,
     row_idx: usize,
@@ -928,6 +1758,7 @@ fn render_table_group_row(
     count: i64,
     group_key: &str,
     collapsed: bool,
+    total_width: f32,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
@@ -938,7 +1769,8 @@ fn render_table_group_row(
         .flex()
         .flex_none()
         .h(px(ROW_H))
-        .w_full()
+        .w(px(total_width))
+        .min_w(relative(1.))
         .items_center()
         .gap(px(8.))
         .border_b_1()
@@ -1031,6 +1863,7 @@ fn render_table_row(
     item_index: usize,
     row_idx: usize,
     cols: &[TableCol],
+    total_width: f32,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
@@ -1069,7 +1902,8 @@ fn render_table_row(
         .flex()
         .flex_none()
         .h(px(ROW_H))
-        .w_full()
+        .w(px(total_width))
+        .min_w(relative(1.))
         .items_center()
         .border_b_1()
         .border_color(with_alpha(theme.border, 0.40))
@@ -1421,12 +2255,14 @@ fn render_table_row(
     row
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table_child_row(
     state: &Entity<AppState>,
     parent_key: &str,
     parent_index: usize,
     child: &ChildSummary,
     row_idx: usize,
+    total_width: f32,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
@@ -1446,7 +2282,8 @@ fn render_table_child_row(
         .flex()
         .flex_none()
         .h(px(ROW_H))
-        .w_full()
+        .w(px(total_width))
+        .min_w(relative(1.))
         .items_center()
         .gap(px(6.))
         .pl(px(36.))
@@ -1581,5 +2418,78 @@ mod tests {
                 "column {ltr_col} must stay strictly LTR"
             );
         }
+    }
+
+    #[test]
+    fn fit_columns_to_window_shares_pane_width_without_overflow() {
+        let cols: Vec<TableCol> = ALL_COLUMNS
+            .iter()
+            .take(10)
+            .map(|spec| TableCol {
+                id: spec.id.to_owned(),
+                label: spec.label.to_owned(),
+                sort_key: spec.sort_key.map(str::to_owned),
+                width: spec.default_width,
+                align: spec.align,
+                header_icon: spec.header_icon,
+                plugin_id: None,
+            })
+            .collect();
+
+        let pane_w = 800.0;
+        let fitted = fit_columns_to_window_widths(&cols, pane_w);
+        assert_eq!(fitted.len(), cols.len());
+        let sum: f32 = fitted.iter().map(|(_, w)| *w).sum();
+        assert!(
+            sum <= pane_w && (pane_w - sum).abs() <= 1.0,
+            "expected sum close to {pane_w}, got {sum}"
+        );
+        for (_, w) in &fitted {
+            assert!(*w >= MIN_COL_WIDTH && *w <= MAX_COL_WIDTH, "width {w} out of bounds");
+        }
+        // Title was widest before fitting and should remain wider than Year after fitting.
+        let title_w = fitted.iter().find(|(id, _)| id == "title").unwrap().1;
+        let year_w = fitted.iter().find(|(id, _)| id == "year").unwrap().1;
+        assert!(title_w > year_w, "title ({title_w}) should stay wider than year ({year_w})");
+    }
+
+    #[test]
+    fn horizontal_thumb_geometry_hides_when_columns_fit_and_maps_scroll_range() {
+        assert_eq!(hthumb_geometry(800.0, 900.0, 0.0, 900.0), None);
+        assert_eq!(hthumb_geometry(900.0, 900.0, 0.0, 900.0), None);
+        let t = hthumb_geometry(1800.0, 900.0, 450.0, 900.0).unwrap();
+        assert!((t.len - 450.0).abs() < 0.01);
+        assert!((t.left - 225.0).abs() < 0.01);
+        assert!((hoffset_for_thumb_left(&t, t.travel) - 900.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn column_header_menu_includes_autofit_and_fit_to_window_actions() {
+        let visible: Vec<String> = vec!["title".into(), "creator".into(), "year".into()];
+        let items = column_picker_menu(&visible, Some("creator"));
+        let labels: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                zn_ui_state::PopupMenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Autofit this column"));
+        assert!(labels.contains(&"Autofit all columns"));
+        assert!(labels.contains(&"Fit columns to window"));
+        assert!(labels.contains(&"Restore Default Columns"));
+
+        // Right-clicking empty header area omits "Autofit this column"
+        let empty_items = column_picker_menu(&visible, None);
+        let empty_labels: Vec<&str> = empty_items
+            .iter()
+            .filter_map(|it| match it {
+                zn_ui_state::PopupMenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!empty_labels.contains(&"Autofit this column"));
+        assert!(empty_labels.contains(&"Autofit all columns"));
+        assert!(empty_labels.contains(&"Fit columns to window"));
     }
 }

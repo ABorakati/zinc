@@ -296,7 +296,11 @@ fn style_change_reformats_the_same_document_author_year_to_numeric_to_note() {
     );
     assert_eq!(st, 200, "{note}");
     let note = texts(&note);
-    assert!(note[0].contains("Jones") && note[0].contains("Beta machine perfusion"), "{note:?}");
+    // the official Chicago style title-cases titles ("Beta Machine Perfusion")
+    assert!(
+        note[0].contains("Jones") && note[0].to_lowercase().contains("beta machine perfusion"),
+        "{note:?}"
+    );
     assert!(note[1].contains("Chen"), "{note:?}");
 
     // an unknown style id must not take the server down (it may answer an error or fall back to a default style)

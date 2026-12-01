@@ -44,8 +44,15 @@ const MIN_ROWS_FOR_WHEEL_LABEL: usize = 40;
 /// Height of a group header row in the card list, before the UI scale: 27 px of text line plus the
 /// header's padding and borders.
 const CARD_HEADER_H: f32 = 49.0;
-/// Fixed height of a child (attachment or note) row in the card list, before the UI scale.
-const CARD_CHILD_H: f32 = 36.0;
+/// Fixed height of a child (attachment or note) row in the card list, before the UI scale: the
+/// row's two lines of text (or its 28 px icon box, the taller) plus its padding and the gap.
+const CARD_CHILD_H: f32 = 60.0;
+const CARD_CHILD_H_COMPACT: f32 = 50.0;
+
+/// Height of a child row in the card list (see `CARD_CHILD_H`).
+pub(crate) fn card_child_height(compact: bool, scale: f32) -> f32 {
+    (if compact { CARD_CHILD_H_COMPACT } else { CARD_CHILD_H }) * scale
+}
 
 // ---------------------------------------------------------------------------------------------
 // Pure geometry

@@ -232,3 +232,70 @@ impl ItemPaneView {
         crate::previews::fit_width()
     }
 }
+
+impl ItemPaneView {
+    /// Drop creator row `from` onto row `to`, as dragging its grip handle does.
+    pub fn test_drop_creator(
+        &mut self,
+        item_key: &str,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_creator_row(item_key, from, to, cx);
+    }
+
+    /// Scroll the item pane body so `y` pixels are above the top of the viewport.
+    pub fn test_scroll_body(&self, y: f32) {
+        self.body_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
+    }
+
+    /// How far down the item pane body is currently scrolled, in pixels.
+    pub fn test_body_scroll_y(&self) -> f32 {
+        f32::from(-self.body_scroll.offset().y)
+    }
+
+    /// Measured vertical offset (relative to the top of the body viewport) of section child `index`.
+    pub fn test_section_top_offset(&self, index: usize) -> Option<f32> {
+        let viewport_top = f32::from(self.body_scroll.bounds().top());
+        self.body_scroll
+            .bounds_for_item(index)
+            .map(|b| f32::from(b.top()) - viewport_top)
+    }
+
+    /// Active section id shown in the section tab strip.
+    pub fn test_active_section(&self, cx: &gpui::App) -> String {
+        self.state.read(cx).active_itempane_section.clone()
+    }
+
+    /// Click a section tab by id.
+    pub fn test_jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.jump_to_section(id, cx);
+    }
+
+    /// Layout bounds of each child in the header's action button row from the last draw.
+    pub fn test_action_row_bounds(&self) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.action_row_bounds.borrow().clone()
+    }
+
+    /// Click the header's "+N more" / "Show fewer" pill.
+    pub fn test_toggle_header_authors(&mut self, cx: &mut Context<Self>) {
+        self.header_authors_expanded = !self.header_authors_expanded;
+        cx.notify();
+    }
+
+    pub fn test_header_authors_expanded(&self) -> bool {
+        self.header_authors_expanded
+    }
+
+    /// The author list text rendered in the header on the last draw.
+    pub fn test_rendered_header_authors(&self) -> Option<String> {
+        self.rendered_header_authors.borrow().clone()
+    }
+
+    /// The label on the header's "+N more" / "Show fewer" pill on the last draw, if shown.
+    pub fn test_rendered_header_more_label(&self) -> Option<String> {
+        self.rendered_header_more_label.borrow().clone()
+    }
+}

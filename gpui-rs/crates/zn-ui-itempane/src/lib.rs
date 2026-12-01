@@ -12,11 +12,13 @@ mod views;
 
 pub use native_note::NoteSaveOutcome;
 
+use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui::{
-    Context, Entity, Focusable, IntoElement, Pixels, Point, Render, ScrollHandle, Subscription,
-    Window, div, prelude::*, px,
+    Bounds, Context, Entity, Focusable, IntoElement, Pixels, Point, Render, ScrollHandle,
+    Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
@@ -98,6 +100,7 @@ pub struct ItemPaneView {
     pub(crate) note_color_panel: NoteColorPanel,
     pub(crate) note_draft_key: Option<String>,
     pub(crate) expanded_creators: bool,
+    pub(crate) header_authors_expanded: bool,
     pub(crate) locate_menu_open: bool,
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
@@ -119,6 +122,13 @@ pub struct ItemPaneView {
     /// What the last draw showed, for the headless tests.
     pub(crate) rendered_sections: Vec<ItemSection>,
     pub(crate) rendered_abstract: Option<String>,
+    pub(crate) rendered_header_authors: RefCell<Option<String>>,
+    pub(crate) rendered_header_more_label: RefCell<Option<String>>,
+    pub(crate) action_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Last scroll offset processed by section-tab scroll-spy, and a one-shot guard while
+    /// a tab click's `scroll_to_top_of_item` is waiting to apply during prepaint.
+    pub(crate) scroll_spy_last_y: Rc<Cell<Option<f32>>>,
+    pub(crate) scroll_spy_jump_pending: Rc<Cell<bool>>,
     /// Previews of the selected item's attachments (drawn lazily, see `previews.rs`).
     pub(crate) attachment_previews: previews::AttachmentPreviews,
     last_item_key: Option<String>,
@@ -213,6 +223,7 @@ impl ItemPaneView {
             note_color_panel: NoteColorPanel::None,
             note_draft_key: None,
             expanded_creators: false,
+            header_authors_expanded: false,
             locate_menu_open: false,
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
@@ -227,6 +238,11 @@ impl ItemPaneView {
             first_section: None,
             rendered_sections: Vec::new(),
             rendered_abstract: None,
+            rendered_header_authors: RefCell::new(None),
+            rendered_header_more_label: RefCell::new(None),
+            action_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            scroll_spy_last_y: Rc::new(Cell::new(None)),
+            scroll_spy_jump_pending: Rc::new(Cell::new(false)),
             attachment_previews: previews::AttachmentPreviews::default(),
             last_item_key: initial_key,
             _subscriptions: vec![
@@ -279,7 +295,10 @@ impl ItemPaneView {
             self.note_color_panel = NoteColorPanel::None;
             self.note_draft_key = None;
             self.expanded_creators = false;
+            self.header_authors_expanded = false;
             self.locate_menu_open = false;
+            self.scroll_spy_last_y.set(None);
+            self.scroll_spy_jump_pending.set(false);
             self.attach_form_mode = AttachFormMode::None;
             self.adding_related = false;
 
@@ -919,6 +938,29 @@ impl ItemPaneView {
         });
     }
 
+    /// Move a creator row from `from` to `to` (drag-and-drop reorder), saving any open creator edit first.
+    pub(crate) fn move_creator_row(
+        &mut self,
+        item_key: &str,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to {
+            return;
+        }
+        if self
+            .active_edit
+            .as_ref()
+            .is_some_and(|(_, f, _)| f.starts_with("creator:"))
+        {
+            self.commit_field_edit(cx);
+        }
+        self.state.update(cx, |s, cx| {
+            s.move_creator(item_key, from, to, cx);
+        });
+    }
+
     pub(crate) fn jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
         let idx = self
             .state
@@ -927,12 +969,13 @@ impl ItemPaneView {
             .iter()
             .position(|s| s.id() == id)
             .unwrap_or(0);
+        self.scroll_spy_jump_pending.set(true);
         self.state.update(cx, |s, cx| {
             s.active_itempane_section = id.to_owned();
             s.collapsed_itempane_sections.remove(id);
             cx.notify();
         });
-        self.body_scroll.scroll_to_item(idx);
+        self.body_scroll.scroll_to_top_of_item(idx);
     }
 
     pub(crate) fn load_note_html(&self, note_key: &str, cx: &Context<Self>) -> String {
@@ -1451,6 +1494,8 @@ impl ItemPaneView {
 
         self.rendered_sections.clear();
         self.rendered_abstract = None;
+        *self.rendered_header_authors.borrow_mut() = None;
+        *self.rendered_header_more_label.borrow_mut() = None;
 
         let content = if let Some(only) = self.only_section {
             // A panel for one section moved out of the item pane.
@@ -1491,6 +1536,34 @@ impl ItemPaneView {
                 };
                 self.first_section = order.first().copied();
                 self.rendered_sections = order.clone();
+
+                // Scroll-spy: keep the active section tab synced to whichever section is at
+                // (or just below) the top of the scroll body, without overriding a tab click.
+                if !self.scroll_spy_jump_pending.get() {
+                    let cur_y = clamped_scroll_y(&self.body_scroll);
+                    let moved = self
+                        .scroll_spy_last_y
+                        .get()
+                        .is_none_or(|prev| (prev - cur_y).abs() > 0.5);
+                    if moved {
+                        if let Some(spied) = section_at_scroll_top(&self.body_scroll, &order) {
+                            self.scroll_spy_last_y.set(Some(cur_y));
+                            let needs_update =
+                                self.state.read(cx).active_itempane_section != spied.id();
+                            if needs_update {
+                                let next_id = spied.id().to_owned();
+                                self.state.update(cx, |s, _| {
+                                    s.active_itempane_section = next_id;
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let spy_handle = self.body_scroll.clone();
+                let spy_last_y = Rc::clone(&self.scroll_spy_last_y);
+                let spy_jump_pending = Rc::clone(&self.scroll_spy_jump_pending);
+
                 let sections: Vec<gpui::AnyElement> = order
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))
@@ -1505,6 +1578,20 @@ impl ItemPaneView {
                     .child(render_section_tabs(self, &detail, &order, &theme, cx))
                     .child(
                         div()
+                            .on_children_prepainted(move |_bounds, _window, _cx| {
+                                // A tab click keeps its tab active (`scroll_spy_jump_pending`
+                                // stays set) until the reader scrolls the body themselves: a
+                                // section near the end cannot reach the top, and the scroll
+                                // the jump asked for is clamped a frame later, which must not
+                                // count as the reader moving.
+                                if spy_jump_pending.get() {
+                                    spy_last_y.set(Some(clamped_scroll_y(&spy_handle)));
+                                }
+                            })
+                            .on_scroll_wheel({
+                                let pending = Rc::clone(&self.scroll_spy_jump_pending);
+                                move |_ev, _window, _cx| pending.set(false)
+                            })
                             .id("ip-scroll-body")
                             .flex()
                             .flex_col()
@@ -1613,6 +1700,41 @@ pub(crate) fn should_autosave_snapshot(field: &str, typed: &str, initial: &str) 
     } else {
         should_autosave_edit(typed, initial)
     }
+}
+
+fn clamped_scroll_y(handle: &ScrollHandle) -> f32 {
+    let max_y = f32::from(handle.max_offset().y).max(0.0);
+    let raw_y = f32::from(-handle.offset().y);
+    if max_y > 0.0 {
+        raw_y.clamp(0.0, max_y)
+    } else {
+        0.0
+    }
+}
+
+/// Which section in `order` sits at (or just below) the top edge of the scrolling body.
+fn section_at_scroll_top(handle: &ScrollHandle, order: &[ItemSection]) -> Option<ItemSection> {
+    if order.is_empty() || handle.children_count() < order.len() {
+        return None;
+    }
+    let viewport = handle.bounds();
+    if f32::from(viewport.size.height) <= 0.0 {
+        return None;
+    }
+    let scroll_y = clamped_scroll_y(handle);
+    // 12px tolerance catches a section sitting just below the top edge or after sub-pixel rounding.
+    let probe = f32::from(viewport.top()) + scroll_y + 12.0;
+    let mut active = order[0];
+    for (i, &sec) in order.iter().enumerate() {
+        if let Some(b) = handle.bounds_for_item(i) {
+            if f32::from(b.top()) <= probe {
+                active = sec;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(active)
 }
 
 #[cfg(test)]
