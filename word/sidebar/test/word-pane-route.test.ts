@@ -15,7 +15,11 @@ d("ribbon command routing without Word", () => {
 	beforeAll(async () => {
 		const tmp = mkdtempSync(join(tmpdir(), "zn-word-route-"));
 		h = await HarnessHost.start({ db: join(tmp, "none.sqlite"), settings: join(tmp, "settings.json"), cache: join(tmp, "cache") });
-	}, 30_000);
+		// The first PaneControl loads the WebView2 and WinForms assemblies: on a cold start that takes longer than a test's
+		// 5 s limit, and the harness connection closed right after that timeout, failing every later test with it. Make one
+		// here, where the limit is long, so each test only times the routing itself.
+		await send([0], 0);
+	}, 90_000);
 
 	afterAll(async () => {
 		await h?.stop();
