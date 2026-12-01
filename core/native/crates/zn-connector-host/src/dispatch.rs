@@ -87,10 +87,31 @@ pub struct WireRequest {
     pub path: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
-    #[serde(default)]
+    /// Request headers. Zotero's connector code sends some as numbers
+    /// (`X-Zotero-Connector-API-Version: 3`), so numbers and booleans are read as their text and
+    /// null values are dropped, as an HTTP client would send them.
+    #[serde(default, deserialize_with = "headers_as_text")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub body: Option<WireBody>,
+}
+
+fn headers_as_text<'de, D>(de: D) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, Value>> = Option::deserialize(de)?;
+    Ok(raw.map(|m| {
+        m.into_iter()
+            .filter_map(|(k, v)| match v {
+                Value::String(s) => Some((k, s)),
+                Value::Null => None,
+                Value::Number(n) => Some((k, n.to_string())),
+                Value::Bool(b) => Some((k, b.to_string())),
+                other => Some((k, other.to_string())),
+            })
+            .collect()
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -994,6 +1015,21 @@ pub fn handle_request(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn header_values_sent_as_numbers_are_read_as_text() {
+        // what the extension sends: Zotero's connector code has the API version as a number
+        let req: WireRequest = serde_json::from_value(json!({
+            "t": "req", "id": 3, "method": "ping", "http": "GET", "query": "",
+            "headers": {"X-Zotero-Connector-API-Version": 3, "X-Flag": true, "X-None": null, "Content-Type": "application/json"}
+        }))
+        .expect("a request with number headers is accepted");
+        let h = req.headers.unwrap();
+        assert_eq!(h["X-Zotero-Connector-API-Version"], "3");
+        assert_eq!(h["X-Flag"], "true");
+        assert!(!h.contains_key("X-None"));
+        assert_eq!(h["Content-Type"], "application/json");
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
