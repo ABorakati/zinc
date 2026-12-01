@@ -213,3 +213,29 @@ fn pressing_the_empty_track_jumps_there_and_the_wheel_moves_the_thumb(cx: &mut T
     r.settle();
     assert!(r.label().is_none(), "and goes away once it stops");
 }
+
+#[gpui::test]
+fn in_the_classic_view_dragging_the_thumb_to_the_bottom_reaches_the_last_row(cx: &mut TestAppContext) {
+    // The Classic (table) view's rows are not as tall as the scrollbar's own estimate, so the
+    // thumb has to map onto the table's real scroll range or the drag stops short of the end.
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.view_mode = zn_ui_state::ViewMode::Table;
+        cx.notify();
+    });
+    r.settle();
+    let g = r.geometry();
+    let grab = g.thumb.center();
+    r.mouse_move(grab, false);
+    r.cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+    r.settle();
+    let bottom = f32::from(g.track.origin.y) + f32::from(g.track.size.height) - 2.0;
+    r.mouse_move(point(grab.x, px(bottom)), true);
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).table_scrolled_to_end()),
+        "dragged to the bottom, the table is at its last row"
+    );
+    assert!(r.fraction() > 0.995, "thumb at the bottom, got {}", r.fraction());
+    r.cx.simulate_mouse_up(point(grab.x, px(bottom)), MouseButton::Left, Modifiers::default());
+    r.settle();
+}

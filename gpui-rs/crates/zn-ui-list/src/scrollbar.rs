@@ -388,7 +388,16 @@ impl ItemsPaneView {
                     return None;
                 }
                 let loaded_max = loaded_max_of(vh);
-                let offset = (-f32::from(handle.base_handle.offset().y)).clamp(0.0, loaded_max);
+                // The table's real rows need not be as tall as the model's estimate: read the
+                // scroll position as a share of the table's own scroll range, so the thumb sits at
+                // the bottom exactly when the table is at its end.
+                let real_max = f32::from(handle.base_handle.max_offset().y);
+                let real = -f32::from(handle.base_handle.offset().y);
+                let offset = if real_max > 0.0 {
+                    (real / real_max).clamp(0.0, 1.0) * loaded_max
+                } else {
+                    0.0
+                };
                 Some(Metrics { viewport, offset, loaded_max })
             }
         }
@@ -414,9 +423,13 @@ impl ItemsPaneView {
                 }
             }
             ViewMode::Table => {
+                // The same share of the table's own scroll range (see `scroll_metrics`), so
+                // dragging the thumb to the bottom reaches the last row.
                 let handle = self.table_scroll_handle.0.borrow();
                 let x = handle.base_handle.offset().x;
-                handle.base_handle.set_offset(point(x, px(-offset.min(loaded_max))));
+                let real_max = f32::from(handle.base_handle.max_offset().y);
+                let share = if loaded_max > 0.0 { (offset / loaded_max).clamp(0.0, 1.0) } else { 0.0 };
+                handle.base_handle.set_offset(point(x, px(-(share * real_max))));
             }
         }
     }
@@ -572,6 +585,14 @@ impl ItemsPaneView {
                 CardListRow::GroupHeader { label, .. } => Some(label.clone()),
                 _ => None,
             })
+    }
+
+    /// Whether the Classic (table) view is scrolled to its very end, so its last row is on screen.
+    pub fn table_scrolled_to_end(&self) -> bool {
+        let handle = self.table_scroll_handle.0.borrow();
+        let max = f32::from(handle.base_handle.max_offset().y);
+        let at = -f32::from(handle.base_handle.offset().y);
+        max > 0.0 && (max - at).abs() < 1.0
     }
 
     /// Whether the very last card row is on screen.
