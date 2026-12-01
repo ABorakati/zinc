@@ -42,7 +42,8 @@ namespace ZoteroNext.Word
         }
 
         /// <summary>Keys the sidebar page may change. Everything else (the launcher path, apiBase, the MCP switches) is never writable from page script.</summary>
-        static readonly HashSet<string> PageKeys = new HashSet<string> { "style", "locale", "noteType", "autoUpdate", "dbPath", "userId" };
+        // citeEngine: which of Zinc's citation engines formats ("citeproc-js", the default, or "citeproc-rs")
+        static readonly HashSet<string> PageKeys = new HashSet<string> { "style", "locale", "noteType", "autoUpdate", "dbPath", "userId", "citeEngine" };
 
         /// <summary>settings.set from the WebView: only whitelisted keys, plain strings/numbers/booleans.</summary>
         public static Dictionary<string, object> PatchFromPage(Dictionary<string, object> patch)

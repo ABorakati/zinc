@@ -7,7 +7,8 @@ export const SETTINGS_STORAGE_KEY = "zinc.settings";
 export const DEFAULT_API_BASE = "http://127.0.0.1:23120";
 
 /** Keys the sidebar page may change (Settings.cs PageKeys). Everything else (apiBase, launcher, ...) is protected. */
-export const PAGE_KEYS: ReadonlySet<string> = new Set(["style", "locale", "noteType", "autoUpdate", "dbPath", "userId"]);
+/** citeEngine: which of Zinc's citation engines formats ("citeproc-js", the default, or "citeproc-rs"). */
+export const PAGE_KEYS: ReadonlySet<string> = new Set(["style", "locale", "noteType", "autoUpdate", "dbPath", "userId", "citeEngine"]);
 
 export interface RoamingSettingsLike {
 	get(name: string): unknown;
