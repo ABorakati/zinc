@@ -96,9 +96,9 @@ None of this has run in real Word yet. The gated tests (`ZN_WORD_E2E=1`, `word/s
 4. The Office.js add-in in Word on the web or desktop, calling the app across origins.
 5. A long document (hundreds of citations): how long a refresh after one edit takes through the app, compared with before.
 
-## Open question
+## Decided: the COM add-in keeps its own library reader
 
-The COM add-in still reads the library database itself (`Library.cs`, `Sqlite.cs`). That lets search work while Zinc is closed, but formatting now needs Zinc anyway. Moving search and item lookup to the app's API as well (as Office.js already does) would remove the add-in's SQLite reader and its copy of the search query rules. That is the user's decision; nothing was removed.
+The COM add-in still reads the library database itself (`Library.cs`, `Sqlite.cs`), so search works while Zinc is closed. Formatting needs Zinc anyway. Moving search and item lookup to the app's API (as Office.js does) would remove the SQLite reader and its copy of the search query rules. The user decided on 2026-12-01 to keep the reader for now.
 
 ## Follow-ups
 
