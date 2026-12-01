@@ -541,6 +541,33 @@ begin
   Result := (not WordSkipped) and (TestHive = '');
 end;
 
+{ A browser with the Zinc extension open starts the connector host again within a second of it being ended, so the
+  host file can still be in use when setup copies the new one (Access is denied, and the whole install rolls back).
+  Windows lets a running program's file be renamed, so it is moved aside and the new file goes in under the real name;
+  the browser picks up the new host on its next call. Copies moved aside by earlier updates are deleted when free. }
+procedure MoveAsideRunningHost(const ConnDir: string);
+var
+  Host, Aside: string;
+  FR: TFindRec;
+begin
+  if FindFirst(ConnDir + '\zotero-next-host.exe.old-*', FR) then
+  begin
+    try
+      repeat
+        if DeleteFile(ConnDir + '\' + FR.Name) then Log('deleted an earlier connector host: ' + FR.Name);
+      until not FindNext(FR);
+    finally
+      FindClose(FR);
+    end;
+  end;
+  Host := ConnDir + '\zotero-next-host.exe';
+  if not FileExists(Host) then Exit;
+  if DeleteFile(Host) then Exit;
+  Aside := Host + '.old-' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  if RenameFile(Host, Aside) then Log('connector host in use: moved aside to ' + Aside)
+  else Log('connector host in use and could not be moved aside');
+end;
+
 procedure StopConnectorHosts(const Dir: string);
 var
   Pids: TIntArray;
@@ -553,6 +580,7 @@ begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Pids[i]), '', SW_HIDE, ewWaitUntilTerminated, rc);
   end;
   if GetArrayLength(Pids) > 0 then Sleep(500);
+  MoveAsideRunningHost(Dir + '\connector');
 end;
 
 function RunConnectorScript(const Script: string): Integer;
@@ -817,7 +845,10 @@ if (-not $IsccPath) {
         "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
         "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+        # a per-user Inno Setup install (winget's default for a non-admin user)
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 7\ISCC.exe",
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
     )) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             $IsccPath = $candidate
