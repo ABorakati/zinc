@@ -505,6 +505,9 @@ fn collect_vendor_search_roots(
                 &mut roots,
                 parent.join("share").join("zinc").join("vendor"),
             );
+            // cargo-packager Linux `.deb` / AppImage resource layout (`/usr/lib/zinc/vendor` or `/usr/lib/Zinc/vendor`)
+            push_unique(&mut roots, parent.join("lib").join("zinc").join("vendor"));
+            push_unique(&mut roots, parent.join("lib").join("Zinc").join("vendor"));
         }
     }
 

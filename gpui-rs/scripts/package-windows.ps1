@@ -1,6 +1,8 @@
-<#
+﻿<#
 .SYNOPSIS
-    Package the native Rust GPUI Zinc app for Windows (win-x64).
+    [PREVIOUS METHOD — Inno Setup] Package the native Rust GPUI Zinc app for Windows (win-x64).
+    Kept for side-by-side comparison while migrating to cargo-packager (see gpui-rs/scripts/package.ps1
+    and gpui-rs/scripts/PACKAGING.md).
 .DESCRIPTION
     1. Runs bundle-standalone.ps1 -Release to produce a 100% Bun-free/Node-free gpui-rs/dist/zinc/.
     2. Writes build version metadata (version.txt).
