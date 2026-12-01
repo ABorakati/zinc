@@ -20,3 +20,7 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-theme = { path = "../zn-ui-theme" }
+
+[[bin]]
+name = "zinc-cite-bench"
+path = "src/bin/cite_engines.rs"

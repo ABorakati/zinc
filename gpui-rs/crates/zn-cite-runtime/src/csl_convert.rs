@@ -369,10 +369,56 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
     if family.is_empty() && given.is_empty() {
         return None;
     }
-    if given.is_empty() {
-        Some(json!({ "family": family, "given": "" }))
-    } else {
-        Some(json!({ "family": family, "given": given }))
+    // Zotero marks a one-field (organisation) name with `fieldMode: 1` and keeps the whole name
+    // in `lastName`. It must reach the citation engines as a literal, not as a surname.
+    let single_field = match obj.get("fieldMode") {
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::String(s)) => s.trim() == "1",
+        _ => false,
+    };
+    if single_field {
+        let literal = if given.is_empty() { family } else { format!("{given} {family}") };
+        return Some(json!({ "literal": literal }));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("family".to_owned(), Value::String(family));
+    out.insert("given".to_owned(), Value::String(given));
+    // CSL-JSON creators can carry name particles and suffixes; keep them so both engines see them.
+    for key in ["non-dropping-particle", "dropping-particle", "suffix", "comma-suffix", "static-ordering", "parse-names"] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
+#[cfg(test)]
+mod creator_tests {
+    use super::zotero_creator_to_csl;
+    use serde_json::json;
+
+    #[test]
+    fn single_field_creator_becomes_a_literal_name() {
+        let c = json!({ "creatorType": "author", "lastName": "World Health Organization", "fieldMode": 1 });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "World Health Organization" })));
+        let c = json!({ "creatorType": "author", "lastName": "WHO", "fieldMode": "1" });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "WHO" })));
+        let c = json!({ "creatorType": "author", "name": "Cochrane" });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "Cochrane" })));
+    }
+
+    #[test]
+    fn two_field_creator_keeps_names_and_particles() {
+        let c = json!({ "creatorType": "author", "lastName": "Smith", "firstName": "Jane" });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "family": "Smith", "given": "Jane" })));
+        let c = json!({ "family": "Beethoven", "given": "Ludwig", "dropping-particle": "van", "suffix": "Jr." });
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "family": "Beethoven", "given": "Ludwig", "dropping-particle": "van", "suffix": "Jr." }))
+        );
+        let c = json!({ "lastName": "Smith", "fieldMode": 0 });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "family": "Smith", "given": "" })));
+        assert_eq!(zotero_creator_to_csl(&json!({ "lastName": "" })), None);
     }
 }
 

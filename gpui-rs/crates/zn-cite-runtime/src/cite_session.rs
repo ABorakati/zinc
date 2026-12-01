@@ -720,13 +720,24 @@ impl CiteRuntime {
             .iter()
             .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
             .collect();
-        let (texts, bibliography, engine_used) = self.format_document_with_engine(
-            s.engine,
-            &key.style_id,
-            &s.items,
-            &id_lists,
-            key.format,
-        )?;
+        let (texts, bibliography, engine_used) = if s.engine == CiteRuntimeEngine::CiteprocRs {
+            // Keep locators, prefixes, suffixes, suppress-author and note numbers (a bare id
+            // list would drop them).
+            let (style_xml, default_locale) = self.styles.resolve_style(&key.style_id)?;
+            let lang = key.locale.clone().unwrap_or(default_locale);
+            let csl: Vec<Value> = s.items.iter().map(zotero_item_to_csl_json).collect();
+            let (t, b) =
+                self.format_document_citeproc_rs(&style_xml, &lang, csl, &s.clusters, key.format)?;
+            (t, b, CiteRuntimeEngine::CiteprocRs)
+        } else {
+            self.format_document_with_engine(
+                s.engine,
+                &key.style_id,
+                &s.items,
+                &id_lists,
+                key.format,
+            )?
+        };
         let mut changes = Vec::new();
         let mut next = HashMap::with_capacity(texts.len());
         for (index, (c, text)) in s.clusters.iter().zip(texts).enumerate() {

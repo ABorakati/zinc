@@ -720,8 +720,13 @@ impl CiteRuntime {
         }
 
         if engine == CiteRuntimeEngine::CiteprocRs {
+            let full: Vec<CiteCluster> = clusters
+                .iter()
+                .enumerate()
+                .map(|(i, ids)| CiteCluster::from_ids(format!("c{i}"), ids))
+                .collect();
             return self
-                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, clusters, format)
+                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, &full, format)
                 .map(|(c, b)| (c, b, CiteRuntimeEngine::CiteprocRs));
         }
 
@@ -967,12 +972,15 @@ impl CiteRuntime {
         })
     }
 
-    fn format_document_citeproc_rs(
+    /// Formats whole-document clusters with citeproc-rs, honouring locators, labels, prefixes,
+    /// suffixes, suppress-author / author-only and explicit note numbers (as the citeproc-js
+    /// session path does).
+    pub(crate) fn format_document_citeproc_rs(
         &self,
         style_xml: &str,
         lang: &str,
         csl_items: Vec<Value>,
-        clusters: &[Vec<String>],
+        clusters: &[CiteCluster],
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String)> {
         let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
@@ -992,20 +1000,21 @@ impl CiteRuntime {
         let citations_input: Vec<citeproc::ZincDocCitationInput> = clusters
             .iter()
             .enumerate()
-            .map(|(idx, ids)| citeproc::ZincDocCitationInput {
+            .map(|(idx, c)| citeproc::ZincDocCitationInput {
                 citation_id: format!("c{idx}"),
-                note_index: 0,
-                unsorted: false,
-                items: ids
+                note_index: c.note_index.unwrap_or(0),
+                unsorted: c.unsorted,
+                items: c
+                    .items
                     .iter()
-                    .map(|id| citeproc::ZincDocCitationItemInput {
-                        id: id.clone(),
-                        locator: None,
-                        label: None,
-                        prefix: None,
-                        suffix: None,
-                        suppress_author: false,
-                        author_only: false,
+                    .map(|i| citeproc::ZincDocCitationItemInput {
+                        id: i.id.clone(),
+                        locator: i.locator.clone(),
+                        label: i.label.clone(),
+                        prefix: i.prefix.clone(),
+                        suffix: i.suffix.clone(),
+                        suppress_author: i.suppress_author,
+                        author_only: i.author_only,
                     })
                     .collect(),
             })

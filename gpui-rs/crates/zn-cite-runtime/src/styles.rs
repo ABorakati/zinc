@@ -1268,16 +1268,24 @@ impl StyleRegistry {
         // Check user styles directory dynamically first so newly installed `.csl` files work
         // immediately without restarting the runtime.
         if let Some((xml, loc)) = load_dynamic_user_style(&normalized) {
-            if !xml.contains("<citation") {
-                if let Some(parent) = extract_independent_parent(&xml) {
+            let parent = if xml.contains("<citation") {
+                None
+            } else {
+                extract_independent_parent(&xml)
+            };
+            match parent {
+                Some(parent) => {
                     if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
                     {
                         let chosen_loc = extract_default_locale(&xml).unwrap_or(parent_loc);
                         return Ok((parent_xml, chosen_loc));
                     }
+                    // A dependent style (e.g. Zotero's `plos-one.csl`) only points at its parent
+                    // and cannot format anything on its own. Its parent is not installed, so fall
+                    // through to the bundled style of the same name instead of returning it.
                 }
+                None => return Ok((xml, loc)),
             }
-            return Ok((xml, loc));
         }
 
         if let Some(rec) = self.styles.get(&normalized) {
@@ -1288,6 +1296,9 @@ impl StyleRegistry {
                         let chosen_loc = extract_default_locale(&rec.xml).unwrap_or(parent_loc);
                         return Ok((parent_xml, chosen_loc));
                     }
+                    bail!(
+                        "CSL style '{normalized}' is based on '{parent}', which is not installed"
+                    );
                 }
             }
             return Ok((rec.xml.clone(), rec.default_locale.clone()));
@@ -1326,12 +1337,10 @@ impl StyleRegistry {
             _ => None,
         };
         if let Some(target) = alias {
-            if let Some(found) = load_dynamic_user_style(target) {
-                return Ok(found);
-            }
-            if let Some(rec) = self.styles.get(target) {
-                return Ok((rec.xml.clone(), rec.default_locale.clone()));
-            }
+            // Resolve the alias through the full lookup so a dependent style found under the
+            // alias's name (e.g. Zotero's `plos-one.csl` for "plos") is followed to its parent,
+            // or replaced by the bundled style, instead of being returned as-is.
+            return self.resolve_style_depth(target, depth + 1);
         }
 
         bail!("unknown CSL style '{style_id}'")
@@ -1540,6 +1549,15 @@ fn load_styles_and_locales_from_dir(
             if let Ok(xml) = fs::read_to_string(&path) {
                 if xml.contains("<style") {
                     let id = stem.to_ascii_lowercase();
+                    // A dependent style (only a link to its parent) must not replace a full style
+                    // of the same name: if its parent is not installed it would format nothing.
+                    // When the parent is installed, `resolve_style` still finds the dependent file
+                    // through the user-folder lookup and follows it to the parent.
+                    let is_dependent =
+                        !xml.contains("<citation") && extract_independent_parent(&xml).is_some();
+                    if is_dependent && styles.get(&id).is_some_and(|e| e.xml.contains("<citation")) {
+                        continue;
+                    }
                     let title = extract_style_title(&xml).unwrap_or_else(|| stem.to_owned());
                     let default_locale =
                         extract_default_locale(&xml).unwrap_or_else(|| "en-US".to_owned());
