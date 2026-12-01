@@ -19,7 +19,7 @@ A syntax error or a missing field shows up here only partly: a record with a req
 the plugin through the real plugin supervisor, answers the Zinc-app-side interfaces (`extend`, `ui`, `reader`, `prefs`, `l10n`, ...) with recording stubs, and runs a scenario you write.
 
 ```bash
-bun .claude/skills/zinc-plugin-port/scripts/verify-port.ts <plugin dir> --scenario <scenario.ts>
+bun .agents/skills/zinc-plugin-port/scripts/verify-port.ts <plugin dir> --scenario <scenario.ts>
 ```
 
 - It never opens `data/library.sqlite`, the Zotero data folder, or ports 23119 / 23120. It deletes its scratch (`%TEMP%\zn-verify-port-*`, the temp library) at the end. **Do not** point it at a copy of

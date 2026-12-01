@@ -22,7 +22,7 @@ A build error from `componentize-qjs` about a missing export means the world exp
 `samples/test.ts` shows the method: build, load with `createPluginSupervisor` and stub `where: "zinc"` handlers that record calls, `sup.call(id, iface, fn, args)`, assert on the recorded calls. This skill packages it:
 
 ```bash
-bun .claude/skills/zinc-plugin-create/scripts/smoke.ts <built dir>                       # load, run startup, list what the plugin registered
+bun .agents/skills/zinc-plugin-create/scripts/smoke.ts <built dir>                       # load, run startup, list what the plugin registered
 bun .../smoke.ts <built dir> --call extend-handlers.on-menu-command '["my-menu","my.hello",null,{"window":1,"tab":{"id":"library","kind":"library"},"rows":[],"items":["AAAA1111"],"itemCount":1,"itemsTruncated":false,"editable":true}]'
 bun .../smoke.ts <built dir> --call ui-events.mount '[1,{"view":"my-section","surface":"item-pane-section","params":"{\"itemKey\":\"AAAA1111\"}","theme":"light","locale":"en-US"}]'
 ```
@@ -42,8 +42,8 @@ The user's real library and the real core: ports 23119 and 23120, the user's pro
 ## Package
 
 ```bash
-bun .claude/skills/zinc-plugin-create/scripts/pack.ts <built dir> [--out <file or dir>]          # -> <id>-<version>.zplugin
-bun .claude/skills/zinc-plugin-create/scripts/pack.ts <built dir> --wasm [--out <file or dir>]   # -> <id>-<version>.wasm (one file)
+bun .agents/skills/zinc-plugin-create/scripts/pack.ts <built dir> [--out <file or dir>]          # -> <id>-<version>.zplugin
+bun .agents/skills/zinc-plugin-create/scripts/pack.ts <built dir> --wasm [--out <file or dir>]   # -> <id>-<version>.wasm (one file)
 ```
 
 A `.zplugin` is a zip with `manifest.json`, `plugin.wasm`, `locale/`, `icons/`, `assets/`. With `--wasm` the same files minus `plugin.wasm` go, zipped, into a `zinc:package` custom section appended to `plugin.wasm` (`plugin-host/src/package/wasm-package.ts`); the installer cuts it out again and checks `main.sha256`, so both install the same code. The `.wasm` is bigger (no compression of the code); Zinc 0.2.3+ installs either, a bare `plugin.wasm` without the section is refused. Ship the `.zplugin` unless the user asks for one `.wasm`. The script validates the manifest against the schema and the permission rules, checks the hash, leaves out `transpiled/` and `target/` (the installer ignores a shipped `transpiled/` on purpose and prepares its own), and reads the zip back with the installer's reader. Zip limits: 5000 entries, 128 MiB per entry, 256 MiB total.

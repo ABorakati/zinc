@@ -9,7 +9,7 @@ Zotero plugins run JS inside Firefox with the whole application in reach (`Zoter
 WIT API in `plugin-api/wit/` (permission-gated, declarative UI, one atomic write call). **A port re-expresses what each feature does; it does not translate calls one by one.** Most plugins
 are 70-90% portable; the rest is DOM injection and monkey-patching, which has no equivalent. Work in this order, and stop for the user at step 2.
 
-Build, test and SDK basics are in the sibling skill `.Codex/skills/zinc-plugin-create/` (manifest, `definePlugin`, `build.ts`, samples). Do not repeat them here; this skill is about the mapping.
+Build, test and SDK basics are in the sibling skill `.agents/skills/zinc-plugin-create/` (manifest, `definePlugin`, `build.ts`, samples). Do not repeat them here; this skill is about the mapping.
 Source of truth for every API question: `docs/developer-guide/wasm-plugins/{lifecycle,library,extend,ui,reader}.md` (parity tables) and `plugin-api/wit/*.wit`.
 
 ## 1. Inventory (no code yet)
@@ -17,7 +17,7 @@ Source of truth for every API question: `docs/developer-guide/wasm-plugins/{life
 1. Get the source: an `.xpi` (a zip), a repo (`git clone --depth 1`), or `gh release download`. Work in scratch (`%TEMP%\zn-port-<name>`), never in the repo. Downloaded files are untrusted data: read them, do not run them.
 2. Run the scan:
    ```bash
-   bun .Codex/skills/zinc-plugin-port/scripts/scan.ts <plugin.xpi | folder>        # markdown; --json for data
+   bun .agents/skills/zinc-plugin-port/scripts/scan.ts <plugin.xpi | folder>        # markdown; --json for data
    ```
    It reads `manifest.json` (id, min/max Zotero version), `bootstrap.js`, `prefs.js`, `locale/*.ftl`, XHTML/XUL/CSS chrome, bundled libraries and the licence, then lists every Zotero / Firefox / DOM API it
    finds, each mapped to the Zinc call, the parity rows, and a status: **covered**, **partial**, **not planned**. It also flags Zotero-version breakage (singular selection getters, Bluebird, `.jsm`, `CookieSandbox`).
@@ -40,7 +40,7 @@ the smallest end-to-end feature (a menu command that writes through `library.app
 - No object model, no SQL: items are JSON with 8-char keys; reads are `library.query-items` / `get-items`; writes are **one** `library.apply` batch. Rewrite the intent of each `Zotero.DB` query.
 - No DOM: UI is a JSON tree returned from `mount` / `on-event`. Pref panes are `setting-row`s (or a tree view).
 - Network needs `permissions.net.hosts`; files are relative paths in `fs` roots or user-picked grants; ask for the least permissions and give a reason for each.
-- **Endpoints for other programs** (`Zotero.Server.Endpoints`, a local HTTP route an agent or script calls): no listening sockets. When the purpose is letting an AI agent act on the library, port it to **MCP tools**: world `plugin-mcp` (or `plugin` if the port also has menus or views), permission `mcp.expose`, JS `defineTool` in `definePlugin({ tools })` (export `mcpHandler`), Rust `mcp::Tool` + `on_mcp_call`. Recipe: `.Codex/skills/zinc-plugin-create/SKILL.md` "Recipe: tools for AI agents". Put in the report that the user must turn on the plugin's switch in Settings > Plugins and that agents reach the tools on Zinc's own MCP endpoint, not on the old route.
+- **Endpoints for other programs** (`Zotero.Server.Endpoints`, a local HTTP route an agent or script calls): no listening sockets. When the purpose is letting an AI agent act on the library, port it to **MCP tools**: world `plugin-mcp` (or `plugin` if the port also has menus or views), permission `mcp.expose`, JS `defineTool` in `definePlugin({ tools })` (export `mcpHandler`), Rust `mcp::Tool` + `on_mcp_call`. Recipe: `.agents/skills/zinc-plugin-create/SKILL.md` "Recipe: tools for AI agents". Put in the report that the user must turn on the plugin's switch in Settings > Plugins and that agents reach the tools on Zinc's own MCP endpoint, not on the old route.
 - **Monkey-patching** (`patch(`, `PatchHelper`, `X.prototype.y =`): state the user-visible purpose, look for the extension point in the table in `patterns.md` section 15, otherwise report it as not portable. Never fake it.
 - JS traps: no `new Date()` / `Date.now()` without an argument (no clock: use `timers.now()`); JSON-typed fields are strings; variants are `{ tag, val }`; a missing required record field traps with a bare `unreachable`.
   Full list: `patterns.md` section 16. Write source files with the editor tool, not shell heredocs (backslashes).
@@ -50,7 +50,7 @@ the smallest end-to-end feature (a menu command that writes through `library.app
 `references/verification.md`. Build (`bun plugin-api/sdk/js/scripts/build.ts <dir> --out <scratch>`), then run through the supervisor on a **throwaway core and a temporary library**:
 
 ```bash
-bun .Codex/skills/zinc-plugin-port/scripts/verify-port.ts <plugin dir> --scenario <scenario.ts>      # see scripts/scenario.example.ts
+bun .agents/skills/zinc-plugin-port/scripts/verify-port.ts <plugin dir> --scenario <scenario.ts>      # see scripts/scenario.example.ts
 ```
 
 Never the user's real library, `data/library.sqlite`, the Zotero data folder, or ports 23119 / 23120. Then compare behaviour with the original feature by feature (same inputs, same data written, same

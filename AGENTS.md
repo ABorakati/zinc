@@ -49,3 +49,17 @@ cd word/officejs && bun test
 - **Plain-language user-facing copy** — avoid internal crate or architecture jargon in UI strings and user docs.
 - **Conventional Commits** — `type(scope): subject`, <= 80 characters on the first line, no trailing period (see `CONTRIBUTING.md`).
 - **Parallel subagents** — never run concurrent `cargo` commands against the same `--target-dir`; assign disjoint crates and run one unified `cargo test --workspace` at the end.
+
+## Where the rules live (one copy for every agent)
+This file is the single source for Claude Code, Codex, Gemini / Antigravity (`agy`, Neon), oh-my-pi and any agent that reads `AGENTS.md`. Tool-specific names point here: `CLAUDE.md` and `GEMINI.md` only import this file (`@AGENTS.md`), and `.claude/rules`, `.claude/skills`, `.agent/`, `.omp/rules` and `.omp/skills` are local folder links into `.agents/` (not in git; make them after a clone with `pwsh -NoProfile -File scripts/link-agent-rules.ps1`). Edit only the files under `.agents/` and this file.
+- `.agents/rules/` — detailed policies (Rust workspace: `rust-policy.md`).
+- `.agents/skills/` — task skills (`zinc-plugin-create`, `zinc-plugin-port`); each `SKILL.md` says when to use it.
+- `.agents/memory/` — learnings and decisions from past sessions, one fact per file, indexed in `MEMORY.md`. Read the index at the start of a task; add a file (and an index line) when you learn something non-obvious that the code and git history do not record.
+
+## Learnings (short form; details in `.agents/memory/`)
+- Commit straight to `main`; no feature branches unless the user says so.
+- Before any release, install and look at the real packaged app; a difference between the test harness and the app is a bug.
+- Delegated work goes to Gemini 4 Neon through `agy` (recipe in `.agents/memory/use-gemini-neon-subagents.md`): file tools only, disjoint files, the main session builds and tests.
+- The disk fills up: the shared Cargo target dir `C:\dev\cache\cargo-target` grows past 20 GB. Old `release/build/zn-*` folders can be deleted; Cargo rebuilds them.
+- The UI tests are one test program (`--test ui`, run one file's tests with `ui <module>::`) plus `--test fuzz_rust`: each test program links the whole app, so one per file took over an hour in release.
+- Use the code index (`codedb` / devnav) to find code; a recursive `grep` over this repo can take minutes.

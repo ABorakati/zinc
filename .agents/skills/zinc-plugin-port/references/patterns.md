@@ -1,6 +1,6 @@
 # Rewrite cookbook: Zotero pattern to Zinc pattern
 
-JS (QuickJS, the SDK in `plugin-api/sdk/js`) unless a pattern says Rust. Build/test/SDK basics: `.claude/skills/zinc-plugin-create/`.
+JS (QuickJS, the SDK in `plugin-api/sdk/js`) unless a pattern says Rust. Build/test/SDK basics: `.agents/skills/zinc-plugin-create/`.
 Snippets marked **(run)** were built and executed through the supervisor in the worked example (`worked-example.md`); the others follow the WIT and the
 samples in `plugin-api/samples/` and were not run: treat them as the shape, and check field names against `plugin-api/sdk/js/types/interfaces/*.d.ts`.
 

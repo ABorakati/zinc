@@ -66,4 +66,4 @@ Rules for the report:
 Cost of Rust: a `wasm32-wasip2` toolchain, longer builds (a release build takes 15-60 s the first time), a rewrite of the logic rather than a copy, and fewer ready-made libraries for
 HTML/DOM-ish tasks. Cost of JS: speed on large loops, no threads (neither language has them in the guest), and the SDK's JSON-shaped records.
 
-See `.claude/skills/zinc-plugin-create/` for project setup and builds in either language.
+See `.agents/skills/zinc-plugin-create/` for project setup and builds in either language.

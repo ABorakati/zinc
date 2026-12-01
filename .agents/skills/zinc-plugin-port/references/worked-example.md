@@ -10,8 +10,8 @@ field as `Read_Status: <name>` and `Read_Status_Date: <iso date>`. Nothing from 
 
 ```bash
 gh release download v1.7.2 -R Dominic-DallOsto/zotero-reading-list -D "$TEMP/zn-skill-port/xpi"
-bun .claude/skills/zinc-plugin-port/scripts/scan.ts "$TEMP/zn-skill-port/xpi/zotero-reading-list.xpi"       # the xpi
-bun .claude/skills/zinc-plugin-port/scripts/scan.ts "$TEMP/zn-skill-port/src-clone/zrl"                      # or the repo
+bun .agents/skills/zinc-plugin-port/scripts/scan.ts "$TEMP/zn-skill-port/xpi/zotero-reading-list.xpi"       # the xpi
+bun .agents/skills/zinc-plugin-port/scripts/scan.ts "$TEMP/zn-skill-port/src-clone/zrl"                      # or the repo
 ```
 
 What the scan gave (xpi): 43 patterns, 22 covered, 12 partial, 9 not planned. It recognised that `zotero-plugin-toolkit` is bundled into the JS (the `// node_modules/...` markers of the esbuild

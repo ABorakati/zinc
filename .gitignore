@@ -30,3 +30,10 @@ website/public/screenshots/
 .impeccable/questions/
 website/public/word-demo/
 website/public/app-demo/
+
+# Local links into .agents/ (made by scripts/link-agent-rules.ps1; the real files live in .agents/)
+/.claude/rules
+/.claude/skills
+/.agent
+/.omp/skills
+/.omp/rules

@@ -7,7 +7,7 @@ heading). The `Rows` column below gives the row numbers or the heading.
 Status: **C** covered (a plugin can do the same), **P** partial (part of it, or it behaves differently), **N** not planned (deliberately left out).
 JS names are the jco form: `extend.registerMenu`, `library.apply`, fields in camelCase, enums as strings, variants as `{ tag, val }`.
 Rust names are snake_case in `zinc_plugin::host::<interface>`. Permissions are in `manifest.json` `permissions.capabilities`; `net` hosts in
-`permissions.net.hosts`. Basics of building, the SDKs and tests: `.claude/skills/zinc-plugin-create/`.
+`permissions.net.hosts`. Basics of building, the SDKs and tests: `.agents/skills/zinc-plugin-create/`.
 
 Parity-doc note (updated 2026-11-18): the rows that cited `ui.run-dialog` now point to `ui.open-dialog` and its `close` event. `ui.run-dialog` was removed in
 phase 3 (`phase3-ui.md`). Where a row says "needs core", the WIT exists but the core may still answer
