@@ -1,5 +1,7 @@
 // A Host that talks to the C# test harness (word/harness) over a loopback TCP socket: the same JSON requests the
 // WebView2 sidebar sends, served by the add-in's Bridge against a private invisible Word.
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Host } from "../src/host";
 
@@ -28,8 +30,19 @@ export class HarnessHost implements Host {
 	static async start(args: { db: string; settings: string; cache: string }): Promise<HarnessHost> {
 		const h = new HarnessHost();
 		const port = freePort();
+		// a launcher that exists (so the add-in looks no further, e.g. at the installed Zinc) but cannot be run
+		const noLauncher = join(tmpdir(), "zn-tests-never-start-zinc.txt");
+		writeFileSync(noLauncher, "Word add-in tests must not start Zinc.\n");
 		h.proc = Bun.spawn([HARNESS_EXE, "--db", args.db, "--settings", args.settings, "--cache", args.cache, "--port", String(port)], {
-			env: { ...process.env, ZN_SIDEBAR_DIR: SIDEBAR_DIR },
+			env: {
+				...process.env,
+				ZN_SIDEBAR_DIR: SIDEBAR_DIR,
+				// Citations are formatted by Zinc. A test must never reach the user's own Zinc (their library) or start it:
+				// formatting goes to the test app named by ZN_CITE_API (gpui-rs zn-bench's zinc-cite-api, an empty
+				// in-memory library), else to a closed port so the test fails clearly; and the launcher path does not exist.
+				ZN_API: process.env.ZN_CITE_API || "http://127.0.0.1:9",
+				ZN_LAUNCHER: noLauncher,
+			},
 			stdin: "ignore",
 			stdout: "inherit",
 			stderr: "inherit",

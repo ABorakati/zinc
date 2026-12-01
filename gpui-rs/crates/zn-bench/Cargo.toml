@@ -17,6 +17,7 @@ zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-theme = { path = "../zn-ui-theme" }
@@ -24,3 +25,7 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 [[bin]]
 name = "zinc-cite-bench"
 path = "src/bin/cite_engines.rs"
+
+[[bin]]
+name = "zinc-cite-api"
+path = "src/bin/cite_api.rs"
