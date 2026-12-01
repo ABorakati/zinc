@@ -93,6 +93,10 @@
         };
 
         holder.engine = new globalThis.CSL.Engine(sys, styleXml, locale, false);
+        // As Zotero (Zotero.Style.getCiteProc): names are not re-parsed, so a surname such as
+        // "van der Berg" stays whole ("van der Berg, Pieter", sorted under V), not split into a
+        // particle ("Berg, Pieter van der").
+        holder.engine.opt.development_extensions.parse_names = false;
         engineBuilds++;
 
         if (engineCache.size >= ENGINE_CACHE_CAP) {

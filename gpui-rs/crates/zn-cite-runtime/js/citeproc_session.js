@@ -79,6 +79,8 @@
         };
         const lang = extractLocaleFromXml(s.localeXml, extractLocaleFromXml(s.styleXml, "en-US"));
         const engine = new globalThis.CSL.Engine(sys, s.styleXml, lang, false);
+        // As Zotero: names are not re-parsed ("van der Berg" stays one surname).
+        engine.opt.development_extensions.parse_names = false;
         engine.setOutputFormat(s.fmt);
         return engine;
     }
