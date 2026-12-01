@@ -385,6 +385,58 @@ fn note_style_ibid_and_subsequent_follow_the_note_order_when_a_citation_moves() 
     srv.stop();
 }
 
+/// The built-in note styles are the official CSL styles, so they shorten repeated notes (and,
+/// where the style says so, write "ibid.") like Zotero, with no style XML sent by the add-in.
+#[test]
+fn bundled_note_styles_shorten_repeats_and_write_ibid_by_style_id() {
+    let srv = Server::start("word-cov-bundled-notes");
+    let note = |id: &str, key: &str, n: u32| json!({ "id": id, "items": [{ "id": key }], "noteIndex": n });
+    let notes = json!({ "clusters": [
+        note("n1", "WORDA001", 1),
+        note("n2", "WORDA001", 2),
+        note("n3", "WORDB002", 3),
+        { "id": "n4", "items": [{ "id": "WORDA001", "locator": "29", "label": "page" }], "noteIndex": 4 },
+    ] });
+    let lower = |s: &str| s.to_lowercase();
+    let is_full = |s: &str| lower(s).contains("journal of testing");
+    let is_short = |s: &str| {
+        let l = lower(s);
+        l.contains("smith") && l.contains("alpha graft survival") && !is_full(s)
+    };
+
+    // Chicago 18th edition, full notes (Zotero's "Chicago ... notes and bibliography"): the first
+    // note is full; later notes, including an immediate repeat, are short notes (CMOS 18 prefers
+    // short notes to "ibid.").
+    let (st, out) = srv.post("/api/cite/document", doc_body("bundled-chicago-full", "chicago-notes-bibliography", notes.clone()));
+    assert_eq!(st, 200, "{out}");
+    let t = texts(&out);
+    assert!(is_full(&t[0]) && lower(&t[0]).contains("alpha graft survival"), "first note is full: {t:?}");
+    assert!(is_short(&t[1]), "an immediate repeat is a short note: {t:?}");
+    assert!(is_full(&t[2]) && t[2].contains("Jones"), "a new source is a full note: {t:?}");
+    assert!(is_short(&t[3]) && t[3].contains("29"), "a later repeat is short and keeps its page: {t:?}");
+
+    // Zinc's "chicago-note-bibliography" is the official shortened-notes style: every note is
+    // short, the bibliography carries the full reference.
+    let (st, out) = srv.post("/api/cite/document", doc_body("bundled-chicago-short", "chicago-note-bibliography", notes.clone()));
+    assert_eq!(st, 200, "{out}");
+    let t = texts(&out);
+    assert!(is_short(&t[0]) && is_short(&t[1]), "shortened notes from the first note on: {t:?}");
+
+    // OSCOLA writes an immediate repeat as "ibid", with its pinpoint.
+    let oscola = json!({ "clusters": [
+        note("n1", "WORDA001", 1),
+        { "id": "n2", "items": [{ "id": "WORDA001", "locator": "29", "label": "page" }], "noteIndex": 2 },
+    ] });
+    let (st, out) = srv.post("/api/cite/document", doc_body("bundled-oscola", "oscola", oscola));
+    assert_eq!(st, 200, "{out}");
+    let t = texts(&out);
+    assert!(lower(&t[0]).contains("smith") && !lower(&t[0]).contains("ibid"), "{t:?}");
+    assert!(lower(&t[1]).contains("ibid") && t[1].contains("29"), "OSCOLA repeat is ibid with its pinpoint: {t:?}");
+    // OSCOLA fixes its own locale (en-GB) even though the document asks for en-US.
+    assert!(t[0].contains('\u{2018}'), "OSCOLA quotes titles in en-GB single quotes: {t:?}");
+    srv.stop();
+}
+
 #[test]
 fn locator_prefix_suffix_and_suppress_author_reach_the_formatted_citation() {
     let srv = Server::start("word-cov-options");

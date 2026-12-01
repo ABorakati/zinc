@@ -26,7 +26,7 @@
 //! * `ZN_PARITY_STRICT=1`: also fail when a [`KNOWN`] entry no longer matches any difference
 //!   (keeps the allowlist from rotting).
 //!
-//! Styles given by id resolve through the runtime (built-in templates, bundled fixtures, and any
+//! Styles given by id resolve through the runtime (the bundled official CSL styles, or a
 //! user-installed style of the same id); styles given as XML are fixed files from this repo.
 //! Both engines always receive identical style XML and items.
 
@@ -57,14 +57,14 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[Known {
-    style: "*",
-    scenario: "name_particles",
+    style: "nature",
+    scenario: "dates",
     up_to: Class::Real,
-    reason: "SUSPECTED, unconfirmed (written from reading code, not from a run): citeproc-js splits \
-             leading particles (\"van der\", \"de la\") off the family field when it is not \
-             flagged static-ordering; citeproc-rs reads particles only from separate \
-             non-dropping-particle / dropping-particle fields, which Zinc's CSL-JSON conversion \
-             drops anyway. Confirm on the first run, then either keep this entry or delete it.",
+    reason: "citeproc-js bug, kept out of citeproc-rs on purpose: for a year range in a localized \
+             date with affixes (Nature: `<date form=\"text\" date-parts=\"year\" prefix=\"(\" \
+             suffix=\")\"/>`), citeproc-js applies the affixes to the range end a second time and \
+             prints \"(2019–(2021))\". The CSL spec puts a date's affixes around the whole date, \
+             which citeproc-rs does: \"(2019–2021)\". Zotero (citeproc-js) shows the bug too.",
 }];
 
 // ---------------------------------------------------------------------------------------------
@@ -92,6 +92,8 @@ const STYLES: &[StyleSpec] = &[
     StyleSpec { label: "apa", src: StyleSrc::Id("apa") },
     StyleSpec { label: "chicago-ad", src: StyleSrc::Id("chicago-author-date") },
     StyleSpec { label: "chicago-note", src: StyleSrc::Id("chicago-note-bibliography") },
+    StyleSpec { label: "chicago-fullnote", src: StyleSrc::Id("chicago-notes-bibliography") },
+    StyleSpec { label: "oscola", src: StyleSrc::Id("oscola") },
     StyleSpec { label: "vancouver", src: StyleSrc::Id("vancouver") },
     StyleSpec { label: "ieee", src: StyleSrc::Id("ieee") },
     StyleSpec { label: "harvard-ctr", src: StyleSrc::Id("harvard-cite-them-right") },
@@ -853,6 +855,8 @@ struct Diff {
     class: Class,
     js: String,
     rs: String,
+    /// The raw HTML each engine returned (what a cosmetic difference is made of).
+    raw: Option<(String, String)>,
 }
 
 struct Cell {
@@ -875,11 +879,18 @@ fn compare_docs(phase: &str, js: &DocOut, rs: &DocOut, diffs: &mut Vec<Diff>) {
             class: Class::Real,
             js: js.citations.len().to_string(),
             rs: rs.citations.len().to_string(),
+            raw: None,
         });
     }
     let mut push = |place: String, class: Class, a: &str, b: &str| {
         if class != Class::Identical {
-            diffs.push(Diff { place, class, js: show(a, class), rs: show(b, class) });
+            diffs.push(Diff {
+                place,
+                class,
+                js: show(a, class),
+                rs: show(b, class),
+                raw: Some((a.to_owned(), b.to_owned())),
+            });
         }
     };
     for (i, (a, b)) in js.citations.iter().zip(&rs.citations).enumerate() {
@@ -915,6 +926,7 @@ fn compare(
                 class: Class::Error,
                 js: msg(ja),
                 rs: msg(rb),
+                raw: None,
             });
             Class::Error
         }
@@ -988,6 +1000,19 @@ fn report(cells: &[Cell], styles: &[&'static str], scenarios: &[&'static str]) -
             let _ = writeln!(out, "- {} [{}]\n  - js: {}\n  - rs: {}", d.place, d.class.symbol(), d.js, d.rs);
         }
         let _ = writeln!(out);
+    }
+    // Same text and Word runs, different raw HTML: the first such place per cell, verbatim.
+    let _ = writeln!(out, "## Cosmetic differences (raw HTML, first place per cell)\n");
+    for c in cells.iter().filter(|c| c.class == Class::Cosmetic) {
+        if let Some(d) = c.diffs.iter().find(|d| d.class == Class::Cosmetic) {
+            if let Some((js, rs)) = &d.raw {
+                let _ = writeln!(
+                    out,
+                    "### {} / {} : {}\n\n```text\njs: {js:?}\nrs: {rs:?}\n```\n",
+                    c.style, c.scenario, d.place
+                );
+            }
+        }
     }
     let _ = writeln!(out, "## Known differences (allowlist)\n");
     for k in KNOWN {
@@ -1092,6 +1117,50 @@ fn citeproc_js_and_citeproc_rs_agree() {
     if std::env::var_os("ZN_PARITY_STRICT").is_some() {
         assert!(stale.is_empty(), "stale KNOWN entries:\n{}", stale.join("\n"));
     }
+}
+
+/// A style that declares its own `default-locale` (OSCOLA: en-GB) is formatted in that locale by
+/// both engines, even when the document asks for US English, as Zotero does.
+#[test]
+fn style_default_locale_wins_over_the_document_locale_in_both_engines() {
+    let rt = CiteRuntime::new();
+    if rt.js_backend_in_use().is_none() {
+        if std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some() || std::env::var_os("CI").is_some() {
+            panic!("citeproc-js is unavailable; the locale check cannot run");
+        }
+        eprintln!("citeproc_parity: citeproc-js unavailable, skipping the locale check");
+        return;
+    }
+    // Two plain journal articles: their titles are quoted in OSCOLA notes and bibliography.
+    let items: Vec<Value> = corpus().into_iter().filter(|i| i["id"] == "art1" || i["id"] == "art2").collect();
+    assert_eq!(items.len(), 2);
+    let clusters: Vec<CiteCluster> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| CiteCluster {
+            id: format!("n{i}"),
+            items: vec![it(item["id"].as_str().unwrap())],
+            note_index: Some(i as u32 + 1),
+            unsorted: false,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (tag, engine) in [("js", CiteRuntimeEngine::CiteprocJs), ("rs", CiteRuntimeEngine::CiteprocRs)] {
+        let key = CiteSessionKey::new(&format!("oscola-locale-{tag}"), "oscola", Some("en-US"), CiteOutputFormat::Html);
+        let upd = rt.session_open(&key, engine, &items, &clusters, &[], true).expect("session_open");
+        assert_eq!(upd.engine_used, engine);
+        rt.session_close(&key);
+        let text = format!(
+            "{}\n{}",
+            canon(&upd.citations.unwrap_or_default().join("\n")).plain,
+            canon(&upd.bibliography.unwrap_or_default()).plain
+        );
+        // en-GB quotes are single (‘…’); en-US would be double (“…”).
+        assert!(text.contains('\u{2018}'), "{tag}: no en-GB single quotes in OSCOLA output:\n{text}");
+        assert!(!text.contains('\u{201C}'), "{tag}: en-US double quotes in OSCOLA output:\n{text}");
+        out.push(text);
+    }
+    assert_eq!(out[0], out[1], "citeproc-js and citeproc-rs differ for OSCOLA in en-GB");
 }
 
 /// The canonical form hides pure serialisation differences and keeps what Word shows.

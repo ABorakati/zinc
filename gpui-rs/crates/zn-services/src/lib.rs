@@ -1346,6 +1346,8 @@ mod tests {
         assert!(style_ct.starts_with("application/xml"), "got {style_ct}");
         let style_xml_body = style_xml_resp.into_body().read_to_string().unwrap();
         assert!(style_xml_body.contains("<style"));
+        // The official style (with its CC BY-SA attribution), not a stand-in template.
+        assert!(style_xml_body.contains("creativecommons.org/licenses/by-sa/3.0"));
 
         let style_missing = agent
             .get(&format!("{api_base}/api/cite/styles/nonexistent-style-xyz"))
@@ -1353,7 +1355,7 @@ mod tests {
             .unwrap();
         assert_eq!(style_missing.status().as_u16(), 404);
 
-        // 8. GET /api/cite/locales/:lang (JSON default + application/xml + minimal fallback)
+        // 8. GET /api/cite/locales/:lang (JSON default + application/xml, official CSL locales)
         let loc_json: Value = serde_json::from_str(
             &agent
                 .get(&format!("{api_base}/api/cite/locales/en-US"))

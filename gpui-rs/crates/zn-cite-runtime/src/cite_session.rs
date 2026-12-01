@@ -509,8 +509,8 @@ impl CiteRuntime {
         op: &str,
     ) -> Result<(CiteSessionUpdate, Backend)> {
         if engine == CiteRuntimeEngine::CiteprocJs {
-            let (style_xml, default_locale) = self.styles.resolve_style(&key.style_id)?;
-            let locale = key.locale.clone().unwrap_or(default_locale);
+            let (style_xml, locale) =
+                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
             let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
             let args = json!({
                 "key": skey,
@@ -840,8 +840,8 @@ impl CiteRuntime {
         {
             // Keep locators, prefixes, suffixes, suppress-author, note numbers and uncited items
             // (a bare id list would drop them).
-            let (style_xml, default_locale) = self.styles.resolve_style(&key.style_id)?;
-            let lang = key.locale.clone().unwrap_or(default_locale);
+            let (style_xml, lang) =
+                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
             let csl: Vec<Value> = s.items.iter().map(zotero_item_to_csl_json).collect();
             let (t, b, d) = self.format_document_citeproc_rs(
                 &style_xml,
