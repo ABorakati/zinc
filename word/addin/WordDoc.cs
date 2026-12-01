@@ -577,26 +577,31 @@ namespace ZoteroNext.Word
             var sb = new StringBuilder();
             foreach (var o in runs) sb.Append(Json.Str(Json.Obj(o), "t", ""));
             string text = sb.ToString().Replace("\r\n", "\r").Replace('\n', '\r');
+            // Each property read or write below is a call into Word (a slow one from outside Word's process), so objects are
+            // fetched once and reused.
             dynamic res = f.Result;
             res.Text = text;
             res = f.Result;
             int start = (int)res.Start;
             // clear inherited character effects, then apply the runs
-            res.Font.Italic = 0; res.Font.Bold = 0; res.Font.Superscript = 0; res.Font.Subscript = 0; res.Font.SmallCaps = 0;
+            dynamic font = res.Font;
+            font.Italic = 0; font.Bold = 0; font.Superscript = 0; font.Subscript = 0; font.SmallCaps = 0;
             int off = 0;
+            dynamic r = null;
             foreach (var o in runs)
             {
                 var run = Json.Obj(o);
                 string t = Json.Str(run, "t", "").Replace("\r\n", "\r").Replace('\n', '\r');
                 if (t.Length > 0 && (Json.Int(run, "i") + Json.Int(run, "b") + Json.Int(run, "sup") + Json.Int(run, "sub") + Json.Int(run, "sc")) > 0)
                 {
-                    dynamic r = res.Duplicate;
+                    if (r == null) r = res.Duplicate;
                     r.SetRange(start + off, start + off + t.Length);
-                    if (Json.Int(run, "i") == 1) r.Font.Italic = 1;
-                    if (Json.Int(run, "b") == 1) r.Font.Bold = 1;
-                    if (Json.Int(run, "sup") == 1) r.Font.Superscript = 1;
-                    if (Json.Int(run, "sub") == 1) r.Font.Subscript = 1;
-                    if (Json.Int(run, "sc") == 1) r.Font.SmallCaps = 1;
+                    dynamic rf = r.Font;
+                    if (Json.Int(run, "i") == 1) rf.Italic = 1;
+                    if (Json.Int(run, "b") == 1) rf.Bold = 1;
+                    if (Json.Int(run, "sup") == 1) rf.Superscript = 1;
+                    if (Json.Int(run, "sub") == 1) rf.Subscript = 1;
+                    if (Json.Int(run, "sc") == 1) rf.SmallCaps = 1;
                 }
                 off += t.Length;
             }
