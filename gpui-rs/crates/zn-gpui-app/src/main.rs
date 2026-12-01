@@ -110,7 +110,27 @@ fn resolve_default_db_path_in(
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
-    None
+    library_pointer_path(config_dir)
+}
+
+/// The library chosen in earlier Zinc versions, which stored its location in
+/// `<config_dir>/library.json` as `{"path": "..."}` instead of keeping the library in the
+/// default folder. Without this, upgrading opens the sample library instead of the user's own.
+/// A relative path is resolved against `config_dir`. Returns `None` when the file is absent,
+/// unreadable, malformed, or points at a library that no longer exists.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_pointer_path(config_dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(config_dir.join("library.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let path = value.get("path")?.as_str()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let path = config_dir.join(path);
+    if !path.is_file() {
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -511,6 +531,67 @@ mod tests {
         assert_eq!(
             resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
             Some(data_db.to_string_lossy().into_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_default_db_path_follows_library_json_from_earlier_versions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-main-pointer-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp.join("data");
+        let config_dir = tmp.join("config");
+        let elsewhere = tmp.join("elsewhere");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in [&data_dir, &config_dir, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pointer = config_dir.join("library.json");
+        let resolve = || resolve_default_db_path_in(None, false, None, &data_dir, &config_dir);
+
+        // Pointer to a library that does not exist: fall back to no library
+        let chosen = elsewhere.join("library.sqlite");
+        let json = serde_json::json!({ "path": chosen.to_string_lossy() }).to_string();
+        std::fs::write(&pointer, &json).unwrap();
+        assert_eq!(resolve(), None);
+
+        // Pointer to an existing library (absolute path, as earlier versions wrote it)
+        std::fs::write(&chosen, b"").unwrap();
+        assert_eq!(resolve(), Some(chosen.to_string_lossy().into_owned()));
+
+        // Relative path resolves against the config dir
+        std::fs::write(config_dir.join("rel.sqlite"), b"").unwrap();
+        std::fs::write(&pointer, r#"{"path": "rel.sqlite"}"#).unwrap();
+        assert_eq!(
+            resolve(),
+            Some(config_dir.join("rel.sqlite").to_string_lossy().into_owned())
+        );
+
+        // Malformed, empty or wrongly typed pointers are ignored
+        for bad in ["not json", "{}", r#"{"path": ""}"#, r#"{"path": 42}"#] {
+            std::fs::write(&pointer, bad).unwrap();
+            assert_eq!(resolve(), None, "pointer {bad:?}");
+        }
+
+        // A library in the default data dir still wins over the pointer
+        std::fs::write(&pointer, &json).unwrap();
+        let data_db = data_dir.join("library.sqlite");
+        std::fs::write(&data_db, b"").unwrap();
+        assert_eq!(resolve(), Some(data_db.to_string_lossy().into_owned()));
+
+        // Explicit --db and ZN_DB still win over everything
+        assert_eq!(
+            resolve_default_db_path_in(
+                None,
+                false,
+                Some("env.sqlite".into()),
+                &data_dir,
+                &config_dir
+            ),
+            Some("env.sqlite".into())
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

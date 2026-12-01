@@ -10467,6 +10467,7 @@ dependencies = [
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
  "log",
+ "serde_json",
  "zn-cite-runtime",
  "zn-mcp",
  "zn-ui-chrome",

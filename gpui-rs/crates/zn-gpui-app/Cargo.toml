@@ -36,6 +36,7 @@ gpui_platform.workspace = true
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-mcp.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
