@@ -333,6 +333,28 @@ describe("lib.search, lib.items, lib.byUri", () => {
 		});
 	});
 
+	test("cite.document posts to the app's document API and passes its status through", async () => {
+		const core = trackServer(startFakeCore());
+		const methods = createServiceMethods(noopCtx, { defaultApiBase: core.url });
+
+		const open = await methods["cite.document"]!({ action: "", body: { docId: "d", style: "apa", clusters: [["A"], ["B"]] } });
+		expect(open).toEqual({ status: 200, body: expect.objectContaining({ citations: ["(1)", "(2)"] }) });
+		const sent = core.requests.find((r) => r.pathname === "/api/cite/document");
+		expect(sent?.method).toBe("POST");
+		expect((sent?.body as { docId: string }).docId).toBe("d");
+
+		// a 409 is an answer, not an error: the sidebar then sends the whole document again
+		const lost = await methods["cite.document"]!({ action: "update", body: { docId: "d" } });
+		expect(lost).toEqual({ status: 409, body: expect.objectContaining({ code: "session-missing" }) });
+
+		const style = (await methods["cite.document"]!({ action: "style", body: { style: "apa" } })) as { body: { class: string } };
+		expect(style.body.class).toBe("in-text");
+		await expect(methods["cite.document"]!({ action: "../items", body: {} })).rejects.toThrow("unknown citation request");
+
+		const down = createServiceMethods(noopCtx, { defaultApiBase: unusedLocalApiUrl() });
+		await expect(down["cite.document"]!({ action: "", body: {} })).rejects.toBeInstanceOf(ZincUnavailableError);
+	});
+
 	test("lib.* methods throw ZincUnavailableError when Zinc is not running", async () => {
 		const down = createServiceMethods(noopCtx, { defaultApiBase: unusedLocalApiUrl() });
 		await expect(down["lib.search"]!({ limit: 5 })).rejects.toBeInstanceOf(ZincUnavailableError);

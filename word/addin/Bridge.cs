@@ -84,6 +84,7 @@ namespace ZoteroNext.Word
                 case "zn.status": return ZnClient.Status();
                 case "zn.lookup": return ZnClient.Lookup(Json.Str(p, "doi"));
                 case "zn.reveal": return ZnClient.Reveal(Json.Str(p, "key"));
+                case "cite.document": return ZnClient.CiteDocument(Json.Str(p, "action", ""), Json.Get(p, "body"));
                 case "app.openUrl":
                     {
                         var u = Json.Str(p, "url", "");

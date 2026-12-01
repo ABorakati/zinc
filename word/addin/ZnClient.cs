@@ -52,13 +52,9 @@ namespace ZoteroNext.Word
             bool started = false;
             if (!IsUp())
             {
-                var exe = Settings.LauncherPath();
-                if (!File.Exists(exe)) return Json.Map("ok", false, "error", "Zinc is not running and its launcher was not found: " + exe);
-                try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) }); started = true; }
-                catch (Exception e) { return Json.Map("ok", false, "error", "could not start Zinc: " + e.Message); }
-                var until = DateTime.UtcNow.AddSeconds(40);
-                while (DateTime.UtcNow < until && !IsUp(1000)) Thread.Sleep(500);
-                if (!IsUp()) return Json.Map("ok", false, "started", true, "error", "Zinc was started but its API did not answer in time");
+                string err = Start();
+                if (err != null) return Json.Map("ok", false, "started", err.StartsWith("Zinc was started"), "error", err);
+                started = true;
                 Thread.Sleep(1500); // let the window load its page and start polling
             }
             try
@@ -79,6 +75,59 @@ namespace ZoteroNext.Word
             catch (Exception e) { return Json.Map("ok", false, "started", started, "error", e.Message); }
             BringToFront();
             return Json.Map("ok", true, "started", started);
+        }
+
+        /// <summary>Start Zinc and wait up to ~40 s for its API. Null when it answers, else why not.</summary>
+        static string Start()
+        {
+            var exe = Settings.LauncherPath();
+            if (!File.Exists(exe)) return "Zinc is not running and its launcher was not found: " + exe;
+            try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) }); }
+            catch (Exception e) { return "could not start Zinc: " + e.Message; }
+            var until = DateTime.UtcNow.AddSeconds(40);
+            while (DateTime.UtcNow < until && !IsUp(1000)) Thread.Sleep(500);
+            return IsUp() ? null : "Zinc was started but its API did not answer in time";
+        }
+
+        /// <summary>Formatting a whole long document can take a while; nothing else here waits this long.</summary>
+        static readonly HttpClient CiteHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+
+        static readonly HashSet<string> CiteActions = new HashSet<string> { "", "update", "remove", "items", "bibliography", "close", "style" };
+
+        /// <summary>
+        /// The sidebar's citation formatting: one request to Zinc's document API (POST /api/cite/document[/action]), sent from
+        /// here so the sidebar page needs no cross-origin access to the app. Zinc is started when it is not running, as Zotero's
+        /// own plugin needs Zotero. Returns {status, body} (body: the app's JSON answer); throws only when Zinc cannot be reached.
+        /// </summary>
+        public static Dictionary<string, object> CiteDocument(string action, object body)
+        {
+            action = action ?? "";
+            if (!CiteActions.Contains(action)) throw new ArgumentException("unknown citation request: " + action);
+            var url = Settings.ApiBase() + "/api/cite/document" + (action.Length > 0 ? "/" + action : "");
+            var json = Json.Dump(body ?? Json.Map());
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                    using (var r = CiteHttp.PostAsync(url, content).GetAwaiter().GetResult())
+                    {
+                        var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        object parsed = text;
+                        try { if (text.Length > 0) parsed = Json.Parse(text); } catch { }
+                        return Json.Map("status", (int)r.StatusCode, "body", parsed);
+                    }
+                }
+                catch (HttpRequestException) when (attempt == 0 && !IsUp())
+                {
+                    var err = Start();
+                    if (err != null) throw new InvalidOperationException("Citations are formatted by Zinc. " + err);
+                }
+                catch (HttpRequestException e)
+                {
+                    throw new InvalidOperationException("Could not reach Zinc at " + Settings.ApiBase() + " to format citations: " + e.Message);
+                }
+            }
         }
 
         // ---- raise the app window (title "Zinc"; class Zed::Window for the GPUI app, BasicWindowClass for the old one) ---

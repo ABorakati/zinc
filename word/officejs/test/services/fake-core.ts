@@ -513,6 +513,16 @@ export function startFakeCore(opts: FakeCoreOptions = {}) {
 				return json({ lang, xml: localeXml[lang] ?? null });
 			}
 
+			// POST /api/cite/document[/action]: only the answer shapes (formatting itself is covered by the app's own tests)
+			if (url.pathname.startsWith("/api/cite/document") && req.method === "POST") {
+				const action = url.pathname.slice("/api/cite/document".length).replace(/^\//, "");
+				const b = (parsedBody ?? {}) as Record<string, unknown>;
+				if (action === "update") return json({ error: "no citation session for this document", code: "session-missing" }, 409);
+				if (action === "style") return json({ class: "in-text", title: "Fake", hasBibliography: true, numbered: false, locale: "en-US" });
+				const clusters = Array.isArray(b.clusters) ? b.clusters : [];
+				return json({ engine: b.engine ?? "citeproc-js", citations: clusters.map((_, i) => `(${i + 1})`), changes: [], removed: [] });
+			}
+
 			return json({ error: "not found" }, 404);
 		},
 	});

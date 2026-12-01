@@ -1,9 +1,10 @@
 // Non-document bridge methods for the Office.js add-in:
 //   host.info, settings.get, settings.set, lib.search, lib.items, lib.byUri, lib.uriBase,
-//   style.search, style.xml, locale.xml, zn.status, zn.lookup, zn.reveal, app.openUrl.
+//   style.search, style.xml, locale.xml, zn.status, zn.lookup, zn.reveal, cite.document, app.openUrl.
 // Matches the exact parameters and return shapes of word/addin/Bridge.cs.
 
 import type { CreateServiceMethods, HostContext, Methods } from "../contracts";
+import { citeDocument } from "./cite";
 import { type FetchLike, createHttpClient } from "./http";
 import {
 	type CoreLibraryMeta,
@@ -76,6 +77,7 @@ export function createServiceMethods(_ctx: HostContext, opts: ServiceOptions = {
 		"zn.status": async () => znStatus(http),
 		"zn.lookup": async (params = {}) => znLookup(http, params ?? {}),
 		"zn.reveal": async (params = {}) => znReveal(http, params ?? {}),
+		"cite.document": async (params = {}) => citeDocument(http, params ?? {}),
 		"app.openUrl": async (params = {}) => openExternalUrl(params ?? {}, opts.openUrl),
 	};
 }
