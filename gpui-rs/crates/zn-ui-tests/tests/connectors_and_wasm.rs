@@ -587,7 +587,12 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
             .expect("Chicago note formatting");
         assert_eq!(chi_cites.len(), 3);
         assert!(chi_cites[0].contains("Müller") && chi_cites[2].contains("World Health Organization"));
-        assert!(chi_bib.contains("Alpha calibration") && chi_bib.contains("Beta validation"));
+        // the official Chicago style title-cases titles ("Alpha Calibration")
+        let chi_bib_lower = chi_bib.to_lowercase();
+        assert!(
+            chi_bib_lower.contains("alpha calibration") && chi_bib_lower.contains("beta validation"),
+            "both entries in the Chicago bibliography: {chi_bib}"
+        );
     }
 
     // 4. Legacy Zotero Word field payload parsing (`ADDIN ZOTERO_ITEM CSL_CITATION`, `ADDIN ZOTERO_BIBL`,
