@@ -594,3 +594,109 @@ fn style_locale_and_item_lookup_endpoints_the_add_ins_use_answer_in_the_shape_th
     assert!(map.is_object(), "{map}");
     srv.stop();
 }
+
+/// What the Word sidebar sends and reads (word/sidebar/src/cite-client.ts): CSL-JSON items as the
+/// field codes embed them, html output, explicit note numbers, uncited items, and the bibliography
+/// entry by entry with the item ids the bibliography editor needs. Both engines the sidebar offers.
+#[test]
+fn the_word_sidebar_requests_get_entries_with_ids_uncited_items_and_style_facts() {
+    let srv = Server::start("word-cov-sidebar");
+    let csl = |id: &str, family: &str, title: &str| {
+        json!({
+            "id": id, "type": "article-journal", "title": title,
+            "author": [{ "family": family, "given": "Ann" }],
+            "issued": { "date-parts": [[2021]] },
+            "container-title": "Journal of Testing",
+            // a variable Zinc's Zotero-to-CSL mapping does not produce: must reach the engine
+            "event-title": "Kept Conference",
+        })
+    };
+    let items = json!([
+        csl("EMBED001", "Abbott", "First embedded"),
+        csl("EMBED002", "Baker", "Second embedded"),
+        csl("EMBED003", "Carter", "Uncited embedded"),
+    ]);
+
+    let (st, style) = srv.post("/api/cite/document/style", json!({ "style": "vancouver" }));
+    assert_eq!(st, 200, "{style}");
+    assert_eq!(style["class"], "in-text");
+    assert_eq!(style["hasBibliography"], true);
+    assert_eq!(style["numbered"], true);
+    let (st, note) = srv.post(
+        "/api/cite/document/style",
+        json!({ "style": "chicago-note-bibliography", "locale": "de-DE" }),
+    );
+    assert_eq!(st, 200, "{note}");
+    assert_eq!(note["class"], "note");
+    assert_eq!(note["locale"], "de-DE");
+    let (st, unknown) = srv.post("/api/cite/document/style", json!({ "style": "no-such-style-xyz" }));
+    assert_eq!(st, 404, "an unknown style is 404 so the add-in sends its own XML: {unknown}");
+
+    for engine in ["citeproc-js", "citeproc-rs"] {
+        let doc = format!("sidebar-{engine}");
+        let (st, open) = srv.post(
+            "/api/cite/document",
+            json!({
+                "docId": doc, "style": "vancouver", "format": "html", "engine": engine,
+                "items": items,
+                "clusters": [
+                    { "id": "z1", "items": [{ "id": "EMBED001" }], "noteIndex": 0 },
+                    { "id": "z2", "items": [{ "id": "EMBED002", "locator": "12", "label": "page" }], "noteIndex": 0 },
+                ],
+                "uncited": ["EMBED003"],
+                "wantBibliography": true,
+            }),
+        );
+        assert_eq!(st, 200, "{engine}: {open}");
+        assert_eq!(open["engine"], engine, "{open}");
+        let detail = &open["bibliographyDetail"];
+        let entries = detail["entries"].as_array().unwrap_or_else(|| panic!("{engine}: no entries in {open}"));
+        let ids: Vec<Vec<String>> = entries
+            .iter()
+            .map(|e| e["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_owned()).collect())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![vec!["EMBED001".to_owned()], vec!["EMBED002".to_owned()], vec!["EMBED003".to_owned()]],
+            "{engine}: the cited items in order, then the uncited one: {open}"
+        );
+        assert!(entries[2]["html"].as_str().unwrap().contains("Uncited embedded"), "{engine}: {open}");
+        assert!(detail["params"].get("second-field-align").is_some(), "{engine}: {detail}");
+
+        // an edit through the session keeps the entry list coming
+        let (st, upd) = srv.post(
+            "/api/cite/document/update",
+            json!({
+                "docId": doc, "style": "vancouver", "format": "html",
+                "cluster": { "id": "z3", "items": [{ "id": "EMBED003" }], "noteIndex": 0 },
+                "pre": [["z1", 0], ["z2", 0]], "post": [],
+                "items": [csl("EMBED003", "Carter", "Uncited embedded")],
+                "wantBibliography": true,
+            }),
+        );
+        assert_eq!(st, 200, "{engine}: {upd}");
+        assert!(changed_ids(&upd).contains(&"z3".to_owned()), "{engine}: {upd}");
+        assert_eq!(upd["bibliographyDetail"]["entries"].as_array().map(Vec::len), Some(3), "{engine}: {upd}");
+        let (st, bib) = srv.post(
+            "/api/cite/document/bibliography",
+            json!({ "docId": doc, "style": "vancouver", "format": "html" }),
+        );
+        assert_eq!(st, 200, "{engine}: {bib}");
+        assert_eq!(bib["bibliographyDetail"]["entries"].as_array().map(Vec::len), Some(3), "{engine}: {bib}");
+    }
+    srv.stop();
+}
+
+/// Serves the document API on a throwaway library until killed, for running the Word sidebar's
+/// tests against the real app instead of their in-page stand-in:
+///   cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test word_integration_coverage -- --ignored serve_for_word_sidebar_tests --nocapture
+///   (then, in word/sidebar) ZN_CITE_API=<printed url> [ZN_CITE_ENGINE=citeproc-rs] bun test
+#[test]
+#[ignore = "serves until killed; run by hand"]
+fn serve_for_word_sidebar_tests() {
+    let srv = Server::start("word-sidebar-serve");
+    println!("ZN_CITE_API={}", srv.base);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
