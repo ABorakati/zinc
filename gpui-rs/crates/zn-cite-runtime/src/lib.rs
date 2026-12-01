@@ -54,8 +54,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use cite_session::{
-    CiteCluster, CiteClusterItem, CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate,
-    ClusterChange, ClusterRef, session_error_kind,
+    BibliographyDetail, BibliographyEntry, CiteCluster, CiteClusterItem, CiteSessionErrorKind,
+    CiteSessionKey, CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef,
+    session_error_kind,
 };
 pub use csl_convert::zotero_item_to_csl_json;
 #[cfg(not(target_arch = "wasm32"))]
@@ -726,8 +727,8 @@ impl CiteRuntime {
                 .map(|(i, ids)| CiteCluster::from_ids(format!("c{i}"), ids))
                 .collect();
             return self
-                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, &full, format)
-                .map(|(c, b)| (c, b, CiteRuntimeEngine::CiteprocRs));
+                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, &full, &[], format)
+                .map(|(c, b, _)| (c, b, CiteRuntimeEngine::CiteprocRs));
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -973,16 +974,17 @@ impl CiteRuntime {
     }
 
     /// Formats whole-document clusters with citeproc-rs, honouring locators, labels, prefixes,
-    /// suffixes, suppress-author / author-only and explicit note numbers (as the citeproc-js
-    /// session path does).
+    /// suffixes, suppress-author / author-only, explicit note numbers and uncited items (as the
+    /// citeproc-js session path does). Also returns the bibliography entry by entry.
     pub(crate) fn format_document_citeproc_rs(
         &self,
         style_xml: &str,
         lang: &str,
         csl_items: Vec<Value>,
         clusters: &[CiteCluster],
+        uncited: &[String],
         format: CiteOutputFormat,
-    ) -> Result<(Vec<String>, String)> {
+    ) -> Result<(Vec<String>, String, Option<cite_session::BibliographyDetail>)> {
         let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
         for (idx, mut item) in csl_items.into_iter().enumerate() {
             let id = item
@@ -1024,9 +1026,13 @@ impl CiteRuntime {
             style_xml: style_xml.to_owned(),
             locales: self.styles.all_locales_map(),
             lang: lang.to_owned(),
+            uncited: uncited
+                .iter()
+                .filter(|id| items_map.contains_key(id.as_str()))
+                .cloned()
+                .collect(),
             citations: citations_input,
             items: items_map,
-            uncited: Vec::new(),
             want_bibliography: true,
         }))?
         .map_err(|e| anyhow!("citeproc-rs document formatting failed: {e}"))?;
@@ -1045,6 +1051,30 @@ impl CiteRuntime {
             })
             .collect();
 
+        let detail = resp.bibliography.as_ref().map(|bib| {
+            let entries = bib
+                .entries
+                .iter()
+                .map(|e| cite_session::BibliographyEntry {
+                    ids: e.ids.clone(),
+                    html: match format {
+                        CiteOutputFormat::Html => e.html.trim().to_owned(),
+                        CiteOutputFormat::Text => html_to_plain_text(&e.html),
+                    },
+                })
+                .collect();
+            let p = &bib.params;
+            cite_session::BibliographyDetail {
+                entries,
+                params: serde_json::json!({
+                    "hangingindent": p.hangingindent,
+                    "second-field-align": p.second_field_align,
+                    "linespacing": p.linespacing,
+                    "entryspacing": p.entryspacing,
+                    "maxoffset": p.maxoffset,
+                }),
+            }
+        });
         let bibliography = match resp.bibliography {
             Some(bib) if !bib.entries.is_empty() => match format {
                 CiteOutputFormat::Html => {
@@ -1066,7 +1096,7 @@ impl CiteRuntime {
             _ => String::new(),
         };
 
-        Ok((formatted_clusters, bibliography))
+        Ok((formatted_clusters, bibliography, detail))
     }
 
     fn format_items_hayagriva(

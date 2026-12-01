@@ -4,10 +4,13 @@
 // before each field decides adjacency), and simulates doc.insert (cursor, placement footnote/endnote, `after` another
 // field), doc.convert (inline / footnote / endnote), doc.unlink and doc.delete the way WordDoc.cs does.
 import type { ZoteroItemData } from "../../../core/src/api-types";
+import { type CiteTransport, httpCiteTransport } from "./cite-client";
 import type { Host } from "./host";
 
 export interface MockOptions {
 	items?: ZoteroItemData[];
+	/** Where citations are formatted (the "cite.document" host call). Default: a Zinc running on this computer. */
+	cite?: CiteTransport;
 	/** style id -> CSL xml (default: fetches /mock/styles/<id>.csl, served by dev.ts) */
 	styleXml?: (id: string) => Promise<string>;
 	localeXml?: (lang: string) => Promise<string | null>;
@@ -91,6 +94,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 	calls: string[];
 } {
 	const items = opts.items ?? SAMPLE_ITEMS;
+	const cite = opts.cite ?? httpCiteTransport("http://127.0.0.1:23120");
 	const handlers = new Map<string, ((d: any) => void)[]>();
 	// fields are kept in document order (main text, notes interleaved as Word's reference marks would place them); `idx` counts per story like Word's Fields collection
 	const fields: MockField[] = [];
@@ -187,6 +191,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 			lang: p.lang,
 			xml: await (opts.localeXml ?? ((l) => fetchText(`/mock/locales/locales-${l}.xml`).catch(() => null)))(p.lang),
 		}),
+		"cite.document": (p) => cite(String(p.action ?? ""), (p.body ?? {}) as Record<string, unknown>),
 		"zn.status": () => ({ up: false }),
 		"zn.reveal": () => ({ ok: false, error: "preview mode" }),
 		"zn.lookup": () => null,

@@ -2,6 +2,7 @@
 // papers and a pretend document that the parent page draws (website/src/pages/demo.astro). Imported by demo.ts before main.ts, so
 // main() picks up this host (globalThis.__znHost). Citations go where the parent page put the caret (setCursor), as in Word.
 import type { ZoteroItemData } from "../../../core/src/api-types";
+import { createLocalCite } from "./local-cite";
 import { createMockHost } from "./mockhost";
 
 const a = (...names: string[]) =>
@@ -154,14 +155,20 @@ export const DEMO_ITEMS: ZoteroItemData[] = [
 export const DEMO_BODY =
 	"Deep learning has changed how medical images are read. Convolutional networks now match specialists at grading diabetic retinopathy and at classifying skin lesions, and transformer models have since reshaped language tasks. Reporting standards still apply: trials of these tools should follow CONSORT, and prediction models should follow TRIPOD.";
 
+const demoStyleXml = (id: string) =>
+	fetch(`styles/${id}.csl`).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`style ${id}: HTTP ${r.status}`))));
+const demoLocaleXml = (lang: string) =>
+	fetch(`locales/locales-${lang}.xml`)
+		.then((r) => (r.ok ? r.text() : null))
+		.catch(() => null);
+
 const host = createMockHost({
 	items: DEMO_ITEMS,
 	body: DEMO_BODY,
-	styleXml: (id) => fetch(`styles/${id}.csl`).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`style ${id}: HTTP ${r.status}`)))),
-	localeXml: (lang) =>
-		fetch(`locales/locales-${lang}.xml`)
-			.then((r) => (r.ok ? r.text() : null))
-			.catch(() => null),
+	styleXml: demoStyleXml,
+	localeXml: demoLocaleXml,
+	// no Zinc behind a web page: an in-page stand-in for its citation API formats the demo's citations
+	cite: createLocalCite({ styleXml: demoStyleXml, localeXml: demoLocaleXml }),
 });
 
 // the caret in the pretend document: the end of the first sentence until the visitor clicks elsewhere

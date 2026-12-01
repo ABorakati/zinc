@@ -516,6 +516,23 @@ pub fn zotero_item_to_csl_json(item: &Value) -> Value {
         return json!({ "id": "item-0", "type": "document" });
     };
 
+    // Already CSL-JSON (a word processor's embedded `itemData`): give it to the engine as it is,
+    // the way Zotero does, so variables this conversion does not know are kept.
+    if !root.contains_key("itemType")
+        && !root.contains_key("creators")
+        && !root.contains_key("data")
+        && str_val(root.get("type")).is_some_and(|t| is_valid_csl_type(&t))
+    {
+        let mut out = root.clone();
+        let id = match root.get("id") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => str_val(root.get("key")).unwrap_or_else(|| "item-0".to_owned()),
+        };
+        out.insert("id".to_owned(), Value::String(id));
+        return Value::Object(out);
+    }
+
     // Support both flat Zotero `data` objects and `{ key, data: { ... } }` envelopes.
     let (obj, envelope_key) = match root.get("data").and_then(Value::as_object) {
         Some(data_obj) if !root.contains_key("itemType") && !root.contains_key("type") => {

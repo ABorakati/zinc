@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { App, plainReference, stripNumberLabel, tidyLabel } from "../src/app";
 import { escapeHtml, metaLine, noteChips, popupHeight, runsToHtml, targetFromCursor } from "../src/cited";
-import { SAMPLE_ITEMS, createMockHost } from "../src/mockhost";
+import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
 const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");

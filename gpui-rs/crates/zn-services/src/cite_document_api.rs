@@ -8,6 +8,12 @@
 //! - `POST /api/cite/document/items`        item data changed: `{items | itemKeys}`
 //! - `POST /api/cite/document/bibliography` the document's bibliography
 //! - `POST /api/cite/document/close`
+//! - `POST /api/cite/document/style`        `{style, locale?}`: class (note / in-text), title,
+//!   bibliography or not, numbered or not, and the locale a session runs with (no session)
+//!
+//! With `wantBibliography`, answers carry `bibliography` (one string) and, for citeproc-js and
+//! citeproc-rs, `bibliographyDetail: {entries: [{ids, html}], params}` (each entry's item ids and
+//! the style's layout settings) for word processors' bibliography editors.
 //!
 //! Every request names its session with `docId`, `style`, `locale` and `format` (the same four
 //! values as when it was opened). Items come inline (`items`: Zotero or CSL-JSON, `id`/`key` =
@@ -58,10 +64,18 @@ pub(crate) fn handle_cite_document_api(
         "remove" => remove(rt, &body),
         "items" => items_changed(db, rt, &body),
         "bibliography" => with_key(&body, true, |key| {
-            rt.session_bibliography(&key)
-                .map(|b| json_resp(200, &json!({ "bibliography": b })))
-                .unwrap_or_else(|e| session_err(&e))
+            match (
+                rt.session_bibliography(&key),
+                rt.session_bibliography_detail(&key),
+            ) {
+                (Ok(b), Ok(d)) => json_resp(
+                    200,
+                    &json!({ "bibliography": b, "bibliographyDetail": d }),
+                ),
+                (Err(e), _) | (_, Err(e)) => session_err(&e),
+            }
         }),
+        "style" => style(rt, &body),
         "close" => with_key(&body, true, |key| {
             json_resp(200, &json!({ "closed": rt.session_close(&key) }))
         }),
@@ -247,6 +261,19 @@ fn update_json(u: &CiteSessionUpdate) -> Value {
         m.insert("engine".to_owned(), Value::String(engine.to_owned()));
     }
     v
+}
+
+/// `{style, locale?}` -> the style's class (note / in-text), title, whether it has a
+/// bibliography, and the locale a session with it runs with.
+fn style(rt: &CiteRuntime, body: &Value) -> ApiResponse {
+    let id = str_field(body, "style").unwrap_or("apa");
+    match rt.style_summary(id, str_field(body, "locale")) {
+        Ok(s) => json_resp(200, &serde_json::to_value(s).unwrap_or_else(|_| json!({}))),
+        Err(e) => json_resp(
+            404,
+            &json!({ "error": format!("{e:#}"), "code": "unknown-style" }),
+        ),
+    }
 }
 
 fn full(db: &dyn SqlBackend, rt: &CiteRuntime, body: &Value) -> ApiResponse {

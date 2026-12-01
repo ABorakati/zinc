@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Host } from "../src/host";
-import { createMockHost, type MockOptions } from "../src/mockhost";
+import { createMockHost, type MockOptions } from "./mock";
 
 /** LibreOffice's program folder (soffice.exe and its bundled python.exe): ZN_LO_PROGRAM. */
 export const LO_PROGRAM = process.env.ZN_LO_PROGRAM ?? "";

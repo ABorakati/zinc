@@ -151,6 +151,24 @@ pub struct ClusterChange {
     pub text: String,
 }
 
+/// One bibliography entry: the item ids it shows (several for a collapsed entry) and its text in
+/// the session's output format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BibliographyEntry {
+    pub ids: Vec<String>,
+    pub html: String,
+}
+
+/// The bibliography entry by entry, with the style's layout settings as citeproc-js reports them
+/// (`hangingindent`, `second-field-align`, `linespacing`, `entryspacing`, `maxoffset`): what a
+/// word processor needs for the bibliography editor and the Bibliography paragraph style.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BibliographyDetail {
+    pub entries: Vec<BibliographyEntry>,
+    #[serde(default)]
+    pub params: Value,
+}
+
 /// Result of a session operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,11 +184,90 @@ pub struct CiteSessionUpdate {
     /// Present when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bibliography: Option<String>,
+    /// The same bibliography entry by entry, when requested and the engine reports entries
+    /// (citeproc-js and citeproc-rs do; Hayagriva does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bibliography_detail: Option<BibliographyDetail>,
     /// The engine re-formatted the whole document (an edit citeproc-js cannot apply
     /// incrementally, changed item data, or a backend without incremental support).
     pub rebuilt: bool,
     /// Clusters in the document after the update.
     pub citation_count: usize,
+}
+
+/// What a word processor needs to know about a style before it formats anything: whether
+/// citations go in notes, whether there is a bibliography, and the locale it will run with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiteStyleSummary {
+    /// `"note"` or `"in-text"` (of the independent style a dependent one points to).
+    pub class: String,
+    pub title: String,
+    pub has_bibliography: bool,
+    /// The style numbers its citations (`citation-number`).
+    pub numbered: bool,
+    /// The style's own default locale (a dependent style's, else its parent's), if any.
+    pub default_locale: Option<String>,
+    /// The locale a session with this style and the requested locale runs with.
+    pub locale: String,
+}
+
+fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let start = xml.find(&format!("<{tag}"))?;
+    let end = start + xml[start..].find('>')?;
+    let head = &xml[start..end];
+    let pat = format!("{attr}=\"");
+    let at = head.find(&pat)? + pat.len();
+    let len = head[at..].find('"')?;
+    Some(head[at..at + len].to_owned())
+}
+
+fn xml_title(xml: &str) -> Option<String> {
+    let info = xml.find("<info")?;
+    let rest = &xml[info..];
+    let open = rest.find("<title")?;
+    let body = &rest[open..];
+    let gt = body.find('>')?;
+    let close = body.find("</title>")?;
+    (gt < close).then(|| {
+        body[gt + 1..close]
+            .trim()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    })
+}
+
+impl CiteRuntime {
+    /// Class, title, bibliography and locale of a style (an id, or raw CSL XML), resolved the
+    /// way a document session resolves it (a dependent style runs as its independent parent).
+    pub fn style_summary(&self, style_id: &str, locale: Option<&str>) -> Result<CiteStyleSummary> {
+        let (xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let style_tag_default = xml_attr(&xml, "style", "default-locale");
+        let class = match xml_attr(&xml, "style", "class").as_deref() {
+            Some("note") => "note",
+            _ => "in-text",
+        };
+        let locale = locale
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_locale.clone());
+        Ok(CiteStyleSummary {
+            class: class.to_owned(),
+            title: xml_title(&xml).unwrap_or_else(|| style_id.to_owned()),
+            has_bibliography: xml.contains("<bibliography"),
+            numbered: xml.contains("citation-number"),
+            default_locale: if style_tag_default.is_some() || default_locale != "en-US" {
+                Some(default_locale)
+            } else {
+                None
+            },
+            locale,
+        })
+    }
 }
 
 /// Why a session request was refused.
@@ -216,6 +313,8 @@ pub(crate) struct JsSessionOut {
     #[serde(default)]
     pub bibliography: Option<String>,
     #[serde(default)]
+    pub bibliography_detail: Option<BibliographyDetail>,
+    #[serde(default)]
     pub rebuilt: bool,
     #[serde(default)]
     pub citation_count: usize,
@@ -229,6 +328,7 @@ impl JsSessionOut {
             removed: self.removed,
             citations: self.citations,
             bibliography: self.bibliography,
+            bibliography_detail: self.bibliography_detail,
             rebuilt: self.rebuilt,
             citation_count: self.citation_count,
         }
@@ -241,8 +341,11 @@ struct FullSession {
     engine: CiteRuntimeEngine,
     items: Vec<Value>,
     clusters: Vec<CiteCluster>,
+    /// Item ids listed in the bibliography without being cited.
+    uncited: Vec<String>,
     texts: HashMap<String, String>,
     bibliography: String,
+    bibliography_detail: Option<BibliographyDetail>,
 }
 
 #[derive(Debug, Clone)]
@@ -455,8 +558,10 @@ impl CiteRuntime {
             engine,
             items: items.to_vec(),
             clusters: Vec::new(),
+            uncited: uncited.to_vec(),
             texts: HashMap::new(),
             bibliography: String::new(),
+            bibliography_detail: None,
         };
         let mut seen = HashSet::new();
         for c in clusters {
@@ -637,6 +742,17 @@ impl CiteRuntime {
         }
     }
 
+    /// The document's bibliography entry by entry (`None` when the engine reports no entries).
+    pub fn session_bibliography_detail(&self, key: &CiteSessionKey) -> Result<Option<BibliographyDetail>> {
+        let skey = key.as_string();
+        match self.sessions.touch(&skey).ok_or_else(missing)? {
+            Backend::Js => Ok(self
+                .js_op(&skey, "bibliography", &json!({ "key": skey }))?
+                .bibliography_detail),
+            Backend::Full(s) => Ok(lock_full(&s).bibliography_detail.clone()),
+        }
+    }
+
     /// Every cluster's current `(id, text)` in document order.
     pub fn session_citations(&self, key: &CiteSessionKey) -> Result<Vec<(String, String)>> {
         let skey = key.as_string();
@@ -720,23 +836,31 @@ impl CiteRuntime {
             .iter()
             .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
             .collect();
-        let (texts, bibliography, engine_used) = if s.engine == CiteRuntimeEngine::CiteprocRs {
-            // Keep locators, prefixes, suffixes, suppress-author and note numbers (a bare id
-            // list would drop them).
+        let (texts, bibliography, detail, engine_used) = if s.engine == CiteRuntimeEngine::CiteprocRs
+        {
+            // Keep locators, prefixes, suffixes, suppress-author, note numbers and uncited items
+            // (a bare id list would drop them).
             let (style_xml, default_locale) = self.styles.resolve_style(&key.style_id)?;
             let lang = key.locale.clone().unwrap_or(default_locale);
             let csl: Vec<Value> = s.items.iter().map(zotero_item_to_csl_json).collect();
-            let (t, b) =
-                self.format_document_citeproc_rs(&style_xml, &lang, csl, &s.clusters, key.format)?;
-            (t, b, CiteRuntimeEngine::CiteprocRs)
+            let (t, b, d) = self.format_document_citeproc_rs(
+                &style_xml,
+                &lang,
+                csl,
+                &s.clusters,
+                &s.uncited,
+                key.format,
+            )?;
+            (t, b, d, CiteRuntimeEngine::CiteprocRs)
         } else {
-            self.format_document_with_engine(
+            let (t, b, e) = self.format_document_with_engine(
                 s.engine,
                 &key.style_id,
                 &s.items,
                 &id_lists,
                 key.format,
-            )?
+            )?;
+            (t, b, None, e)
         };
         let mut changes = Vec::new();
         let mut next = HashMap::with_capacity(texts.len());
@@ -752,12 +876,18 @@ impl CiteRuntime {
         }
         s.texts = next;
         s.bibliography = bibliography;
+        s.bibliography_detail = detail;
         Ok(CiteSessionUpdate {
             engine_used,
             changes,
             removed,
             citations: None,
             bibliography: want_bibliography.then(|| s.bibliography.clone()),
+            bibliography_detail: if want_bibliography {
+                s.bibliography_detail.clone()
+            } else {
+                None
+            },
             rebuilt: true,
             citation_count: s.clusters.len(),
         })

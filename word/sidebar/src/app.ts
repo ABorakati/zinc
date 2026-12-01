@@ -13,7 +13,15 @@
 // Not implemented: storing citations as bookmarks (the fieldType pref is kept as is), journal abbreviations (the pref is kept).
 import type { ZoteroItemData } from "../../../core/src/api-types";
 import { parseQuery } from "../../../core/src/search";
-import { CslFormatter, type DocCitation, type DocCitationItem, type FormatResult, type StyleSource, libraryItemToCsl } from "./csl";
+import {
+	AppFormatter,
+	type CiteEngineName,
+	type CiteTransport,
+	type DocCitation,
+	type DocCitationItem,
+	type FormatResult,
+	libraryItemToCsl,
+} from "./csl";
 import {
 	type BibliographyData,
 	type CitationData,
@@ -207,6 +215,12 @@ const DEFAULT_STYLE = "vancouver";
 
 // ---------------------------------------------------------------- helpers
 
+/** The "citeEngine" setting ("citeproc-js" or "citeproc-rs"); anything else leaves the default. */
+export function citeEngineSetting(settings: Record<string, unknown> | undefined): CiteEngineName | undefined {
+	const v = settings?.citeEngine;
+	return v === "citeproc-js" || v === "citeproc-rs" ? v : undefined;
+}
+
 export function authorsOf(csl: CslItem, max = 6): string {
 	const list = (csl.author as { family?: string; given?: string; literal?: string }[] | undefined) ?? [];
 	const names = list.map(
@@ -270,14 +284,16 @@ export function buildSearchArgs(q: string, limit = 30): { match?: string; doi?: 
 
 export class App {
 	info: HostInfo | null = null;
-	private formatters = new Map<string, Promise<CslFormatter>>();
-	readonly styles: StyleSource;
+	private formatters = new Map<string, Promise<AppFormatter>>();
+	/** Citations are formatted by Zinc: each request goes through the host to the app's document API. */
+	readonly cite: CiteTransport;
+	/** Which of the app's engines formats this sidebar's documents (the "citeEngine" setting, else citeproc-js). */
+	engine: CiteEngineName | undefined;
+	/** Names this sidebar's documents in the app's sessions (one app serves every Word window). */
+	private readonly instance = Math.random().toString(36).slice(2, 10);
 
 	constructor(readonly host: Host) {
-		this.styles = {
-			styleXml: async (id) => (await host.call<{ xml: string }>("style.xml", { id })).xml,
-			localeXml: async (lang) => (await host.call<{ xml: string | null }>("locale.xml", { lang })).xml,
-		};
+		this.cite = (action, body) => host.call("cite.document", { action, body });
 	}
 
 	/** `light`: skip the probe of a running zotero-next app (the agent API never needs it). */
@@ -307,11 +323,16 @@ export class App {
 		if (this.info) this.info.settings = { ...this.info.settings, style, locale };
 	}
 
-	formatter(styleId: string, locale: string): Promise<CslFormatter> {
-		const k = `${styleId}|${locale}`;
+	formatter(styleId: string, locale: string): Promise<AppFormatter> {
+		const engine = this.engine ?? citeEngineSetting(this.info?.settings);
+		const k = `${styleId}|${locale}|${engine ?? ""}`;
 		let f = this.formatters.get(k);
 		if (!f) {
-			f = CslFormatter.create(this.styles, styleId, locale || undefined);
+			f = AppFormatter.create(this.cite, styleId, locale, {
+				...(engine ? { engine } : {}),
+				// a style the app does not have: the add-in's copy, sent as XML
+				styleXml: async (id) => (await this.host.call<{ xml: string }>("style.xml", { id })).xml,
+			});
 			f.catch(() => this.formatters.delete(k));
 			this.formatters.set(k, f);
 		}
@@ -514,32 +535,27 @@ export class App {
 		if (!parsed || parsed.kind !== "item") return null;
 		const data = parsed.data;
 		const res = await this.resolveAll(data.citationItems);
-		let fmt: CslFormatter | null = null;
+		// every cited item's reference from one request: the items as uncited, so each gets its own bibliography entry
+		const refs = new Map<string, Run[]>();
 		try {
 			const prefs = (await this.docState()).prefs;
 			const d = this.defaults;
-			fmt = await this.formatter(prefs ? styleUrlToId(prefs.styleId) : d.style, prefs ? prefs.locale : d.locale);
+			const fmt = await this.formatter(prefs ? styleUrlToId(prefs.styleId) : d.style, prefs ? prefs.locale : d.locale);
+			const cslById = new Map<string, CslItem>();
+			for (const r of res.values()) cslById.set(r.cslId, r.csl);
+			if (cslById.size) {
+				const out = await fmt.format([], cslById, [...cslById.keys()], true);
+				for (const e of out.bibliography?.all ?? []) if (e.ids.length === 1 && e.defaultRuns.length) refs.set(e.ids[0]!, e.defaultRuns);
+			}
 		} catch {
-			fmt = null; // no style available: fall back to a plain reference
+			// no style, or Zinc not running: a plain reference instead
 		}
 		const items: PopupItemView[] = data.citationItems.map((ci) => {
 			const r = res.get(ci);
 			const view = viewOfCitationItem(ci, r);
 			let reference: Run[] = [];
-			if (r && fmt) {
-				try {
-					const out = fmt.format(
-						[{ citationID: "popup", noteIndex: 0, items: [{ id: r.cslId }] }],
-						new Map([[r.cslId, r.csl]]),
-						[],
-						true,
-					);
-					const entry = out.bibliography?.runs;
-					if (entry?.length) reference = stripNumberLabel(entry);
-				} catch {
-					reference = [];
-				}
-			}
+			const entry = r ? refs.get(r.cslId) : undefined;
+			if (entry?.length) reference = stripNumberLabel(entry);
 			if (!reference.length && (r || ci.itemData)) reference = [{ t: plainReference(view) }];
 			return { ...view, reference, missing: !r, cslId: r?.cslId ?? guessCslId(ci) };
 		});
@@ -625,7 +641,7 @@ export class App {
 	 */
 	private async previewCitation(
 		data: CitationData,
-		fmt: CslFormatter,
+		fmt: AppFormatter,
 	): Promise<{ runs: Run[]; plain: string; rtf: string; noteIndex: number }> {
 		const res = await this.resolveAll(data.citationItems);
 		const cslById = new Map<string, CslItem>();
@@ -638,7 +654,7 @@ export class App {
 				const r = res.get(ci);
 				return r ? [docCitationItem(ci, r)] : [];
 			});
-			const out = fmt.format([{ citationID: "preview", noteIndex, items, unsorted: data.properties.unsorted }], cslById, [], false);
+			const out = await fmt.format([{ citationID: "preview", noteIndex, items, unsorted: data.properties.unsorted }], cslById, [], false);
 			runs = out.citations.get("preview")?.runs ?? [{ t: "(missing item)" }];
 		}
 		return { runs, plain: runsToPlain(runs), rtf: runsToRtf(runs), noteIndex };
@@ -1022,13 +1038,19 @@ export class App {
 		const cslById = new Map<string, CslItem>();
 		for (const r of resolved.values()) cslById.set(r.cslId, r.csl);
 
-		// citations in document order; the engine id is made unique so copy-pasted fields (same citationID) stay independent
+		// citations in document order; the engine id is made unique so copy-pasted fields (same citationID) stay independent.
+		// It is the citationID itself for its first field, so an inserted or deleted citation leaves the others' ids alone
+		// (the app then reformats only what changed).
 		const docCitations: DocCitation[] = [];
 		const engineIds: string[] = [];
+		const seenIds = new Map<string, number>();
 		let ordinal = 0;
 		for (const f of items) {
 			ordinal++;
-			const eid = `${f.parsed.data.citationID}~${ordinal}`;
+			const cid = String(f.parsed.data.citationID);
+			const copies = seenIds.get(cid) ?? 0;
+			seenIds.set(cid, copies + 1);
+			const eid = copies === 0 ? cid : `${cid}~${copies}`;
 			engineIds.push(eid);
 			docCitations.push({
 				citationID: eid,
@@ -1094,8 +1116,13 @@ export class App {
 				if (id && runs.length) custom.set(id, runs);
 			}
 		}
-		// formatDocument keeps the citeproc engine between refreshes of this document (one sidebar = one document)
-		const out = fmt.formatDocument(docCitations, cslById, uncitedIds, opts.wantBib ?? bibls.length > 0, { omitted, custom });
+		// the app keeps the document's engine between refreshes, so the next one sends only what changed. The probe pass of
+		// the popup labels is a document of its own, so it does not upset the real one's session.
+		const docId = `${this.instance}:${st.fullName ?? st.name ?? "document"}${opts.probes ? "#labels" : ""}`;
+		const out = await fmt.formatDocument(docId, docCitations, cslById, uncitedIds, opts.wantBib ?? bibls.length > 0, {
+			omitted,
+			custom,
+		});
 		return { ...base, resolved, docCitations, engineIds, probeIds, fmt, out, cslUris, uncitedIds: new Set(uncitedIds) };
 	}
 
@@ -1383,7 +1410,7 @@ interface DocFormat {
 	cslUris: Map<string, string[]>;
 	/** CSL ids listed as uncited in the bibliography field(s) */
 	uncitedIds: Set<string>;
-	fmt: CslFormatter | null;
+	fmt: AppFormatter | null;
 	out: FormatResult | null;
 }
 

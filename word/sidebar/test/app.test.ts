@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { App, buildSearchArgs, changesFromEntries } from "../src/app";
 import { buildItemCode, isHandEdited, parseFieldCode, parsePrefsXml, uriToKey } from "../src/fields";
-import { SAMPLE_ITEMS, createMockHost } from "../src/mockhost";
+import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
 const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");

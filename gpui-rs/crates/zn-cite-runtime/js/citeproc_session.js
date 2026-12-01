@@ -199,19 +199,42 @@
         return { changes, removed: removed || [] };
     }
 
-    function bibString(s) {
-        if (s.cited === 0 && !s.uncited.length) return "";
+    // The bibliography as one string, and entry by entry with the item ids of each entry and the
+    // style's layout settings (what a word processor needs for its bibliography editor and the
+    // Bibliography paragraph style). detail is null when the style has no bibliography.
+    function bibOut(s) {
+        if (s.cited === 0 && !s.uncited.length) return { text: "", detail: { entries: [], params: {} } };
         const bib = s.engine.makeBibliography();
-        if (!bib) return "";
+        if (!bib) return { text: "", detail: null };
         const params = bib[0] || {};
         const entries = bib[1] || [];
-        return ((params.bibstart || "") + entries.join("") + (params.bibend || "")).trim();
+        const ids = Array.isArray(params.entry_ids) ? params.entry_ids : [];
+        return {
+            text: ((params.bibstart || "") + entries.join("") + (params.bibend || "")).trim(),
+            detail: {
+                entries: entries.map((html, i) => ({
+                    ids: (Array.isArray(ids[i]) ? ids[i] : []).map(String),
+                    html: String(html),
+                })),
+                params: {
+                    hangingindent: !!params.hangingindent,
+                    "second-field-align": params["second-field-align"] || false,
+                    linespacing: params.linespacing,
+                    entryspacing: params.entryspacing,
+                    maxoffset: params.maxoffset,
+                },
+            },
+        };
     }
 
     function finish(s, out, a) {
         s.cited = countValid(s);
         out.citationCount = s.order.length;
-        if (a.wantBibliography) out.bibliography = bibString(s);
+        if (a.wantBibliography) {
+            const b = bibOut(s);
+            out.bibliography = b.text;
+            out.bibliographyDetail = b.detail;
+        }
         return out;
     }
 
@@ -454,7 +477,8 @@
         bibliography(a) {
             const s = getSession(a.key);
             s.cited = countValid(s);
-            return { bibliography: bibString(s), citationCount: s.order.length };
+            const b = bibOut(s);
+            return { bibliography: b.text, bibliographyDetail: b.detail, citationCount: s.order.length };
         },
 
         // {key}: every cluster's current text in document order.

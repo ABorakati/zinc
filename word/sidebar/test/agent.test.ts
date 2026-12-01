@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent, HANDLER_NAMES, TOOL_DEFS, validate } from "../src/agent";
 import { parseFieldCode, parsePrefsXml } from "../src/fields";
-import { SAMPLE_ITEMS, createMockHost } from "../src/mockhost";
+import { SAMPLE_ITEMS, createMockHost } from "./mock";
 import type { Host } from "../src/host";
 
 const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
