@@ -45,7 +45,8 @@ export function httpCiteTransport(
 
 /** Which of the app's engines formats: citeproc-js (Zotero's own engine) or citeproc-rs. */
 export type CiteEngineName = "citeproc-js" | "citeproc-rs";
-export const DEFAULT_CITE_ENGINE: CiteEngineName = "citeproc-js";
+/** citeproc-rs, as in the app: faster, and the same output for almost every style (see docs/design/word-formatting-through-zinc.md). */
+export const DEFAULT_CITE_ENGINE: CiteEngineName = "citeproc-rs";
 
 export interface ResolvedStyle {
 	xclass: "note" | "in-text";

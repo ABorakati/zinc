@@ -52,7 +52,7 @@ Formatting now needs the app, as Zotero's plugin needs Zotero.
 
 ## Choosing the engine
 
-The sidebar sends `engine` when it opens a document. The default is citeproc-js. A `citeEngine` setting of `"citeproc-rs"` picks the other; both add-ins now let the sidebar save that setting. There is no control for it in the sidebar's settings panel yet.
+The sidebar sends `engine` when it opens a document. The default is citeproc-rs, chosen by the user (2026-12-01) to match the app, where it is also the default. A `citeEngine` setting of `"citeproc-js"` picks Zotero's own engine instead; both add-ins let the sidebar save that setting. There is no control for it in the sidebar's settings panel yet.
 
 ## Parity
 
@@ -69,13 +69,13 @@ The 88 skipped tests are the ones that need real Word or LibreOffice.
 - **The runs really used the app.** A control run against a closed port fails every formatting test with "Cannot reach Zinc". A direct request with each engine name came back from that engine.
 - **Small edits take the small path.** In an editing session (four inserts, two refreshes), the first insert re-opens the document. Each later insert sends one `update`. A refresh with nothing changed sends nothing. The output was the same with both engines.
 
-Both engines pass. **The default stays citeproc-js**, for three reasons:
+Both engines pass. **The default is citeproc-rs, by the user's choice.** Points to keep in mind:
 
-1. It is Zotero's own engine, so a document goes back and forth with Zotero without its citations changing.
-2. In the app it keeps an engine per document and updates it incrementally. citeproc-rs re-formats the whole document on every edit. That is still faster for typical documents, but about twice as slow for very large bibliographies (1,000-item APA: 14 s against 7 s in `zinc-cite-bench`).
+1. citeproc-js is Zotero's own engine, so with it a document goes back and forth with Zotero without its citations changing. citeproc-rs matches it for almost every style; the known differences are listed in the parity report (`zn-cite-runtime/tests/citeproc_parity.rs`).
+2. citeproc-js keeps an engine per document and updates it incrementally; citeproc-rs re-formats the whole document on every edit. That is still much faster for Word documents (`zinc-cite-bench`, APA: a 200-citation refresh 0.35 s against 1.8–3.5 s). Large bibliographies were about twice as slow (1,000-item APA: 14 s against 7 s). After the disambiguation speed-up in the citeproc-rs fork and formatting a citation and its bibliography with one engine, a 1,000-item citation plus bibliography is 13.5 s against 9.3 s (1.45×), and a 1,000-citation document with its bibliography is 1.0 s against 8.5 s.
 3. The suite covers the add-in's behaviour, not a corpus of styles.
 
-Switching the default is one constant (`DEFAULT_CITE_ENGINE` in `cite-client.ts`). It is worth doing once citeproc-rs matches on a style corpus and on large bibliographies.
+The default is one constant (`DEFAULT_CITE_ENGINE` in `cite-client.ts`).
 
 ## Testing
 
