@@ -61,7 +61,9 @@ const isPlainObject = (v: unknown): v is Record<string, any> => typeof v === "ob
 
 /** Parse the text of a Word field code (with or without the surrounding spaces). Null when it is not a Zotero field or the JSON is bad. */
 export function parseFieldCode(code: string): ParsedField {
-	const c = code.trim();
+	// Word adds its own switches after the data when a field is edited or copied in Word (`\* MERGEFORMAT`,
+	// `\* CHARFORMAT`); Zotero ignores them, so they are dropped before the JSON is read.
+	const c = code.trim().replace(/(?:\s*\\[*#@!]\s*[A-Za-z]+)+\s*$/, "");
 	let m = /^ADDIN\s+ZOTERO_ITEM\b\s*(?:CSL_CITATION\s*)?([\s\S]*)$/.exec(c);
 	if (m) {
 		try {

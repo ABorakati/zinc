@@ -55,6 +55,18 @@ describe("field codes", () => {
 		expect(p && p.kind === "item" && p.data.citationItems[0]!.uris[0]).toContain("local/abc12345");
 	});
 
+	test("reads citation and bibliography fields that Word gave a trailing \\* MERGEFORMAT switch", () => {
+		const data = { citationID: "z1", properties: { noteIndex: 0 }, citationItems: [{ id: 77, uris: [] }] };
+		const p = parseFieldCode(` ADDIN ZOTERO_ITEM CSL_CITATION ${JSON.stringify(data)} \\* MERGEFORMAT `);
+		expect(p?.kind).toBe("item");
+		expect(p && p.kind === "item" && p.data.citationItems[0]!.id).toBe(77);
+		const b = parseFieldCode(' ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY \\* MERGEFORMAT ');
+		expect(b?.kind).toBe("bibl");
+		// a backslash inside the JSON is left alone
+		const q = parseFieldCode(`ADDIN ZOTERO_ITEM CSL_CITATION ${JSON.stringify({ ...data, properties: { prefix: "see \\* here" } })}`);
+		expect(q?.kind).toBe("item");
+	});
+
 	test("non-Zotero and broken fields are rejected", () => {
 		expect(parseFieldCode("PAGE")).toBeNull();
 		expect(parseFieldCode("ADDIN EN.CITE foo")).toBeNull();

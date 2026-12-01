@@ -137,8 +137,28 @@ pub enum ParsedFieldCode {
     Bibl(BibliographyData),
 }
 
+/// Drop the switches Word appends after a field's data when the field is edited or copied in Word
+/// (`\* MERGEFORMAT`, `\* CHARFORMAT`); Zotero ignores them.
+fn strip_word_switches(code: &str) -> &str {
+    let mut c = code.trim_end();
+    while let Some(pos) = c.rfind('\\') {
+        let tail = c[pos + 1..].trim();
+        let mut chars = tail.chars();
+        let is_switch = matches!(chars.next(), Some('*' | '#' | '@' | '!'))
+            && {
+                let word = chars.as_str().trim_start();
+                !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphabetic())
+            };
+        if !is_switch {
+            break;
+        }
+        c = c[..pos].trim_end();
+    }
+    c
+}
+
 pub fn parse_field_code(code: &str) -> Option<ParsedFieldCode> {
-    let c = code.trim();
+    let c = strip_word_switches(code.trim());
     if let Some(after_addin) = c.strip_prefix("ADDIN") {
         let after_ws = after_addin.trim_start();
         if !after_ws.is_empty() && after_ws.len() < after_addin.len() {
@@ -4093,6 +4113,18 @@ mod tests {
     use super::*;
     use zn_db::db::items::{create_item, CreateItemOptions};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    #[test]
+    fn field_codes_with_words_trailing_mergeformat_switch_are_read() {
+        let item = r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"z1","properties":{"noteIndex":0},"citationItems":[{"id":77}]} \* MERGEFORMAT "#;
+        assert!(matches!(parse_field_code(item), Some(ParsedFieldCode::Item(_))));
+        let bibl = r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY \* MERGEFORMAT "#;
+        assert!(matches!(parse_field_code(bibl), Some(ParsedFieldCode::Bibl(_))));
+        // a backslash inside the JSON is not a switch
+        let inner = r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"z2","properties":{"noteIndex":0,"plainCitation":"see \\* here"},"citationItems":[{"id":1}]}"#;
+        assert!(matches!(parse_field_code(inner), Some(ParsedFieldCode::Item(_))));
+        assert!(parse_field_code(r"ADDIN ZOTERO_ITEM CSL_CITATION {not json \* MERGEFORMAT").is_none());
+    }
 
     #[derive(Default)]
     struct MockFormatter;
