@@ -3447,34 +3447,40 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const GROUPS: &[(&str, &[(&str, &str)])] = &[
+        // Shortcuts that can be changed in Settings show the keys now in force.
+        let shortcuts = self.state.read(cx).shortcuts.clone();
+        let changeable = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(id, desc)| (shortcuts.display(id), (*desc).to_owned()))
+                .collect()
+        };
+        let mut view_rows = changeable(&[
+            ("library.copy_citation", "Copy citation"),
+            ("library.copy_bibliography", "Copy bibliography"),
+            ("app.settings", "Open Settings"),
+            ("app.toggle_sidebar", "Toggle left sidebar"),
+            ("app.toggle_item_pane", "Toggle item pane"),
+            ("nav.next_pane", "Move to the next pane"),
+            ("nav.previous_pane", "Move to the previous pane"),
+        ]);
+        view_rows.push(("Esc".to_owned(), "Close menus & dialogs".to_owned()));
+        let groups: Vec<(&str, Vec<(String, String)>)> = vec![
             (
                 "Library & Search",
-                &[
-                    ("Ctrl+F", "Focus quick search"),
-                    ("Ctrl+Shift+F", "Advanced / Saved search"),
-                    ("Ctrl+N", "New item"),
-                    ("Ctrl+Shift+N", "Add by identifier (DOI/ISBN)"),
-                    ("1 – 9", "Toggle coloured tag slots 1–9"),
-                    ("Delete", "Move selected items to Trash"),
+                vec![
+                    ("Ctrl+F".to_owned(), "Focus quick search".to_owned()),
+                    ("Ctrl+Shift+F".to_owned(), "Advanced / Saved search".to_owned()),
+                    ("Ctrl+N".to_owned(), "New item".to_owned()),
+                    ("Ctrl+Shift+N".to_owned(), "Add by identifier (DOI/ISBN)".to_owned()),
+                    ("1 – 9".to_owned(), "Toggle coloured tag slots 1–9".to_owned()),
+                    ("Delete".to_owned(), "Move selected items to Trash".to_owned()),
                 ],
             ),
-            (
-                "Citations & View",
-                &[
-                    ("Ctrl+Shift+C", "Copy citation"),
-                    ("Ctrl+Shift+B", "Copy bibliography"),
-                    ("Ctrl+,", "Open Settings"),
-                    ("Ctrl+B", "Toggle left sidebar"),
-                    ("Ctrl+I", "Toggle item pane"),
-                    ("F6 / Shift+F6", "Cycle focus across panes"),
-                    ("Esc", "Close menus & dialogs"),
-                ],
-            ),
+            ("Citations & View", view_rows),
         ];
 
         let mut cols = div().flex().gap(px(16.)).w_full();
-        for &(group_title, rows) in GROUPS {
+        for (group_title, rows) in &groups {
             let mut col = div().flex().flex_col().flex_1().min_w_0().gap(px(6.)).child(
                 div()
                     .text_size(px(11. * theme.scale))
@@ -3482,7 +3488,7 @@ impl OverlayHostView {
                     .text_color(theme.muted_foreground)
                     .child(group_title.to_uppercase()),
             );
-            for &(keys, desc) in rows {
+            for (keys, desc) in rows {
                 col = col.child(
                     div()
                         .flex()
@@ -3497,7 +3503,7 @@ impl OverlayHostView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
-                                .child(desc),
+                                .child(desc.clone()),
                         )
                         .child(
                             div()
@@ -3511,7 +3517,7 @@ impl OverlayHostView {
                                 .text_size(px(10.5 * theme.scale))
                                 .font_family(theme.font_mono.clone())
                                 .text_color(theme.secondary_foreground)
-                                .child(keys),
+                                .child(keys.clone()),
                         ),
                 );
             }

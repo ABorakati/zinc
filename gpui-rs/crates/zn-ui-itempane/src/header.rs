@@ -2,7 +2,7 @@ use gpui::{
     Context, CursorStyle, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString, Window,
     div, point, prelude::*, px,
 };
-use zn_ui_state::{ItemDetail, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{ThemeTokens, icon, item_type_icon, item_type_label, with_alpha};
 
@@ -23,10 +23,6 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("tags", "Tags", "tag"),
     ("related", "Related", "link-2"),
 ];
-
-pub fn section_index(id: &str) -> usize {
-    SECTIONS.iter().position(|(s, _, _)| *s == id).unwrap_or(0)
-}
 
 pub fn render_header(
     view: &ItemPaneView,
@@ -781,6 +777,7 @@ pub fn render_header(
 pub fn render_section_tabs(
     view: &ItemPaneView,
     detail: &ItemDetail,
+    order: &[ItemSection],
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> impl IntoElement {
@@ -823,7 +820,7 @@ pub fn render_section_tabs(
         .overflow_x_scroll()
         .border_b_1()
         .border_color(theme.border_soft)
-        .children(SECTIONS.iter().map(|&(id, label, icon_name)| {
+        .children(order.iter().filter_map(|s| SECTIONS.iter().find(|(id, _, _)| *id == s.id())).map(|&(id, label, icon_name)| {
             let active = active_section == id;
             let cnt = count_for(id);
             let border_color = if active {

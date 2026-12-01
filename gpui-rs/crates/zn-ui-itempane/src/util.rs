@@ -604,27 +604,6 @@ pub fn infer_content_type_from_path(path: &str) -> &'static str {
     }
 }
 
-pub fn is_image_attachment(att: &ChildSummary, path: Option<&str>) -> bool {
-    if att
-        .content_type
-        .as_deref()
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
-    {
-        return true;
-    }
-    let check_ext = |s: &str| {
-        matches!(
-            Path::new(s)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .as_deref(),
-            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
-        )
-    };
-    path.is_some_and(check_ext) || check_ext(&att.title)
-}
-
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {

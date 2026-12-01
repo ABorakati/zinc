@@ -445,8 +445,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Cite,
         group: Some("Citation formatting"),
         label: "Formatting mode",
-        description: Some("Standard offers full Zotero compatibility; Fast is optimized for very large libraries."),
-        keywords: &["standard", "fast", "citation", "formatting", "csl", "mode"],
+        description: Some("How Zinc writes out your citations and reference lists. All three follow the same citation styles."),
+        keywords: &["recommended", "zotero", "quick", "preview", "standard", "fast", "citation", "formatting", "csl", "mode"],
     },
     SettingMeta {
         id: "cite.style",
@@ -707,6 +707,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     },
 ];
 
+/// A shortcut shown for reference only. Shortcuts that can be changed live in
+/// `zn_ui_state::COMMANDS` and are listed above these on the Shortcuts page.
 pub struct ShortcutEntry {
     pub group: &'static str,
     pub label: &'static str,
@@ -714,6 +716,7 @@ pub struct ShortcutEntry {
     pub keywords: &'static str,
 }
 
+/// Fixed shortcuts (not changeable).
 pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     // ---- Library
     ShortcutEntry {
@@ -727,18 +730,6 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         label: "Add item by identifier (DOI / ISBN / PMID)",
         keys: "Ctrl+Shift+I",
         keywords: "doi isbn pmid arxiv magic wand identifier",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Quick Copy citation",
-        keys: "Ctrl+Shift+A",
-        keywords: "copy cite in-text citation",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Quick Copy bibliography",
-        keys: "Ctrl+Shift+C",
-        keywords: "copy bibliography reference",
     },
     ShortcutEntry {
         group: "Library",
@@ -757,12 +748,6 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         label: "Open item PDF or primary attachment",
         keys: "Enter",
         keywords: "open pdf epub attachment reader",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Select all items",
-        keys: "Ctrl+A",
-        keywords: "select all items",
     },
     ShortcutEntry {
         group: "Library",
@@ -806,18 +791,6 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         label: "Jump to first / last row",
         keys: "Home / End",
         keywords: "top bottom first last",
-    },
-    ShortcutEntry {
-        group: "Navigation",
-        label: "Cycle focus across panes",
-        keys: "F6",
-        keywords: "focus pane sidebar list inspector",
-    },
-    ShortcutEntry {
-        group: "Navigation",
-        label: "Open Settings",
-        keys: "Ctrl+,",
-        keywords: "settings preferences options",
     },
     // ---- Tags 1-9
     ShortcutEntry {
@@ -897,33 +870,9 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     // ---- Window / Layout
     ShortcutEntry {
         group: "Window / Layout",
-        label: "Toggle left sidebar",
-        keys: "Ctrl+Shift+L",
-        keywords: "sidebar collections left panel",
-    },
-    ShortcutEntry {
-        group: "Window / Layout",
-        label: "Toggle right item pane",
-        keys: "Ctrl+Shift+P",
-        keywords: "item pane inspector details right",
-    },
-    ShortcutEntry {
-        group: "Window / Layout",
         label: "Toggle light / dark theme",
         keys: "Ctrl+Shift+T",
         keywords: "theme light dark appearance",
-    },
-    ShortcutEntry {
-        group: "Window / Layout",
-        label: "Synchronise library now",
-        keys: "Ctrl+Shift+Y",
-        keywords: "sync zotero refresh",
-    },
-    ShortcutEntry {
-        group: "Window / Layout",
-        label: "Open Keyboard Shortcuts overlay",
-        keys: "?",
-        keywords: "shortcuts help overlay cheat sheet",
     },
 ];
 
@@ -990,6 +939,30 @@ pub fn total_match_count(tokens: &[String]) -> usize {
         .iter()
         .filter(|s| setting_matches(s, tokens))
         .count()
+}
+
+/// Changeable commands that match a filter on the Shortcuts page (label, group, keywords or the
+/// keys they currently use).
+pub fn matching_commands(
+    query: &str,
+    registry: &zn_ui_state::ShortcutRegistry,
+) -> Vec<&'static zn_ui_state::CommandDef> {
+    let tokens = query_tokens(query);
+    zn_ui_state::COMMANDS
+        .iter()
+        .filter(|cmd| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let group = cmd.group.to_ascii_lowercase();
+            let label = cmd.label.to_ascii_lowercase();
+            let kw = cmd.keywords.to_ascii_lowercase();
+            let keys = registry.display(cmd.id).to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                group.contains(tok) || label.contains(tok) || kw.contains(tok) || keys.contains(tok)
+            })
+        })
+        .collect()
 }
 
 pub fn matching_shortcuts(query: &str) -> Vec<&'static ShortcutEntry> {

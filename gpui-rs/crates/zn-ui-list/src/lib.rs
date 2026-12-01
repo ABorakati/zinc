@@ -3,7 +3,10 @@ mod drag;
 mod fulltext;
 mod groups;
 mod menus;
+mod scrollbar;
 mod table;
+
+pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
 use gpui::{
@@ -70,6 +73,7 @@ pub struct ItemsPaneView {
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_cols: Vec<TableCol>,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
+    pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -170,6 +174,7 @@ impl ItemsPaneView {
             table_rows: Vec::new(),
             table_cols: Vec::new(),
             resizing_col: None,
+            scrollbar: Default::default(),
             _subscriptions: vec![sub_input, sub_state],
         }
     }
@@ -226,9 +231,17 @@ impl ItemsPaneView {
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
+        let (select_all, copy_citation, copy_bibliography) = {
+            let shortcuts = &self.state.read(cx).shortcuts;
+            (
+                shortcuts.matches("library.select_all", &ev.keystroke),
+                shortcuts.matches("library.copy_citation", &ev.keystroke),
+                shortcuts.matches("library.copy_bibliography", &ev.keystroke),
+            )
+        };
 
-        // Ctrl+A / Cmd+A: Select all visible items
-        if ctrl && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("a") {
+        // Select all visible items (Ctrl+A / Cmd+A unless changed in Settings)
+        if select_all {
             cx.stop_propagation();
             self.state.update(cx, |st, cx| {
                 let order = visible_item_indices(st);
@@ -248,15 +261,15 @@ impl ItemsPaneView {
             return;
         }
 
-        // Ctrl+Shift+C / Cmd+Shift+C: Copy citation for primary/selected items
-        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("c") {
+        // Copy citation for primary/selected items (Ctrl+Shift+C by default)
+        if copy_citation {
             cx.stop_propagation();
             self.quick_copy_selected(false, cx);
             return;
         }
 
-        // Ctrl+Shift+A / Cmd+Shift+A: Copy bibliography for primary/selected items
-        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("a") {
+        // Copy bibliography for primary/selected items (Ctrl+Shift+A by default)
+        if copy_bibliography {
             cx.stop_propagation();
             self.quick_copy_selected(true, cx);
             return;
@@ -687,8 +700,17 @@ impl ItemsPaneView {
             .font_family(theme.font_sans.clone())
             .text_color(theme.foreground)
             .on_mouse_move(cx.listener(Self::on_col_resize_move))
+            .on_mouse_move(cx.listener(|this, ev, _w, cx| this.on_scrollbar_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_col_resize_end))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| this.end_scrollbar_drag(cx)),
+            )
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_col_resize_end))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| this.end_scrollbar_drag(cx)),
+            )
             .child(toolbar);
 
         if let Some(bar) = sort_bar {

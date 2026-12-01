@@ -2,6 +2,7 @@ mod header;
 mod native_note;
 mod note_toolbar;
 pub mod plugin_view;
+mod previews;
 pub mod rich_note;
 mod sections;
 #[cfg(any(test, feature = "test-support"))]
@@ -19,11 +20,13 @@ use gpui::{
 };
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
-use zn_ui_state::{AppState, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{
+    AppState, ItemSection, MenuAction, PopupMenuItem, SectionDestination, ToastKind,
+};
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
 use crate::note_toolbar::NotePanel;
-use crate::header::{render_header, render_section_tabs, section_index};
+use crate::header::{render_header, render_section_tabs};
 use crate::rich_note::{is_rich_zotero_html, parse_note_source, serialize_zotero_note_html};
 use crate::sections::{
     render_abstract_section, render_attachments_section, render_collections_section,
@@ -35,7 +38,9 @@ use crate::util::{
     infer_content_type_from_path, join_creator_name, primary_creator_type, split_creator_name,
     valid_creator_types,
 };
-use crate::views::{render_empty_state, render_multi_select, render_note_pane};
+use crate::views::{
+    render_empty_state, render_multi_select, render_note_pane, render_section_panel_hint,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteViewMode {
@@ -107,12 +112,31 @@ pub struct ItemPaneView {
     /// Whether the creator row being edited has separate last/first name boxes.
     pub(crate) creator_two_field: bool,
     active_edit: Option<(String, String, String)>,
+    /// `Some` when this view is a panel for one section moved out of the item pane.
+    pub(crate) only_section: Option<ItemSection>,
+    /// The section drawn first in this view (it gets no divider line above it).
+    pub(crate) first_section: Option<ItemSection>,
+    /// What the last draw showed, for the headless tests.
+    pub(crate) rendered_sections: Vec<ItemSection>,
+    pub(crate) rendered_abstract: Option<String>,
+    /// Previews of the selected item's attachments (drawn lazily, see `previews.rs`).
+    pub(crate) attachment_previews: previews::AttachmentPreviews,
     last_item_key: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ItemPaneView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self::build(state, None, cx)
+    }
+
+    /// A panel that shows a single section of the selected item (a section moved out of the item
+    /// pane into the window layout). It follows the same selection and edits as the item pane.
+    pub fn new_section(state: Entity<AppState>, section: ItemSection, cx: &mut Context<Self>) -> Self {
+        Self::build(state, Some(section), cx)
+    }
+
+    fn build(state: Entity<AppState>, only_section: Option<ItemSection>, cx: &mut Context<Self>) -> Self {
         let field_input = cx.new(|cx| ZnTextInput::new("", cx).with_transparent_bg());
         let tag_input = cx.new(|cx| {
             ZnTextInput::new("Add tag…", cx)
@@ -199,6 +223,11 @@ impl ItemPaneView {
             creator_first_input,
             creator_two_field: true,
             active_edit: None,
+            only_section,
+            first_section: None,
+            rendered_sections: Vec::new(),
+            rendered_abstract: None,
+            attachment_previews: previews::AttachmentPreviews::default(),
             last_item_key: initial_key,
             _subscriptions: vec![
                 sub_creator_first,
@@ -244,6 +273,7 @@ impl ItemPaneView {
             // Save the rich editor's pending edits before the pane moves to another item.
             self.drop_native_editor(cx);
             self.last_item_key = cur_key;
+            self.attachment_previews.on_item_switch();
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
             self.note_color_panel = NoteColorPanel::None;
@@ -271,7 +301,9 @@ impl ItemPaneView {
         }
 
         // If `create_child_note` set `editing_note_key`, automatically open that note in Split mode.
-        if let Some(nk) = editing_note {
+        // Only the view that shows the Notes section opens it.
+        let shows_notes = self.only_section.is_none_or(|s| s == ItemSection::Notes);
+        if let Some(nk) = editing_note.filter(|_| shows_notes) {
             if self.open_note_key.as_deref() != Some(nk.as_str()) {
                 let html = self.load_note_html(&nk, cx);
                 let src = Self::note_editable_source(&html);
@@ -888,7 +920,13 @@ impl ItemPaneView {
     }
 
     pub(crate) fn jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
-        let idx = section_index(id);
+        let idx = self
+            .state
+            .read(cx)
+            .item_pane_sections()
+            .iter()
+            .position(|s| s.id() == id)
+            .unwrap_or(0);
         self.state.update(cx, |s, cx| {
             s.active_itempane_section = id.to_owned();
             s.collapsed_itempane_sections.remove(id);
@@ -1354,6 +1392,51 @@ impl ItemPaneView {
             .update(cx, |inp, cx| inp.set_text("", cx));
     }
 
+    /// A section was dropped on another section of the item pane (or the end zone when `before`
+    /// is `None`): put it there, and take it back from its own panel if it was in one.
+    pub(crate) fn drop_section_before(
+        &mut self,
+        dragged: ItemSection,
+        before: Option<ItemSection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |s, cx| {
+            s.dragging_section = None;
+            s.move_item_section_before(dragged, before, cx);
+            if s.detached_sections.contains(&dragged) {
+                s.request_section_move(dragged, SectionDestination::ItemPane, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Draw one movable section of the selected item.
+    fn render_one_section(
+        &mut self,
+        section: ItemSection,
+        detail: &zn_ui_state::ItemDetail,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match section {
+            ItemSection::Info => render_info_section(self, detail, theme, cx).into_any_element(),
+            ItemSection::Abstract => {
+                self.rendered_abstract = Some(data_str(detail, "abstractNote").to_owned());
+                render_abstract_section(self, detail, theme, cx).into_any_element()
+            }
+            ItemSection::Notes => render_notes_section(self, detail, theme, cx).into_any_element(),
+            ItemSection::Attachments => {
+                self.ensure_attachment_previews(detail, cx);
+                render_attachments_section(self, detail, theme, cx).into_any_element()
+            }
+            ItemSection::Collections => {
+                render_collections_section(self, detail, theme, cx).into_any_element()
+            }
+            ItemSection::Tags => render_tags_section(self, detail, theme, cx).into_any_element(),
+            ItemSection::Related => render_related_section(self, detail, theme, cx).into_any_element(),
+        }
+    }
+
     fn render_inner(
         &mut self,
         window: &mut Window,
@@ -1366,12 +1449,52 @@ impl ItemPaneView {
             (s.selected_keys.len(), s.selected_detail.clone())
         };
 
-        let content = if multi_count > 1 {
+        self.rendered_sections.clear();
+        self.rendered_abstract = None;
+
+        let content = if let Some(only) = self.only_section {
+            // A panel for one section moved out of the item pane.
+            match detail_opt {
+                Some(detail) if multi_count <= 1 && data_str(&detail, "itemType") != "note" => {
+                    self.first_section = Some(only);
+                    self.rendered_sections.push(only);
+                    let section = self.render_one_section(only, &detail, &theme, cx);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("ip-panel-body")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .child(section),
+                        )
+                }
+                _ => render_section_panel_hint(only, multi_count > 1, &theme),
+            }
+        } else if multi_count > 1 {
             render_multi_select(self, &theme, cx)
         } else if let Some(detail) = detail_opt {
             if data_str(&detail, "itemType") == "note" {
                 render_note_pane(self, &detail, &theme, cx)
             } else {
+                let (order, editing_layout) = {
+                    let s = self.state.read(cx);
+                    (s.item_pane_sections(), s.layout_editing)
+                };
+                self.first_section = order.first().copied();
+                self.rendered_sections = order.clone();
+                let sections: Vec<gpui::AnyElement> = order
+                    .iter()
+                    .map(|&s| self.render_one_section(s, &detail, &theme, cx))
+                    .collect();
                 div()
                     .flex()
                     .flex_col()
@@ -1379,7 +1502,7 @@ impl ItemPaneView {
                     .min_h_0()
                     .overflow_hidden()
                     .child(render_header(self, &detail, &theme, cx))
-                    .child(render_section_tabs(self, &detail, &theme, cx))
+                    .child(render_section_tabs(self, &detail, &order, &theme, cx))
                     .child(
                         div()
                             .id("ip-scroll-body")
@@ -1390,13 +1513,10 @@ impl ItemPaneView {
                             .w_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)
-                            .child(render_info_section(self, &detail, &theme, cx))
-                            .child(render_abstract_section(self, &detail, &theme, cx))
-                            .child(render_notes_section(self, &detail, &theme, cx))
-                            .child(render_attachments_section(self, &detail, &theme, cx))
-                            .child(render_collections_section(self, &detail, &theme, cx))
-                            .child(render_tags_section(self, &detail, &theme, cx))
-                            .child(render_related_section(self, &detail, &theme, cx))
+                            .children(sections)
+                            .when(editing_layout, |d| {
+                                d.child(sections::render_section_end_drop_zone(&theme, cx))
+                            })
                             .child(render_plugin_sections(self, &detail, &theme, cx))
                             .child(div().h(px(48.)).w_full().flex_none()),
                     )

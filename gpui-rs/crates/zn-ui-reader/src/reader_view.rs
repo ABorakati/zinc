@@ -1180,8 +1180,8 @@ impl ReaderView {
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
 
-        // Ctrl+F / Cmd+F always opens & focuses the PDF Find bar
-        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("f") {
+        // Ctrl+F / Cmd+F (unless changed in Settings) always opens & focuses the PDF Find bar
+        if self.state.read(cx).shortcuts.matches("reader.find", &ev.keystroke) {
             cx.stop_propagation();
             self.open_find(cx);
             return;

@@ -13,6 +13,7 @@ name = "zinc-gpui"
 path = "src/main.rs"
 
 [features]
+test-support = []
 default = ["hot-reload", "v8"]
 hot-reload = ["zn-ui-theme/hot-reload"]
 # citeproc-js on V8 on desktop (much faster than QuickJS; adds ~45 MB). Without it, QuickJS.
@@ -30,6 +31,7 @@ zn-ui-itempane = { path = "../zn-ui-itempane" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-ui-settings = { path = "../zn-ui-settings" }
+zn-ui-richtext = { path = "../zn-ui-richtext" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true

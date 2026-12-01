@@ -1,14 +1,19 @@
 use std::path::PathBuf;
 
+use zn_ui_state::ItemSection;
+
 /// Maximum undo snapshots retained for layout edits.
 pub const MAX_LAYOUT_HISTORY: usize = 30;
 
-/// The three main dockable panes in the Library workspace.
+/// The dockable panes in the Library workspace: the three main panes, plus any item pane
+/// section that was moved out of the item pane into a panel of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaneSlot {
     Sidebar,
     ItemList,
     Inspector,
+    /// One section of the item pane (Abstract, Notes, ...) shown as its own panel.
+    Section(ItemSection),
 }
 
 impl PaneSlot {
@@ -23,6 +28,7 @@ impl PaneSlot {
             Self::Sidebar => "sidebar",
             Self::ItemList => "itemList",
             Self::Inspector => "inspector",
+            Self::Section(s) => s.pane_id(),
         }
     }
 
@@ -31,7 +37,10 @@ impl PaneSlot {
             "sidebar" => Some(Self::Sidebar),
             "itemList" | "item_list" | "items" => Some(Self::ItemList),
             "inspector" | "itemPane" | "item" => Some(Self::Inspector),
-            _ => None,
+            other => other
+                .strip_prefix("section:")
+                .and_then(ItemSection::parse)
+                .map(Self::Section),
         }
     }
 
@@ -40,6 +49,7 @@ impl PaneSlot {
             Self::Sidebar => "Sidebar",
             Self::ItemList => "Items",
             Self::Inspector => "Inspector",
+            Self::Section(s) => s.label(),
         }
     }
 
@@ -48,6 +58,7 @@ impl PaneSlot {
             Self::Sidebar => "panel-left",
             Self::ItemList => "list",
             Self::Inspector => "panel-right",
+            Self::Section(s) => s.icon(),
         }
     }
 
@@ -237,8 +248,8 @@ fn validate_columns(columns: &[Vec<PaneStack>]) -> bool {
             }
         }
     }
-    seen.len() == PaneSlot::DEFAULT_ORDER.len()
-        && PaneSlot::DEFAULT_ORDER.iter().all(|s| seen.contains(s))
+    // The three main panes are always there; item pane sections may or may not be.
+    PaneSlot::DEFAULT_ORDER.iter().all(|s| seen.contains(s))
 }
 
 impl DockLayoutState {
@@ -292,7 +303,67 @@ impl DockLayoutState {
             PaneSlot::Sidebar => left_open,
             PaneSlot::ItemList => true,
             PaneSlot::Inspector => right_open,
+            // A section panel stays visible even when the item pane itself is hidden.
+            PaneSlot::Section(_) => true,
         }
+    }
+
+    /// The item pane sections currently shown as panels of their own.
+    pub fn section_slots(&self) -> Vec<ItemSection> {
+        let mut out = Vec::new();
+        for col in &self.columns {
+            for stack in col {
+                for slot in &stack.panes {
+                    if let PaneSlot::Section(s) = slot {
+                        out.push(*s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Put a section panel back into the item pane (it disappears from the layout).
+    pub fn return_section(&mut self, section: ItemSection) -> bool {
+        let slot = PaneSlot::Section(section);
+        let Some((c, s, p)) = self.locate(slot) else {
+            return false;
+        };
+        let mut cols = self.columns.clone();
+        {
+            let st = &mut cols[c][s];
+            st.panes.remove(p);
+            if !st.panes.is_empty() && st.active == slot {
+                st.active = st.panes[p.min(st.panes.len() - 1)];
+            }
+        }
+        if cols[c][s].panes.is_empty() {
+            cols[c].remove(s);
+        }
+        if cols[c].is_empty() {
+            cols.remove(c);
+        }
+        if !validate_columns(&cols) {
+            return false;
+        }
+        self.push_history();
+        self.columns = cols;
+        let _ = self.save();
+        true
+    }
+
+    /// Show a section as a panel directly below the item list.
+    pub fn dock_section_below_item_list(&mut self, section: ItemSection) -> bool {
+        let Some((col, stack, _)) = self.locate(PaneSlot::ItemList) else {
+            return false;
+        };
+        self.apply_drop(PaneSlot::Section(section), DockDropTarget::SplitBelow { col, stack })
+    }
+
+    /// Show a section as a panel in a new column at the right edge of the window.
+    pub fn dock_section_in_own_column(&mut self, section: ItemSection) -> bool {
+        let last = self.columns.len().saturating_sub(1);
+        self.apply_drop(PaneSlot::Section(section), DockDropTarget::AfterColumn(last))
     }
 
     pub fn locate(&self, slot: PaneSlot) -> Option<(usize, usize, usize)> {
@@ -326,6 +397,9 @@ impl DockLayoutState {
         let mut out = [PaneSlot::Sidebar; 3];
         for (i, col) in self.columns.iter().enumerate() {
             if col.len() != 1 || col[0].panes.len() != 1 {
+                return None;
+            }
+            if matches!(col[0].panes[0], PaneSlot::Section(_)) {
                 return None;
             }
             out[i] = col[0].panes[0];
@@ -365,10 +439,55 @@ impl DockLayoutState {
         }
     }
 
+    /// Columns after adding `dragged` (which is not in the layout yet) at `target`.
+    fn compute_insert(&self, dragged: PaneSlot, target: DockDropTarget) -> Option<Vec<Vec<PaneStack>>> {
+        let mut cols = self.columns.clone();
+        match target {
+            DockDropTarget::BeforeColumn(c) => {
+                if c > cols.len() {
+                    return None;
+                }
+                cols.insert(c, vec![PaneStack::single(dragged)]);
+            }
+            DockDropTarget::AfterColumn(c) => {
+                if c >= cols.len() {
+                    return None;
+                }
+                cols.insert(c + 1, vec![PaneStack::single(dragged)]);
+            }
+            DockDropTarget::SplitAbove { col, stack } => {
+                let col_vec = cols.get_mut(col)?;
+                if stack >= col_vec.len() {
+                    return None;
+                }
+                col_vec.insert(stack, PaneStack::single(dragged));
+            }
+            DockDropTarget::SplitBelow { col, stack } => {
+                let col_vec = cols.get_mut(col)?;
+                if stack >= col_vec.len() {
+                    return None;
+                }
+                col_vec.insert(stack + 1, PaneStack::single(dragged));
+            }
+            DockDropTarget::StackTab { col, stack } => {
+                let target_stack = cols.get_mut(col)?.get_mut(stack)?;
+                target_stack.panes.push(dragged);
+                target_stack.active = dragged;
+            }
+        }
+        validate_columns(&cols).then_some(cols)
+    }
+
     /// Compute the resulting columns if `dragged` were dropped onto `target`.
     /// Returns `None` if the drop is invalid or would produce no layout change.
     fn compute_drop(&self, dragged: PaneSlot, target: DockDropTarget) -> Option<Vec<Vec<PaneStack>>> {
-        let (from_col, from_stack, from_pane) = self.locate(dragged)?;
+        let Some((from_col, from_stack, from_pane)) = self.locate(dragged) else {
+            // A section still in the item pane: it is not in the layout yet, so it is added.
+            return match dragged {
+                PaneSlot::Section(_) => self.compute_insert(dragged, target),
+                _ => None,
+            };
+        };
 
         // Validate target indices against the current layout.
         match target {
@@ -1362,6 +1481,74 @@ mod tests {
             assert_eq!(reloaded.columns, saved.columns);
             let _ = std::fs::remove_file(&temp_path);
         }
+    }
+
+    #[test]
+    fn item_pane_sections_dock_return_and_round_trip() {
+        let abstract_slot = PaneSlot::Section(ItemSection::Abstract);
+        let mut dock = DockLayoutState::new_in_memory();
+        assert!(dock.section_slots().is_empty());
+        assert!(!dock.return_section(ItemSection::Abstract));
+
+        // Below the item list.
+        assert!(dock.dock_section_below_item_list(ItemSection::Abstract));
+        assert_eq!(
+            dock.columns[1],
+            vec![PaneStack::single(PaneSlot::ItemList), PaneStack::single(abstract_slot)]
+        );
+        assert_eq!(dock.section_slots(), vec![ItemSection::Abstract]);
+        // The layout no longer counts as one of the plain three-column presets.
+        assert!(dock.simple_three_column_order().is_none());
+        // Docking again where it already is changes nothing.
+        assert!(!dock.dock_section_below_item_list(ItemSection::Abstract));
+
+        // A second section in its own column at the right edge.
+        assert!(dock.dock_section_in_own_column(ItemSection::Tags));
+        assert_eq!(dock.columns.len(), 4);
+        assert_eq!(dock.columns[3], vec![PaneStack::single(PaneSlot::Section(ItemSection::Tags))]);
+
+        // Saved and read back.
+        let json = dock.to_json();
+        assert!(json.contains("section:abstract"));
+        assert_eq!(DockLayoutState::from_json(&json), Some(dock.columns.clone()));
+
+        // Sections can sit next to or be dragged inside the layout like any pane.
+        assert!(dock.apply_drop(
+            PaneSlot::Section(ItemSection::Tags),
+            DockDropTarget::StackTab { col: 1, stack: 1 }
+        ));
+        assert_eq!(dock.columns.len(), 3);
+        assert_eq!(dock.columns[1][1].panes.len(), 2);
+
+        // Closing a panel puts the section back in the item pane.
+        assert!(dock.return_section(ItemSection::Abstract));
+        assert_eq!(dock.section_slots(), vec![ItemSection::Tags]);
+        assert!(dock.undo());
+        assert_eq!(dock.section_slots().len(), 2);
+
+        // Reset and presets put every section back.
+        dock.reset();
+        assert!(dock.section_slots().is_empty());
+        assert_eq!(
+            dock.simple_three_column_order(),
+            Some([PaneSlot::Sidebar, PaneSlot::ItemList, PaneSlot::Inspector])
+        );
+        assert!(dock.dock_section_in_own_column(ItemSection::Notes));
+        dock.apply_preset(PaneLayoutPreset::InspectorLeft);
+        assert!(dock.section_slots().is_empty());
+    }
+
+    #[test]
+    fn layout_files_without_sections_still_load() {
+        let old = "{\n  \"version\": 2,\n  \"columns\": [\n    [\n      { \"panes\": [\"sidebar\"], \"active\": \"sidebar\" }\n    ],\n    [\n      { \"panes\": [\"itemList\"], \"active\": \"itemList\" }\n    ],\n    [\n      { \"panes\": [\"inspector\"], \"active\": \"inspector\" }\n    ]\n  ]\n}\n";
+        let cols = DockLayoutState::from_json(old).expect("old layout loads");
+        assert_eq!(cols, columns_from_order(PaneSlot::DEFAULT_ORDER));
+        // A layout with an unknown section id is ignored as a whole rather than half applied.
+        let bad = old.replace("\"inspector\"], \"active\": \"inspector\"", "\"inspector\", \"section:nope\"], \"active\": \"inspector\"");
+        assert!(DockLayoutState::from_json(&bad).is_none());
+        // The main panes may not go missing.
+        let missing = old.replace("\"itemList\"", "\"section:tags\"");
+        assert!(DockLayoutState::from_json(&missing).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

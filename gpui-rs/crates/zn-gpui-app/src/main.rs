@@ -3,14 +3,11 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{
-    App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, prelude::*, px, size,
+    App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    prelude::*, px, size,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_gpui_app::{
-    DismissOverlay, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
-    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp, sync_native_window_theme, win_native,
-};
+use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{AppState, ToastKind, ViewMode};
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,30 +216,9 @@ fn main() {
                 register_bundled_fonts(cx);
             }
             telemetry::trace_mark("fonts_ready", "");
+            // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
+            // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
-
-            cx.bind_keys([
-                KeyBinding::new("ctrl-q", Quit, None),
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("ctrl-,", OpenSettings, None),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("ctrl-shift-l", ToggleLayoutEdit, None),
-                KeyBinding::new("cmd-shift-l", ToggleLayoutEdit, None),
-                KeyBinding::new("f1", OpenShortcutHelp, None),
-                KeyBinding::new("ctrl-/", OpenShortcutHelp, None),
-                KeyBinding::new("cmd-/", OpenShortcutHelp, None),
-                KeyBinding::new("ctrl-shift-s", SyncNow, None),
-                KeyBinding::new("cmd-shift-s", SyncNow, None),
-                KeyBinding::new("ctrl-shift-r", OpenSyncStatus, None),
-                KeyBinding::new("cmd-shift-r", OpenSyncStatus, None),
-                KeyBinding::new("ctrl-b", ToggleSidebar, None),
-                KeyBinding::new("cmd-b", ToggleSidebar, None),
-                KeyBinding::new("ctrl-alt-r", ToggleItemPane, None),
-                KeyBinding::new("cmd-alt-r", ToggleItemPane, None),
-                KeyBinding::new("alt-m", ToggleMenubar, None),
-                KeyBinding::new("cmd-alt-m", ToggleMenubar, None),
-                KeyBinding::new("escape", DismissOverlay, None),
-            ]);
             cx.on_action(|_: &Quit, cx| {
                 telemetry::mark_clean_exit();
                 cx.quit();

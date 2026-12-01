@@ -1,0 +1,330 @@
+//! Headless end-to-end tests for the previews in the item pane's attachments section.
+//!
+//! The real `ItemPaneView` is mounted over a throwaway library. The seeded article has a PDF
+//! attachment (its path points at the checked-in sample PDF); the tests add an image, a Word
+//! file, a saved web page and a PDF whose file is gone, all inside the test's temp folder.
+//! `data/library.sqlite` is never touched.
+
+use std::fs;
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
+};
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::libraries::USER_LIBRARY;
+use zn_ui_itempane::ItemPaneView;
+use zn_ui_state::AppState;
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+
+const PARENT: &str = seed_keys::ITEM_LANCET;
+
+/// A 1x1 PNG.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn text(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+/// Add an attachment to the article. `path` is stored as the attachment's path.
+fn seed_attachment(
+    fixture: &TempLibraryFixture,
+    key: &str,
+    content_type: &str,
+    filename: &str,
+    path: &str,
+) {
+    let db = fixture.open_db().expect("open temp library");
+    let now = "2026-01-01T00:00:00Z";
+    db.execute(
+        "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+         VALUES(?, 'attachment', ?, ?, '', NULL, NULL, ?, ?, ?, 0, ?)",
+        &[
+            text(key),
+            text(PARENT),
+            text(filename),
+            text(&format!(
+                "{{\"key\":\"{key}\",\"itemType\":\"attachment\",\"linkMode\":\"linked_file\",\"title\":\"{filename}\",\"contentType\":\"{content_type}\",\"filename\":\"{filename}\",\"parentItem\":\"{PARENT}\"}}"
+            )),
+            text(now),
+            text(now),
+            SqlValue::Integer(USER_LIBRARY),
+        ],
+    )
+    .expect("insert attachment item");
+    db.execute(
+        "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, 'linked_file', ?, ?, NULL)",
+        &[text(key), text(content_type), text(path)],
+    )
+    .expect("insert attachment row");
+}
+
+/// Write a file in the test's temp folder and return its path.
+fn write_file(fixture: &TempLibraryFixture, name: &str, bytes: &[u8]) -> String {
+    let dir = fixture.dir.join("linked-files");
+    fs::create_dir_all(&dir).expect("create folder");
+    let file = dir.join(name);
+    fs::write(&file, bytes).expect("write file");
+    file.to_string_lossy().into_owned()
+}
+
+struct Rig<'a> {
+    cx: &'a mut VisualTestContext,
+    view: Entity<ItemPaneView>,
+    _fixture: TempLibraryFixture,
+    _env: EnvIsolationGuard,
+}
+
+fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
+    let fixture = TempLibraryFixture::seeded("attachment-previews").expect("fixture");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+
+    let image = write_file(&fixture, "figure.png", TINY_PNG);
+    let word = write_file(&fixture, "notes.docx", b"PK not really a document");
+    let page = write_file(&fixture, "saved.html", b"<html><body>hi</body></html>");
+    let gone = fixture.dir.join("linked-files").join("vanished.pdf").to_string_lossy().into_owned();
+    seed_attachment(&fixture, "ATTIMG01", "image/png", "figure.png", &image);
+    seed_attachment(
+        &fixture,
+        "ATTDOC01",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "notes.docx",
+        &word,
+    );
+    seed_attachment(&fixture, "ATTWEB01", "text/html", "saved.html", &page);
+    seed_attachment(&fixture, "ATTGONE1", "application/pdf", "vanished.pdf", &gone);
+    let long = write_file(&fixture, "long.pdf", &make_pdf(6));
+    seed_attachment(&fixture, LONG, "application/pdf", "long.pdf", &long);
+
+    let app_state =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+    // A narrow pane, narrower than the widest a fitted page gets.
+    vcx.simulate_resize(size(px(520.), px(1200.)));
+    let mut r = Rig { cx: vcx, view, _fixture: fixture, _env: env };
+    r.state_select(&state);
+    r
+}
+
+impl Rig<'_> {
+    fn redraw(&mut self) {
+        let v = self.view.clone();
+        self.cx.draw(point(px(0.), px(0.)), size(px(520.), px(1200.)), move |_, _| v.into_element());
+    }
+
+    fn settle(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
+        self.redraw();
+    }
+
+    fn state_select(&mut self, state: &Entity<AppState>) {
+        state.update(self.cx, |s, cx| {
+            let idx = s.items.iter().position(|it| it.key == PARENT).unwrap_or(0);
+            s.select_item(PARENT.to_owned(), idx, false, false, cx);
+        });
+        // Previews are made in the background: draw, let the work finish, draw again.
+        for _ in 0..6 {
+            self.settle();
+        }
+    }
+
+    fn kind(&self, att_key: &str) -> Option<&'static str> {
+        self.cx.read(|cx| self.view.read(cx).test_preview_kind(att_key))
+    }
+
+    fn settle_n(&mut self, n: usize) {
+        for _ in 0..n {
+            self.settle();
+        }
+    }
+
+    /// `(page width, first page in the strip, last + 1, page count)` of the long PDF.
+    fn strip(&self) -> (f32, usize, usize, usize) {
+        self.cx
+            .read(|cx| self.view.read(cx).test_pdf_preview_layout(LONG))
+            .expect("the long PDF has a preview strip")
+    }
+
+    fn pane_width(&self) -> f32 {
+        self.cx
+            .read(|cx| self.view.read(cx).test_pdf_preview_pane_width())
+            .expect("the preview area was measured")
+    }
+
+    fn cached(&self) -> Vec<usize> {
+        self.cx.read(|cx| self.view.read(cx).test_pdf_preview_cached_pages(LONG))
+    }
+
+    fn bitmap_width(&self, page: usize) -> Option<i32> {
+        self.cx.read(|cx| self.view.read(cx).test_pdf_preview_bitmap_width(LONG, page))
+    }
+
+    fn scroll_to(&mut self, y: f32) {
+        self.cx.read(|cx| self.view.read(cx).test_scroll_pdf_preview(LONG, y));
+        self.settle_n(6);
+    }
+
+    fn scrolled(&self) -> f32 {
+        self.cx.read(|cx| self.view.read(cx).test_pdf_preview_scroll(LONG))
+    }
+
+    fn fit(&mut self, on: bool) {
+        self.view.update(self.cx, |v, cx| v.test_set_fit_width(on, cx));
+        self.settle_n(8);
+    }
+}
+
+const LONG: &str = "ATTLONG1";
+
+/// A PDF of `pages` blank US Letter pages.
+fn make_pdf(pages: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut add = |out: &mut Vec<u8>, body: String| {
+        offsets.push(out.len());
+        out.extend_from_slice(body.as_bytes());
+    };
+    add(&mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned());
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+    add(
+        &mut out,
+        format!("2 0 obj\n<< /Type /Pages /Kids [{}] /Count {pages} >>\nendobj\n", kids.join(" ")),
+    );
+    for i in 0..pages {
+        add(
+            &mut out,
+            format!(
+                "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                3 + i
+            ),
+        );
+    }
+    let xref = out.len();
+    let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+    for o in &offsets {
+        tail.push_str(&format!("{o:010} 00000 n \n"));
+    }
+    tail.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        offsets.len() + 1
+    ));
+    out.extend_from_slice(tail.as_bytes());
+    out
+}
+
+#[gpui::test]
+fn a_pdf_attachment_shows_its_first_page(cx: &mut TestAppContext) {
+    if find_repo_demo_pdf().is_none() {
+        eprintln!("skipped: the sample PDF is not in this checkout");
+        return;
+    }
+    let r = rig(cx);
+    assert_eq!(r.kind(seed_keys::ATT_LANCET_PDF), Some("pdf"));
+}
+
+#[gpui::test]
+fn an_image_attachment_shows_the_picture(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    assert_eq!(r.kind("ATTIMG01"), Some("image"));
+}
+
+#[gpui::test]
+fn other_files_show_a_file_card(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    assert_eq!(r.kind("ATTDOC01"), Some("card"), "a Word file");
+    assert_eq!(r.kind("ATTWEB01"), Some("card"), "a saved web page");
+}
+
+#[gpui::test]
+fn a_file_that_is_gone_says_file_not_found(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    assert_eq!(r.kind("ATTGONE1"), Some("missing"));
+}
+
+#[gpui::test]
+fn a_file_that_comes_back_is_previewed_the_next_time_the_item_is_shown(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    assert_eq!(r.kind("ATTGONE1"), Some("missing"));
+    // Put a file where the missing one should be, show another item, then this one again.
+    let gone = r._fixture.dir.join("linked-files").join("vanished.pdf");
+    fs::write(&gone, b"%PDF-1.4 not a real document").expect("write file");
+    let state = r.cx.read(|cx| r.view.read(cx).test_state());
+    state.update(r.cx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == seed_keys::ITEM_NEJM).unwrap_or(0);
+        s.select_item(seed_keys::ITEM_NEJM.to_owned(), idx, false, false, cx);
+    });
+    r.settle();
+    r.state_select(&state);
+    assert_ne!(r.kind("ATTGONE1"), Some("missing"), "the file is there now");
+}
+
+#[gpui::test]
+fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.fit(true);
+    assert_eq!(r.kind(LONG), Some("pdf"));
+    let (_, first, last, pages) = r.strip();
+    assert_eq!(pages, 6, "every page of the file is in the strip");
+    assert_eq!(first, 0);
+    assert!(last < pages, "the strip does not draw all {pages} pages at once (drew {first}..{last})");
+    let cached = r.cached();
+    assert!(cached.contains(&0), "the first page is drawn: {cached:?}");
+    assert!(!cached.contains(&5), "the last page is not drawn before it is scrolled to: {cached:?}");
+
+    // Scrolling to the bottom reaches the last page and draws it.
+    r.scroll_to(100_000.0);
+    assert!(r.scrolled() > 0.0, "the strip scrolled");
+    let (_, _, last, _) = r.strip();
+    assert_eq!(
+        last,
+        pages,
+        "the last page is in the strip after scrolling down (scrolled {}px, strip {:?})",
+        r.scrolled(),
+        r.strip()
+    );
+    assert!(r.cached().contains(&5), "the last page was drawn: {:?}", r.cached());
+
+    // And back to the top.
+    r.scroll_to(0.0);
+    assert_eq!(r.strip().1, 0);
+}
+
+#[gpui::test]
+fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.fit(true);
+    let pane = r.pane_width();
+    let (fitted, ..) = r.strip();
+    assert!(
+        fitted <= pane && fitted >= pane - 20.0 - 8.0,
+        "fitted page width {fitted} should fill the pane width {pane}"
+    );
+    let bitmap = r.bitmap_width(0).expect("first page drawn at the fitted width");
+    assert!(
+        (bitmap as f32 - fitted * 1.5).abs() <= 2.0,
+        "the drawn page ({bitmap}px) was made for the fitted width ({fitted}px)"
+    );
+
+    // Off: small pages, drawn again at the smaller size.
+    r.fit(false);
+    let (small, ..) = r.strip();
+    assert_eq!(small, 240.0);
+    assert!(small < fitted);
+    let bitmap = r.bitmap_width(0).expect("first page drawn at the small width");
+    assert!((bitmap as f32 - small * 1.5).abs() <= 2.0, "got {bitmap}px for {small}px");
+
+    // On again: back to the pane's width. The choice is remembered while the app runs.
+    r.fit(true);
+    assert_eq!(r.strip().0, fitted);
+    assert!(r.cx.read(|cx| r.view.read(cx).test_fit_width()));
+}

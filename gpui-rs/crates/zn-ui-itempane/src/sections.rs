@@ -1,16 +1,16 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use gpui::{
     AnyElement, AsyncApp, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
-    SharedString, Stateful, WeakEntity, div, img, point, prelude::*, px,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render,
+    SharedString, Stateful, WeakEntity, Window, div, point, prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
 use zn_db::db::items::get_item_detail;
 use zn_ui_state::{
-    ChildSummary, ItemDetail, ItemTag, LibraryView, PluginSectionDef, RelatedItem, ToastKind,
+    ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView, MenuAction,
+    PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove, ToastKind,
 };
 use zn_ui_theme::bidi::{Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{
@@ -20,12 +20,10 @@ use zn_ui_theme::{
 
 use crate::plugin_view::render_plugin_section;
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::util::format_file_size;
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, citation_key_of, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
-    is_image_attachment, open_external_url, parse_css_color, reveal_in_file_manager,
+    open_external_url, parse_css_color, reveal_in_file_manager,
 };
 use crate::views::render_note_editor_box;
 use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
@@ -56,12 +54,19 @@ fn render_section_frame(
     title: &str,
     icon_name: &str,
     count: Option<i64>,
-    first: bool,
+    _first: bool,
     right_action: Option<AnyElement>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
     body: impl FnOnce(&mut Context<ItemPaneView>) -> Div,
 ) -> Div {
+    // The section drawn first has no divider line above it (whichever section that is).
+    let first = view.first_section.is_some_and(|f| f.id() == id);
+    // While the window layout is being customised, item pane sections get a drag handle,
+    // move buttons and a drop indicator. (Sections in panels of their own are moved from the
+    // panel's header instead.)
+    let edit_sec = ItemSection::parse(id)
+        .filter(|_| view.only_section.is_none() && view.state.read(cx).layout_editing);
     let collapsed = view.state.read(cx).collapsed_itempane_sections.contains(id);
     let chevron = if collapsed {
         "chevron-right"
@@ -80,6 +85,9 @@ fn render_section_frame(
         .gap(px(6.))
         .px(px(20.))
         .bg(head_bg)
+        .when_some(edit_sec, |row, sec| {
+            row.child(section_drag_handle(view, sec, theme))
+        })
         .child(
             div()
                 .id(SharedString::from(format!("ip-sec-toggle-{id}")))
@@ -118,6 +126,31 @@ fn render_section_frame(
     if let Some(action) = right_action {
         head_row = head_row.child(div().flex().flex_none().items_center().child(action));
     }
+    if let Some(sec) = edit_sec {
+        head_row = head_row.child(section_move_controls(sec, theme, cx));
+    }
+    // A section shown as a panel of its own can be closed: it goes back into the item pane.
+    if let Some(sec) = view.only_section.filter(|s| s.id() == id) {
+        let hover = with_alpha(theme.foreground, 0.08);
+        head_row = head_row.child(
+            div()
+                .id(SharedString::from(format!("ip-sec-return-{id}")))
+                .flex()
+                .flex_none()
+                .size(px(22.))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.request_section_move(sec, SectionDestination::ItemPane, cx);
+                    });
+                }))
+                .child(icon("x", 13., theme.muted_foreground)),
+        );
+    }
 
     let body_el = if collapsed {
         None
@@ -141,8 +174,189 @@ fn render_section_frame(
         .flex_none()
         .w_full()
         .when(!first, |d| d.border_t_1().border_color(theme.border_soft))
+        .when_some(edit_sec, |d, sec| {
+            // Drop indicator: a bar above this section while another section is dragged over it.
+            let bar = theme.primary;
+            d.drag_over::<DragSectionPayload>(move |style, dragged, _w, _cx| {
+                if dragged.section == sec {
+                    style
+                } else {
+                    style.border_t_4().border_color(bar)
+                }
+            })
+            .on_drop::<DragSectionPayload>(cx.listener(
+                move |this, payload: &DragSectionPayload, _w, cx| {
+                    this.drop_section_before(payload.section, Some(sec), cx);
+                },
+            ))
+        })
         .child(head_row)
         .when_some(body_el, |d, el| d.child(el))
+}
+
+/// Drop area at the end of the item pane's sections (shown while customising the layout), so a
+/// section can be dropped last.
+pub fn render_section_end_drop_zone(
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let bar = theme.primary;
+    div()
+        .flex()
+        .flex_none()
+        .w_full()
+        .h(px(34.))
+        .items_center()
+        .justify_center()
+        .border_t_1()
+        .border_color(theme.border_soft)
+        .text_size(px(11.5 * theme.scale))
+        .text_color(theme.muted_foreground)
+        .drag_over::<DragSectionPayload>(move |style, _d, _w, _cx| {
+            style.border_t_4().border_color(bar)
+        })
+        .on_drop::<DragSectionPayload>(cx.listener(
+            move |this, payload: &DragSectionPayload, _w, cx| {
+                this.drop_section_before(payload.section, None, cx);
+            },
+        ))
+        .child("Drop here to place a section last")
+}
+
+/// What follows the pointer while a section is dragged.
+struct SectionDragGhost(SharedString);
+
+impl Render for SectionDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>().clone();
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.primary)
+            .shadow(theme.sm_shadow())
+            .text_size(px(12. * theme.scale))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.foreground)
+            .child(self.0.clone())
+    }
+}
+
+/// The grip on a section's header that starts dragging that section.
+fn section_drag_handle(
+    view: &ItemPaneView,
+    sec: ItemSection,
+    theme: &ThemeTokens,
+) -> impl IntoElement {
+    let state = view.state.clone();
+    let hover = with_alpha(theme.primary, 0.14);
+    div()
+        .id(SharedString::from(format!("ip-sec-grip-{}", sec.id())))
+        .flex()
+        .flex_none()
+        .size(px(22.))
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .cursor(CursorStyle::OpenHand)
+        .hover(move |s| s.bg(hover))
+        .on_drag(
+            DragSectionPayload { section: sec, label: sec.label().into() },
+            move |payload: &DragSectionPayload, _pos, _w, cx| {
+                let section = payload.section;
+                state.update(cx, |s, cx| {
+                    s.dragging_section = Some(section);
+                    cx.notify();
+                });
+                cx.new(|_| SectionDragGhost(payload.label.clone()))
+            },
+        )
+        .child(icon("grip-vertical", 14., theme.primary_deep))
+}
+
+/// "Move up", "Move down" and a "Move to" menu on a section's header, for people who do not
+/// want to drag.
+fn section_move_controls(
+    sec: ItemSection,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement {
+    let hover = with_alpha(theme.foreground, 0.08);
+    let btn = |id: &'static str, icon_name: &'static str| {
+        div()
+            .id(SharedString::from(format!("ip-sec-{id}-{}", sec.id())))
+            .flex()
+            .flex_none()
+            .size(px(22.))
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(icon(icon_name, 13., theme.foreground))
+    };
+    let menu_item = move |label: &str, icon_name: Option<&str>, how: SectionMove, disabled: bool| {
+        PopupMenuItem::Action {
+            label: label.to_owned(),
+            icon: icon_name.map(str::to_owned),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled,
+            action: MenuAction::MoveItemSection { section: sec, how },
+        }
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .child(btn("up", "arrow-up").on_click(cx.listener(move |this, _ev, _w, cx| {
+            this.state.update(cx, |s, cx| {
+                s.step_item_section(sec, -1, cx);
+            });
+        })))
+        .child(btn("down", "arrow-down").on_click(cx.listener(move |this, _ev, _w, cx| {
+            this.state.update(cx, |s, cx| {
+                s.step_item_section(sec, 1, cx);
+            });
+        })))
+        .child(
+            btn("more", "more-horizontal").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    let order = this.state.read(cx).item_pane_sections();
+                    let pos = order.iter().position(|s| *s == sec);
+                    let items = vec![
+                        menu_item("Move up", Some("arrow-up"), SectionMove::Up, pos == Some(0)),
+                        menu_item(
+                            "Move down",
+                            Some("arrow-down"),
+                            SectionMove::Down,
+                            pos.is_none_or(|p| p + 1 >= order.len()),
+                        ),
+                        PopupMenuItem::Separator,
+                        PopupMenuItem::Heading("Show in its own panel".to_owned()),
+                        menu_item(
+                            "Below the item list",
+                            Some("panel-bottom"),
+                            SectionMove::To(SectionDestination::BelowItemList),
+                            false,
+                        ),
+                        menu_item(
+                            "In a new column on the right",
+                            Some("panel-right"),
+                            SectionMove::To(SectionDestination::OwnColumn),
+                            false,
+                        ),
+                    ];
+                    let position = ev.position;
+                    this.state.update(cx, |s, cx| s.open_popup_menu(position, 230.0, items, cx));
+                }),
+            ),
+        )
 }
 
 fn render_small_action_btn(
@@ -1472,7 +1686,7 @@ pub fn render_notes_section(
 // 4. Attachments (Full Workflow + Inline Preview Card)
 // ---------------------------------------------------------------------------
 
-fn resolve_attachment_path_and_url(
+pub(crate) fn resolve_attachment_path_and_url(
     view: &ItemPaneView,
     att_key: &str,
     cx: &Context<ItemPaneView>,
@@ -1768,244 +1982,21 @@ pub fn render_attachments_section(
                 );
             }
 
-            // Inline Preview Card for primary PDF or Image attachment
-            let preview_att = atts.iter().find(|a| {
-                a.link_mode.as_deref() != Some("linked_url")
-                    && (a
-                        .content_type
-                        .as_deref()
-                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("pdf"))
-                        || is_image_attachment(a, None))
-            });
-
-            if let Some(att) = preview_att {
-                let (path_opt, _) = resolve_attachment_path_and_url(view, &att.key, cx);
-                let is_img = is_image_attachment(att, path_opt.as_deref());
-                #[cfg(not(target_arch = "wasm32"))]
-                let (file_size_str, disk_exists) = {
-                    let file_meta = path_opt
-                        .as_deref()
-                        .and_then(|p| std::fs::metadata(p).ok());
-                    let size = file_meta.as_ref().map(|m| format_file_size(m.len()));
-                    let exists = file_meta.is_some();
-                    (size, exists)
-                };
-                #[cfg(target_arch = "wasm32")]
-                let (file_size_str, disk_exists): (Option<String>, bool) = (None, false);
-
-                let badge_label = if is_img { "IMAGE" } else { "PDF" };
-                let doc_title = if !att.title.trim().is_empty() {
-                    att.title.clone()
-                } else if !parent_title.is_empty() {
-                    parent_title.clone()
-                } else {
-                    "Document".to_owned()
-                };
-                let open_att_key = att.key.clone();
-                let open_tab_title = if !parent_title.is_empty() {
-                    parent_title.clone()
-                } else {
-                    doc_title.clone()
-                };
-                let open_parent_key = parent_key.clone();
-                let hover_primary = with_alpha(theme.primary, 0.9);
-
-                let mut preview_card = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.card)
-                    .p(px(10.));
-
-                if is_img && disk_exists {
-                    if let Some(ref p) = path_opt {
-                        preview_card = preview_card.child(
-                            div()
-                                .w_full()
-                                .rounded(px(6.))
-                                .overflow_hidden()
-                                .bg(theme.muted)
-                                .border_1()
-                                .border_color(theme.border_soft)
-                                .p(px(4.))
-                                .child(
-                                    img(PathBuf::from(p))
-                                        .w_full()
-                                        .max_h(px(150.))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        );
-                    }
-                } else {
-                    // Miniature paper-sheet preview
-                    preview_card = preview_card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .w_full()
-                            .child(
-                                // Paper miniature thumbnail graphic
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_none()
-                                    .w(px(44.))
-                                    .h(px(56.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.background)
-                                    .p(px(5.))
-                                    .gap(px(4.))
-                                    .shadow(theme.sm_shadow())
-                                    .child(
-                                        div()
-                                            .rounded(px(2.))
-                                            .bg(if is_img {
-                                                theme.primary_tint
-                                            } else {
-                                                with_alpha(theme.destructive, 0.16)
-                                            })
-                                            .px(px(3.))
-                                            .py(px(1.))
-                                            .text_size(px(8.5 * theme.scale))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if is_img {
-                                                theme.primary_deep
-                                            } else {
-                                                theme.destructive
-                                            })
-                                            .child(badge_label),
-                                    )
-                                    .child(div().h(px(2.)).w_full().rounded_full().bg(theme.border))
-                                    .child(div().h(px(2.)).w(px(26.)).rounded_full().bg(theme.border_soft))
-                                    .child(div().h(px(2.)).w(px(22.)).rounded_full().bg(theme.border_soft)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.5 * theme.scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(doc_title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11. * theme.scale))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(
-                                                        file_size_str.clone().unwrap_or_else(|| {
-                                                            if att.has_file {
-                                                                "Stored locally".to_owned()
-                                                            } else {
-                                                                "Demo preview".to_owned()
-                                                            }
-                                                        }),
-                                                    ),
-                                            )
-                                            .when(att.annotation_count > 0, |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(11. * theme.scale))
-                                                        .text_color(theme.primary_deep)
-                                                        .child(format!(
-                                                            "· {} annot.",
-                                                            att.annotation_count
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                    .when_some(path_opt.clone(), |d, p| {
-                                        d.child(
-                                            div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(10.5 * theme.scale))
-                                                .text_color(with_alpha(
-                                                    theme.muted_foreground,
-                                                    0.8,
-                                                ))
-                                                .child(p),
-                                        )
-                                    }),
-                            ),
-                    );
-                }
-
-                preview_card = preview_card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .pt(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .child(if is_img {
-                                    "Inline Image Preview"
-                                } else {
-                                    "Attachment Preview"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "ip-att-preview-open-{}",
-                                    att.key
-                                )))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .rounded(px(5.))
-                                .bg(theme.primary)
-                                .px(px(9.))
-                                .h(px(24.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_primary))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.state.update(cx, |s, cx| {
-                                        s.open_attachment_tab(
-                                            &open_att_key,
-                                            &open_tab_title,
-                                            &open_parent_key,
-                                            cx,
-                                        );
-                                    });
-                                }))
-                                .child(icon("book-open", 11., theme.primary_foreground))
-                                .child(
-                                    div()
-                                        .text_size(px(11. * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.primary_foreground)
-                                        .whitespace_nowrap()
-                                        .child("Open in Reader"),
-                                ),
-                        ),
-                );
-
-                body = body.child(preview_card);
+            // A preview of each file attachment (a page image for PDFs, the picture for images,
+            // a file card for everything else). Only the first few are drawn.
+            for att in atts
+                .iter()
+                .filter(|a| a.link_mode.as_deref() != Some("linked_url"))
+                .take(crate::previews::MAX_PREVIEWS)
+            {
+                body = body.child(crate::previews::render_preview_card(
+                    view,
+                    att,
+                    &parent_key,
+                    &parent_title,
+                    theme,
+                    cx,
+                ));
             }
 
             if atts.is_empty() {

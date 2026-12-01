@@ -8,7 +8,7 @@ use gpui::{
 };
 use zn_ui_state::{
     AppState, CardDensity, ChildSummary, CitationCopy, DragItemsPayload, GroupBy, ItemSummary,
-    LibraryView, MenuAction,
+    LibraryView, MenuAction, ViewMode,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction, safe_truncate_chars};
 use zn_ui_theme::{
@@ -236,14 +236,31 @@ pub(crate) fn render_cards_view(
         this.card_list_count = row_count;
     }
 
+    // Heights of every row (from row counts and fixed row heights) let the scrollbar size and place
+    // its thumb for the whole list, including rows still loading in the background.
+    {
+        let st = this.state.read(cx);
+        let item_h = card_row_height(
+            st.card_density == CardDensity::Compact,
+            st.show_card_abstract,
+            theme.scale,
+        );
+        let (item_h, header_h, child_h) = crate::scrollbar::card_heights(item_h, theme.scale);
+        let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
+        this.scrollbar.model =
+            crate::scrollbar::card_model(&this.card_rows, item_h, header_h, child_h, unloaded);
+    }
+
     let list_state = this.card_list_state.clone();
     let entity = cx.entity().clone();
     let vlist = list(list_state, move |row_idx, _window, cx| {
         entity.update(cx, |this, cx| render_single_card_row(this, row_idx, cx))
     })
     .size_full();
+    let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
@@ -251,6 +268,7 @@ pub(crate) fn render_cards_view(
         .w_full()
         .overflow_hidden()
         .child(vlist)
+        .children(scrollbar)
         .into_any_element()
 }
 

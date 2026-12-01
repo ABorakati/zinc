@@ -233,9 +233,9 @@ impl SortLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CiteEngine {
-    #[default]
     Citeproc,
     Hayagriva,
+    #[default]
     #[serde(rename = "citeproc-rs")]
     CiteprocRs,
 }
@@ -243,9 +243,9 @@ pub enum CiteEngine {
 impl CiteEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Citeproc => "Standard",
-            Self::Hayagriva => "Fast",
-            Self::CiteprocRs => "Native Rust",
+            Self::Citeproc => "Zotero's formatter",
+            Self::Hayagriva => "Quick preview",
+            Self::CiteprocRs => "Recommended",
         }
     }
 }
@@ -423,6 +423,8 @@ pub enum MenuAction {
     SetCreatorType { item_key: String, index: usize, creator_type: String },
     /// Move the creator at `index` to position `target` in the item's creator list.
     MoveCreator { item_key: String, index: usize, target: usize },
+    /// Move an item pane section (up, down, or to a panel elsewhere in the window).
+    MoveItemSection { section: crate::item_sections::ItemSection, how: crate::item_sections::SectionMove },
     RunPluginAction { plugin_id: String, action_id: String },
     Noop,
 
@@ -588,6 +590,14 @@ pub struct PersistedPrefs {
     /// Experimental: edit notes directly with formatting buttons (off by default).
     #[serde(default)]
     pub native_note_editor: bool,
+    /// Keyboard shortcuts the person has changed: command id to its keys (`ctrl-shift-l`).
+    /// Commands not listed use their defaults; older preference files have no such field.
+    #[serde(default)]
+    pub shortcut_overrides: std::collections::BTreeMap<String, Vec<String>>,
+    /// Order of the item pane's sections (ids, top to bottom). Empty means the default order;
+    /// older preference files have no such field.
+    #[serde(default)]
+    pub item_section_order: Vec<String>,
 }
 
 impl Default for PersistedPrefs {
@@ -609,7 +619,7 @@ impl Default for PersistedPrefs {
             right_open: true,
             sidebar_width: 244.0,
             itempane_width: 390.0,
-            cite_engine: CiteEngine::Citeproc,
+            cite_engine: CiteEngine::CiteprocRs,
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
             show_unread_dots: true,
@@ -624,6 +634,8 @@ impl Default for PersistedPrefs {
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),
             native_note_editor: false,
+            shortcut_overrides: Default::default(),
+            item_section_order: Vec::new(),
         }
     }
 }

@@ -8,7 +8,7 @@ use gpui::{
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
-    SortDir, SortLevel,
+    SortDir, SortLevel, ViewMode,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
@@ -550,7 +550,23 @@ pub(crate) fn render_table_view(
         .size_full()
         .track_scroll(&scroll_handle);
 
+        // Uniform rows: the list measures one row, so use that height (30 px until measured).
+        let row_h = scroll_handle
+            .0
+            .borrow()
+            .last_item_size
+            .map(|s| f32::from(s.item.height))
+            .filter(|h| *h > 0.0)
+            .unwrap_or(ROW_H);
+        let unloaded = {
+            let st = this.state.read(cx);
+            (st.total_items.max(0) as usize).saturating_sub(st.items.len())
+        };
+        this.scrollbar.model = crate::scrollbar::table_model(&this.table_rows, row_h, unloaded);
+        let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Table, theme, cx);
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -558,6 +574,7 @@ pub(crate) fn render_table_view(
             .w_full()
             .overflow_hidden()
             .child(list)
+            .children(scrollbar)
             .into_any_element()
     };
 

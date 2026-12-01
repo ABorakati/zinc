@@ -73,6 +73,13 @@ pub fn ensure_bound(cx: &mut App) {
     cx.bind_keys(bindings());
 }
 
+/// Install the bindings again after the host cleared the whole key map (it does that to apply
+/// changed shortcuts).
+pub fn rebind(cx: &mut App) {
+    cx.set_global(Bound);
+    cx.bind_keys(bindings());
+}
+
 /// Every binding. `cmd` is the platform key on macOS and the Windows key
 /// elsewhere, so each shortcut is also bound with `ctrl`.
 pub fn bindings() -> Vec<KeyBinding> {

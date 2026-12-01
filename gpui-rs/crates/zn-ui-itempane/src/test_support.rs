@@ -149,3 +149,86 @@ impl ItemPaneView {
         });
     }
 }
+
+impl ItemPaneView {
+    /// What the last draw showed: the sections of this view, top to bottom.
+    pub fn test_rendered_sections(&self) -> Vec<zn_ui_state::ItemSection> {
+        self.rendered_sections.clone()
+    }
+
+    /// The abstract text the last draw showed, when the Abstract section was drawn.
+    pub fn test_rendered_abstract(&self) -> Option<String> {
+        self.rendered_abstract.clone()
+    }
+
+    /// Drop `dragged` on the section `before` (the end of the list for `None`), as a drag does.
+    pub fn test_drop_section_before(
+        &mut self,
+        dragged: zn_ui_state::ItemSection,
+        before: Option<zn_ui_state::ItemSection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_section_before(dragged, before, cx);
+    }
+
+    /// The preview shown for attachment `att_key`: `pdf`, `image`, `card`, `missing` or
+    /// `loading` (`None` before it was asked for).
+    pub fn test_preview_kind(&self, att_key: &str) -> Option<&'static str> {
+        self.attachment_previews.state(att_key).map(|s| s.name())
+    }
+}
+
+impl ItemPaneView {
+    /// The shared app state this view shows.
+    pub fn test_state(&self) -> Entity<zn_ui_state::AppState> {
+        self.state.clone()
+    }
+}
+
+impl ItemPaneView {
+    /// PDF preview of `att_key`: `(page width in px, first page drawn in the strip, last page
+    /// drawn + 1, number of pages)` as of the last draw.
+    pub fn test_pdf_preview_layout(&self, att_key: &str) -> Option<(f32, usize, usize, usize)> {
+        self.attachment_previews
+            .layout_note(att_key)
+            .map(|n| (n.page_w, n.first, n.last, n.pages))
+    }
+
+    /// Width the preview area measured at the last draw.
+    pub fn test_pdf_preview_pane_width(&self) -> Option<f32> {
+        self.attachment_previews.measured_width()
+    }
+
+    /// Pages of `att_key` that have been drawn and kept, in order.
+    pub fn test_pdf_preview_cached_pages(&self, att_key: &str) -> Vec<usize> {
+        self.attachment_previews.cached_pages(att_key)
+    }
+
+    /// Width in pixels of the drawn bitmap of page `page` (0-based).
+    pub fn test_pdf_preview_bitmap_width(&self, att_key: &str, page: usize) -> Option<i32> {
+        self.attachment_previews.cached_page_width(att_key, page)
+    }
+
+    /// Scroll the PDF preview of `att_key` so `y` pixels of its pages are above the strip.
+    pub fn test_scroll_pdf_preview(&self, att_key: &str, y: f32) {
+        if let Some(h) = self.attachment_previews.scroll_handle(att_key) {
+            h.set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
+        }
+    }
+
+    /// How far down the PDF preview of `att_key` is scrolled, in pixels.
+    pub fn test_pdf_preview_scroll(&self, att_key: &str) -> f32 {
+        self.attachment_previews
+            .scroll_handle(att_key)
+            .map_or(0.0, |h| f32::from(-h.offset().y))
+    }
+
+    /// Choose "Fit to width" on or off, as clicking it does.
+    pub fn test_set_fit_width(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_fit_width(on, cx);
+    }
+
+    pub fn test_fit_width(&self) -> bool {
+        crate::previews::fit_width()
+    }
+}

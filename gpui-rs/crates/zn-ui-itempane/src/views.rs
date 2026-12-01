@@ -29,6 +29,34 @@ const TEXT_SWATCHES: &[(&str, &str)] = &[
     ("Violet", "#6A4FC8"),
 ];
 
+/// What a section panel shows when there is no single regular item to show it for.
+pub fn render_section_panel_hint(
+    section: zn_ui_state::ItemSection,
+    several_selected: bool,
+    theme: &ThemeTokens,
+) -> Div {
+    let text = if several_selected {
+        format!("Select one item to see its {}.", section.label().to_lowercase())
+    } else {
+        format!("Select an item to see its {}.", section.label().to_lowercase())
+    };
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .p(px(20.))
+        .child(icon(section.icon(), 20., theme.muted_foreground))
+        .child(
+            div()
+                .text_size(px(12.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(text),
+        )
+}
+
 pub fn render_empty_state(theme: &ThemeTokens) -> Div {
     div()
         .flex()

@@ -8,14 +8,9 @@ pub mod js_sql;
 
 use std::collections::HashMap;
 
-use gpui::{
-    App, AppContext as _, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{App, AppContext as _, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
 use zn_base::traits::{SqlBackend, SqlValue};
-use zn_gpui_app::{
-    DismissOverlay, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
-    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp,
-};
+use zn_gpui_app::{Quit, ZincApp};
 use zn_ui_state::AppState;
 use zn_ui_theme::{ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts};
 
@@ -113,29 +108,8 @@ fn create_application() -> gpui::Application {
 }
 
 fn bind_desktop_keys(cx: &mut App) {
+    // The app's own shortcuts (and the person's changes to them) are bound by `ZincApp::new`.
     bind_text_input_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("ctrl-shift-l", ToggleLayoutEdit, None),
-        KeyBinding::new("cmd-shift-l", ToggleLayoutEdit, None),
-        KeyBinding::new("f1", OpenShortcutHelp, None),
-        KeyBinding::new("ctrl-/", OpenShortcutHelp, None),
-        KeyBinding::new("cmd-/", OpenShortcutHelp, None),
-        KeyBinding::new("ctrl-shift-s", SyncNow, None),
-        KeyBinding::new("cmd-shift-s", SyncNow, None),
-        KeyBinding::new("ctrl-shift-r", OpenSyncStatus, None),
-        KeyBinding::new("cmd-shift-r", OpenSyncStatus, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-alt-r", ToggleItemPane, None),
-        KeyBinding::new("cmd-alt-r", ToggleItemPane, None),
-        KeyBinding::new("alt-m", ToggleMenubar, None),
-        KeyBinding::new("cmd-alt-m", ToggleMenubar, None),
-        KeyBinding::new("escape", DismissOverlay, None),
-    ]);
     cx.on_action(|_: &Quit, cx| {
         cx.quit();
     });

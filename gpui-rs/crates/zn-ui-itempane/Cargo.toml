@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zn-ui-reader = { path = "../zn-ui-reader" }
 gpui.workspace = true
 serde_json.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }

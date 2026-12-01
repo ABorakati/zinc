@@ -2,16 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use gpui::{
-    App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    SharedString, Window, actions, div, prelude::*, px, rgba,
+    Action, App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Render, SharedString, Window, actions, div, prelude::*, px, rgba,
 };
 use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{ActiveDialog, ActiveTab, AppState, MenuAction, SyncState, ToastKind};
+use zn_ui_state::{
+    ActiveDialog, ActiveTab, AppState, DragSectionPayload, ItemSection, MenuAction,
+    SectionDestination, ShortcutRegistry, SyncState, ToastKind,
+};
 use zn_ui_theme::{ThemeTokens, format_number, hot_call, icon, mix_hsla, with_alpha};
 use zn_ui_webview::{
     ImageViewerView, WebTabKind, WebTabView, is_image_tab_content_type, is_web_tab_content_type,
@@ -37,6 +40,62 @@ actions!(
         OpenSyncStatus,
     ]
 );
+
+/// Commands that run as GPUI actions: registry id and the action it triggers. The other
+/// shortcuts in the registry are checked where the key press arrives (`on_key_down`).
+const ACTION_COMMANDS: &[&str] = &[
+    "app.quit",
+    "app.settings",
+    "app.layout_edit",
+    "app.shortcut_help",
+    "app.sync_now",
+    "app.sync_status",
+    "app.toggle_sidebar",
+    "app.toggle_item_pane",
+    "app.toggle_menubar",
+];
+
+fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
+    Some(match id {
+        "app.quit" => Box::new(Quit) as Box<dyn Action>,
+        "app.settings" => Box::new(OpenSettings),
+        "app.layout_edit" => Box::new(ToggleLayoutEdit),
+        "app.shortcut_help" => Box::new(OpenShortcutHelp),
+        "app.sync_now" => Box::new(SyncNow),
+        "app.sync_status" => Box::new(OpenSyncStatus),
+        "app.toggle_sidebar" => Box::new(ToggleSidebar),
+        "app.toggle_item_pane" => Box::new(ToggleItemPane),
+        "app.toggle_menubar" => Box::new(ToggleMenubar),
+        _ => return None,
+    })
+}
+
+/// Key bindings for the app's own actions, from the shortcuts now in force. Uses Cmd on macOS and
+/// Ctrl elsewhere. Escape (close the open dialog or menu) is fixed.
+pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
+    let mut out = Vec::new();
+    for id in ACTION_COMMANDS {
+        for keys in registry.gpui_keystrokes(id) {
+            let Some(action) = action_for_command(id) else { continue };
+            if let Ok(binding) = KeyBinding::load(&keys, action, None, false, None, cx) {
+                out.push(binding);
+            }
+        }
+    }
+    out.push(KeyBinding::new("escape", DismissOverlay, None));
+    out
+}
+
+/// Rebuild every key binding from scratch. GPUI cannot remove single bindings, so this clears the
+/// key map and installs the text-box keys, the note editor keys and the app's own shortcuts
+/// again. Call it at start-up and whenever a shortcut changes.
+pub fn apply_app_shortcuts(cx: &mut App, registry: &ShortcutRegistry) {
+    cx.clear_key_bindings();
+    zn_ui_theme::bind_text_input_keys(cx);
+    zn_ui_richtext::rebind_richtext_keys(cx);
+    let bindings = app_key_bindings(registry, cx);
+    cx.bind_keys(bindings);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
@@ -89,6 +148,40 @@ impl Render for DragPaneGhost {
     }
 }
 
+/// Make `el` the drag handle for pane `slot`. Item pane sections are dragged with their own
+/// payload (the item pane accepts it too, so a section can be dragged back); other panes use
+/// `DragPanePayload`.
+fn pane_drag_source(
+    el: gpui::Stateful<gpui::Div>,
+    slot: PaneSlot,
+    app: gpui::WeakEntity<ZincApp>,
+) -> gpui::Stateful<gpui::Div> {
+    match slot {
+        PaneSlot::Section(section) => el.on_drag(
+            DragSectionPayload { section, label: section.label().into() },
+            move |payload: &DragSectionPayload, _pos, _w, cx| {
+                let dragged = payload.section;
+                let _ = app.update(cx, |this, cx| {
+                    this.dragging_pane = Some(PaneSlot::Section(dragged));
+                    cx.notify();
+                });
+                cx.new(|_| DragPaneGhost(payload.label.to_string()))
+            },
+        ),
+        _ => el.on_drag(
+            DragPanePayload { slot, label: slot.label().to_owned() },
+            move |payload: &DragPanePayload, _pos, _w, cx| {
+                let dragged = payload.slot;
+                let _ = app.update(cx, |this, cx| {
+                    this.dragging_pane = Some(dragged);
+                    cx.notify();
+                });
+                cx.new(|_| DragPaneGhost(payload.label.clone()))
+            },
+        ),
+    }
+}
+
 fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
     let mime = content_type
         .split(';')
@@ -112,6 +205,8 @@ pub struct ZincApp {
     sidebar: Entity<SidebarView>,
     items_pane: Entity<ItemsPaneView>,
     item_pane: Entity<ItemPaneView>,
+    /// Panels for item pane sections moved out into the window layout.
+    section_panes: HashMap<ItemSection, Entity<ItemPaneView>>,
     settings_view: Entity<SettingsView>,
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
@@ -127,6 +222,8 @@ pub struct ZincApp {
     last_observed_right_open: bool,
     last_viewport_narrow: bool,
     narrow_open_pane: Option<PaneSlot>,
+    /// `AppState::shortcuts_revision` the key bindings were last built for.
+    applied_shortcuts_revision: u64,
 }
 
 impl ZincApp {
@@ -135,6 +232,10 @@ impl ZincApp {
         &self.item_pane
     }
 
+    /// The Settings page (shortcut editing lives there).
+    pub fn settings_view(&self) -> &Entity<SettingsView> {
+        &self.settings_view
+    }
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let (is_demo, initial_left_open, initial_right_open) = {
             let st = state.read(cx);
@@ -147,8 +248,23 @@ impl ZincApp {
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), cx));
         let overlay_host = cx.new(|cx| OverlayHostView::new(state.clone(), cx));
 
+        let (shortcuts_revision, shortcuts) = {
+            let st = state.read(cx);
+            (st.shortcuts_revision, st.shortcuts.clone())
+        };
+        apply_app_shortcuts(cx, &shortcuts);
+
         cx.observe(&state, |this, state, cx| {
+            let revision = state.read(cx).shortcuts_revision;
+            if revision != this.applied_shortcuts_revision {
+                this.applied_shortcuts_revision = revision;
+                let shortcuts = state.read(cx).shortcuts.clone();
+                apply_app_shortcuts(cx, &shortcuts);
+            }
             this.sync_reader_views(&state, cx);
+            if !state.read(cx).pending_section_moves.is_empty() {
+                this.sync_section_state(cx);
+            }
             crate::sync_native_window_theme(cx.global::<ThemeTokens>());
             let drag = state.update(cx, |st, _| st.pending_drag_out.take());
             #[cfg(not(target_arch = "wasm32"))]
@@ -167,6 +283,7 @@ impl ZincApp {
             sidebar,
             items_pane,
             item_pane,
+            section_panes: HashMap::new(),
             settings_view,
             overlay_host,
             reader_views: HashMap::new(),
@@ -182,9 +299,55 @@ impl ZincApp {
             last_observed_right_open: initial_right_open,
             last_viewport_narrow: false,
             narrow_open_pane: None,
+            applied_shortcuts_revision: shortcuts_revision,
         };
         app.sync_reader_views(&state, cx);
+        app.sync_section_state(cx);
         app
+    }
+
+    /// Keep the item pane and the window layout in step about item pane sections: carry out
+    /// "move this section" requests from the item pane, tell the item pane which sections are
+    /// shown in panels of their own and whether the layout is being customised.
+    fn sync_section_state(&mut self, cx: &mut Context<Self>) {
+        let moves = self
+            .state
+            .update(cx, |s, _| std::mem::take(&mut s.pending_section_moves));
+        for (section, dest) in moves {
+            match dest {
+                SectionDestination::ItemPane => {
+                    self.dock_layout.return_section(section);
+                }
+                SectionDestination::BelowItemList => {
+                    self.dock_layout.dock_section_below_item_list(section);
+                }
+                SectionDestination::OwnColumn => {
+                    self.dock_layout.dock_section_in_own_column(section);
+                }
+            }
+        }
+        let docked = self.dock_layout.section_slots();
+        let editing = self.dock_layout.edit_mode;
+        let dragging_over = cx.has_active_drag();
+        self.state.update(cx, |s, cx| {
+            let mut changed = false;
+            if s.detached_sections != docked {
+                s.detached_sections = docked;
+                changed = true;
+            }
+            if s.layout_editing != editing {
+                s.layout_editing = editing;
+                changed = true;
+            }
+            if !dragging_over && s.dragging_section.is_some() {
+                s.dragging_section = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+        cx.notify();
     }
 
     fn sync_reader_views(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
@@ -297,6 +460,7 @@ impl ZincApp {
             PaneSlot::Sidebar => self.sidebar.read(cx).focus_handle(cx),
             PaneSlot::ItemList => self.items_pane.read(cx).focus_handle(cx),
             PaneSlot::Inspector => self.inspector_focus_handle.clone(),
+            PaneSlot::Section(_) => self.focus_handle.clone(),
         }
     }
 
@@ -345,23 +509,20 @@ impl ZincApp {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mods = &ev.keystroke.modifiers;
-        if !mods.control
-            && !mods.alt
-            && !mods.platform
-            && ev.keystroke.key.eq_ignore_ascii_case("f6")
-        {
-            self.cycle_pane_focus(mods.shift, window, cx);
+        let (next_pane, previous_pane, undo_layout) = {
+            let shortcuts = &self.state.read(cx).shortcuts;
+            (
+                shortcuts.matches("nav.next_pane", &ev.keystroke),
+                shortcuts.matches("nav.previous_pane", &ev.keystroke),
+                shortcuts.matches("layout.undo", &ev.keystroke),
+            )
+        };
+        if next_pane || previous_pane {
+            self.cycle_pane_focus(previous_pane, window, cx);
             cx.stop_propagation();
             return;
         }
-        if (mods.control || mods.platform)
-            && !mods.shift
-            && !mods.alt
-            && ev.keystroke.key.eq_ignore_ascii_case("z")
-            && self.dock_layout.edit_mode
-            && self.dock_layout.can_undo()
-        {
+        if undo_layout && self.dock_layout.edit_mode && self.dock_layout.can_undo() {
             self.undo_layout(cx);
             cx.stop_propagation();
         }
@@ -381,9 +542,13 @@ impl ZincApp {
             if let Some(iw) = effect.itempane_width {
                 s.itempane_width = iw;
             }
+            // Customising the layout (a preset or the reset) also puts every item pane section
+            // back into the item pane, in the default order.
+            s.item_section_order = ItemSection::DEFAULT_ORDER.to_vec();
             s.save_prefs_now();
             cx.notify();
         });
+        self.sync_section_state(cx);
     }
 
     fn handle_pane_drop(
@@ -393,7 +558,9 @@ impl ZincApp {
         cx: &mut Context<Self>,
     ) {
         self.dragging_pane = None;
+        self.state.update(cx, |s, _| s.dragging_section = None);
         if self.dock_layout.apply_drop(dragged, target) {
+            self.sync_section_state(cx);
             let label = dragged.label();
             self.state.update(cx, |s, cx| {
                 s.toast(
@@ -409,6 +576,7 @@ impl ZincApp {
 
     fn undo_layout(&mut self, cx: &mut Context<Self>) {
         if self.dock_layout.undo() {
+            self.sync_section_state(cx);
             self.state.update(cx, |s, cx| {
                 s.toast("Undid layout change", None, ToastKind::Info, cx);
             });
@@ -450,11 +618,18 @@ impl ZincApp {
         if slot.is_required() {
             return;
         }
+        if let PaneSlot::Section(section) = slot {
+            // Closing a section's panel puts the section back into the item pane.
+            if !visible && self.dock_layout.return_section(section) {
+                self.sync_section_state(cx);
+            }
+            return;
+        }
         self.state.update(cx, |s, cx| {
             match slot {
                 PaneSlot::Sidebar => s.left_open = visible,
                 PaneSlot::Inspector => s.right_open = visible,
-                PaneSlot::ItemList => {}
+                PaneSlot::ItemList | PaneSlot::Section(_) => {}
             }
             s.save_prefs_now();
             cx.notify();
@@ -470,6 +645,7 @@ impl ZincApp {
                 cx.notify();
             });
         }
+        self.sync_section_state(cx);
         cx.notify();
     }
 
@@ -549,6 +725,7 @@ impl ZincApp {
         });
         if !closed_overlay && self.dock_layout.edit_mode {
             self.dock_layout.edit_mode = false;
+            self.sync_section_state(cx);
             self.dragging_pane = None;
             cx.notify();
         }
@@ -843,6 +1020,7 @@ impl ZincApp {
                                                 |this, _: &ClickEvent, _w, cx| {
                                                     this.dock_layout.edit_mode = false;
                                                     this.dragging_pane = None;
+                                                    this.sync_section_state(cx);
                                                     cx.notify();
                                                 },
                                             ))
@@ -913,6 +1091,13 @@ impl ZincApp {
                 .track_focus(&self.inspector_focus_handle)
                 .child(self.item_pane.clone())
                 .into_any_element(),
+            PaneSlot::Section(section) => {
+                let panel = div().flex().flex_1().min_h_0().min_w_0().size_full();
+                match self.section_panes.get(&section) {
+                    Some(view) => panel.child(view.clone()).into_any_element(),
+                    None => panel.into_any_element(),
+                }
+            }
         }
     }
 
@@ -949,6 +1134,15 @@ impl ZincApp {
             .on_drop::<DragPanePayload>(cx.listener(
                 move |this, payload: &DragPanePayload, _window, cx| {
                     this.handle_pane_drop(payload.slot, target, cx);
+                },
+            ))
+            // Item pane sections are dragged with their own payload.
+            .drag_over::<DragSectionPayload>(move |style, _payload, _window, _cx| {
+                style.bg(hover_bg).border_2().border_color(hover_border)
+            })
+            .on_drop::<DragSectionPayload>(cx.listener(
+                move |this, payload: &DragSectionPayload, _window, cx| {
+                    this.handle_pane_drop(PaneSlot::Section(payload.section), target, cx);
                 },
             ))
             .child(
@@ -1012,6 +1206,7 @@ impl ZincApp {
                 let slot = active_slot;
                 let weak_drag = app_weak.clone();
                 left_strip = left_strip.child(
+                    pane_drag_source(
                     div()
                         .id(SharedString::from(format!(
                             "pane-drag-hdr-{col_idx}-{stack_idx}-{}",
@@ -1026,21 +1221,10 @@ impl ZincApp {
                         .rounded(px(6.))
                         .px(px(6.))
                         .cursor(CursorStyle::OpenHand)
-                        .hover(move |s| s.bg(tab_hover))
-                        .on_drag(
-                            DragPanePayload {
-                                slot,
-                                label: slot.label().to_owned(),
-                            },
-                            move |payload: &DragPanePayload, _pos, _w, cx| {
-                                let dragged = payload.slot;
-                                let _ = weak_drag.update(cx, |this, cx| {
-                                    this.dragging_pane = Some(dragged);
-                                    cx.notify();
-                                });
-                                cx.new(|_| DragPaneGhost(payload.label.clone()))
-                            },
-                        )
+                        .hover(move |s| s.bg(tab_hover)),
+                        slot,
+                        weak_drag,
+                    )
                         .child(icon("grip-vertical", 14., theme.primary_deep))
                         .child(icon(slot.icon(), 12.5, theme.primary_deep))
                         .child(
@@ -1059,6 +1243,7 @@ impl ZincApp {
                     let is_active = tab_slot == active_slot;
                     let weak_drag = app_weak.clone();
                     left_strip = left_strip.child(
+                        pane_drag_source(
                         div()
                             .id(SharedString::from(format!(
                                 "pane-edit-tab-{col_idx}-{stack_idx}-{}",
@@ -1086,20 +1271,10 @@ impl ZincApp {
                                     cx.notify();
                                 }
                             }))
-                            .on_drag(
-                                DragPanePayload {
-                                    slot: tab_slot,
-                                    label: tab_slot.label().to_owned(),
-                                },
-                                move |payload: &DragPanePayload, _pos, _w, cx| {
-                                    let dragged = payload.slot;
-                                    let _ = weak_drag.update(cx, |this, cx| {
-                                        this.dragging_pane = Some(dragged);
-                                        cx.notify();
-                                    });
-                                    cx.new(|_| DragPaneGhost(payload.label.clone()))
-                                },
-                            )
+                            ,
+                            tab_slot,
+                            weak_drag,
+                        )
                             .child(icon(
                                 "grip-vertical",
                                 12.,
@@ -1220,7 +1395,11 @@ impl ZincApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child("Hide"),
+                                .child(if matches!(active_slot, PaneSlot::Section(_)) {
+                                    "Back to item pane"
+                                } else {
+                                    "Hide"
+                                }),
                         ),
                 );
             }
@@ -1321,6 +1500,11 @@ impl ZincApp {
         // Visual drop-target bands overlay rendered only while actively dragging a pane in edit mode.
         let drop_overlay = if edit_mode {
             dragging_pane.and_then(|dragged| {
+                // A section dragged over the item pane is dropped on the item pane's own
+                // sections (to reorder them or put the section back), so no bands cover it.
+                if matches!(dragged, PaneSlot::Section(_)) && stack.active == PaneSlot::Inspector {
+                    return None;
+                }
                 let top_target = DockDropTarget::SplitAbove {
                     col: col_idx,
                     stack: stack_idx,
@@ -1691,11 +1875,28 @@ impl ZincApp {
         if !cx.has_active_drag() && self.dragging_pane.is_some() {
             self.dragging_pane = None;
         }
+        // A section dragged out of the item pane is reported through the shared state.
+        let dragging_section = self.state.read(cx).dragging_section;
+        if !cx.has_active_drag() && dragging_section.is_some() {
+            self.state.update(cx, |s, _| s.dragging_section = None);
+        }
         let dragging_pane = if cx.has_active_drag() {
             self.dragging_pane
+                .or(dragging_section.map(PaneSlot::Section))
         } else {
             None
         };
+
+        // One panel view per section shown on its own; panels of sections put back are dropped.
+        let docked_sections = self.dock_layout.section_slots();
+        for &section in &docked_sections {
+            if !self.section_panes.contains_key(&section) {
+                let st = self.state.clone();
+                let view = cx.new(|cx| ItemPaneView::new_section(st, section, cx));
+                self.section_panes.insert(section, view);
+            }
+        }
+        self.section_panes.retain(|k, _| docked_sections.contains(k));
 
         let theme = cx.global::<ThemeTokens>().clone();
         let (
@@ -1808,6 +2009,7 @@ impl ZincApp {
             let mut has_item_list = false;
             let mut has_inspector = false;
             let mut has_sidebar = false;
+            let mut has_section = false;
             for (stack_idx, st) in col.iter().enumerate() {
                 let vis = st.visible_panes(eff_left_open, eff_right_open);
                 if let Some(active_slot) = st.active_visible(eff_left_open, eff_right_open) {
@@ -1816,6 +2018,7 @@ impl ZincApp {
                             PaneSlot::ItemList => has_item_list = true,
                             PaneSlot::Inspector => has_inspector = true,
                             PaneSlot::Sidebar => has_sidebar = true,
+                            PaneSlot::Section(_) => has_section = true,
                         }
                     }
                     stacks.push(VisibleStack {
@@ -1829,7 +2032,7 @@ impl ZincApp {
             if !stacks.is_empty() {
                 let width_kind = if has_item_list {
                     ColumnWidthKind::Flex
-                } else if has_inspector {
+                } else if has_inspector || has_section {
                     ColumnWidthKind::Inspector
                 } else {
                     ColumnWidthKind::Sidebar
@@ -2078,6 +2281,58 @@ impl Focusable for ZincApp {
 impl Render for ZincApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+/// Hooks for the headless UI tests (`zn-ui-tests`). Not compiled into the app.
+#[cfg(feature = "test-support")]
+impl ZincApp {
+    /// Turn "Customise layout" on or off, as the keyboard shortcut does.
+    pub fn test_set_layout_edit(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.dock_layout.edit_mode != on {
+            self.toggle_layout_edit(cx);
+        }
+    }
+
+    /// Drop an item pane section on a layout target, as dropping it on a drop zone does.
+    pub fn test_drop_section(
+        &mut self,
+        section: ItemSection,
+        target: DockDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_pane_drop(PaneSlot::Section(section), target, cx);
+    }
+
+    /// The "Move to" menu's "Below the item list" choice.
+    pub fn test_menu_move_section(
+        &mut self,
+        section: ItemSection,
+        dest: SectionDestination,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .update(cx, |s, cx| s.request_section_move(section, dest, cx));
+    }
+
+    /// Same as pressing "Reset" in the layout bar.
+    pub fn test_reset_layout(&mut self, cx: &mut Context<Self>) {
+        let effect = self.dock_layout.reset();
+        self.apply_preset_effect(effect, cx);
+    }
+
+    /// The panes in each column and stack, left to right and top to bottom.
+    pub fn test_layout(&self) -> Vec<Vec<Vec<PaneSlot>>> {
+        self.dock_layout
+            .columns
+            .iter()
+            .map(|col| col.iter().map(|st| st.panes.clone()).collect())
+            .collect()
+    }
+
+    /// The panel showing `section` on its own, when there is one.
+    pub fn test_section_panel(&self, section: ItemSection) -> Option<Entity<ItemPaneView>> {
+        self.section_panes.get(&section).cloned()
     }
 }
 

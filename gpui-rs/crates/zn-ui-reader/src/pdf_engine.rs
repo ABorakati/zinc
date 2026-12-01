@@ -783,6 +783,26 @@ pub fn rasterize_page(
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+/// Width and height (in points) of every page, read without extracting text or notes, so a
+/// preview can lay out all of a long PDF cheaply. `None` when the file cannot be read.
+pub fn pdf_page_sizes(bytes: &Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
+    let bytes_clone = Arc::clone(bytes);
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = Pdf::new(bytes_clone).ok()?;
+        let sizes: Vec<(f32, f32)> = pdf
+            .pages()
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                (w.max(1.0), h.max(1.0))
+            })
+            .collect();
+        (!sizes.is_empty()).then_some(sizes)
+    }))
+    .ok()
+    .flatten()
+}
+
 fn render_placeholder_sheet(w: u32, h: u32, appearance: PageAppearance) -> Option<Arc<RenderImage>> {
     let mut buf = vec![255u8; (w as usize) * (h as usize) * 4];
     recolor_rgba_to_bgra(&mut buf, appearance);

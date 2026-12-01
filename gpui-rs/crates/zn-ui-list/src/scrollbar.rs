@@ -1,0 +1,967 @@
+//! A draggable scrollbar for the item list (cards and table), with a small label beside the thumb
+//! that names the group (or, for an ungrouped list, the sort value) at the top of the view.
+//!
+//! Behaviour follows the earlier app (`gpui-ui/src/cards/ListScrollbar.tsx` and the scroll pill in
+//! `CardList.tsx`):
+//! - a thin thumb at the right edge that widens on hover; a 14 px strip takes the mouse;
+//! - pressing the thumb and moving drags it, keeping the point that was grabbed;
+//! - pressing the empty track jumps so the thumb centres on the pointer, and the drag carries on;
+//! - while dragging, and for a moment after the wheel stops, a pill beside the thumb names the group
+//!   at the top of the view (with its item count), or the sort value / item position when ungrouped.
+//!
+//! Everything is computed from a [`ScrollModel`]: the running height of every row, built from row
+//! counts and fixed row heights (plus an allowance for rows that are still loading in the
+//! background). Finding the row or group at a scroll position is a binary search, so dragging
+//! stays instant with tens of thousands of items.
+
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, AsyncApp, Bounds, Context, InteractiveElement, IntoElement, ListOffset,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, WeakEntity, div, point, px, size,
+};
+use zn_ui_state::{ItemSummary, ViewMode};
+use zn_ui_theme::bidi::safe_truncate_chars;
+use zn_ui_theme::{ThemeTokens, format_number, item_type_label, with_alpha};
+
+use crate::ItemsPaneView;
+use crate::cards::CardListRow;
+use crate::groups::field_str;
+use crate::table::TableRow;
+
+/// Width of the strip that takes the mouse (the painted thumb sits inside it).
+pub(crate) const STRIP_W: f32 = 14.0;
+/// Thumb width at rest and while hovered or dragged.
+const THUMB_IDLE_W: f32 = 4.0;
+const THUMB_ACTIVE_W: f32 = 8.0;
+/// Smallest thumb, so it stays easy to grab in a very long list.
+const MIN_THUMB: f32 = 28.0;
+/// How long the label stays after the wheel stops.
+const LABEL_HIDE_MS: u64 = 700;
+/// Lists shorter than this never show the label while the wheel scrolls (dragging always does).
+const MIN_ROWS_FOR_WHEEL_LABEL: usize = 40;
+/// Height of a group header row in the card list, before the UI scale: 27 px of text line plus the
+/// header's padding and borders.
+const CARD_HEADER_H: f32 = 49.0;
+/// Fixed height of a child (attachment or note) row in the card list, before the UI scale.
+const CARD_CHILD_H: f32 = 36.0;
+
+// ---------------------------------------------------------------------------------------------
+// Pure geometry
+// ---------------------------------------------------------------------------------------------
+
+/// Where the thumb sits in the track, all in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Thumb {
+    /// Distance from the top of the track to the top of the thumb.
+    pub top: f32,
+    pub len: f32,
+    /// How far the top of the thumb can travel (`track - len`).
+    pub travel: f32,
+    /// Largest scroll offset of the content (`content - viewport`).
+    pub max_offset: f32,
+}
+
+/// Thumb size and position for `content` pixels of rows seen through a `viewport`, scrolled down by
+/// `offset`. `None` when everything fits (nothing to scroll) or there is no track yet.
+pub(crate) fn thumb_geometry(content: f32, viewport: f32, offset: f32, track: f32) -> Option<Thumb> {
+    if !(content.is_finite() && viewport.is_finite() && offset.is_finite()) {
+        return None;
+    }
+    if track <= 0.0 || viewport <= 0.0 || content <= viewport + 0.5 {
+        return None;
+    }
+    let len = (track * viewport / content).clamp(MIN_THUMB.min(track), track);
+    let travel = (track - len).max(0.0);
+    let max_offset = content - viewport;
+    let frac = (offset / max_offset).clamp(0.0, 1.0);
+    Some(Thumb { top: frac * travel, len, travel, max_offset })
+}
+
+/// The scroll offset that puts the top of the thumb at `thumb_top` (clamped to the track).
+pub(crate) fn offset_for_thumb_top(thumb: &Thumb, thumb_top: f32) -> f32 {
+    if thumb.travel <= 0.0 {
+        return 0.0;
+    }
+    (thumb_top / thumb.travel).clamp(0.0, 1.0) * thumb.max_offset
+}
+
+/// Running heights of every row of the list, and where the group headers are.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScrollModel {
+    /// `tops[i]` is the distance from the top of the list to the top of row `i`; one longer than
+    /// the row count, so the last entry is the height of all loaded rows.
+    tops: Vec<f32>,
+    /// Row numbers of the group headers, ascending.
+    headers: Vec<usize>,
+    /// Allowance for rows that have not loaded yet.
+    tail: f32,
+}
+
+impl ScrollModel {
+    pub(crate) fn new(
+        heights: impl IntoIterator<Item = f32>,
+        headers: Vec<usize>,
+        tail: f32,
+    ) -> Self {
+        let iter = heights.into_iter();
+        let mut tops = Vec::with_capacity(iter.size_hint().0 + 1);
+        let mut y = 0.0f32;
+        tops.push(y);
+        for h in iter {
+            y += h.max(0.0);
+            tops.push(y);
+        }
+        Self { tops, headers, tail: tail.max(0.0) }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.tops.len().saturating_sub(1)
+    }
+
+    /// Height of the rows that are loaded.
+    pub(crate) fn loaded_height(&self) -> f32 {
+        self.tops.last().copied().unwrap_or(0.0)
+    }
+
+    /// Height of the whole list, counting rows still loading.
+    pub(crate) fn total_height(&self) -> f32 {
+        self.loaded_height() + self.tail
+    }
+
+    pub(crate) fn has_groups(&self) -> bool {
+        !self.headers.is_empty()
+    }
+
+    /// The row at distance `y` from the top, and how far into that row `y` falls.
+    pub(crate) fn row_at(&self, y: f32) -> (usize, f32) {
+        let rows = self.rows();
+        if rows == 0 {
+            return (0, 0.0);
+        }
+        let y = y.max(0.0);
+        // Last row whose top is at or above `y`.
+        let ix = self.tops[..rows].partition_point(|&t| t <= y).saturating_sub(1);
+        (ix, (y - self.tops[ix]).min(self.tops[ix + 1] - self.tops[ix]).max(0.0))
+    }
+
+    /// Scroll offset of a position `within` pixels into `row`.
+    pub(crate) fn offset_of(&self, row: usize, within: f32) -> f32 {
+        let rows = self.rows();
+        if row >= rows {
+            return self.loaded_height();
+        }
+        self.tops[row] + within.clamp(0.0, self.tops[row + 1] - self.tops[row])
+    }
+
+    /// The group header row that `row` belongs to: the last header at or above it.
+    pub(crate) fn group_header_at(&self, row: usize) -> Option<usize> {
+        let n = self.headers.partition_point(|&h| h <= row);
+        n.checked_sub(1).map(|i| self.headers[i])
+    }
+}
+
+/// Row model for the card list: group headers, cards and expanded child rows have different heights.
+pub(crate) fn card_model(
+    rows: &[CardListRow],
+    item_h: f32,
+    header_h: f32,
+    child_h: f32,
+    unloaded_rows: usize,
+) -> ScrollModel {
+    let mut headers = Vec::new();
+    let heights = rows.iter().enumerate().map(|(i, r)| match r {
+        CardListRow::GroupHeader { .. } => {
+            headers.push(i);
+            header_h
+        }
+        CardListRow::Item { .. } => item_h,
+        CardListRow::Child { .. } => child_h,
+    });
+    let loaded: Vec<f32> = heights.collect();
+    ScrollModel::new(loaded, headers, unloaded_rows as f32 * item_h)
+}
+
+/// Row model for the table: every row is the same height.
+pub(crate) fn table_model(rows: &[TableRow], row_h: f32, unloaded_rows: usize) -> ScrollModel {
+    let headers = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, TableRow::GroupHeader { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    ScrollModel::new(std::iter::repeat_n(row_h, rows.len()), headers, unloaded_rows as f32 * row_h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The label
+// ---------------------------------------------------------------------------------------------
+
+/// Text of the pill beside the thumb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScrollLabel {
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+/// What a list row stands for, as far as the label cares.
+pub(crate) enum RowRef<'a> {
+    Header { label: &'a str, count: i64 },
+    Item(usize),
+    Child(usize),
+}
+
+pub(crate) fn card_row_ref(row: &CardListRow) -> RowRef<'_> {
+    match row {
+        CardListRow::GroupHeader { label, count, .. } => RowRef::Header { label, count: *count },
+        CardListRow::Item { item_index, .. } => RowRef::Item(*item_index),
+        CardListRow::Child { parent_index, .. } => RowRef::Child(*parent_index),
+    }
+}
+
+pub(crate) fn table_row_ref(row: &TableRow) -> RowRef<'_> {
+    match row {
+        TableRow::GroupHeader { label, count, .. } => RowRef::Header { label, count: *count },
+        TableRow::Item(i) => RowRef::Item(*i),
+        TableRow::Child { parent_index, .. } => RowRef::Child(*parent_index),
+    }
+}
+
+/// "1 item" / "214 items".
+fn items_phrase(count: i64) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{} items", format_number(count))
+    }
+}
+
+/// The value of the primary sort column for an item, shortened for the pill. `None` when the item
+/// has nothing in that column.
+pub(crate) fn sort_value_label(item: &ItemSummary, key: &str) -> Option<String> {
+    let raw: String = match key {
+        "title" => {
+            let first = item.title.trim().chars().next()?;
+            return Some(first.to_uppercase().collect());
+        }
+        "year" => item.year.map(|y| y.to_string()).unwrap_or_default(),
+        "dateAdded" => item.date_added.clone(),
+        "dateModified" => field_str(item, "dateModified").unwrap_or_default(),
+        "creator" | "firstAuthor" => item.creators_summary.clone(),
+        "publication" => item.publication.clone().unwrap_or_default(),
+        "itemType" => item_type_label(&item.item_type).to_owned(),
+        other => field_str(item, other).unwrap_or_default(),
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if key.to_ascii_lowercase().contains("date") || key == "year" {
+        let year: String = v.chars().take(4).collect();
+        if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) {
+            return Some(year);
+        }
+        return Some(v.chars().take(12).collect());
+    }
+    Some(safe_truncate_chars(v, 28))
+}
+
+/// The label for the row at the top of the view. Grouped lists name the group; ungrouped lists
+/// show the sort value of the first visible item, or its position when there is none.
+pub(crate) fn scroll_label<'a>(
+    model: &ScrollModel,
+    row: usize,
+    row_ref: impl Fn(usize) -> Option<RowRef<'a>>,
+    items: &[ItemSummary],
+    sort_key: Option<&str>,
+    total_items: i64,
+) -> Option<ScrollLabel> {
+    if model.has_groups() {
+        let header = model.group_header_at(row)?;
+        return match row_ref(header)? {
+            RowRef::Header { label, count } => Some(ScrollLabel {
+                title: label.to_owned(),
+                detail: Some(items_phrase(count)),
+            }),
+            _ => None,
+        };
+    }
+    let index = match row_ref(row)? {
+        RowRef::Item(i) | RowRef::Child(i) => i,
+        RowRef::Header { label, .. } => {
+            return Some(ScrollLabel { title: label.to_owned(), detail: None });
+        }
+    };
+    let item = items.get(index)?;
+    if let Some(value) = sort_key.and_then(|k| sort_value_label(item, k)) {
+        return Some(ScrollLabel { title: value, detail: None });
+    }
+    let total = total_items.max(items.len() as i64);
+    Some(ScrollLabel {
+        title: format!("Item {}", format_number(index as i64 + 1)),
+        detail: Some(format!("of {}", format_number(total))),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and behaviour on the items pane
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the scrollbar remembers between frames.
+pub(crate) struct ScrollbarState {
+    pub(crate) mode: ViewMode,
+    pub(crate) model: ScrollModel,
+    /// Distance from the top of the thumb to where it was grabbed, while dragging.
+    drag_grab: Option<f32>,
+    hovered: bool,
+    label_visible: bool,
+    pub(crate) label: Option<ScrollLabel>,
+    last_offset: Option<f32>,
+    generation: u64,
+    timer_running: bool,
+}
+
+impl Default for ScrollbarState {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Cards,
+            model: ScrollModel::default(),
+            drag_grab: None,
+            hovered: false,
+            label_visible: false,
+            label: None,
+            last_offset: None,
+            generation: 0,
+            timer_running: false,
+        }
+    }
+}
+
+impl ScrollbarState {
+    fn dragging(&self) -> bool {
+        self.drag_grab.is_some()
+    }
+}
+
+/// Where the list is, in window coordinates, and how far it has scrolled in model pixels.
+struct Metrics {
+    viewport: Bounds<Pixels>,
+    offset: f32,
+    /// Largest offset the loaded rows can reach.
+    loaded_max: f32,
+}
+
+/// Track and thumb rectangles in window coordinates. Used by tests and diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbarGeometry {
+    pub track: Bounds<Pixels>,
+    pub thumb: Bounds<Pixels>,
+}
+
+impl ItemsPaneView {
+    fn scroll_metrics(&self) -> Option<Metrics> {
+        let model = &self.scrollbar.model;
+        let loaded_max_of = |viewport: f32| (model.loaded_height() - viewport).max(0.0);
+        match self.scrollbar.mode {
+            ViewMode::Cards => {
+                let viewport = self.card_list_state.viewport_bounds();
+                let vh = f32::from(viewport.size.height);
+                if vh <= 0.0 {
+                    return None;
+                }
+                let loaded_max = loaded_max_of(vh);
+                let at = self.card_list_state.logical_scroll_top();
+                let mut offset = model.offset_of(at.item_ix, f32::from(at.offset_in_item));
+                // The real rows may be a little taller or shorter than the model's; at the very
+                // end the thumb must still touch the bottom of the track.
+                if self.card_list_state.is_scrolled_to_end() == Some(true) {
+                    offset = loaded_max;
+                }
+                Some(Metrics { viewport, offset: offset.min(loaded_max), loaded_max })
+            }
+            ViewMode::Table => {
+                let handle = self.table_scroll_handle.0.borrow();
+                let viewport = handle.base_handle.bounds();
+                let vh = f32::from(viewport.size.height);
+                if vh <= 0.0 {
+                    return None;
+                }
+                let loaded_max = loaded_max_of(vh);
+                let offset = (-f32::from(handle.base_handle.offset().y)).clamp(0.0, loaded_max);
+                Some(Metrics { viewport, offset, loaded_max })
+            }
+        }
+    }
+
+    fn current_thumb(&self, m: &Metrics) -> Option<Thumb> {
+        let track = f32::from(m.viewport.size.height);
+        thumb_geometry(self.scrollbar.model.total_height(), track, m.offset, track)
+    }
+
+    /// Scroll the list so `offset` pixels of rows are above the top of the view.
+    fn scroll_to_offset(&mut self, offset: f32, loaded_max: f32) {
+        match self.scrollbar.mode {
+            ViewMode::Cards => {
+                if offset >= loaded_max - 0.5 {
+                    self.card_list_state.scroll_to_end();
+                } else {
+                    let (row, within) = self.scrollbar.model.row_at(offset);
+                    self.card_list_state.scroll_to(ListOffset {
+                        item_ix: row,
+                        offset_in_item: px(within),
+                    });
+                }
+            }
+            ViewMode::Table => {
+                let handle = self.table_scroll_handle.0.borrow();
+                let x = handle.base_handle.offset().x;
+                handle.base_handle.set_offset(point(x, px(-offset.min(loaded_max))));
+            }
+        }
+    }
+
+    fn on_scrollbar_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(m) = self.scroll_metrics() else { return };
+        let Some(thumb) = self.current_thumb(&m) else { return };
+        let y = f32::from(ev.position.y - m.viewport.origin.y);
+        let grab = if y >= thumb.top && y <= thumb.top + thumb.len {
+            y - thumb.top
+        } else {
+            // On the empty track: jump so the thumb centres on the pointer, then keep dragging.
+            let grab = thumb.len / 2.0;
+            let off = offset_for_thumb_top(&thumb, y - grab);
+            self.scroll_to_offset(off, m.loaded_max);
+            grab
+        };
+        self.scrollbar.drag_grab = Some(grab);
+        self.scrollbar.label_visible = true;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn on_scrollbar_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(grab) = self.scrollbar.drag_grab else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            // The button was let go outside the window.
+            self.end_scrollbar_drag(cx);
+            return;
+        }
+        let Some(m) = self.scroll_metrics() else { return };
+        let Some(thumb) = self.current_thumb(&m) else { return };
+        let y = f32::from(ev.position.y - m.viewport.origin.y);
+        let off = offset_for_thumb_top(&thumb, y - grab);
+        self.scroll_to_offset(off, m.loaded_max);
+        cx.notify();
+    }
+
+    pub(crate) fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.scrollbar.drag_grab.take().is_some() {
+            // The label lingers a moment after the drag, like after the wheel.
+            self.scrollbar.generation += 1;
+            self.ensure_label_timer(cx);
+            cx.notify();
+        }
+    }
+
+    /// Show the label while the list moves, and hide it a moment after it stops.
+    fn note_scroll_position(&mut self, offset: f32, cx: &mut Context<Self>) {
+        let prev = self.scrollbar.last_offset.replace(offset);
+        let moved = prev.is_some_and(|p| (p - offset).abs() > 0.5);
+        if moved
+            && !self.scrollbar.dragging()
+            && self.scrollbar.model.rows() >= MIN_ROWS_FOR_WHEEL_LABEL
+        {
+            self.scrollbar.label_visible = true;
+            self.scrollbar.generation += 1;
+            self.ensure_label_timer(cx);
+        }
+    }
+
+    fn ensure_label_timer(&mut self, cx: &mut Context<Self>) {
+        if self.scrollbar.timer_running {
+            return;
+        }
+        self.scrollbar.timer_running = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                let Ok(seen) = this.update(cx, |v, _| v.scrollbar.generation) else {
+                    return;
+                };
+                cx.background_executor().timer(Duration::from_millis(LABEL_HIDE_MS)).await;
+                let done = this.update(cx, |v, cx| {
+                    if v.scrollbar.generation != seen || v.scrollbar.dragging() {
+                        return false;
+                    }
+                    v.scrollbar.label_visible = false;
+                    v.scrollbar.timer_running = false;
+                    cx.notify();
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn label_at(&self, row: usize, cx: &Context<Self>) -> Option<ScrollLabel> {
+        let st = self.state.read(cx);
+        let key = st.sort_levels.first().map(|l| l.key.as_str());
+        match self.scrollbar.mode {
+            ViewMode::Cards => scroll_label(
+                &self.scrollbar.model,
+                row,
+                |i| self.card_rows.get(i).map(card_row_ref),
+                &st.items,
+                key,
+                st.total_items,
+            ),
+            ViewMode::Table => scroll_label(
+                &self.scrollbar.model,
+                row,
+                |i| self.table_rows.get(i).map(table_row_ref),
+                &st.items,
+                key,
+                st.total_items,
+            ),
+        }
+    }
+
+    // --- diagnostics for tests ---------------------------------------------------------------
+
+    /// Track and thumb rectangles in window coordinates, `None` when nothing scrolls.
+    pub fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        let m = self.scroll_metrics()?;
+        let thumb = self.current_thumb(&m)?;
+        let left = m.viewport.origin.x + m.viewport.size.width - px(STRIP_W);
+        Some(ScrollbarGeometry {
+            track: Bounds { origin: point(left, m.viewport.origin.y), size: size(px(STRIP_W), m.viewport.size.height) },
+            thumb: Bounds {
+                origin: point(left, m.viewport.origin.y + px(thumb.top)),
+                size: size(px(STRIP_W), px(thumb.len)),
+            },
+        })
+    }
+
+    /// How far down the list is scrolled, from 0 (top) to 1 (end of the whole list).
+    pub fn scroll_fraction(&self) -> Option<f32> {
+        let m = self.scroll_metrics()?;
+        let thumb = self.current_thumb(&m)?;
+        Some((m.offset / thumb.max_offset).clamp(0.0, 1.0))
+    }
+
+    /// The text of the label beside the thumb while it is showing: `(title, detail)`.
+    pub fn scroll_label_text(&self) -> Option<(String, Option<String>)> {
+        let visible = self.scrollbar.dragging() || self.scrollbar.label_visible;
+        if !visible {
+            return None;
+        }
+        self.scrollbar.label.as_ref().map(|l| (l.title.clone(), l.detail.clone()))
+    }
+
+    /// Name of the group heading at or above the first visible card row (card view).
+    pub fn top_visible_group(&self) -> Option<String> {
+        let at = self.card_list_state.logical_scroll_top();
+        self.card_rows
+            .iter()
+            .take(at.item_ix.saturating_add(1))
+            .rev()
+            .find_map(|r| match r {
+                CardListRow::GroupHeader { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+    }
+
+    /// Whether the very last card row is on screen.
+    pub fn last_card_row_visible(&self) -> bool {
+        let n = self.card_list_state.item_count();
+        if n == 0 {
+            return false;
+        }
+        let view = self.card_list_state.viewport_bounds();
+        self.card_list_state
+            .bounds_for_item(n - 1)
+            .is_some_and(|b| b.bottom() <= view.bottom() + px(1.0) && b.bottom() > view.top())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The scrollbar overlay for the list that is currently shown. Place it as a child of the
+/// `relative()` box that holds the list. `None` when everything fits or the list has not been laid
+/// out yet.
+pub(crate) fn render_scrollbar(
+    this: &mut ItemsPaneView,
+    mode: ViewMode,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemsPaneView>,
+) -> Option<AnyElement> {
+    this.scrollbar.mode = mode;
+    let Some(m) = this.scroll_metrics() else {
+        this.scrollbar.label = None;
+        return None;
+    };
+    let Some(thumb) = this.current_thumb(&m) else {
+        this.scrollbar.label = None;
+        this.scrollbar.drag_grab = None;
+        return None;
+    };
+    this.note_scroll_position(m.offset, cx);
+
+    let dragging = this.scrollbar.dragging();
+    let show_label = dragging || this.scrollbar.label_visible;
+    this.scrollbar.label = if show_label {
+        let (row, _) = this.scrollbar.model.row_at(m.offset);
+        this.label_at(row, cx)
+    } else {
+        None
+    };
+
+    let active = dragging || this.scrollbar.hovered;
+    let thumb_w = if active { THUMB_ACTIVE_W } else { THUMB_IDLE_W };
+    let thumb_alpha = if dragging {
+        0.75
+    } else if active {
+        0.55
+    } else {
+        0.32
+    };
+    let track_tint = if active { with_alpha(theme.muted_foreground, 0.08) } else { gpui::transparent_black() };
+
+    let strip = div()
+        .id("zn-list-scrollbar")
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(px(STRIP_W))
+        .bg(track_tint)
+        .block_mouse_except_scroll()
+        .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+            if this.scrollbar.hovered != *hovered {
+                this.scrollbar.hovered = *hovered;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _w, cx| this.on_scrollbar_down(ev, cx)),
+        )
+        // The strip blocks the mouse for what is behind it, so the list pane's own move and
+        // release listeners do not hear the pointer while it is over the strip, which is where
+        // a drag mostly happens: the strip listens too.
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| this.on_scrollbar_move(ev, cx)))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseUpEvent, _w, cx| this.end_scrollbar_drag(cx)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(thumb.top))
+                .h(px(thumb.len))
+                .right(px(3.0))
+                .w(px(thumb_w))
+                .rounded_full()
+                .bg(with_alpha(theme.muted_foreground, thumb_alpha)),
+        );
+
+    let mut overlay = div().absolute().top_0().left_0().size_full().child(strip);
+
+    if let Some(label) = this.scrollbar.label.clone() {
+        let pill_h = 28.0 * theme.scale;
+        let track = f32::from(m.viewport.size.height);
+        let pill_top = (thumb.top + thumb.len / 2.0 - pill_h / 2.0)
+            .clamp(4.0, (track - pill_h - 4.0).max(4.0));
+        let mut pill = div()
+            .absolute()
+            .top(px(pill_top))
+            .right(px(STRIP_W + 8.0))
+            .h(px(pill_h))
+            .max_w(px(300.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded_full()
+            .bg(theme.primary)
+            .px(px(12.0))
+            .shadow(theme.raised_shadow())
+            .child(
+                div()
+                    .font_family(theme.font_title.clone())
+                    .text_size(px(13.5 * theme.scale))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.primary_foreground)
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(label.title),
+            );
+        if let Some(detail) = label.detail {
+            pill = pill.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(with_alpha(theme.primary_foreground, 0.80))
+                    .whitespace_nowrap()
+                    .child(detail),
+            );
+        }
+        overlay = overlay.child(pill);
+    }
+
+    Some(overlay.into_any_element())
+}
+
+/// Heights the card list model uses for the current density and UI scale.
+pub(crate) fn card_heights(item_h: f32, scale: f32) -> (f32, f32, f32) {
+    (item_h, CARD_HEADER_H * scale, CARD_CHILD_H * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zn_ui_state::ChildSummary;
+
+    fn item(key: &str, title: &str, year: Option<i64>) -> ItemSummary {
+        ItemSummary {
+            key: key.into(),
+            item_type: "journalArticle".into(),
+            title: title.into(),
+            creators_summary: "Smith et al.".into(),
+            year,
+            publication: Some("Nature".into()),
+            date_added: "2024-03-09T10:00:00Z".into(),
+            primary_attachment: None,
+            attachment_count: 0,
+            note_count: 0,
+            fields: None,
+            creators: None,
+            tags: None,
+        }
+    }
+
+    fn header(label: &str, count: i64) -> CardListRow {
+        CardListRow::GroupHeader {
+            label: label.into(),
+            count,
+            group_key: label.into(),
+            collapsed: false,
+        }
+    }
+
+    #[test]
+    fn thumb_is_hidden_when_everything_fits() {
+        assert_eq!(thumb_geometry(500.0, 600.0, 0.0, 600.0), None);
+        assert_eq!(thumb_geometry(600.0, 600.0, 0.0, 600.0), None);
+        assert_eq!(thumb_geometry(1000.0, 0.0, 0.0, 600.0), None);
+        assert_eq!(thumb_geometry(1000.0, 600.0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn thumb_size_reflects_the_whole_list() {
+        let t = thumb_geometry(6000.0, 600.0, 0.0, 600.0).unwrap();
+        assert!((t.len - 60.0).abs() < 0.01, "a tenth of the list in view: {t:?}");
+        assert_eq!(t.top, 0.0);
+        assert!((t.travel - 540.0).abs() < 0.01);
+        assert!((t.max_offset - 5400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn thumb_never_shrinks_below_the_minimum() {
+        let t = thumb_geometry(10_000_000.0, 600.0, 0.0, 600.0).unwrap();
+        assert_eq!(t.len, MIN_THUMB);
+    }
+
+    #[test]
+    fn thumb_position_tracks_the_offset_and_clamps() {
+        let at = |off| thumb_geometry(6000.0, 600.0, off, 600.0).unwrap().top;
+        assert_eq!(at(0.0), 0.0);
+        assert!((at(2700.0) - 270.0).abs() < 0.01, "halfway down is halfway along the track");
+        assert!((at(5400.0) - 540.0).abs() < 0.01, "the end is the bottom of the track");
+        assert!((at(99_999.0) - 540.0).abs() < 0.01);
+        assert_eq!(at(-50.0), 0.0);
+    }
+
+    #[test]
+    fn thumb_to_offset_round_trips() {
+        let t = thumb_geometry(6000.0, 600.0, 0.0, 600.0).unwrap();
+        assert_eq!(offset_for_thumb_top(&t, 0.0), 0.0);
+        assert!((offset_for_thumb_top(&t, 270.0) - 2700.0).abs() < 0.01);
+        assert!((offset_for_thumb_top(&t, 540.0) - 5400.0).abs() < 0.01);
+        assert!((offset_for_thumb_top(&t, 9999.0) - 5400.0).abs() < 0.01, "clamped to the end");
+        assert_eq!(offset_for_thumb_top(&t, -30.0), 0.0);
+        for off in [0.0, 13.0, 777.0, 4321.0, 5400.0] {
+            let top = thumb_geometry(6000.0, 600.0, off, 600.0).unwrap().top;
+            assert!((offset_for_thumb_top(&t, top) - off).abs() < 0.01);
+        }
+    }
+
+    fn sample_model() -> ScrollModel {
+        // header 40, three rows of 100, header 40, two rows of 100, header 40, one row of 100
+        ScrollModel::new(
+            [40.0, 100.0, 100.0, 100.0, 40.0, 100.0, 100.0, 40.0, 100.0],
+            vec![0, 4, 7],
+            0.0,
+        )
+    }
+
+    #[test]
+    fn model_finds_the_row_at_a_position() {
+        let m = sample_model();
+        assert_eq!(m.rows(), 9);
+        assert_eq!(m.loaded_height(), 720.0);
+        assert_eq!(m.row_at(0.0), (0, 0.0));
+        assert_eq!(m.row_at(39.9).0, 0);
+        assert_eq!(m.row_at(40.0), (1, 0.0));
+        assert_eq!(m.row_at(155.0), (2, 15.0));
+        assert_eq!(m.row_at(340.0), (4, 0.0));
+        assert_eq!(m.row_at(10_000.0).0, 8, "past the end is the last row");
+        assert_eq!(m.row_at(-5.0), (0, 0.0));
+    }
+
+    #[test]
+    fn model_offsets_round_trip_through_rows() {
+        let m = sample_model();
+        for y in [0.0, 12.5, 40.0, 199.0, 340.0, 500.0, 679.0] {
+            let (row, within) = m.row_at(y);
+            assert!((m.offset_of(row, within) - y).abs() < 0.001, "y={y}");
+        }
+        assert_eq!(m.offset_of(99, 0.0), 720.0, "past the last row is the end");
+    }
+
+    #[test]
+    fn model_maps_rows_to_their_group_header() {
+        let m = sample_model();
+        assert_eq!(m.group_header_at(0), Some(0));
+        assert_eq!(m.group_header_at(3), Some(0));
+        assert_eq!(m.group_header_at(4), Some(4));
+        assert_eq!(m.group_header_at(6), Some(4));
+        assert_eq!(m.group_header_at(7), Some(7));
+        assert_eq!(m.group_header_at(8), Some(7));
+        assert_eq!(m.group_header_at(500), Some(7));
+        let ungrouped = ScrollModel::new([10.0, 10.0], vec![], 0.0);
+        assert_eq!(ungrouped.group_header_at(1), None);
+        assert!(!ungrouped.has_groups());
+    }
+
+    #[test]
+    fn unloaded_rows_count_towards_the_total_but_not_the_reachable_end() {
+        let m = ScrollModel::new([100.0; 10], vec![], 4000.0);
+        assert_eq!(m.loaded_height(), 1000.0);
+        assert_eq!(m.total_height(), 5000.0);
+        let loaded = thumb_geometry(m.loaded_height(), 500.0, 0.0, 500.0).unwrap();
+        let whole = thumb_geometry(m.total_height(), 500.0, 0.0, 500.0).unwrap();
+        assert!(whole.len < loaded.len, "the thumb is sized for the whole list while it loads");
+    }
+
+    #[test]
+    fn position_to_group_is_fast_on_a_large_list() {
+        // 12,000 cards in 240 groups of 50: the lookup is a binary search over the headers.
+        let mut rows = Vec::new();
+        for g in 0..240 {
+            rows.push(header(&format!("Group {g}"), 50));
+            for i in 0..50 {
+                rows.push(CardListRow::Item { item_index: g * 50 + i, expanded: false });
+            }
+        }
+        let model = card_model(&rows, 132.0, 49.0, 36.0, 0);
+        assert_eq!(model.rows(), 240 * 51);
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for step in 0..200_000 {
+            let y = (step as f32 / 200_000.0) * model.loaded_height();
+            let (row, _) = model.row_at(y);
+            hits += model.group_header_at(row).unwrap_or(0) % 7;
+        }
+        assert!(hits > 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "200,000 lookups took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn card_model_uses_each_row_kind_height() {
+        let rows = vec![
+            header("2024", 2),
+            CardListRow::Item { item_index: 0, expanded: true },
+            CardListRow::Child {
+                parent_index: 0,
+                parent_key: "A".into(),
+                child: ChildSummary {
+                    key: "C".into(),
+                    item_type: "note".into(),
+                    title: "n".into(),
+                    content_type: None,
+                    link_mode: None,
+                    has_file: false,
+                    annotation_count: 0,
+                },
+                child_index: 0,
+                is_last: true,
+            },
+            CardListRow::Item { item_index: 1, expanded: false },
+        ];
+        let m = card_model(&rows, 132.0, 49.0, 36.0, 3);
+        assert_eq!(m.loaded_height(), 49.0 + 132.0 + 36.0 + 132.0);
+        assert_eq!(m.total_height(), m.loaded_height() + 3.0 * 132.0);
+        assert_eq!(m.group_header_at(3), Some(0));
+    }
+
+    #[test]
+    fn grouped_label_names_the_group_with_its_count() {
+        let rows = vec![
+            header("March 2024", 214),
+            CardListRow::Item { item_index: 0, expanded: false },
+            header("February 2024", 1),
+            CardListRow::Item { item_index: 1, expanded: false },
+        ];
+        let model = card_model(&rows, 100.0, 40.0, 30.0, 0);
+        let items = vec![item("A", "First", Some(2024)), item("B", "Second", Some(2024))];
+        let at = |row| {
+            scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, Some("title"), 2)
+        };
+        assert_eq!(
+            at(1).unwrap(),
+            ScrollLabel { title: "March 2024".into(), detail: Some("214 items".into()) }
+        );
+        let feb = at(3).unwrap();
+        assert_eq!(feb.title, "February 2024");
+        assert_eq!(feb.detail.as_deref(), Some("1 item"));
+    }
+
+    #[test]
+    fn ungrouped_label_uses_the_sort_value_then_the_position() {
+        let rows = vec![
+            CardListRow::Item { item_index: 0, expanded: false },
+            CardListRow::Item { item_index: 1, expanded: false },
+        ];
+        let model = card_model(&rows, 100.0, 40.0, 30.0, 0);
+        let items = vec![item("A", "alpha paper", Some(2019)), item("B", "", None)];
+        let label = |row, key| {
+            scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, key, 12_000)
+        };
+        assert_eq!(label(0, Some("title")).unwrap().title, "A");
+        assert_eq!(label(0, Some("year")).unwrap().title, "2019");
+        assert_eq!(label(0, Some("dateAdded")).unwrap().title, "2024");
+        let pos = label(1, Some("year")).unwrap();
+        assert_eq!(pos.title, "Item 2");
+        assert_eq!(pos.detail.as_deref(), Some("of 12,000"));
+        assert_eq!(label(0, None).unwrap().title, "Item 1");
+    }
+
+    #[test]
+    fn sort_values_are_short_and_safe() {
+        let mut it = item("A", "x", Some(2001));
+        it.creators_summary = "Ünïcode-Ñame ".repeat(10);
+        let v = sort_value_label(&it, "creator").unwrap();
+        assert!(v.chars().count() <= 29, "{v}");
+        assert_eq!(sort_value_label(&it, "itemType").unwrap(), "Journal Article");
+        assert!(sort_value_label(&it, "doesNotExist").is_none());
+    }
+}

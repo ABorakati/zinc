@@ -65,6 +65,8 @@ use crate::collection_style::{
     palette_name,
 };
 use crate::demo::seed_demo_library;
+use crate::item_sections::{ItemSection, SectionDestination, merge_section_order};
+use crate::shortcuts::{Chord, CommandDef, ShortcutError, ShortcutRegistry};
 use crate::types::*;
 
 mod cite_jobs;
@@ -188,6 +190,16 @@ pub struct AppState {
     // Item pane UI state
     pub active_itempane_section: String,
     pub collapsed_itempane_sections: HashSet<String>,
+    /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
+    pub item_section_order: Vec<ItemSection>,
+    /// Sections the window layout shows in panels of their own (kept in step by the app).
+    pub detached_sections: Vec<ItemSection>,
+    /// True while the window layout is being customised (kept in step by the app).
+    pub layout_editing: bool,
+    /// The section being dragged right now, so the window layout can show its drop zones.
+    pub dragging_section: Option<ItemSection>,
+    /// Sections the item pane asked to move into the window layout (handled by the app).
+    pub pending_section_moves: Vec<(ItemSection, SectionDestination)>,
     pub editing_note_key: Option<String>,
     pub editing_field: Option<String>,
 
@@ -208,6 +220,10 @@ pub struct AppState {
     pub reader_open_reading_view: bool,
     /// Experimental pref: edit notes with the built-in rich editor instead of Markdown source.
     pub native_note_editor: bool,
+    /// Keyboard shortcuts in force (defaults plus the person's changes).
+    pub shortcuts: ShortcutRegistry,
+    /// Goes up whenever `shortcuts` changes, so the app knows to rebuild its key bindings.
+    pub shortcuts_revision: u64,
     pub auto_attach_pdfs: bool,
     pub auto_tag: bool,
     pub openurl_resolver: String,
@@ -607,6 +623,11 @@ impl AppState {
             read_state_path: read_state_file,
             active_itempane_section: "info".into(),
             collapsed_itempane_sections: HashSet::new(),
+            item_section_order: merge_section_order(&prefs.item_section_order),
+            detached_sections: Vec::new(),
+            layout_editing: false,
+            dragging_section: None,
+            pending_section_moves: Vec::new(),
             editing_note_key: None,
             editing_field: None,
             settings_section: "appearance".into(),
@@ -624,6 +645,8 @@ impl AppState {
             reader_spread_mode: "none".into(),
             reader_open_reading_view: false,
             native_note_editor: prefs.native_note_editor,
+            shortcuts: ShortcutRegistry::from_overrides(&prefs.shortcut_overrides),
+            shortcuts_revision: 0,
             auto_attach_pdfs: true,
             auto_tag: true,
             openurl_resolver: String::new(),
@@ -771,6 +794,8 @@ impl AppState {
                 visible_columns: self.visible_columns.clone(),
                 column_widths: self.column_widths.clone(),
                 native_note_editor: self.native_note_editor,
+                shortcut_overrides: self.shortcuts.overrides().clone(),
+                item_section_order: crate::item_sections::section_order_to_ids(&self.item_section_order),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -781,6 +806,38 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Change a shortcut and save it. `replace` lets the new keys take over from another command
+    /// that already uses them. Returns the command that lost its keys, if any.
+    pub fn set_shortcut(
+        &mut self,
+        id: &str,
+        chord: &Chord,
+        replace: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<&'static CommandDef>, ShortcutError> {
+        let lost = self.shortcuts.assign(id, chord, replace)?;
+        self.shortcuts_changed(cx);
+        Ok(lost)
+    }
+
+    /// Put one command back to its default keys. Returns commands that lost keys because of it.
+    pub fn reset_shortcut(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<&'static CommandDef> {
+        let displaced = self.shortcuts.reset(id);
+        self.shortcuts_changed(cx);
+        displaced
+    }
+
+    pub fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts.reset_all();
+        self.shortcuts_changed(cx);
+    }
+
+    fn shortcuts_changed(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_revision = self.shortcuts_revision.wrapping_add(1);
+        self.save_prefs_now();
+        cx.notify();
     }
 
     pub fn toast(&mut self, title: impl Into<String>, desc: Option<String>, kind: ToastKind, cx: &mut Context<Self>) {
@@ -3754,6 +3811,9 @@ impl AppState {
             MenuAction::MoveCreator { item_key, index, target } => {
                 self.move_creator(&item_key, index, target, cx);
             }
+            MenuAction::MoveItemSection { section, how } => {
+                self.apply_section_move(section, how, cx);
+            }
             MenuAction::Noop => {
                 cx.notify();
             }
@@ -5267,6 +5327,27 @@ mod tests {
         assert!(prefs.show_card_icons);
         assert_eq!(prefs.visible_columns, default_visible_columns());
         assert_eq!(prefs.column_widths.get("title"), Some(&360.0));
+        // Files saved before shortcuts could be changed still load, with every default in force.
+        assert!(prefs.shortcut_overrides.is_empty());
+        assert!(!ShortcutRegistry::from_overrides(&prefs.shortcut_overrides).any_customised());
+    }
+
+    #[test]
+    fn changed_shortcuts_survive_a_save_and_load() {
+        let mut reg = ShortcutRegistry::new();
+        reg.assign("app.settings", &Chord::parse("ctrl-alt-j").unwrap(), false)
+            .unwrap();
+        let prefs = PersistedPrefs {
+            shortcut_overrides: reg.overrides().clone(),
+            ..PersistedPrefs::default()
+        };
+        let text = serde_json::to_string_pretty(&prefs).unwrap();
+        assert!(text.contains("\"shortcut_overrides\""));
+        let back: PersistedPrefs = serde_json::from_str(&text).unwrap();
+        let loaded = ShortcutRegistry::from_overrides(&back.shortcut_overrides);
+        assert_eq!(loaded, reg);
+        assert_eq!(loaded.display_for("app.settings", false), "Ctrl+Alt+J");
+        assert_eq!(loaded.display_for("app.quit", false), "Ctrl+Q");
     }
 
     #[test]
@@ -5317,9 +5398,12 @@ mod tests {
 
     #[test]
     fn cite_engine_labels_are_plain_language() {
-        assert_eq!(CiteEngine::Citeproc.label(), "Standard");
-        assert_eq!(CiteEngine::Hayagriva.label(), "Fast");
-        assert_eq!(CiteEngine::CiteprocRs.label(), "Native Rust");
+        assert_eq!(CiteEngine::Citeproc.label(), "Zotero's formatter");
+        assert_eq!(CiteEngine::Hayagriva.label(), "Quick preview");
+        assert_eq!(CiteEngine::CiteprocRs.label(), "Recommended");
+        // The Rust formatter is the default for new installs and for saved settings without a choice.
+        assert_eq!(CiteEngine::default(), CiteEngine::CiteprocRs);
+        assert_eq!(PersistedPrefs::default().cite_engine, CiteEngine::CiteprocRs);
         let ser = serde_json::to_string(&CiteEngine::CiteprocRs).unwrap();
         assert_eq!(ser, "\"citeproc-rs\"");
         let de: CiteEngine = serde_json::from_str(&ser).unwrap();

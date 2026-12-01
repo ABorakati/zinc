@@ -9,15 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui::{
-    App, AppContext, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
-    rgb,
+    AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, px, rgb,
 };
 use zn_cite_runtime::{CiteRuntimeEngine, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview};
 use zn_ui_state::{
-    ActiveDialog, AppState, CardDensity, CiteEngine, GroupBy, InstalledPluginInfo, MenuAction,
-    QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
+    ActiveDialog, AppState, CardDensity, Chord, CiteEngine, CommandDef, GroupBy,
+    InstalledPluginInfo, MenuAction, QuickSearchMode, ServiceStatus, SyncState, ToastKind,
+    ViewMode,
 };
 use zn_ui_theme::{
     ButtonVariant, ColorSchemeId, FontChoice, TextInputEvent, ThemeMode, ThemeTokens, WhenExt,
@@ -30,9 +31,18 @@ use crate::controls::{
     segmented, setting_row, setting_row_block, status_badge,
 };
 use crate::sections::{
-    ALL_SECTIONS, SectionId, SettingMeta, matching_settings_for_section, matching_shortcuts,
-    query_tokens, section_match_count, section_meta, total_match_count,
+    ALL_SECTIONS, SectionId, SettingMeta, matching_commands, matching_settings_for_section,
+    matching_shortcuts, query_tokens, section_match_count, section_meta, total_match_count,
 };
+
+/// What the Shortcuts page is telling the person about one command.
+#[derive(Clone)]
+enum ShortcutNotice {
+    /// The keys they pressed are already used by another command; waiting for their choice.
+    InUse { chord: Chord, other: &'static CommandDef },
+    /// The keys cannot be used (or something else worth saying).
+    Message(String),
+}
 
 const TEXT_SIZE_OPTIONS: &[(u32, &'static str)] = &[
     (12, "12px"),
@@ -490,6 +500,12 @@ pub struct SettingsView {
     db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
     confirm_uninstall_plugin: Option<String>,
+    /// Command whose new keys we are waiting for ("Press the new keys…").
+    shortcut_capture: Option<&'static str>,
+    /// Message or question about one command's shortcut.
+    shortcut_notice: Option<(&'static str, ShortcutNotice)>,
+    /// Watches key presses while a shortcut is being recorded, ahead of the app's own shortcuts.
+    shortcut_capture_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -668,6 +684,9 @@ impl SettingsView {
             db_verify_status: None,
             open_dropdown: None,
             confirm_uninstall_plugin: None,
+            shortcut_capture: None,
+            shortcut_notice: None,
+            shortcut_capture_sub: None,
             _subscriptions: vec![
                 state_obs,
                 search_sub,
@@ -689,7 +708,129 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Start recording new keys for a command: the next key press with Ctrl, Alt or a function key
+    /// becomes its shortcut. Esc cancels.
+    pub fn begin_shortcut_edit(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.shortcut_notice = None;
+        self.shortcut_capture = Some(id);
+        let me = cx.weak_entity();
+        // An interceptor sees the key press before the app's shortcuts run, so recording
+        // "Ctrl+B" does not also hide the sidebar.
+        self.shortcut_capture_sub = Some(cx.intercept_keystrokes(move |event, _window, cx| {
+            let keystroke = event.keystroke.clone();
+            let handled = me
+                .update(cx, |this, cx| this.handle_shortcut_key(&keystroke, cx))
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Stop recording and forget any pending question.
+    pub fn cancel_shortcut_edit(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.shortcut_capture_sub = None;
+        self.shortcut_notice = None;
+        cx.notify();
+    }
+
+    /// The command being recorded, and any message shown for a command (for tests).
+    pub fn shortcut_edit_status(&self) -> (Option<&'static str>, Option<String>) {
+        let note = self.shortcut_notice.as_ref().map(|(_, n)| match n {
+            ShortcutNotice::InUse { other, .. } => format!("in use: {}", other.id),
+            ShortcutNotice::Message(m) => m.clone(),
+        });
+        (self.shortcut_capture, note)
+    }
+
+    /// Handle one key press while recording. Returns true when the press was consumed.
+    pub fn handle_shortcut_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.shortcut_capture else {
+            return false;
+        };
+        let m = &ks.modifiers;
+        if ks.key == "escape" && !m.control && !m.platform && !m.alt && !m.shift {
+            self.cancel_shortcut_edit(cx);
+            return true;
+        }
+        // A bare modifier press (Ctrl on its own) is not a shortcut yet; keep waiting.
+        let Some(chord) = Chord::from_keystroke(ks) else {
+            return true;
+        };
+        let checked = self.state.read(cx).shortcuts.check(id, &chord);
+        match checked {
+            Err(err) => {
+                self.shortcut_notice = Some((id, ShortcutNotice::Message(err.to_string())));
+            }
+            Ok(Some(other)) => {
+                self.shortcut_capture = None;
+                self.shortcut_capture_sub = None;
+                self.shortcut_notice = Some((id, ShortcutNotice::InUse { chord, other }));
+            }
+            Ok(None) => {
+                self.shortcut_capture = None;
+                self.shortcut_capture_sub = None;
+                self.shortcut_notice = None;
+                self.state.update(cx, |s, cx| {
+                    let _ = s.set_shortcut(id, &chord, false, cx);
+                });
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// The person agreed to take the keys away from the other command.
+    pub fn confirm_shortcut_replace(&mut self, cx: &mut Context<Self>) {
+        let Some((id, ShortcutNotice::InUse { chord, other })) = self.shortcut_notice.take() else {
+            return;
+        };
+        let lost = self.state.update(cx, |s, cx| s.set_shortcut(id, &chord, true, cx));
+        if matches!(lost, Ok(Some(_))) {
+            let label = other.label;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("\u{201c}{label}\u{201d} no longer has a shortcut"),
+                    Some("Choose new keys for it any time.".to_owned()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    /// Put one shortcut back to its default keys.
+    pub fn reset_shortcut_to_default(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.cancel_shortcut_edit(cx);
+        let displaced = self.state.update(cx, |s, cx| s.reset_shortcut(id, cx));
+        if let Some(first) = displaced.first() {
+            let label = first.label;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    format!("\u{201c}{label}\u{201d} no longer has a shortcut"),
+                    Some("Its keys went back to another command.".to_owned()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+        }
+    }
+
+    pub fn reset_all_shortcuts_to_default(&mut self, cx: &mut Context<Self>) {
+        self.cancel_shortcut_edit(cx);
+        self.state.update(cx, |s, cx| {
+            s.reset_all_shortcuts(cx);
+            s.toast("Shortcuts are back to their defaults", None, ToastKind::Success, cx);
+        });
+    }
+
     fn select_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.shortcut_capture_sub = None;
+        self.shortcut_notice = None;
         self.open_dropdown = None;
         self.confirm_uninstall_plugin = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -3495,27 +3636,11 @@ impl SettingsView {
             .gap(px(10.))
             .w_full()
             .child(make_card(
-                "settings-cite-engine-citeproc",
-                "Standard (citeproc-js)",
-                "Reference JS · QuickJS-NG",
-                BadgeTone::Primary,
-                "Reference citeproc-js engine running on QuickJS-NG for exact Zotero compatibility.",
-                is_citeproc,
-                Box::new(move |_window, cx| {
-                    state_citeproc.update(cx, |s, cx| {
-                        s.cite_engine = CiteEngine::Citeproc;
-                        s.ensure_cite_preview(cx);
-                        s.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(make_card(
                 "settings-cite-engine-citeproc-rs",
-                "Native Rust (citeproc-rs)",
-                "Pure Rust · WASM-ready",
+                "Recommended",
+                "Default",
                 BadgeTone::Success,
-                "Pure-Rust port of citeproc-js — fast, full parity, and browser WASM-ready.",
+                "Fast, and gives the same result as Zotero for almost every style. Works the same on desktop and in the browser.",
                 is_citeproc_rs,
                 Box::new(move |_window, cx| {
                     state_citeproc_rs.update(cx, |s, cx| {
@@ -3527,11 +3652,27 @@ impl SettingsView {
                 }),
             ))
             .child(make_card(
+                "settings-cite-engine-citeproc",
+                "Zotero's formatter",
+                "Slower",
+                BadgeTone::Primary,
+                "The same formatter Zotero uses. Choose this if a citation looks different from Zotero.",
+                is_citeproc,
+                Box::new(move |_window, cx| {
+                    state_citeproc.update(cx, |s, cx| {
+                        s.cite_engine = CiteEngine::Citeproc;
+                        s.ensure_cite_preview(cx);
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(make_card(
                 "settings-cite-engine-hayagriva",
-                "Fast (Hayagriva)",
-                "Typst engine",
+                "Quick preview",
+                "Basic",
                 BadgeTone::Muted,
-                "Typst bibliography engine optimized for very large libraries and rapid previews.",
+                "The fastest, but it handles fewer style details. Good for very large libraries.",
                 is_hayagriva,
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
@@ -4393,9 +4534,9 @@ impl SettingsView {
                 button(
                     "settings-cite-preview-mode-toggle",
                     if compare_all {
-                        "3-Way Compare"
+                        "Comparing all three"
                     } else {
-                        "Single Engine"
+                        "Compare all three"
                     },
                     None,
                     if compare_all {
@@ -4423,13 +4564,21 @@ impl SettingsView {
 
         let body: Div = if compare_all {
             if snap.cite_preview_pending && snap.cite_preview_comparison.is_none() {
-                preview_note("Formatting with all three engines…", theme)
+                preview_note("Formatting with all three…", theme)
             } else if let Some(cmp) = &snap.cite_preview_comparison {
                 div()
                     .flex()
                     .flex_row()
                     .gap(px(10.))
                     .w_full()
+                    .child(self.render_engine_preview_column(
+                        "settings-cite-compare-rs",
+                        &cmp.citeproc_rs,
+                        CiteEngine::CiteprocRs,
+                        snap.cite_engine == CiteEngine::CiteprocRs,
+                        citation_heading,
+                        theme,
+                    ))
                     .child(self.render_engine_preview_column(
                         "settings-cite-compare-js",
                         &cmp.citeproc_js,
@@ -4443,14 +4592,6 @@ impl SettingsView {
                         &cmp.hayagriva,
                         CiteEngine::Hayagriva,
                         snap.cite_engine == CiteEngine::Hayagriva,
-                        citation_heading,
-                        theme,
-                    ))
-                    .child(self.render_engine_preview_column(
-                        "settings-cite-compare-rs",
-                        &cmp.citeproc_rs,
-                        CiteEngine::CiteprocRs,
-                        snap.cite_engine == CiteEngine::CiteprocRs,
                         citation_heading,
                         theme,
                     ))
@@ -4471,7 +4612,7 @@ impl SettingsView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Compare citeproc-js, Hayagriva, and citeproc-rs side-by-side on this style."),
+                            .child("See this style written out by all three side by side."),
                     )
                     .child(
                         button(
@@ -4497,9 +4638,9 @@ impl SettingsView {
                 .filter(|o| o.engine == cite_runtime_engine(snap.cite_engine));
 
             let (active_badge_text, active_badge_tone) = match snap.cite_engine {
-                CiteEngine::Citeproc => ("Standard (citeproc-js) · Live", BadgeTone::Primary),
-                CiteEngine::CiteprocRs => ("Native Rust (citeproc-rs) · Live", BadgeTone::Success),
-                CiteEngine::Hayagriva => ("Fast (Hayagriva) · Live", BadgeTone::Muted),
+                CiteEngine::Citeproc => ("Zotero's formatter · Live", BadgeTone::Primary),
+                CiteEngine::CiteprocRs => ("Recommended · Live", BadgeTone::Success),
+                CiteEngine::Hayagriva => ("Quick preview · Live", BadgeTone::Muted),
             };
 
             let mut single_header = div()
@@ -4666,10 +4807,10 @@ impl SettingsView {
         let (parity_label, parity_tone) = if out.error.is_some() {
             ("Error", BadgeTone::Error)
         } else if out.engine == CiteRuntimeEngine::CiteprocJs {
-            ("Reference", BadgeTone::Primary)
+            ("Same as Zotero", BadgeTone::Primary)
         } else {
             match out.matches_js {
-                Some(true) => ("Matches JS", BadgeTone::Success),
+                Some(true) => ("Matches Zotero", BadgeTone::Success),
                 Some(false) => ("Differs", BadgeTone::Warning),
                 None => ("Live", BadgeTone::Primary),
             }
@@ -4725,7 +4866,7 @@ impl SettingsView {
                                         theme.foreground
                                     })
                                     .whitespace_nowrap()
-                                    .child(out.label.clone()),
+                                    .child(target_engine.label()),
                             ),
                     )
                     .child(if is_active {
@@ -4844,6 +4985,9 @@ impl SettingsView {
         let filter = self.shortcuts_filter_input.read(cx).text().to_owned();
         let has_filter = !filter.trim().is_empty();
         let matched = matching_shortcuts(&filter);
+        let registry = self.state.read(cx).shortcuts.clone();
+        let matched_commands = matching_commands(&filter, &registry);
+        let any_changed = registry.any_customised();
         let state = self.state.clone();
 
         let mut filter_box = div()
@@ -4896,11 +5040,39 @@ impl SettingsView {
                         cx.notify();
                     });
                 }),
+            )
+            .child(
+                button(
+                    "settings-reset-all-shortcuts",
+                    "Reset all shortcuts",
+                    Some("rotate-ccw"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .when(!any_changed, |b| b.opacity(0.55))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.reset_all_shortcuts_to_default(cx);
+                })),
             );
 
-        let mut container = div().flex().flex_col().gap(px(12.)).w_full().child(top_bar);
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(top_bar)
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "To change a shortcut, choose Change, then press the keys you want. \
+                         Press Esc to cancel. Shortcuts marked Fixed cannot be changed.",
+                    ),
+            );
 
-        if matched.is_empty() {
+        if matched.is_empty() && matched_commands.is_empty() {
             return container.child(
                 div()
                     .flex()
@@ -4938,7 +5110,12 @@ impl SettingsView {
                 .copied()
                 .filter(|sc| sc.group == group_name)
                 .collect();
-            if group_rows.is_empty() {
+            let group_commands: Vec<&'static CommandDef> = matched_commands
+                .iter()
+                .copied()
+                .filter(|c| c.group == group_name)
+                .collect();
+            if group_rows.is_empty() && group_commands.is_empty() {
                 continue;
             }
 
@@ -4954,8 +5131,17 @@ impl SettingsView {
                 .pb(px(4.))
                 .child(group_heading(group_name, theme));
 
-            let len = group_rows.len();
-            for (idx, entry) in group_rows.into_iter().enumerate() {
+            let len = group_commands.len() + group_rows.len();
+            for (idx, def) in group_commands.iter().copied().enumerate() {
+                let mut row = self.render_shortcut_command_row(def, &registry, theme, cx);
+                if idx + 1 < len {
+                    row = row.child(divider(theme));
+                }
+                section = section.child(row);
+            }
+            let first_fixed = group_commands.len();
+            for (offset, entry) in group_rows.into_iter().enumerate() {
+                let idx = first_fixed + offset;
                 let mut row = div()
                     .flex()
                     .flex_col()
@@ -4976,7 +5162,22 @@ impl SettingsView {
                                     .text_color(theme.foreground)
                                     .child(entry.label),
                             )
-                            .child(kbd_chord(entry.keys, theme)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(kbd_chord(entry.keys, theme))
+                                    .child(
+                                        div()
+                                            .w(px(56.))
+                                            .text_size(px(11. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child("Fixed"),
+                                    ),
+                            ),
                     );
                 if idx + 1 < len {
                     row = row.child(divider(theme));
@@ -4988,6 +5189,187 @@ impl SettingsView {
         }
 
         container
+    }
+
+    /// One changeable shortcut: name, current keys, Change / Cancel, Reset, and (when needed) a
+    /// plain message or a question about keys that another command already uses.
+    fn render_shortcut_command_row(
+        &self,
+        def: &'static CommandDef,
+        registry: &zn_ui_state::ShortcutRegistry,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = def.id;
+        let editing = self.shortcut_capture == Some(id);
+        let changed = registry.is_customised(id);
+        let display = registry.display(id);
+
+        let keys_el: AnyElement = if editing {
+            div()
+                .flex()
+                .items_center()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(theme.primary)
+                .bg(with_alpha(theme.primary, 0.08))
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.primary)
+                .child("Press the new keys\u{2026}")
+                .into_any_element()
+        } else if display == "Not set" {
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("No shortcut")
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("shortcut-keys-{id}")))
+                .cursor_pointer()
+                .child(kbd_chord(&display, theme))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.begin_shortcut_edit(id, cx);
+                }))
+                .into_any_element()
+        };
+
+        let change_btn: AnyElement = if editing {
+            button(
+                SharedString::from(format!("shortcut-cancel-{id}")),
+                "Cancel",
+                None,
+                ButtonVariant::Ghost,
+                24.,
+                theme,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| this.cancel_shortcut_edit(cx)))
+            .into_any_element()
+        } else {
+            button(
+                SharedString::from(format!("shortcut-change-{id}")),
+                "Change",
+                Some("pencil"),
+                ButtonVariant::Ghost,
+                24.,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| this.begin_shortcut_edit(id, cx)))
+            .into_any_element()
+        };
+
+        let mut controls = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .child(keys_el)
+            .child(change_btn);
+        if changed {
+            controls = controls.child(
+                button(
+                    SharedString::from(format!("shortcut-reset-{id}")),
+                    "Reset",
+                    Some("rotate-ccw"),
+                    ButtonVariant::Ghost,
+                    24.,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.reset_shortcut_to_default(id, cx);
+                })),
+            );
+        }
+
+        let mut row = div().flex().flex_col().w_full().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5 * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(def.label),
+                )
+                .child(controls),
+        );
+
+        if let Some((notice_id, notice)) = &self.shortcut_notice {
+            if *notice_id == id {
+                let warn = with_alpha(theme.destructive, 0.07);
+                let warn_border = with_alpha(theme.destructive, 0.35);
+                let boxed = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .mb(px(8.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(warn_border)
+                    .bg(warn);
+                let text = |t: String| {
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(t)
+                };
+                row = row.child(match notice {
+                    ShortcutNotice::Message(message) => boxed.child(text(message.clone())),
+                    ShortcutNotice::InUse { chord, other } => boxed
+                        .child(text(format!(
+                            "{} is already used for \u{201c}{}\u{201d}. If you use it here, \
+                             \u{201c}{}\u{201d} will have no shortcut.",
+                            chord.display(),
+                            other.label,
+                            other.label,
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
+                                .child(
+                                    button(
+                                        SharedString::from(format!("shortcut-replace-{id}")),
+                                        "Use these keys here",
+                                        None,
+                                        ButtonVariant::Primary,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.confirm_shortcut_replace(cx);
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        SharedString::from(format!("shortcut-keep-{id}")),
+                                        "Keep the old one",
+                                        None,
+                                        ButtonVariant::Outline,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.cancel_shortcut_edit(cx);
+                                    })),
+                                ),
+                        ),
+                });
+            }
+        }
+        row
     }
 
     fn render_plugins_list(
