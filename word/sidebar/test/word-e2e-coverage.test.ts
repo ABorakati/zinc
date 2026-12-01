@@ -1,0 +1,206 @@
+// End-to-end against a private INVISIBLE Word (see word-e2e.test.ts / word-track.test.ts): the scenarios the fakes cannot prove.
+//   - the user's own tracked revisions (a tracked deletion, a tracked insertion) survive a refresh: nothing accepted or rejected
+//   - a footnote citation inserted and refreshed with Track Changes on leaves only the user's insertion as a revision
+//   - ibid./subsequent notes in real footnotes, then footnotes -> endnotes with Track Changes on
+//   - a document whose field codes are in the shape Zotero's Word plugin writes (MERGEFORMAT, schema, Zotero ids) is read and refreshed
+//   - author-year disambiguation (2021a/2021b) in real field results
+// Off by default (it starts WINWORD.EXE and shows nothing on screen, but needs Word installed). Run with:
+//   ZN_WORD_E2E=1 bun test test/word-e2e-coverage.test.ts          (from word/sidebar; build the harness first: pwsh word/build.ps1 -Harness)
+// With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1 (the harness then starts a second private Word).
+// Builds a synthetic library in a temp folder; never touches data/library.sqlite.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { App, type Pick } from "../src/app";
+import { parseFieldCode } from "../src/fields";
+import { HARNESS_EXE, HarnessHost } from "./harness-host";
+
+const ENABLED = process.env.ZN_WORD_E2E === "1";
+const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const d = ENABLED ? describe : describe.skip;
+const key = (i: number) => "ITEM" + String(i).padStart(4, "0");
+
+const IBID_NOTE = `<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="en-US"><info><title>Ibid note</title><id>http://www.zotero.org/styles/ibidnote</id><link href="http://www.zotero.org/styles/ibidnote" rel="self"/><updated>2020-01-01T00:00:00+00:00</updated></info>
+<citation><layout suffix="." delimiter="; "><choose>
+<if position="ibid"><text term="ibid"/></if>
+<else-if position="subsequent"><group delimiter=", "><names variable="author"><name form="short"/></names><text variable="title" form="short"/></group></else-if>
+<else><group delimiter=", "><names variable="author"><name form="short"/></names><text variable="title" font-style="italic"/></group></else>
+</choose></layout></citation>
+<bibliography><layout suffix="."><text variable="title"/></layout></bibliography></style>`;
+
+type Revision = { type: number; text: string };
+
+d("coverage scenarios in an invisible Word", () => {
+	let h: HarnessHost;
+	let app: App;
+	const picks: Pick[] = [];
+
+	beforeAll(async () => {
+		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
+		const CORE = join(import.meta.dir, "..", "..", "..", "core");
+		const { openDb } = await import(join(CORE, "src", "db.ts"));
+		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
+		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
+		const tmp = mkdtempSync(join(tmpdir(), "zn-word-cov-"));
+		const dbPath = join(tmp, "lib.sqlite");
+		const db = openDb(dbPath);
+		for (let i = 1; i <= 6; i++)
+			insertItem(db, {
+				key: key(i),
+				itemType: "journalArticle",
+				title: `Liver transplantation outcomes study number ${i}`,
+				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + i }],
+				date: String(1990 + i),
+				publicationTitle: "Journal of Hepatology",
+			});
+		// two items by the same author in the same year: APA must disambiguate them (2020a / 2020b)
+		for (const i of [7, 8])
+			insertItem(db, {
+				key: key(i),
+				itemType: "journalArticle",
+				title: `Graft survival study ${i === 7 ? "alpha" : "beta"}`,
+				creators: [{ creatorType: "author", firstName: "Sam", lastName: "Same" }],
+				date: "2020",
+				publicationTitle: "Journal of Hepatology",
+			});
+		rebuildSearchIndex(db);
+		db.close();
+		const cache = join(tmp, "cache");
+		mkdirSync(join(cache, "styles"), { recursive: true });
+		mkdirSync(join(cache, "locales"), { recursive: true });
+		for (const s of ["vancouver.csl", "apa.csl"]) cpSync(join(FIX, s), join(cache, "styles", s));
+		cpSync(join(FIX, "locales-en-US.xml"), join(cache, "locales", "locales-en-US.xml"));
+		writeFileSync(join(cache, "styles", "ibidnote.csl"), IBID_NOTE);
+		writeFileSync(join(tmp, "settings.json"), JSON.stringify({ dbPath }));
+		h = await HarnessHost.start({ db: dbPath, settings: join(tmp, "settings.json"), cache });
+		await h.call("h.start");
+		app = new App(h);
+		await app.init();
+		for (let i = 1; i <= 8; i++) picks.push((await app.pickFromKey(key(i)))!);
+	}, 90_000);
+
+	afterAll(async () => {
+		await h?.stop();
+	}, 60_000);
+
+	const revisions = () => h.call<Revision[]>("h.revisions");
+	const texts = async () => (await app.readFields()).filter((f) => f.kind === "item").map((f) => f.text);
+
+	test("a tracked deletion and a tracked insertion by the user are still pending revisions after a refresh", async () => {
+		await h.call("h.newDoc");
+		for (const [i, text] of [
+			[0, "Alpha claim "],
+			[1, " and beta claim "],
+			[2, " and gamma claim "],
+		] as const) {
+			await h.call("h.type", { text });
+			await app.insertCitation([picks[i]!]);
+		}
+		await h.call("h.type", { text: " end." });
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		// the reviewer deletes the middle citation (tracked) and types a sentence (tracked)
+		const mid = (await app.readFields())[1]!;
+		const p = mid.parsed!;
+		await app.deleteCitation({ story: "main", idx: mid.idx }, p.kind === "item" ? p.data.citationID : "");
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " Reviewer sentence." });
+		const before = await revisions();
+		expect(before.some((r) => r.type === 2)).toBe(true); // the deletion
+		expect(before.some((r) => r.type === 1 && r.text.includes("Reviewer sentence"))).toBe(true);
+		await app.refreshAll();
+		const after = await revisions();
+		expect(after.length).toBe(before.length); // a refresh adds, accepts and rejects nothing
+		expect(after.some((r) => /CSL_CITATION|citationID/.test(r.text))).toBe(false);
+		expect((await h.call<{ on: boolean }>("h.track")).on).toBe(true);
+		// accepting the reviewer's changes and refreshing renumbers the two that remain
+		await h.call("h.acceptAll");
+		await app.refreshAll();
+		expect(await texts()).toEqual(["(1)", "(2)"]);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("note style with Track Changes on: the footnote citation is one tracked insertion and a refresh adds no JSON to the revisions", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("ibidnote", "en-US");
+		await h.call("h.type", { text: "A claim" });
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		await app.insertCitation([picks[0]!]);
+		expect((await h.call<{ count: number }>("h.footnotes")).count).toBe(1);
+		const revs = await revisions();
+		expect(revs.some((r) => /CSL_CITATION|ZOTERO_ITEM|citationID/.test(r.text))).toBe(false);
+		await app.refreshAll();
+		expect((await app.readFields({ checkTracked: true })).every((f) => !f.tracked)).toBe(true);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("ibid. and subsequent notes in real footnotes, then footnotes -> endnotes and back to the text", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("ibidnote", "en-US");
+		for (const [i, text] of [
+			[0, "First claim"],
+			[0, " second claim"],
+			[1, " third claim"],
+			[0, " fourth claim"],
+		] as const) {
+			await h.call("h.type", { text });
+			await app.insertCitation([picks[i]!]);
+			await h.call("h.cursorEnd");
+		}
+		const t = (await app.readFields()).map((f) => f.text);
+		expect(t[1]!.toLowerCase()).toContain("ibid");
+		expect(t[3]!.toLowerCase()).not.toContain("ibid");
+		await app.setNoteType(2);
+		expect((await h.call<{ count: number }>("h.footnotes")).count).toBe(0);
+		expect((await h.call<{ count: number }>("h.endnotes")).count).toBe(4);
+		expect((await app.readFields())[1]!.text.toLowerCase()).toContain("ibid");
+		await app.setStyle("vancouver", "en-US");
+		expect((await h.call<{ count: number }>("h.endnotes")).count).toBe(0);
+		expect(await texts()).toEqual(["(1)", "(1)", "(2)", "(1)"]);
+		await h.call("h.close");
+	}, 180_000);
+
+	test("a field code in Zotero's own shape (MERGEFORMAT, schema, Zotero's numeric id) is read, refreshed and keeps its id", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Claim " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " end." });
+		const f = (await app.readFields())[0]!;
+		const p = parseFieldCode(f.code)!;
+		if (p.kind !== "item") throw new Error("expected a citation");
+		const zot = {
+			...p.data,
+			citationID: "zXy12345",
+			properties: { formattedCitation: "(old)", plainCitation: "(old)", noteIndex: 0 },
+			citationItems: p.data.citationItems.map((ci) => ({ ...ci, id: 77 })),
+			schema: "https://github.com/citation-style-language/schema/raw/master/csl-citation.json",
+		};
+		await h.call("h.rawSetCode", { idx: f.idx, code: `ADDIN ZOTERO_ITEM CSL_CITATION ${JSON.stringify(zot)} \\* MERGEFORMAT` });
+		const read = (await app.readFields())[0]!;
+		expect(read.parsed?.kind).toBe("item");
+		await app.refreshAll();
+		const after = (await app.readFields())[0]!;
+		const a = after.parsed!;
+		expect(a.kind === "item" && a.data.citationID).toBe("zXy12345");
+		expect(a.kind === "item" && a.data.citationItems[0]!.id).toBe(77);
+		expect(after.text).toBe("(1)");
+		await h.call("h.close");
+	}, 120_000);
+
+	test("author-year disambiguation shows 2020a / 2020b in the real field results and drops them when one citation is deleted", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("apa", "en-US");
+		await h.call("h.type", { text: "One " });
+		await app.insertCitation([picks[6]!]);
+		await h.call("h.type", { text: " two " });
+		await app.insertCitation([picks[7]!]);
+		expect(await texts()).toEqual(["(Same, 2020a)", "(Same, 2020b)"]);
+		const second = (await app.readFields())[1]!;
+		const p = second.parsed!;
+		await app.deleteCitation({ story: "main", idx: second.idx }, p.kind === "item" ? p.data.citationID : "");
+		expect(await texts()).toEqual(["(Same, 2020)"]);
+		await h.call("h.close");
+	}, 120_000);
+});
