@@ -17,6 +17,8 @@ The style picker (opened from **Browse all styles...** in [Settings > Cite](sett
 
 Choosing a style that is not installed downloads it. Installed styles are kept in a `styles` folder next to your library database. Offline, the picker uses the last cached index of the repository, which is refreshed at most daily. The built-in styles, the current Quick Copy style, and a parent style that other installed styles depend on cannot be removed.
 
+The built-in styles (APA, Chicago, Vancouver, IEEE, OSCOLA, MHRA and about 30 more) are the official versions from the Citation Style Language project, the same files Zotero uses, so they work offline and give the same citations, short notes and "ibid." as Zotero. A style with the same name in your Zotero `styles` folder is used instead of the built-in copy. A style that is written for one language, such as OSCOLA (British English), always uses that language, as in Zotero.
+
 ## Quick Copy
 
 Quick Copy puts a formatted reference on the clipboard in one step. Select one or more items in the library, then:

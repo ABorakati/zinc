@@ -24,17 +24,6 @@ pub const ZOTERO_STYLE_DOWNLOAD_BASE: &str = "https://www.zotero.org/styles/";
 #[cfg(not(target_arch = "wasm32"))]
 const REPO_INDEX_TTL_SECS: u64 = 24 * 60 * 60;
 
-#[cfg(target_arch = "wasm32")]
-const BUNDLED_APA_CSL: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
-
-#[cfg(target_arch = "wasm32")]
-const BUNDLED_VANCOUVER_CSL: &str =
-    include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
-
-#[cfg(target_arch = "wasm32")]
-const BUNDLED_LOCALE_EN_US_XML: &str =
-    include_str!("../../../../core/test/cite/fixtures/locales-en-US.xml");
-
 /// Public metadata for an entry in the Zotero Style Repository (~10,000 CSL styles).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoStyleEntry {
@@ -691,6 +680,22 @@ pub fn search_styles(query: &str, category: Option<&str>) -> Vec<StyleCatalogEnt
     StyleRegistry::load().search_styles(query, category)
 }
 
+/// The CSL XML the citation engines use for `style_id`: a style from the user's style folders
+/// first, else the bundled official style. A dependent style gives its parent's XML (the part
+/// that formats). `None` for an unknown style.
+pub fn resolve_style_xml(style_id: &str) -> Option<String> {
+    StyleRegistry::load()
+        .resolve_style(style_id)
+        .ok()
+        .map(|(xml, _)| xml)
+}
+
+/// The CSL locale XML the citation engines use for `lang` (official locales; the language's main
+/// dialect when `lang` has no file of its own; US English for an unknown language).
+pub fn csl_locale_xml(lang: &str) -> String {
+    StyleRegistry::load().locale_xml(lang).to_owned()
+}
+
 /// Validate and install a local `.csl` file into the user styles directory
 /// (`%APPDATA%/zotero-next-gpui/styles/`).
 pub fn install_csl_from_file(path: &Path) -> std::result::Result<StyleCatalogEntry, String> {
@@ -844,320 +849,230 @@ pub(crate) struct StyleRegistry {
     ordered_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TemplateKind {
-    Apa,
-    Vancouver,
-    Ieee,
-    ChicagoAuthorDate,
-    Mla,
-    Harvard,
-    NumericBracket,
-    NumericSuperscript,
-    NoteBibliography,
+// ---- Bundled official CSL styles ----------------------------------------------------------------
+//
+// The files in `../styles/` are unmodified copies of the official styles from
+// <https://github.com/citation-style-language/styles> (CC BY-SA 3.0; each keeps its own `<info>`
+// with authors and `<rights>`). See `../styles/README.md` for the source commit and how to update.
+// They are compiled in, so every built-in style works offline, in the packaged app and on wasm32.
+
+/// Every bundled file, keyed by its official style id (the file name without `.csl`). This
+/// includes the independent parents that bundled dependent styles point to.
+const BUNDLED_STYLES: &[(&str, &str)] = &[
+    ("american-anthropological-association", include_str!("../styles/american-anthropological-association.csl")),
+    ("american-chemical-society", include_str!("../styles/american-chemical-society.csl")),
+    ("american-institute-of-physics", include_str!("../styles/american-institute-of-physics.csl")),
+    ("american-mathematical-society-numeric", include_str!("../styles/american-mathematical-society-numeric.csl")),
+    ("american-medical-association", include_str!("../styles/american-medical-association.csl")),
+    ("american-political-science-association", include_str!("../styles/american-political-science-association.csl")),
+    ("american-sociological-association", include_str!("../styles/american-sociological-association.csl")),
+    ("apa", include_str!("../styles/apa.csl")),
+    ("associacao-brasileira-de-normas-tecnicas", include_str!("../styles/associacao-brasileira-de-normas-tecnicas.csl")),
+    ("bluebook-law-review", include_str!("../styles/bluebook-law-review.csl")),
+    ("bmj", include_str!("../styles/bmj.csl")),
+    ("cell", include_str!("../styles/cell.csl")),
+    ("chicago-author-date", include_str!("../styles/chicago-author-date.csl")),
+    ("chicago-notes-bibliography", include_str!("../styles/chicago-notes-bibliography.csl")),
+    ("chicago-notes-bibliography-subsequent-author-title-17th-edition", include_str!("../styles/chicago-notes-bibliography-subsequent-author-title-17th-edition.csl")),
+    ("chicago-shortened-notes-bibliography", include_str!("../styles/chicago-shortened-notes-bibliography.csl")),
+    ("china-national-standard-gb-t-7714-2015-numeric", include_str!("../styles/china-national-standard-gb-t-7714-2015-numeric.csl")),
+    ("din-1505-2", include_str!("../styles/din-1505-2.csl")),
+    ("elsevier-harvard", include_str!("../styles/elsevier-harvard.csl")),
+    ("elsevier-vancouver", include_str!("../styles/elsevier-vancouver.csl")),
+    ("frontiers", include_str!("../styles/frontiers.csl")),
+    ("harvard-cite-them-right", include_str!("../styles/harvard-cite-them-right.csl")),
+    ("ieee", include_str!("../styles/ieee.csl")),
+    ("jama", include_str!("../styles/jama.csl")),
+    ("mhra-notes", include_str!("../styles/mhra-notes.csl")),
+    ("modern-language-association", include_str!("../styles/modern-language-association.csl")),
+    ("multidisciplinary-digital-publishing-institute", include_str!("../styles/multidisciplinary-digital-publishing-institute.csl")),
+    ("nature", include_str!("../styles/nature.csl")),
+    ("nlm-citation-sequence", include_str!("../styles/nlm-citation-sequence.csl")),
+    ("oscola", include_str!("../styles/oscola.csl")),
+    ("plos", include_str!("../styles/plos.csl")),
+    ("plos-one", include_str!("../styles/plos-one.csl")),
+    ("pnas", include_str!("../styles/pnas.csl")),
+    ("royal-society-of-chemistry", include_str!("../styles/royal-society-of-chemistry.csl")),
+    ("science", include_str!("../styles/science.csl")),
+    ("springer-basic-author-date", include_str!("../styles/springer-basic-author-date.csl")),
+    ("the-lancet", include_str!("../styles/the-lancet.csl")),
+    ("the-new-england-journal-of-medicine", include_str!("../styles/the-new-england-journal-of-medicine.csl")),
+    ("turabian-notes-bibliography", include_str!("../styles/turabian-notes-bibliography.csl")),
+];
+
+/// The official XML of a bundled style, by its official id.
+fn bundled_style_xml(file_id: &str) -> Option<&'static str> {
+    BUNDLED_STYLES
+        .iter()
+        .find(|(id, _)| *id == file_id)
+        .map(|(_, xml)| *xml)
 }
 
 struct BuiltinStyleSpec {
+    /// The id Zinc shows and stores (kept stable for saved settings and documents).
     id: &'static str,
-    title: &'static str,
+    /// The official file it uses. Differs from `id` where the CSL repository renamed the style
+    /// (Zotero follows the same renames).
+    file: &'static str,
+    /// Used only when the style's `<info>` has no `citation-format` category.
     category: &'static str,
     keywords: &'static str,
-    template: TemplateKind,
+}
+
+const fn spec(
+    id: &'static str,
+    file: &'static str,
+    category: &'static str,
+    keywords: &'static str,
+) -> BuiltinStyleSpec {
+    BuiltinStyleSpec { id, file, category, keywords }
 }
 
 const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
-    BuiltinStyleSpec {
-        id: "apa",
-        title: "American Psychological Association 7th edition",
-        category: "author-date",
-        keywords: "apa apa7 psychology social science",
-        template: TemplateKind::Apa,
-    },
-    BuiltinStyleSpec {
-        id: "vancouver",
-        title: "Vancouver",
-        category: "numeric",
-        keywords: "vancouver icmje biomedical medicine",
-        template: TemplateKind::Vancouver,
-    },
-    BuiltinStyleSpec {
-        id: "ieee",
-        title: "IEEE",
-        category: "numeric",
-        keywords: "ieee engineering computer science bracket",
-        template: TemplateKind::Ieee,
-    },
-    BuiltinStyleSpec {
-        id: "chicago-author-date",
-        title: "Chicago Manual of Style 17th edition (author-date)",
-        category: "author-date",
-        keywords: "chicago cmos author-date",
-        template: TemplateKind::ChicagoAuthorDate,
-    },
-    BuiltinStyleSpec {
-        id: "chicago-note-bibliography",
-        title: "Chicago Manual of Style 17th edition (note)",
-        category: "note",
-        keywords: "chicago cmos notes bibliography footnote humanities history",
-        template: TemplateKind::NoteBibliography,
-    },
-    BuiltinStyleSpec {
-        id: "nature",
-        title: "Nature",
-        category: "numeric",
-        keywords: "nature springer science superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "science",
-        title: "Science",
-        category: "numeric",
-        keywords: "science aaas",
-        template: TemplateKind::Vancouver,
-    },
-    BuiltinStyleSpec {
-        id: "the-lancet",
-        title: "The Lancet",
-        category: "numeric",
-        keywords: "lancet medicine clinical superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "bmj",
-        title: "BMJ",
-        category: "numeric",
-        keywords: "bmj british medical journal medicine superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "new-england-journal-of-medicine",
-        title: "New England Journal of Medicine (NEJM)",
-        category: "numeric",
-        keywords: "nejm new england journal medicine superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "jama",
-        title: "JAMA (Journal of the American Medical Association)",
-        category: "numeric",
-        keywords: "jama ama medicine superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "cell",
-        title: "Cell",
-        category: "author-date",
-        keywords: "cell press biology life sciences",
-        template: TemplateKind::Apa,
-    },
-    BuiltinStyleSpec {
-        id: "plos-one",
-        title: "PLOS ONE",
-        category: "numeric",
-        keywords: "plos public library of science open access bracket",
-        template: TemplateKind::NumericBracket,
-    },
-    BuiltinStyleSpec {
-        id: "mla",
-        title: "Modern Language Association 9th edition",
-        category: "author-date",
-        keywords: "mla mla9 literature humanities",
-        template: TemplateKind::Mla,
-    },
-    BuiltinStyleSpec {
-        id: "harvard-cite-them-right",
-        title: "Cite Them Right 12th edition - Harvard",
-        category: "author-date",
-        keywords: "harvard cite them right uk",
-        template: TemplateKind::Harvard,
-    },
-    BuiltinStyleSpec {
-        id: "springer-basic-author-date",
-        title: "Springer - Basic (author-date)",
-        category: "author-date",
-        keywords: "springer basic author-date",
-        template: TemplateKind::ChicagoAuthorDate,
-    },
-    BuiltinStyleSpec {
-        id: "elsevier-vancouver",
-        title: "Elsevier - Vancouver",
-        category: "numeric",
-        keywords: "elsevier vancouver numeric bracket",
-        template: TemplateKind::NumericBracket,
-    },
-    BuiltinStyleSpec {
-        id: "elsevier-harvard",
-        title: "Elsevier - Harvard (with titles)",
-        category: "author-date",
-        keywords: "elsevier harvard author-date",
-        template: TemplateKind::Harvard,
-    },
-    BuiltinStyleSpec {
-        id: "american-chemical-society",
-        title: "American Chemical Society (ACS)",
-        category: "numeric",
-        keywords: "acs chemistry superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "american-institute-of-physics",
-        title: "American Institute of Physics 4th edition (AIP)",
-        category: "numeric",
-        keywords: "aip physics superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "american-mathematical-society",
-        title: "American Mathematical Society (AMS)",
-        category: "numeric",
-        keywords: "ams mathematics math bracket",
-        template: TemplateKind::NumericBracket,
-    },
-    BuiltinStyleSpec {
-        id: "royal-society-of-chemistry",
-        title: "Royal Society of Chemistry",
-        category: "numeric",
-        keywords: "royal society rsc chemistry superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
-    BuiltinStyleSpec {
-        id: "oscola",
-        title: "Oxford University Standard for Citation of Legal Authorities (OSCOLA)",
-        category: "note",
-        keywords: "oscola oxford law legal footnote",
-        template: TemplateKind::NoteBibliography,
-    },
-    BuiltinStyleSpec {
-        id: "bluebook-law-review",
-        title: "Bluebook Law Review",
-        category: "note",
-        keywords: "bluebook law legal footnote us",
-        template: TemplateKind::NoteBibliography,
-    },
-    BuiltinStyleSpec {
-        id: "modern-humanities-research-association",
-        title: "Modern Humanities Research Association 3rd edition (MHRA)",
-        category: "note",
-        keywords: "mhra humanities literature footnote uk",
-        template: TemplateKind::NoteBibliography,
-    },
-    BuiltinStyleSpec {
-        id: "turabian-fullnote-bibliography",
-        title: "Turabian 8th edition (full note)",
-        category: "note",
-        keywords: "turabian chicago note footnote bibliography",
-        template: TemplateKind::NoteBibliography,
-    },
-    BuiltinStyleSpec {
-        id: "pnas",
-        title: "Proceedings of the National Academy of Sciences (PNAS)",
-        category: "numeric",
-        keywords: "pnas science multidisciplinary",
-        template: TemplateKind::Vancouver,
-    },
-    BuiltinStyleSpec {
-        id: "frontiers",
-        title: "Frontiers Journals",
-        category: "author-date",
-        keywords: "frontiers open access neuroscience biology",
-        template: TemplateKind::Harvard,
-    },
-    BuiltinStyleSpec {
-        id: "mdpi",
-        title: "Multidisciplinary Digital Publishing Institute (MDPI)",
-        category: "numeric",
-        keywords: "mdpi open access bracket",
-        template: TemplateKind::NumericBracket,
-    },
-    BuiltinStyleSpec {
-        id: "american-sociological-association",
-        title: "American Sociological Association 6th edition (ASA)",
-        category: "author-date",
-        keywords: "asa sociology social science",
-        template: TemplateKind::ChicagoAuthorDate,
-    },
-    BuiltinStyleSpec {
-        id: "american-political-science-association",
-        title: "American Political Science Association (APSA)",
-        category: "author-date",
-        keywords: "apsa political science politics",
-        template: TemplateKind::ChicagoAuthorDate,
-    },
-    BuiltinStyleSpec {
-        id: "american-anthropological-association",
-        title: "American Anthropological Association (AAA)",
-        category: "author-date",
-        keywords: "aaa anthropology social science",
-        template: TemplateKind::ChicagoAuthorDate,
-    },
-    BuiltinStyleSpec {
-        id: "din-1505-2",
-        title: "DIN 1505-2 (author-date, German)",
-        category: "author-date",
-        keywords: "din 1505 german deutschland standard",
-        template: TemplateKind::Apa,
-    },
-    BuiltinStyleSpec {
-        id: "associacao-brasileira-de-normas-tecnicas",
-        title: "ABNT (Associação Brasileira de Normas Técnicas)",
-        category: "author-date",
-        keywords: "abnt brazil brazilian portuguese standard",
-        template: TemplateKind::Apa,
-    },
-    BuiltinStyleSpec {
-        id: "china-national-standard-gb-t-7714-2015-numeric",
-        title: "China National Standard GB/T 7714-2015 (numeric)",
-        category: "numeric",
-        keywords: "gb/t 7714 gbt7714 china chinese standard bracket",
-        template: TemplateKind::NumericBracket,
-    },
-    BuiltinStyleSpec {
-        id: "american-medical-association",
-        title: "American Medical Association 11th edition (AMA)",
-        category: "numeric",
-        keywords: "ama medicine clinical superscript",
-        template: TemplateKind::NumericSuperscript,
-    },
+    spec("apa", "apa", "author-date", "apa apa7 psychology social science"),
+    spec("vancouver", "nlm-citation-sequence", "numeric", "vancouver nlm icmje biomedical medicine"),
+    spec("ieee", "ieee", "numeric", "ieee engineering computer science bracket"),
+    spec("chicago-author-date", "chicago-author-date", "author-date", "chicago cmos author-date"),
+    spec(
+        "chicago-note-bibliography",
+        "chicago-shortened-notes-bibliography",
+        "note",
+        "chicago cmos notes shortened bibliography footnote humanities history",
+    ),
+    spec(
+        "chicago-notes-bibliography",
+        "chicago-notes-bibliography",
+        "note",
+        "chicago cmos notes full note bibliography footnote humanities history",
+    ),
+    spec("nature", "nature", "numeric", "nature springer science superscript"),
+    spec("science", "science", "numeric", "science aaas"),
+    spec("the-lancet", "the-lancet", "numeric", "lancet medicine clinical superscript"),
+    spec("bmj", "bmj", "numeric", "bmj british medical journal medicine superscript"),
+    spec(
+        "new-england-journal-of-medicine",
+        "the-new-england-journal-of-medicine",
+        "numeric",
+        "nejm new england journal medicine superscript",
+    ),
+    spec("jama", "jama", "numeric", "jama ama medicine superscript"),
+    spec("cell", "cell", "author-date", "cell press biology life sciences"),
+    spec("plos-one", "plos-one", "numeric", "plos public library of science open access bracket"),
+    spec("mla", "modern-language-association", "author-date", "mla mla9 literature humanities"),
+    spec("harvard-cite-them-right", "harvard-cite-them-right", "author-date", "harvard cite them right uk"),
+    spec("springer-basic-author-date", "springer-basic-author-date", "author-date", "springer basic author-date"),
+    spec("elsevier-vancouver", "elsevier-vancouver", "numeric", "elsevier vancouver numeric bracket"),
+    spec("elsevier-harvard", "elsevier-harvard", "author-date", "elsevier harvard author-date"),
+    spec("american-chemical-society", "american-chemical-society", "numeric", "acs chemistry superscript"),
+    spec("american-institute-of-physics", "american-institute-of-physics", "numeric", "aip physics superscript"),
+    spec(
+        "american-mathematical-society",
+        "american-mathematical-society-numeric",
+        "numeric",
+        "ams mathematics math bracket",
+    ),
+    spec("royal-society-of-chemistry", "royal-society-of-chemistry", "numeric", "royal society rsc chemistry superscript"),
+    spec("oscola", "oscola", "note", "oscola oxford law legal footnote"),
+    spec("bluebook-law-review", "bluebook-law-review", "note", "bluebook law legal footnote us"),
+    spec(
+        "modern-humanities-research-association",
+        "mhra-notes",
+        "note",
+        "mhra humanities literature footnote uk",
+    ),
+    spec(
+        "turabian-fullnote-bibliography",
+        "turabian-notes-bibliography",
+        "note",
+        "turabian chicago note footnote bibliography",
+    ),
+    spec("pnas", "pnas", "numeric", "pnas science multidisciplinary"),
+    spec("frontiers", "frontiers", "author-date", "frontiers open access neuroscience biology"),
+    spec("mdpi", "multidisciplinary-digital-publishing-institute", "numeric", "mdpi open access bracket"),
+    spec("american-sociological-association", "american-sociological-association", "author-date", "asa sociology social science"),
+    spec(
+        "american-political-science-association",
+        "american-political-science-association",
+        "author-date",
+        "apsa political science politics",
+    ),
+    spec(
+        "american-anthropological-association",
+        "american-anthropological-association",
+        "author-date",
+        "aaa anthropology social science",
+    ),
+    spec("din-1505-2", "din-1505-2", "author-date", "din 1505 german deutschland standard"),
+    spec(
+        "associacao-brasileira-de-normas-tecnicas",
+        "associacao-brasileira-de-normas-tecnicas",
+        "author-date",
+        "abnt brazil brazilian portuguese standard",
+    ),
+    spec(
+        "china-national-standard-gb-t-7714-2015-numeric",
+        "china-national-standard-gb-t-7714-2015-numeric",
+        "numeric",
+        "gb/t 7714 gbt7714 china chinese standard bracket",
+    ),
+    spec("american-medical-association", "american-medical-association", "numeric", "ama medicine clinical superscript"),
 ];
 
 impl StyleRegistry {
-    /// Load built-in 36+ academic CSL styles, override with real `.csl` files discovered from
-    /// `core/vendor/zotero/styles/`, `core/test/cite/fixtures/`, and user style directories
-    /// (including `%APPDATA%/zotero-next-gpui/styles/`), and load CSL locales.
+    /// Load the built-in catalogue (bundled official CSL styles), then let `.csl` files from
+    /// packaged vendor folders and user style folders (the Zotero data folder,
+    /// `%APPDATA%/zotero-next-gpui/styles/`, ...) override or add styles, and load CSL locales.
     pub fn load() -> Self {
+        Self::load_with(true)
+    }
+
+    /// Only the bundled styles, ignoring style folders on this machine (deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn bundled_only() -> Self {
+        Self::load_with(false)
+    }
+
+    fn load_with(scan_style_folders: bool) -> Self {
         let mut styles: BTreeMap<String, StyleRecord> = BTreeMap::new();
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut locales: BTreeMap<String, String> = BTreeMap::new();
 
-        // 1. Seed all 36 built-in academic styles so every catalogue entry works offline in both
-        //    citeproc-js and Hayagriva.
+        // 1. Seed the built-in catalogue with the bundled official styles, so every entry works
+        //    offline in every engine. Dependent styles (e.g. JAMA) stay dependent and resolve to
+        //    their bundled parent in `resolve_style`.
         for spec in BUILTIN_CATALOG {
-            let xml = build_template_xml(spec.id, spec.title, spec.category, spec.template);
+            let Some(xml) = bundled_style_xml(spec.file) else {
+                debug_assert!(false, "built-in style '{}' has no bundled file '{}'", spec.id, spec.file);
+                continue;
+            };
             styles.insert(
                 spec.id.to_owned(),
                 StyleRecord {
                     id: spec.id.to_owned(),
-                    title: spec.title.to_owned(),
-                    category: spec.category.to_owned(),
+                    title: extract_style_title(xml).unwrap_or_else(|| spec.id.to_owned()),
+                    category: extract_style_category_explicit(xml)
+                        .unwrap_or_else(|| spec.category.to_owned()),
                     keywords: spec.keywords.to_owned(),
-                    default_locale: extract_default_locale(&xml)
+                    default_locale: extract_default_locale(xml)
                         .unwrap_or_else(|| "en-US".to_owned()),
-                    xml,
+                    xml: xml.to_owned(),
                     is_custom: false,
                     path: None,
                 },
             );
         }
-        locales.insert("en-US".to_owned(), FALLBACK_LOCALE_EN_US.to_owned());
+        // CSL locales come from the official set embedded in citeproc-rs (see `locale_xml`);
+        // locale files found in style folders below override them.
 
-        // 2. Scan bundled vendor/fixture directories and user style directories (later take priority).
+        // 2. Scan packaged vendor directories and user style directories (later take priority).
         #[cfg(not(target_arch = "wasm32"))]
-        for (dir, is_user_dir) in candidate_style_dirs() {
-            load_styles_and_locales_from_dir(&dir, is_user_dir, &mut styles, &mut locales);
+        if scan_style_folders {
+            for (dir, is_user_dir) in candidate_style_dirs() {
+                load_styles_and_locales_from_dir(&dir, is_user_dir, &mut styles, &mut locales);
+            }
         }
-
-        // 2 (wasm32). Override core styles and locale with compiled-in fixture XML.
         #[cfg(target_arch = "wasm32")]
-        load_bundled_wasm_fixtures(&mut styles, &mut locales);
+        let _ = scan_style_folders;
 
         // 3. Build stable display ordering: built-in catalogue order first, then any extra styles.
         let mut ordered_ids = Vec::with_capacity(styles.len());
@@ -1234,11 +1149,30 @@ impl StyleRegistry {
     }
 
     /// Resolve a `style_id` (or raw XML string starting with `<`) into `(style_xml, default_locale)`.
+    /// Styles that declare no `default-locale` get US English.
     pub fn resolve_style(&self, style_id: &str) -> Result<(String, String)> {
-        self.resolve_style_depth(style_id, 0)
+        let (xml, declared) = self.resolve_style_depth(style_id, 0)?;
+        Ok((xml, declared.unwrap_or_else(|| "en-US".to_owned())))
     }
 
-    fn resolve_style_depth(&self, style_id: &str, depth: usize) -> Result<(String, String)> {
+    /// Resolve a style and the locale to format it in, as Zotero does: a style that declares a
+    /// `default-locale` (itself, or as a dependent style) always uses it (Zotero disables the
+    /// document's language choice for such styles); otherwise the document's `requested` locale
+    /// applies, else US English.
+    pub fn resolve_style_and_locale(
+        &self,
+        style_id: &str,
+        requested: Option<&str>,
+    ) -> Result<(String, String)> {
+        let (xml, declared) = self.resolve_style_depth(style_id, 0)?;
+        let lang = declared
+            .or_else(|| requested.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned))
+            .unwrap_or_else(|| "en-US".to_owned());
+        Ok((xml, lang))
+    }
+
+    /// `(style_xml, declared default locale)`.
+    fn resolve_style_depth(&self, style_id: &str, depth: usize) -> Result<(String, Option<String>)> {
         if depth > 3 {
             bail!("CSL style '{style_id}' has too many independent-parent indirections");
         }
@@ -1247,13 +1181,12 @@ impl StyleRegistry {
             return self.resolve_style_depth("apa", depth + 1);
         }
         if trimmed.starts_with('<') {
-            let loc = extract_default_locale(trimmed).unwrap_or_else(|| "en-US".to_owned());
+            let loc = extract_default_locale(trimmed);
             if !trimmed.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(trimmed) {
                     if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
                     {
-                        let chosen_loc = extract_default_locale(trimmed).unwrap_or(parent_loc);
-                        return Ok((parent_xml, chosen_loc));
+                        return Ok((parent_xml, loc.or(parent_loc)));
                     }
                 }
             }
@@ -1267,7 +1200,8 @@ impl StyleRegistry {
 
         // Check user styles directory dynamically first so newly installed `.csl` files work
         // immediately without restarting the runtime.
-        if let Some((xml, loc)) = load_dynamic_user_style(&normalized) {
+        if let Some(xml) = load_dynamic_user_style(&normalized) {
+            let loc = extract_default_locale(&xml);
             let parent = if xml.contains("<citation") {
                 None
             } else {
@@ -1277,8 +1211,7 @@ impl StyleRegistry {
                 Some(parent) => {
                     if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
                     {
-                        let chosen_loc = extract_default_locale(&xml).unwrap_or(parent_loc);
-                        return Ok((parent_xml, chosen_loc));
+                        return Ok((parent_xml, loc.or(parent_loc)));
                     }
                     // A dependent style (e.g. Zotero's `plos-one.csl`) only points at its parent
                     // and cannot format anything on its own. Its parent is not installed, so fall
@@ -1293,29 +1226,28 @@ impl StyleRegistry {
                 if let Some(parent) = extract_independent_parent(&rec.xml) {
                     if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
                     {
-                        let chosen_loc = extract_default_locale(&rec.xml).unwrap_or(parent_loc);
-                        return Ok((parent_xml, chosen_loc));
+                        return Ok((parent_xml, extract_default_locale(&rec.xml).or(parent_loc)));
                     }
                     bail!(
                         "CSL style '{normalized}' is based on '{parent}', which is not installed"
                     );
                 }
             }
-            return Ok((rec.xml.clone(), rec.default_locale.clone()));
+            return Ok((rec.xml.clone(), extract_default_locale(&rec.xml)));
         }
 
         // Common aliases & short abbreviations
         let alias = match normalized.as_str() {
             "apa7" | "apa-7" | "american-psychological-association" => Some("apa"),
             "chicago" => Some("chicago-author-date"),
-            "chicago-note" | "chicago-notes" | "chicago-fullnote-bibliography" => {
-                Some("chicago-note-bibliography")
-            }
+            "chicago-note" | "chicago-notes" => Some("chicago-note-bibliography"),
+            // Renamed in the CSL repository (Zotero follows the same renames).
+            "chicago-fullnote-bibliography" => Some("chicago-notes-bibliography"),
             "harvard" => Some("harvard-cite-them-right"),
             "modern-language-association" | "mla9" | "mla-9" => Some("mla"),
             "lancet" => Some("the-lancet"),
             "nejm" => Some("new-england-journal-of-medicine"),
-            "plos" => Some("plos-one"),
+            // (No "plos" alias: "plos" is the official PLOS style, the parent of "plos-one".)
             "springer" | "springer-basic" => Some("springer-basic-author-date"),
             "acs" => Some("american-chemical-society"),
             "aip" => Some("american-institute-of-physics"),
@@ -1338,83 +1270,72 @@ impl StyleRegistry {
         };
         if let Some(target) = alias {
             // Resolve the alias through the full lookup so a dependent style found under the
-            // alias's name (e.g. Zotero's `plos-one.csl` for "plos") is followed to its parent,
+            // alias's target name (in the user's style folders) is followed to its parent,
             // or replaced by the bundled style, instead of being returned as-is.
             return self.resolve_style_depth(target, depth + 1);
+        }
+
+        // A bundled official file under its official id: a renamed style (e.g.
+        // "chicago-shortened-notes-bibliography", "mhra-notes") or the independent parent of a
+        // bundled dependent style (e.g. "plos" for "plos-one").
+        if let Some(xml) = bundled_style_xml(&normalized) {
+            if !xml.contains("<citation") {
+                if let Some(parent) = extract_independent_parent(xml) {
+                    let (parent_xml, parent_loc) = self.resolve_style_depth(&parent, depth + 1)?;
+                    return Ok((parent_xml, extract_default_locale(xml).or(parent_loc)));
+                }
+            }
+            return Ok((xml.to_owned(), extract_default_locale(xml)));
         }
 
         bail!("unknown CSL style '{style_id}'")
     }
 
+    /// The CSL locale XML for `lang`: a locale file from a style folder if one matches exactly,
+    /// else the official locale bundled with citeproc-rs (falling back to the language's main
+    /// dialect, e.g. "de-AT" without its own file gives "de-DE"), else US English.
+    ///
+    /// Both engines must get the same locale for a style's `default-locale` (e.g. "en-GB" for
+    /// OSCOLA); returning US English here made citeproc-js ignore it.
     pub fn locale_xml(&self, lang: &str) -> &str {
+        if let Some(xml) = self.locales.get(lang) {
+            return xml;
+        }
+        if let Some(xml) = citeproc_locales::locale_xml(lang) {
+            return xml;
+        }
         self.locales
-            .get(lang)
-            .or_else(|| self.locales.get("en-US"))
+            .get("en-US")
             .map(String::as_str)
-            .unwrap_or(FALLBACK_LOCALE_EN_US)
+            .unwrap_or(citeproc_locales::EN_US_XML)
     }
 
+    /// Locale files found in style folders, plus US English (the fallback every engine needs).
+    /// citeproc-rs adds its own bundled official locales for any language not in this map.
     pub fn all_locales_map(&self) -> std::collections::HashMap<String, String> {
-        self.locales
+        let mut map: std::collections::HashMap<String, String> = self
+            .locales
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_bundled_wasm_fixtures(
-    styles: &mut BTreeMap<String, StyleRecord>,
-    locales: &mut BTreeMap<String, String>,
-) {
-    for (id, xml) in [("apa", BUNDLED_APA_CSL), ("vancouver", BUNDLED_VANCOUVER_CSL)] {
-        if xml.contains("<style") {
-            let title = extract_style_title(xml).unwrap_or_else(|| id.to_owned());
-            let default_locale =
-                extract_default_locale(xml).unwrap_or_else(|| "en-US".to_owned());
-            let existing = styles.get(id);
-            let category = extract_style_category_explicit(xml)
-                .or_else(|| existing.map(|e| e.category.clone()))
-                .unwrap_or_else(|| infer_style_category(xml));
-            let keywords = existing
-                .map(|e| e.keywords.clone())
-                .unwrap_or_else(|| id.replace('-', " "));
-            styles.insert(
-                id.to_owned(),
-                StyleRecord {
-                    id: id.to_owned(),
-                    title,
-                    category,
-                    keywords,
-                    xml: xml.to_owned(),
-                    default_locale,
-                    is_custom: false,
-                    path: None,
-                },
-            );
-        }
-    }
-    if BUNDLED_LOCALE_EN_US_XML.contains("<locale") {
-        locales.insert("en-US".to_owned(), BUNDLED_LOCALE_EN_US_XML.to_owned());
+            .collect();
+        map.entry("en-US".to_owned())
+            .or_insert_with(|| citeproc_locales::EN_US_XML.to_owned());
+        map
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_dynamic_user_style(normalized_id: &str) -> Option<(String, String)> {
+fn load_dynamic_user_style(normalized_id: &str) -> Option<String> {
     let candidate = user_styles_dir().join(format!("{normalized_id}.csl"));
     if !candidate.is_file() {
         return None;
     }
     let xml = fs::read_to_string(&candidate).ok()?;
-    if !xml.contains("<style") {
-        return None;
-    }
-    let loc = extract_default_locale(&xml).unwrap_or_else(|| "en-US".to_owned());
-    Some((xml, loc))
+    xml.contains("<style").then_some(xml)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_dynamic_user_style(_normalized_id: &str) -> Option<(String, String)> {
+fn load_dynamic_user_style(_normalized_id: &str) -> Option<String> {
     None
 }
 
@@ -1422,7 +1343,7 @@ fn load_dynamic_user_style(_normalized_id: &str) -> Option<(String, String)> {
 /// 1. `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 /// 2. `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 /// 3. `<exe_dir>/vendor/`, `<exe_dir>/styles`, `<exe_dir>/locales` (Windows / portable bundle)
-/// 4. Workspace `core/vendor/zotero/styles` & `core/test/cite/fixtures` fallback
+/// 4. Workspace `core/vendor/zotero/styles` fallback
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -1453,16 +1374,15 @@ pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Workspace vendor & fixture fallback.
+    // 2. Workspace vendor fallback. (Test fixtures are not searched: they would make a dev build
+    //    format differently from the packaged app, which uses the bundled official styles.)
     if let Ok(cwd) = env::current_dir() {
         for ancestor in cwd.ancestors().take(6) {
             push_unique(ancestor.join("core/vendor/zotero/styles"));
-            push_unique(ancestor.join("core/test/cite/fixtures"));
         }
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     push_unique(manifest_dir.join("../../../core/vendor/zotero/styles"));
-    push_unique(manifest_dir.join("../../../core/test/cite/fixtures"));
 
     dirs
 }
@@ -1734,13 +1654,6 @@ fn extract_default_locale(xml: &str) -> Option<String> {
     }
 }
 
-fn escape_xml_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn decode_xml_entities(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1748,614 +1661,6 @@ fn decode_xml_entities(s: &str) -> String {
         .replace("&apos;", "'")
         .replace("&amp;", "&")
 }
-
-// ---- Built-in CSL 1.0.2 template generator & en-US locale -------------------
-
-fn build_template_xml(id: &str, title: &str, category: &str, kind: TemplateKind) -> String {
-    let esc_title = escape_xml_text(title);
-    let esc_id = escape_xml_text(id);
-    let esc_cat = escape_xml_text(category);
-    match kind {
-        TemplateKind::Apa => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name name-as-sort-order="all" and="symbol" initialize-with=". " delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="author-short">
-    <names variable="author">
-      <name form="short" and="symbol" delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="issued">
-    <choose>
-      <if variable="issued">
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
-      </if>
-      <else>
-        <text term="no date" form="short"/>
-      </else>
-    </choose>
-  </macro>
-  <citation et-al-min="3" et-al-use-first="1" disambiguate-add-year-suffix="true">
-    <layout prefix="(" suffix=")" delimiter="; ">
-      <group delimiter=", ">
-        <text macro="author-short"/>
-        <text macro="issued"/>
-      </group>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <sort>
-      <key macro="author"/>
-      <key macro="issued"/>
-    </sort>
-    <layout suffix=".">
-      <group delimiter=" ">
-        <text macro="author"/>
-        <text macro="issued" prefix="(" suffix=")."/>
-        <text variable="title" suffix="."/>
-        <group delimiter=", ">
-          <text variable="container-title" font-style="italic"/>
-          <group>
-            <text variable="volume" font-style="italic"/>
-            <text variable="issue" prefix="(" suffix=")"/>
-          </group>
-          <text variable="page"/>
-        </group>
-        <text variable="publisher"/>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::Vancouver => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name sort-separator=" " initialize-with="" name-as-sort-order="all" delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <citation collapse="citation-number">
-    <sort>
-      <key variable="citation-number"/>
-    </sort>
-    <layout prefix="(" suffix=")" delimiter=",">
-      <text variable="citation-number"/>
-    </layout>
-  </citation>
-  <bibliography second-field-align="flush">
-    <layout suffix=".">
-      <text variable="citation-number" suffix=". "/>
-      <group delimiter=". ">
-        <text macro="author"/>
-        <text variable="title"/>
-        <group delimiter=" ">
-          <text variable="container-title" form="short"/>
-          <group delimiter=";">
-            <date variable="issued">
-              <date-part name="year"/>
-            </date>
-            <group>
-              <text variable="volume"/>
-              <text variable="issue" prefix="(" suffix=")"/>
-              <text variable="page" prefix=":"/>
-            </group>
-          </group>
-        </group>
-        <text variable="DOI" prefix="doi:"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::Ieee => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name initialize-with=". " delimiter=", " and="text"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <citation collapse="citation-number">
-    <sort>
-      <key variable="citation-number"/>
-    </sort>
-    <layout prefix="[" suffix="]" delimiter=", ">
-      <text variable="citation-number"/>
-    </layout>
-  </citation>
-  <bibliography second-field-align="flush">
-    <layout suffix=".">
-      <text variable="citation-number" prefix="[" suffix="] "/>
-      <group delimiter=", ">
-        <text macro="author"/>
-        <text variable="title" quotes="true"/>
-        <text variable="container-title" font-style="italic"/>
-        <text variable="volume" prefix="vol. "/>
-        <text variable="issue" prefix="no. "/>
-        <text variable="page" prefix="pp. "/>
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
-        <text variable="DOI" prefix="doi: "/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::NumericBracket => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name sort-separator=" " initialize-with="" name-as-sort-order="all" delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <citation collapse="citation-number">
-    <sort>
-      <key variable="citation-number"/>
-    </sort>
-    <layout prefix="[" suffix="]" delimiter=",">
-      <text variable="citation-number"/>
-    </layout>
-  </citation>
-  <bibliography second-field-align="flush">
-    <layout suffix=".">
-      <text variable="citation-number" suffix=". "/>
-      <group delimiter=". ">
-        <text macro="author"/>
-        <text variable="title"/>
-        <group delimiter=" ">
-          <text variable="container-title" font-style="italic"/>
-          <date variable="issued">
-            <date-part name="year"/>
-          </date>
-          <group delimiter=":">
-            <text variable="volume" font-weight="bold"/>
-            <text variable="page"/>
-          </group>
-        </group>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::NumericSuperscript => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name sort-separator=", " initialize-with=". " name-as-sort-order="all" delimiter=", " and="symbol"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <citation collapse="citation-number">
-    <sort>
-      <key variable="citation-number"/>
-    </sort>
-    <layout vertical-align="sup" delimiter=",">
-      <text variable="citation-number"/>
-    </layout>
-  </citation>
-  <bibliography second-field-align="flush">
-    <layout suffix=".">
-      <text variable="citation-number" suffix=". "/>
-      <group delimiter=" ">
-        <text macro="author"/>
-        <text variable="title" suffix="."/>
-        <text variable="container-title" font-style="italic"/>
-        <text variable="volume" font-weight="bold" suffix=","/>
-        <text variable="page"/>
-        <date variable="issued" prefix="(" suffix=")">
-          <date-part name="year"/>
-        </date>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::ChicagoAuthorDate => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name name-as-sort-order="first" and="text" sort-separator=", " delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="author-short">
-    <names variable="author">
-      <name form="short" and="text" delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="year">
-    <choose>
-      <if variable="issued">
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
-      </if>
-      <else>
-        <text term="no date" form="short"/>
-      </else>
-    </choose>
-  </macro>
-  <citation et-al-min="4" et-al-use-first="1" disambiguate-add-year-suffix="true">
-    <layout prefix="(" suffix=")" delimiter="; ">
-      <group delimiter=" ">
-        <text macro="author-short"/>
-        <text macro="year"/>
-      </group>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <sort>
-      <key macro="author"/>
-      <key macro="year"/>
-    </sort>
-    <layout suffix=".">
-      <group delimiter=". ">
-        <text macro="author"/>
-        <text macro="year"/>
-        <text variable="title" quotes="true"/>
-        <group delimiter=" ">
-          <text variable="container-title" font-style="italic"/>
-          <group>
-            <text variable="volume"/>
-            <text variable="issue" prefix=", no. "/>
-          </group>
-          <text variable="page" prefix=": "/>
-        </group>
-        <text variable="publisher"/>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::Mla => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name name-as-sort-order="first" and="text" sort-separator=", " delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="author-short">
-    <names variable="author">
-      <name form="short" and="text" delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <citation et-al-min="3" et-al-use-first="1">
-    <layout prefix="(" suffix=")" delimiter="; ">
-      <text macro="author-short"/>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <sort>
-      <key macro="author"/>
-      <key variable="title"/>
-    </sort>
-    <layout suffix=".">
-      <group delimiter=". ">
-        <text macro="author"/>
-        <text variable="title" quotes="true"/>
-        <group delimiter=", ">
-          <text variable="container-title" font-style="italic"/>
-          <text variable="volume" prefix="vol. "/>
-          <text variable="issue" prefix="no. "/>
-          <date variable="issued">
-            <date-part name="year"/>
-          </date>
-          <text variable="page" prefix="pp. "/>
-        </group>
-        <text variable="publisher"/>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::Harvard => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author">
-    <names variable="author">
-      <name name-as-sort-order="all" and="text" sort-separator=", " initialize-with="." delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="author-short">
-    <names variable="author">
-      <name form="short" and="text" delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="year">
-    <choose>
-      <if variable="issued">
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
-      </if>
-      <else>
-        <text term="no date" form="short"/>
-      </else>
-    </choose>
-  </macro>
-  <citation et-al-min="4" et-al-use-first="1" disambiguate-add-year-suffix="true">
-    <layout prefix="(" suffix=")" delimiter="; ">
-      <group delimiter=", ">
-        <text macro="author-short"/>
-        <text macro="year"/>
-      </group>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <sort>
-      <key macro="author"/>
-      <key macro="year"/>
-    </sort>
-    <layout suffix=".">
-      <group delimiter=" ">
-        <text macro="author"/>
-        <text macro="year" prefix="(" suffix=")"/>
-        <text variable="title" quotes="true" suffix=","/>
-        <text variable="container-title" font-style="italic" suffix=","/>
-        <group>
-          <text variable="volume"/>
-          <text variable="issue" prefix="(" suffix=")"/>
-          <text variable="page" prefix=", pp. "/>
-        </group>
-        <text variable="publisher"/>
-        <text variable="DOI" prefix="Available at: https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        TemplateKind::NoteBibliography => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="en-US">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-    <updated>2025-01-01T00:00:00+00:00</updated>
-  </info>
-  <macro name="author-note">
-    <names variable="author">
-      <name and="text" delimiter=", "/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="author-bib">
-    <names variable="author">
-      <name name-as-sort-order="first" and="text" sort-separator=", " delimiter=", " delimiter-precedes-last="always"/>
-      <substitute>
-        <names variable="editor"/>
-        <text variable="title"/>
-      </substitute>
-    </names>
-  </macro>
-  <macro name="year">
-    <choose>
-      <if variable="issued">
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
-      </if>
-      <else>
-        <text term="no date" form="short"/>
-      </else>
-    </choose>
-  </macro>
-  <citation et-al-min="4" et-al-use-first="1">
-    <layout suffix="." delimiter="; ">
-      <group delimiter=", ">
-        <text macro="author-note"/>
-        <text variable="title" quotes="true"/>
-        <group delimiter=" ">
-          <text variable="container-title" font-style="italic"/>
-          <text variable="volume"/>
-          <text variable="issue" prefix="no. "/>
-          <text macro="year" prefix="(" suffix=")"/>
-        </group>
-        <text variable="page"/>
-      </group>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <sort>
-      <key macro="author-bib"/>
-      <key variable="title"/>
-    </sort>
-    <layout suffix=".">
-      <group delimiter=". ">
-        <text macro="author-bib"/>
-        <text variable="title" quotes="true"/>
-        <group delimiter=" ">
-          <text variable="container-title" font-style="italic"/>
-          <text variable="volume"/>
-          <text variable="issue" prefix=", no. "/>
-          <text macro="year" prefix="(" suffix=")"/>
-          <text variable="page" prefix=": "/>
-        </group>
-        <text variable="publisher"/>
-        <text variable="DOI" prefix="https://doi.org/"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-    }
-}
-
-const FALLBACK_LOCALE_EN_US: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
-  <style-options punctuation-in-quote="true"/>
-  <date form="text">
-    <date-part name="month" suffix=" "/>
-    <date-part name="day" suffix=", "/>
-    <date-part name="year"/>
-  </date>
-  <date form="numeric">
-    <date-part name="month" form="numeric-leading-zeros" suffix="/"/>
-    <date-part name="day" form="numeric-leading-zeros" suffix="/"/>
-    <date-part name="year"/>
-  </date>
-  <terms>
-    <term name="and">and</term>
-    <term name="and" form="symbol">&amp;</term>
-    <term name="et-al">et al.</term>
-    <term name="ibid">ibid.</term>
-    <term name="in">in</term>
-    <term name="no date">no date</term>
-    <term name="no date" form="short">n.d.</term>
-    <term name="page" form="short">
-      <single>p.</single>
-      <multiple>pp.</multiple>
-    </term>
-    <term name="edition" form="short">ed.</term>
-    <term name="editor" form="short">
-      <single>ed.</single>
-      <multiple>eds.</multiple>
-    </term>
-    <term name="open-quote">&#8220;</term>
-    <term name="close-quote">&#8221;</term>
-    <term name="open-inner-quote">&#8216;</term>
-    <term name="close-inner-quote">&#8217;</term>
-    <term name="page-range-delimiter">&#8211;</term>
-    <term name="month-01">January</term>
-    <term name="month-02">February</term>
-    <term name="month-03">March</term>
-    <term name="month-04">April</term>
-    <term name="month-05">May</term>
-    <term name="month-06">June</term>
-    <term name="month-07">July</term>
-    <term name="month-08">August</term>
-    <term name="month-09">September</term>
-    <term name="month-10">October</term>
-    <term name="month-11">November</term>
-    <term name="month-12">December</term>
-    <term name="month-01" form="short">Jan.</term>
-    <term name="month-02" form="short">Feb.</term>
-    <term name="month-03" form="short">Mar.</term>
-    <term name="month-04" form="short">Apr.</term>
-    <term name="month-05" form="short">May</term>
-    <term name="month-06" form="short">Jun.</term>
-    <term name="month-07" form="short">Jul.</term>
-    <term name="month-08" form="short">Aug.</term>
-    <term name="month-09" form="short">Sep.</term>
-    <term name="month-10" form="short">Oct.</term>
-    <term name="month-11" form="short">Nov.</term>
-    <term name="month-12" form="short">Dec.</term>
-  </terms>
-</locale>"#;
 
 #[cfg(test)]
 mod tests {
@@ -2383,6 +1688,111 @@ mod tests {
             .expect("workspace vendor styles entry");
         assert!(macos_idx < workspace_idx);
         assert!(linux_idx < workspace_idx);
+    }
+
+    /// Official styles that have no `<bibliography>` (the style itself only formats notes).
+    const NO_BIBLIOGRAPHY: &[&str] = &["bluebook-law-review"];
+
+    #[test]
+    fn every_built_in_style_is_a_full_official_style() {
+        let reg = StyleRegistry::bundled_only();
+        for spec in BUILTIN_CATALOG {
+            let raw = bundled_style_xml(spec.file)
+                .unwrap_or_else(|| panic!("'{}' has no bundled file '{}'", spec.id, spec.file));
+            // Licence: each file keeps its CC BY-SA attribution.
+            assert!(
+                raw.contains("<rights") && raw.contains("creativecommons.org/licenses/by-sa/3.0"),
+                "'{}' lost its CC BY-SA <rights>",
+                spec.id
+            );
+            // Independent styles list their authors (dependent ones only link to their parent).
+            assert!(
+                !raw.contains("<citation") || raw.contains("<author>") || raw.contains("<contributor>"),
+                "'{}' lost its authors",
+                spec.id
+            );
+
+            let (xml, locale) = reg.resolve_style(spec.id).unwrap_or_else(|e| panic!("'{}': {e:#}", spec.id));
+            assert!(xml.contains("<citation"), "'{}' has no <citation>", spec.id);
+            assert!(
+                xml.contains("<bibliography") || NO_BIBLIOGRAPHY.contains(&spec.id),
+                "'{}' has no <bibliography>",
+                spec.id
+            );
+            assert!(!locale.is_empty());
+            let entry = reg.styles.get(spec.id).expect("catalogue entry");
+            assert!(!entry.title.is_empty() && entry.title != spec.id, "'{}' has no title", spec.id);
+            assert!(matches!(entry.category.as_str(), "author-date" | "numeric" | "note"));
+        }
+        // Every bundled file is used by the catalogue or is the parent of a bundled dependent.
+        for (file, xml) in BUNDLED_STYLES {
+            let used = BUILTIN_CATALOG.iter().any(|s| s.file == *file)
+                || BUNDLED_STYLES.iter().any(|(_, x)| extract_independent_parent(x).as_deref() == Some(*file));
+            assert!(used, "bundled file '{file}' is not used");
+            assert!(xml.contains("<style"), "'{file}' is not a CSL style");
+        }
+    }
+
+    #[test]
+    fn note_styles_carry_ibid_and_subsequent_rules() {
+        let reg = StyleRegistry::bundled_only();
+        for id in [
+            "chicago-note-bibliography",
+            "chicago-notes-bibliography",
+            "oscola",
+            "modern-humanities-research-association",
+            "turabian-fullnote-bibliography",
+            "bluebook-law-review",
+        ] {
+            let (xml, _) = reg.resolve_style(id).unwrap();
+            assert!(xml.contains("class=\"note\""), "'{id}' is not a note style");
+            assert!(xml.contains("position=\"ibid"), "'{id}' has no ibid rule");
+        }
+        let (full, _) = reg.resolve_style("chicago-notes-bibliography").unwrap();
+        assert!(full.contains("position=\"subsequent\""), "full notes shorten later notes");
+    }
+
+    #[test]
+    fn dependent_and_renamed_styles_resolve_to_their_official_parent() {
+        let reg = StyleRegistry::bundled_only();
+        let id_of = |style: &str| {
+            let (xml, _) = reg.resolve_style(style).unwrap_or_else(|e| panic!("'{style}': {e:#}"));
+            extract_style_id(&xml).unwrap_or_default()
+        };
+        assert!(id_of("jama").ends_with("/american-medical-association"));
+        assert!(id_of("plos-one").ends_with("/plos"));
+        assert!(id_of("turabian-fullnote-bibliography")
+            .ends_with("/chicago-notes-bibliography-subsequent-author-title-17th-edition"));
+        // Official (renamed) ids and old aliases reach the same files.
+        assert!(id_of("chicago-shortened-notes-bibliography").ends_with("/chicago-shortened-notes-bibliography"));
+        assert!(id_of("chicago-note-bibliography").ends_with("/chicago-shortened-notes-bibliography"));
+        assert!(id_of("chicago-fullnote-bibliography").ends_with("/chicago-notes-bibliography"));
+        assert!(id_of("mhra-notes").ends_with("/mhra-notes"));
+        assert!(id_of("vancouver").ends_with("/nlm-citation-sequence"));
+        // A dependent style's own default locale wins over its parent's.
+        assert_eq!(reg.resolve_style("plos-one").unwrap().1, "en-US");
+        assert_eq!(reg.resolve_style("oscola").unwrap().1, "en-GB");
+    }
+
+    #[test]
+    fn locale_xml_gives_the_requested_official_locale() {
+        let reg = StyleRegistry::bundled_only();
+        let lang_of = |lang: &str| {
+            let xml = reg.locale_xml(lang);
+            let start = xml.find("xml:lang=\"").expect("xml:lang") + 10;
+            xml[start..start + xml[start..].find('"').unwrap()].to_owned()
+        };
+        assert_eq!(lang_of("en-US"), "en-US");
+        assert_eq!(lang_of("en-GB"), "en-GB");
+        assert_eq!(lang_of("de-DE"), "de-DE");
+        assert_eq!(lang_of("pt-BR"), "pt-BR");
+        assert_eq!(lang_of("zh-CN"), "zh-CN");
+        // No file of its own: the language's main dialect.
+        assert_eq!(lang_of("fr-BE"), "fr-FR");
+        assert_eq!(lang_of("xx-YY"), "en-US");
+        // The official US locale, not a short stand-in.
+        assert!(reg.locale_xml("en-US").contains("<term name=\"retrieved\">"));
+        assert!(reg.all_locales_map().contains_key("en-US"));
     }
 
     #[test]

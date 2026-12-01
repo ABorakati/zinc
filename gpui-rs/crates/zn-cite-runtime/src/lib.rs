@@ -64,10 +64,10 @@ pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file}
 pub use js_host::precompile_citeproc_files;
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
-    ZOTERO_STYLES_INDEX_URL, download_and_install_repo_style, fetch_or_load_repo_index,
-    install_csl_from_file, install_csl_from_file_to_dir, install_csl_xml_to_dir,
-    parse_zotero_styles_index, search_repo_styles, search_styles, styles_index_cache_path,
-    user_styles_dir,
+    ZOTERO_STYLES_INDEX_URL, csl_locale_xml, download_and_install_repo_style,
+    fetch_or_load_repo_index, install_csl_from_file, install_csl_from_file_to_dir,
+    install_csl_xml_to_dir, parse_zotero_styles_index, resolve_style_xml, search_repo_styles,
+    search_styles, styles_index_cache_path, user_styles_dir,
 };
 
 use csl_convert::normalize_item_for_bbt;
@@ -524,8 +524,9 @@ impl CiteRuntime {
     /// Start the worker (blocking) and queue the warm-up request (not waiting for it).
     #[cfg(not(target_arch = "wasm32"))]
     fn prewarm_blocking(&self, style_id: &str, locale: Option<&str>) -> Result<()> {
-        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
-        let locale_xml = self.styles.locale_xml(locale.unwrap_or(&default_locale));
+        // Same style + locale choice as the document session, so the warm engine is the one used.
+        let (style_xml, lang) = self.styles.resolve_style_and_locale(style_id, locale)?;
+        let locale_xml = self.styles.locale_xml(&lang);
         self.with_citeproc(|worker| worker.prewarm(&style_xml, locale_xml))
             .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?
     }
@@ -1700,6 +1701,7 @@ mod tests {
                 "ieee",
                 "chicago-author-date",
                 "chicago-note-bibliography",
+                "chicago-notes-bibliography",
                 "nature",
                 "science",
                 "the-lancet",
@@ -1744,10 +1746,16 @@ mod tests {
                         !res.citation.trim().is_empty(),
                         "empty citation for '{style_id}' ({engine:?})"
                     );
+                    // The official Bluebook style formats notes only (it has no bibliography).
+                    let text = if style_id == "bluebook-law-review" {
+                        &res.citation
+                    } else {
+                        &res.bibliography
+                    };
+                    // Some styles (ABNT) write family names in capitals.
                     assert!(
-                        res.bibliography.contains("Smith"),
-                        "missing author in bibliography for '{style_id}' ({engine:?}): {}",
-                        res.bibliography
+                        text.to_lowercase().contains("smith"),
+                        "missing author in bibliography for '{style_id}' ({engine:?}): {text}"
                     );
                 }
             }

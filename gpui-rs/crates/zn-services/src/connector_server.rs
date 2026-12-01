@@ -32,8 +32,8 @@ use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, search_styles,
-    user_styles_dir,
+    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, csl_locale_xml, generate_bbt_citekey,
+    resolve_style_xml, search_styles,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
@@ -2216,167 +2216,13 @@ fn xml_resp(status: u16, xml: String) -> ApiResponse {
     }
 }
 
-fn candidate_csl_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    dirs.push(user_styles_dir());
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in [
-                "vendor/styles",
-                "vendor/zotero/styles",
-                "vendor/locales",
-                "styles",
-                "locales",
-            ] {
-                dirs.push(exe_dir.join(rel));
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors().take(6) {
-            dirs.push(anc.join("core/vendor/zotero/styles"));
-            dirs.push(anc.join("core/test/cite/fixtures"));
-        }
-    }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    dirs.push(manifest_dir.join("../../../core/vendor/zotero/styles"));
-    dirs.push(manifest_dir.join("../../../core/test/cite/fixtures"));
-    dirs
-}
-
-fn fallback_csl_style_xml(id: &str, title: &str, category: &str, default_locale: &str) -> String {
-    let esc_id = escape_html(id);
-    let esc_title = escape_html(title);
-    let esc_cat = escape_html(category);
-    let esc_loc = escape_html(default_locale);
-    match category {
-        "numeric" => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="{esc_loc}">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-  </info>
-  <citation collapse="citation-number">
-    <layout prefix="(" suffix=")" delimiter=",">
-      <text variable="citation-number"/>
-    </layout>
-  </citation>
-  <bibliography second-field-align="flush">
-    <layout suffix=".">
-      <text variable="citation-number" suffix=". "/>
-      <group delimiter=". ">
-        <names variable="author"><name initialize-with="" name-as-sort-order="all" delimiter=", "/></names>
-        <text variable="title"/>
-        <text variable="container-title" form="short"/>
-        <date variable="issued"><date-part name="year"/></date>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        "note" => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="{esc_loc}">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-  </info>
-  <citation>
-    <layout suffix="." delimiter="; ">
-      <group delimiter=", ">
-        <names variable="author"><name delimiter=", "/></names>
-        <text variable="title" quotes="true"/>
-        <date variable="issued"><date-part name="year"/></date>
-      </group>
-    </layout>
-  </citation>
-  <bibliography>
-    <layout suffix=".">
-      <group delimiter=". ">
-        <names variable="author"><name name-as-sort-order="first" delimiter=", "/></names>
-        <text variable="title" quotes="true"/>
-        <date variable="issued"><date-part name="year"/></date>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-        _ => format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="{esc_loc}">
-  <info>
-    <title>{esc_title}</title>
-    <id>http://www.zotero.org/styles/{esc_id}</id>
-    <category citation-format="{esc_cat}"/>
-  </info>
-  <citation et-al-min="3" et-al-use-first="1">
-    <layout prefix="(" suffix=")" delimiter="; ">
-      <group delimiter=", ">
-        <names variable="author"><name form="short" and="symbol" delimiter=", "/></names>
-        <date variable="issued"><date-part name="year"/></date>
-      </group>
-    </layout>
-  </citation>
-  <bibliography hanging-indent="true">
-    <layout suffix=".">
-      <group delimiter=" ">
-        <names variable="author"><name name-as-sort-order="all" initialize-with=". " delimiter=", "/></names>
-        <date variable="issued" prefix="(" suffix=")."><date-part name="year"/></date>
-        <text variable="title" suffix="."/>
-        <text variable="container-title" font-style="italic"/>
-      </group>
-    </layout>
-  </bibliography>
-</style>"#
-        ),
-    }
-}
-
-fn load_style_xml_by_id(style_id: &str) -> Option<String> {
-    let normalized = style_id
-        .trim()
-        .strip_suffix(".csl")
-        .unwrap_or(style_id.trim())
-        .to_ascii_lowercase();
-
-    for dir in candidate_csl_dirs() {
-        let candidate = dir.join(format!("{normalized}.csl"));
-        if candidate.is_file() {
-            if let Ok(xml) = std::fs::read_to_string(&candidate) {
-                if xml.contains("<style") {
-                    return Some(xml);
-                }
-            }
-        }
-    }
-
-    let catalog = search_styles("", None);
-    let entry = catalog
-        .into_iter()
-        .find(|e| e.id.eq_ignore_ascii_case(&normalized))?;
-    if let Some(path) = entry.path {
-        if let Ok(xml) = std::fs::read_to_string(path) {
-            if xml.contains("<style") {
-                return Some(xml);
-            }
-        }
-    }
-    Some(fallback_csl_style_xml(
-        &entry.id,
-        &entry.title,
-        &entry.category,
-        &entry.default_locale,
-    ))
-}
-
 fn handle_cite_style_xml(style_id: &str, req: &ApiRequest) -> ApiResponse {
     if !is_valid_style_id(style_id) {
         return json_resp(400, &json!({ "error": format!("invalid style id: {style_id}") }));
     }
-    let Some(xml) = load_style_xml_by_id(style_id) else {
+    // The same XML the citation engines use (user folders first, then the bundled official
+    // styles), so a formatter in the add-in matches Zinc's own output.
+    let Some(xml) = resolve_style_xml(style_id) else {
         return json_resp(
             404,
             &json!({ "error": format!("style \"{style_id}\" not found") }),
@@ -2389,42 +2235,6 @@ fn handle_cite_style_xml(style_id: &str, req: &ApiRequest) -> ApiResponse {
     }
 }
 
-fn minimal_csl_locale_xml(lang: &str) -> String {
-    let esc_lang = escape_html(lang);
-    format!(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="{esc_lang}">
-  <style-options punctuation-in-quote="true"/>
-  <terms>
-    <term name="and">and</term>
-    <term name="and" form="symbol">&amp;</term>
-    <term name="et-al">et al.</term>
-    <term name="ibid">ibid.</term>
-    <term name="in">in</term>
-    <term name="no date">no date</term>
-    <term name="no date" form="short">n.d.</term>
-    <term name="page" form="short"><single>p.</single><multiple>pp.</multiple></term>
-    <term name="editor" form="short"><single>ed.</single><multiple>eds.</multiple></term>
-  </terms>
-</locale>"#
-    )
-}
-
-fn load_locale_xml_from_disk(lang: &str) -> Option<String> {
-    let file_name = format!("locales-{lang}.xml");
-    for dir in candidate_csl_dirs() {
-        let candidate = dir.join(&file_name);
-        if candidate.is_file() {
-            if let Ok(xml) = std::fs::read_to_string(&candidate) {
-                if xml.contains("<locale") {
-                    return Some(xml);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn handle_cite_locale_xml(lang: &str, req: &ApiRequest) -> ApiResponse {
     if !is_valid_locale_tag(lang) {
         return if wants_raw_xml(req) {
@@ -2434,7 +2244,7 @@ fn handle_cite_locale_xml(lang: &str, req: &ApiRequest) -> ApiResponse {
         };
     }
 
-    let xml = load_locale_xml_from_disk(lang).unwrap_or_else(|| minimal_csl_locale_xml(lang));
+    let xml = csl_locale_xml(lang);
     if wants_raw_xml(req) {
         xml_resp(200, xml)
     } else {

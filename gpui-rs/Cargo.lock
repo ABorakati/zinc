@@ -10383,6 +10383,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "citeproc",
+ "citeproc-locales",
  "getrandom 0.3.4",
  "hmac",
  "icu_collator",
