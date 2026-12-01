@@ -324,7 +324,7 @@ impl Default for CiteRuntime {
 /// Zotero formats with citeproc-js's `parse_names` off: a surname such as "van der Berg" stays
 /// whole ("van der Berg, Pieter", sorted under V) instead of being split into a particle
 /// ("Berg, Pieter van der"). citeproc-rs reads the flag per name.
-fn keep_names_whole(items: &mut [Value]) {
+pub(crate) fn keep_names_whole(items: &mut [Value]) {
     for item in items.iter_mut() {
         let Some(obj) = item.as_object_mut() else { continue };
         for value in obj.values_mut() {
@@ -342,9 +342,119 @@ fn keep_names_whole(items: &mut [Value]) {
 
 /// Runs a citeproc-rs call, turning a panic inside it (for example a style whose macros call
 /// each other in a loop) into an error, so a bad style cannot take the app down.
-fn guard_citeproc_rs<T>(f: impl FnOnce() -> T) -> Result<T> {
+pub(crate) fn guard_citeproc_rs<T>(f: impl FnOnce() -> T) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| anyhow!("citeproc-rs could not format with this style (it stopped unexpectedly)"))
+}
+
+/// Normalizes already-converted CSL-JSON items into the id-keyed map citeproc-rs expects, keeping
+/// particle surnames whole and assigning a fallback id when an item lacks one.
+pub(crate) fn csl_items_to_citeproc_rs_map(mut csl_items: Vec<Value>) -> HashMap<String, Value> {
+    keep_names_whole(&mut csl_items);
+    let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
+    for (idx, mut item) in csl_items.into_iter().enumerate() {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("item_{idx}"));
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("id".to_owned(), Value::String(id.clone()));
+        }
+        items_map.insert(id, item);
+    }
+    items_map
+}
+
+/// Converts raw Zotero or CSL-JSON items into the id-keyed map citeproc-rs expects.
+pub(crate) fn items_to_citeproc_rs_map(items: &[Value]) -> HashMap<String, Value> {
+    csl_items_to_citeproc_rs_map(items.iter().map(zotero_item_to_csl_json).collect())
+}
+
+/// Maps one Zinc citation cluster (with its locators, affixes, flags and note index) to the
+/// citeproc-rs document citation input, under `citation_id`.
+pub(crate) fn cluster_to_citeproc_rs_input(
+    cluster: &CiteCluster,
+    citation_id: String,
+) -> citeproc::ZincDocCitationInput {
+    citeproc::ZincDocCitationInput {
+        citation_id,
+        note_index: cluster.note_index.unwrap_or(0),
+        unsorted: cluster.unsorted,
+        items: cluster
+            .items
+            .iter()
+            .map(|i| citeproc::ZincDocCitationItemInput {
+                id: i.id.clone(),
+                locator: i.locator.clone(),
+                label: i.label.clone(),
+                prefix: i.prefix.clone(),
+                suffix: i.suffix.clone(),
+                suppress_author: i.suppress_author,
+                author_only: i.author_only,
+            })
+            .collect(),
+    }
+}
+
+/// Renders one raw HTML string returned by citeproc-rs in the requested output format (trimmed
+/// HTML, or stripped/decoded plain text), shared by both one-shot and persistent document paths.
+pub(crate) fn format_citeproc_rs_html(raw_html: &str, format: CiteOutputFormat) -> String {
+    match format {
+        CiteOutputFormat::Html => raw_html.trim().to_owned(),
+        CiteOutputFormat::Text => html_to_plain_text(raw_html),
+    }
+}
+
+/// Builds the combined bibliography string and entry-by-entry [`BibliographyDetail`] from a
+/// citeproc-rs bibliography response, shared by both one-shot and persistent document paths.
+pub(crate) fn format_citeproc_rs_bibliography(
+    bib: Option<&citeproc::ZincDocBibliographyOut>,
+    format: CiteOutputFormat,
+) -> (String, Option<cite_session::BibliographyDetail>) {
+    let detail = bib.map(|bib| {
+        let entries = bib
+            .entries
+            .iter()
+            .map(|e| cite_session::BibliographyEntry {
+                ids: e.ids.clone(),
+                html: format_citeproc_rs_html(&e.html, format),
+            })
+            .collect();
+        let p = &bib.params;
+        cite_session::BibliographyDetail {
+            entries,
+            params: serde_json::json!({
+                "hangingindent": p.hangingindent,
+                "second-field-align": p.second_field_align,
+                "linespacing": p.linespacing,
+                "entryspacing": p.entryspacing,
+                "maxoffset": p.maxoffset,
+            }),
+        }
+    });
+    let bibliography = match bib {
+        Some(bib) if !bib.entries.is_empty() => match format {
+            CiteOutputFormat::Html => {
+                let mut body = String::from("<div class=\"csl-bib-body\">");
+                for entry in &bib.entries {
+                    body.push_str("\n  ");
+                    body.push_str(&entry.html);
+                }
+                body.push_str("\n</div>");
+                body
+            }
+            CiteOutputFormat::Text => bib
+                .entries
+                .iter()
+                .map(|e| html_to_plain_text(&e.html))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        _ => String::new(),
+    };
+    (bibliography, detail)
 }
 
 impl CiteRuntime {
@@ -1030,6 +1140,48 @@ impl CiteRuntime {
         })
     }
 
+    /// Builds the `ZincFormatDocRequest` shared by both one-shot document formatting and opening a
+    /// persistent `ZincDocSession`. When `use_cluster_ids` is true, each cluster keeps its real
+    /// `id` so later incremental updates can address it; one-shot calls use `c{idx}`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_citeproc_rs_doc_request(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        items_map: HashMap<String, Value>,
+        clusters: &[CiteCluster],
+        uncited: &[String],
+        want_bibliography: bool,
+        use_cluster_ids: bool,
+    ) -> citeproc::ZincFormatDocRequest {
+        let citations = clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let cid = if use_cluster_ids {
+                    c.id.clone()
+                } else {
+                    format!("c{idx}")
+                };
+                cluster_to_citeproc_rs_input(c, cid)
+            })
+            .collect();
+        let uncited = uncited
+            .iter()
+            .filter(|id| items_map.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        citeproc::ZincFormatDocRequest {
+            style_xml: style_xml.to_owned(),
+            locales: self.styles.all_locales_map(),
+            lang: lang.to_owned(),
+            uncited,
+            citations,
+            items: items_map,
+            want_bibliography,
+        }
+    }
+
     /// Formats whole-document clusters with citeproc-rs, honouring locators, labels, prefixes,
     /// suffixes, suppress-author / author-only, explicit note numbers and uncited items (as the
     /// citeproc-js session path does). Also returns the bibliography entry by entry.
@@ -1042,118 +1194,33 @@ impl CiteRuntime {
         uncited: &[String],
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String, Option<cite_session::BibliographyDetail>)> {
-        let mut csl_items = csl_items;
-        keep_names_whole(&mut csl_items);
-        let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
-        for (idx, mut item) in csl_items.into_iter().enumerate() {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("item_{idx}"));
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("id".to_owned(), Value::String(id.clone()));
-            }
-            items_map.insert(id, item);
-        }
+        let items_map = csl_items_to_citeproc_rs_map(csl_items);
+        let req = self.build_citeproc_rs_doc_request(
+            style_xml,
+            lang,
+            items_map,
+            clusters,
+            uncited,
+            true,
+            false,
+        );
 
-        let citations_input: Vec<citeproc::ZincDocCitationInput> = clusters
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| citeproc::ZincDocCitationInput {
-                citation_id: format!("c{idx}"),
-                note_index: c.note_index.unwrap_or(0),
-                unsorted: c.unsorted,
-                items: c
-                    .items
-                    .iter()
-                    .map(|i| citeproc::ZincDocCitationItemInput {
-                        id: i.id.clone(),
-                        locator: i.locator.clone(),
-                        label: i.label.clone(),
-                        prefix: i.prefix.clone(),
-                        suffix: i.suffix.clone(),
-                        suppress_author: i.suppress_author,
-                        author_only: i.author_only,
-                    })
-                    .collect(),
-            })
-            .collect();
-
-        let resp = guard_citeproc_rs(|| citeproc::zinc_format_doc(citeproc::ZincFormatDocRequest {
-            style_xml: style_xml.to_owned(),
-            locales: self.styles.all_locales_map(),
-            lang: lang.to_owned(),
-            uncited: uncited
-                .iter()
-                .filter(|id| items_map.contains_key(id.as_str()))
-                .cloned()
-                .collect(),
-            citations: citations_input,
-            items: items_map,
-            want_bibliography: true,
-        }))?
-        .map_err(|e| anyhow!("citeproc-rs document formatting failed: {e}"))?;
+        let resp = guard_citeproc_rs(|| citeproc::zinc_format_doc(req))?
+            .map_err(|e| anyhow!("citeproc-rs document formatting failed: {e}"))?;
 
         let formatted_clusters: Vec<String> = (0..clusters.len())
             .map(|idx| {
                 let raw_html = resp
                     .citations
                     .get(&format!("c{idx}"))
-                    .cloned()
-                    .unwrap_or_default();
-                match format {
-                    CiteOutputFormat::Html => raw_html.trim().to_owned(),
-                    CiteOutputFormat::Text => html_to_plain_text(&raw_html),
-                }
+                    .map(String::as_str)
+                    .unwrap_or("");
+                format_citeproc_rs_html(raw_html, format)
             })
             .collect();
 
-        let detail = resp.bibliography.as_ref().map(|bib| {
-            let entries = bib
-                .entries
-                .iter()
-                .map(|e| cite_session::BibliographyEntry {
-                    ids: e.ids.clone(),
-                    html: match format {
-                        CiteOutputFormat::Html => e.html.trim().to_owned(),
-                        CiteOutputFormat::Text => html_to_plain_text(&e.html),
-                    },
-                })
-                .collect();
-            let p = &bib.params;
-            cite_session::BibliographyDetail {
-                entries,
-                params: serde_json::json!({
-                    "hangingindent": p.hangingindent,
-                    "second-field-align": p.second_field_align,
-                    "linespacing": p.linespacing,
-                    "entryspacing": p.entryspacing,
-                    "maxoffset": p.maxoffset,
-                }),
-            }
-        });
-        let bibliography = match resp.bibliography {
-            Some(bib) if !bib.entries.is_empty() => match format {
-                CiteOutputFormat::Html => {
-                    let mut body = String::from("<div class=\"csl-bib-body\">");
-                    for entry in &bib.entries {
-                        body.push_str("\n  ");
-                        body.push_str(&entry.html);
-                    }
-                    body.push_str("\n</div>");
-                    body
-                }
-                CiteOutputFormat::Text => bib
-                    .entries
-                    .iter()
-                    .map(|e| html_to_plain_text(&e.html))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            },
-            _ => String::new(),
-        };
+        let (bibliography, detail) =
+            format_citeproc_rs_bibliography(resp.bibliography.as_ref(), format);
 
         Ok((formatted_clusters, bibliography, detail))
     }

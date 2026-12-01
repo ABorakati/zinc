@@ -7,9 +7,11 @@
 //! Backends, chosen when a session is opened:
 //! - `citeproc-js` on the desktop V8 or QuickJS worker (`cite_session_v8` / `cite_session_qjs`)
 //!   or the browser page's JS engine (`cite_session_web`), all running `js/citeproc_session.js`;
-//! - otherwise (Hayagriva, citeproc-js missing, or an old page script without session support) a
-//!   session kept here in Rust that re-formats the whole document with
-//!   [`CiteRuntime::format_document`] and returns the difference, so callers see one API.
+//! - `citeproc-rs` via a persistent [`citeproc::ZincDocSession`] kept per document in Rust;
+//! - otherwise (Hayagriva, citeproc-js missing, an old page script without session support, or a
+//!   fallback after a persistent `citeproc-rs` session fails) a session kept here in Rust that
+//!   re-formats the whole document with [`CiteRuntime::format_document`] and returns the
+//!   difference, so callers see one API.
 //!
 //! Sessions are keyed by [`CiteSessionKey`] (document + style + locale + output format) and
 //! evicted least-recently-used beyond [`DEFAULT_SESSION_CAP`]; the QuickJS worker also drops
@@ -26,7 +28,8 @@ use serde_json::{Value, json};
 
 use crate::{
     CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, citeproc_failure_falls_back,
-    zotero_item_to_csl_json,
+    cluster_to_citeproc_rs_input, format_citeproc_rs_bibliography, format_citeproc_rs_html,
+    guard_citeproc_rs, items_to_citeproc_rs_map, zotero_item_to_csl_json,
 };
 
 /// Session glue shared by the QuickJS worker and the browser page (after `citeproc_helpers.js`).
@@ -335,6 +338,27 @@ impl JsSessionOut {
     }
 }
 
+/// A persistent citeproc-rs document session that keeps one [`citeproc::ZincDocSession`] alive
+/// across edits instead of rebuilding the whole document on every change.
+struct RsSession {
+    session: citeproc::ZincDocSession,
+    items: Vec<Value>,
+    known_item_ids: HashSet<String>,
+    clusters: Vec<CiteCluster>,
+    /// Item ids listed in the bibliography without being cited.
+    uncited: Vec<String>,
+    format: CiteOutputFormat,
+    texts: HashMap<String, String>,
+    bibliography: String,
+    bibliography_detail: Option<BibliographyDetail>,
+    /// True after an edit that did not request a bibliography, so `session_bibliography` fetches a
+    /// fresh one from `ZincDocSession::bibliography` on demand.
+    bibliography_dirty: bool,
+    /// Set once a fork error or panic drops this session and switches the document to
+    /// `Backend::Full`, so any concurrent caller waiting on the mutex never touches the dead session.
+    failed: bool,
+}
+
 /// A session formatted by re-running [`CiteRuntime::format_document`] (no incremental engine).
 #[derive(Debug, Clone)]
 struct FullSession {
@@ -348,14 +372,20 @@ struct FullSession {
     bibliography_detail: Option<BibliographyDetail>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Backend {
     /// Lives in the JS engine (QuickJS worker or browser page).
     Js,
+    /// Persistent citeproc-rs session; the mutex serializes edits on one document.
+    Rs(Arc<Mutex<RsSession>>),
     /// Kept here. The mutex serializes operations on one document: each holds it across its
     /// whole format pass, so concurrent edits apply one after the other instead of the later
     /// write-back dropping the earlier edit.
     Full(Arc<Mutex<FullSession>>),
+}
+
+fn lock_rs(s: &Mutex<RsSession>) -> MutexGuard<'_, RsSession> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_full(s: &Mutex<FullSession>) -> MutexGuard<'_, FullSession> {
@@ -553,6 +583,90 @@ impl CiteRuntime {
                 }
             }
         }
+        // Persistent citeproc-rs session (one-shot `once` calls skip allocating a kept session and
+        // run the full document pass below instead).
+        if engine == CiteRuntimeEngine::CiteprocRs && op == "open" {
+            let mut seen = HashSet::new();
+            for c in clusters {
+                if !seen.insert(c.id.clone()) {
+                    return Err(anyhow!("ZN_SESSION_BAD: duplicate citation id {}", c.id));
+                }
+            }
+            let (style_xml, lang) =
+                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
+            let items_map = items_to_citeproc_rs_map(items);
+            let known_item_ids: HashSet<String> = items_map.keys().cloned().collect();
+            let req = self.build_citeproc_rs_doc_request(
+                &style_xml,
+                &lang,
+                items_map,
+                clusters,
+                uncited,
+                want_bibliography,
+                true,
+            );
+            match guard_citeproc_rs(|| citeproc::ZincDocSession::open(req))
+                .and_then(|r| r.map_err(|e| anyhow!("citeproc-rs session open failed: {e}")))
+            {
+                Ok((session, resp)) => {
+                    let mut texts = HashMap::with_capacity(clusters.len());
+                    let mut citations = Vec::with_capacity(clusters.len());
+                    let mut changes = Vec::with_capacity(clusters.len());
+                    for (index, c) in clusters.iter().enumerate() {
+                        let text = resp
+                            .citations
+                            .get(&c.id)
+                            .map(|raw| format_citeproc_rs_html(raw, key.format))
+                            .unwrap_or_default();
+                        changes.push(ClusterChange {
+                            index,
+                            id: c.id.clone(),
+                            text: text.clone(),
+                        });
+                        citations.push(text.clone());
+                        texts.insert(c.id.clone(), text);
+                    }
+                    let (bibliography, bibliography_detail) = if want_bibliography {
+                        format_citeproc_rs_bibliography(resp.bibliography.as_ref(), key.format)
+                    } else {
+                        (String::new(), None)
+                    };
+                    let rs = RsSession {
+                        session,
+                        items: items.to_vec(),
+                        known_item_ids,
+                        clusters: clusters.to_vec(),
+                        uncited: uncited.to_vec(),
+                        format: key.format,
+                        texts,
+                        bibliography: bibliography.clone(),
+                        bibliography_detail: bibliography_detail.clone(),
+                        bibliography_dirty: !want_bibliography,
+                        failed: false,
+                    };
+                    let out = CiteSessionUpdate {
+                        engine_used: CiteRuntimeEngine::CiteprocRs,
+                        changes,
+                        removed: Vec::new(),
+                        citations: Some(citations),
+                        bibliography: want_bibliography.then_some(bibliography),
+                        bibliography_detail: if want_bibliography {
+                            bibliography_detail
+                        } else {
+                            None
+                        },
+                        rebuilt: false,
+                        citation_count: clusters.len(),
+                    };
+                    return Ok((out, Backend::Rs(Arc::new(Mutex::new(rs)))));
+                }
+                Err(err) => {
+                    log::warn!(
+                        "citeproc-rs persistent session open failed ({err:#}); falling back to full document pass"
+                    );
+                }
+            }
+        }
         // Rust-side session: full formats, diffed.
         let mut s = FullSession {
             engine,
@@ -594,56 +708,116 @@ impl CiteRuntime {
         want_bibliography: bool,
     ) -> Result<CiteSessionUpdate> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => {
-                let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
-                let args = json!({
-                    "key": skey,
-                    "cluster": cluster,
-                    "pre": pre,
-                    "post": post,
-                    "items": csl,
-                    "wantBibliography": want_bibliography,
-                });
-                self.js_op(&skey, "update", &args)
-            }
-            Backend::Full(shared) => {
-                let mut guard = lock_full(&shared);
-                let mut s = guard.clone();
-                let known: HashSet<&str> = s.clusters.iter().map(|c| c.id.as_str()).collect();
-                for (id, _) in pre.iter().chain(post) {
-                    if !known.contains(id.as_str()) {
-                        self.sessions.remove(&skey);
-                        return Err(anyhow!("ZN_SESSION_STALE: unknown citation {id}"));
-                    }
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+                    let args = json!({
+                        "key": skey,
+                        "cluster": cluster,
+                        "pre": pre,
+                        "post": post,
+                        "items": csl,
+                        "wantBibliography": want_bibliography,
+                    });
+                    return self.js_op(&skey, "update", &args);
                 }
-                let by_id: HashMap<String, CiteCluster> =
-                    s.clusters.drain(..).map(|c| (c.id.clone(), c)).collect();
-                let from_ctx = |list: &[ClusterRef]| -> Vec<CiteCluster> {
-                    list.iter()
-                        .filter_map(|(id, ni)| {
-                            let mut c = by_id.get(id)?.clone();
-                            if *ni > 0 {
-                                c.note_index = Some(*ni);
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let (next_clusters, removed) =
+                        match resolve_update_clusters(&guard.clusters, cluster, pre, post) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if session_error_kind(&err) == Some(CiteSessionErrorKind::Stale) {
+                                    self.sessions.remove(&skey);
+                                }
+                                return Err(err);
                             }
-                            Some(c)
-                        })
-                        .collect()
-                };
-                let mut order = from_ctx(pre);
-                order.push(cluster.clone());
-                order.extend(from_ctx(post));
-                let keep: HashSet<&str> = order.iter().map(|c| c.id.as_str()).collect();
-                let removed: Vec<String> = by_id
-                    .keys()
-                    .filter(|id| !keep.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                s.clusters = order;
-                merge_items(&mut s.items, items);
-                let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
-                *guard = s;
-                Ok(out)
+                        };
+                    // A citation moved (cut and paste): citeproc-rs's kept engine does not
+                    // renumber after an existing cluster changes place (found by
+                    // rs_session_equivalence, Vancouver "move cluster"), so the session is
+                    // reopened in the new order. Rare in practice; every other edit stays
+                    // incremental.
+                    if citations_moved(&guard.clusters, &next_clusters) {
+                        let mut next_items = guard.items.clone();
+                        merge_items(&mut next_items, items);
+                        let next_uncited = guard.uncited.clone();
+                        return self.reopen_rs(
+                            &skey,
+                            key,
+                            &mut guard,
+                            next_items,
+                            next_clusters,
+                            next_uncited,
+                            removed,
+                            want_bibliography,
+                        );
+                    }
+                    let citation_input = cluster_to_citeproc_rs_input(cluster, cluster.id.clone());
+                    let order = cluster_order(&next_clusters);
+                    let new_items_map = items_to_citeproc_rs_map(items);
+                    let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
+                    let res = guard_citeproc_rs(|| {
+                        guard.session.update_citation(
+                            citation_input,
+                            &order,
+                            new_items_map,
+                            want_bibliography,
+                        )
+                    })
+                    .and_then(|r| {
+                        r.map_err(|e| anyhow!("citeproc-rs update_citation failed: {e}"))
+                    });
+                    return match res {
+                        Ok(upd) => {
+                            guard.known_item_ids.extend(new_item_ids);
+                            merge_items(&mut guard.items, items);
+                            guard.clusters = next_clusters;
+                            Ok(apply_rs_update(&mut guard, upd, removed, want_bibliography))
+                        }
+                        Err(err) => {
+                            let mut next_items = guard.items.clone();
+                            merge_items(&mut next_items, items);
+                            let next_uncited = guard.uncited.clone();
+                            self.fallback_rs_to_full(
+                                &skey,
+                                key,
+                                &mut guard,
+                                next_items,
+                                next_clusters,
+                                next_uncited,
+                                removed,
+                                want_bibliography,
+                                "update_citation",
+                                &err,
+                            )
+                        }
+                    };
+                }
+                Backend::Full(shared) => {
+                    let mut guard = lock_full(&shared);
+                    let mut s = guard.clone();
+                    let (order, removed) =
+                        match resolve_update_clusters(&s.clusters, cluster, pre, post) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if session_error_kind(&err) == Some(CiteSessionErrorKind::Stale) {
+                                    self.sessions.remove(&skey);
+                                }
+                                return Err(err);
+                            }
+                        };
+                    s.clusters = order;
+                    merge_items(&mut s.items, items);
+                    let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
+                    *guard = s;
+                    return Ok(out);
+                }
             }
         }
     }
@@ -658,48 +832,82 @@ impl CiteRuntime {
         want_bibliography: bool,
     ) -> Result<CiteSessionUpdate> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => {
-                let args = json!({
-                    "key": skey,
-                    "ids": ids,
-                    "order": order,
-                    "wantBibliography": want_bibliography,
-                });
-                self.js_op(&skey, "remove", &args)
-            }
-            Backend::Full(shared) => {
-                let mut guard = lock_full(&shared);
-                let mut s = guard.clone();
-                let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                let old = std::mem::take(&mut s.clusters);
-                let (next, removed) = match order {
-                    Some(order) => {
-                        let mut by_id: HashMap<String, CiteCluster> =
-                            old.into_iter().map(|c| (c.id.clone(), c)).collect();
-                        let mut next = Vec::with_capacity(order.len());
-                        for (id, ni) in order {
-                            let Some(mut c) = by_id.remove(id) else {
-                                self.sessions.remove(&skey);
-                                return Err(anyhow!("ZN_SESSION_STALE: unknown citation {id}"));
-                            };
-                            if *ni > 0 {
-                                c.note_index = Some(*ni);
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    let args = json!({
+                        "key": skey,
+                        "ids": ids,
+                        "order": order,
+                        "wantBibliography": want_bibliography,
+                    });
+                    return self.js_op(&skey, "remove", &args);
+                }
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let (next_clusters, removed) =
+                        match resolve_remove_clusters(&guard.clusters, ids, order) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if session_error_kind(&err) == Some(CiteSessionErrorKind::Stale) {
+                                    self.sessions.remove(&skey);
+                                }
+                                return Err(err);
                             }
-                            next.push(c);
+                        };
+                    let rs_order = cluster_order(&next_clusters);
+                    let res = guard_citeproc_rs(|| {
+                        guard
+                            .session
+                            .remove_citations(&removed, &rs_order, want_bibliography)
+                    })
+                    .and_then(|r| {
+                        r.map_err(|e| anyhow!("citeproc-rs remove_citations failed: {e}"))
+                    });
+                    return match res {
+                        Ok(upd) => {
+                            guard.clusters = next_clusters;
+                            Ok(apply_rs_update(&mut guard, upd, removed, want_bibliography))
                         }
-                        (next, by_id.into_keys().collect())
-                    }
-                    None => {
-                        let (gone_c, kept): (Vec<_>, Vec<_>) =
-                            old.into_iter().partition(|c| gone.contains(c.id.as_str()));
-                        (kept, gone_c.into_iter().map(|c| c.id).collect())
-                    }
-                };
-                s.clusters = next;
-                let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
-                *guard = s;
-                Ok(out)
+                        Err(err) => {
+                            let next_items = guard.items.clone();
+                            let next_uncited = guard.uncited.clone();
+                            self.fallback_rs_to_full(
+                                &skey,
+                                key,
+                                &mut guard,
+                                next_items,
+                                next_clusters,
+                                next_uncited,
+                                removed,
+                                want_bibliography,
+                                "remove_citations",
+                                &err,
+                            )
+                        }
+                    };
+                }
+                Backend::Full(shared) => {
+                    let mut guard = lock_full(&shared);
+                    let mut s = guard.clone();
+                    let (next, removed) = match resolve_remove_clusters(&s.clusters, ids, order) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if session_error_kind(&err) == Some(CiteSessionErrorKind::Stale) {
+                                self.sessions.remove(&skey);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    s.clusters = next;
+                    let out = self.full_session_pass(key, &mut s, removed, want_bibliography)?;
+                    *guard = s;
+                    return Ok(out);
+                }
             }
         }
     }
@@ -712,20 +920,143 @@ impl CiteRuntime {
         want_bibliography: bool,
     ) -> Result<CiteSessionUpdate> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => {
-                let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
-                let args =
-                    json!({ "key": skey, "items": csl, "wantBibliography": want_bibliography });
-                self.js_op(&skey, "updateItems", &args)
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+                    let args = json!({
+                        "key": skey,
+                        "items": csl,
+                        "wantBibliography": want_bibliography,
+                    });
+                    return self.js_op(&skey, "updateItems", &args);
+                }
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let new_items_map = items_to_citeproc_rs_map(items);
+                    let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
+                    let res = guard_citeproc_rs(|| {
+                        guard.session.update_items(new_items_map, want_bibliography)
+                    })
+                    .and_then(|r| {
+                        r.map_err(|e| anyhow!("citeproc-rs update_items failed: {e}"))
+                    });
+                    return match res {
+                        Ok(upd) => {
+                            guard.known_item_ids.extend(new_item_ids);
+                            merge_items(&mut guard.items, items);
+                            Ok(apply_rs_update(
+                                &mut guard,
+                                upd,
+                                Vec::new(),
+                                want_bibliography,
+                            ))
+                        }
+                        Err(err) => {
+                            let mut next_items = guard.items.clone();
+                            merge_items(&mut next_items, items);
+                            let next_clusters = guard.clusters.clone();
+                            let next_uncited = guard.uncited.clone();
+                            self.fallback_rs_to_full(
+                                &skey,
+                                key,
+                                &mut guard,
+                                next_items,
+                                next_clusters,
+                                next_uncited,
+                                Vec::new(),
+                                want_bibliography,
+                                "update_items",
+                                &err,
+                            )
+                        }
+                    };
+                }
+                Backend::Full(shared) => {
+                    let mut guard = lock_full(&shared);
+                    let mut s = guard.clone();
+                    merge_items(&mut s.items, items);
+                    let out = self.full_session_pass(key, &mut s, Vec::new(), want_bibliography)?;
+                    *guard = s;
+                    return Ok(out);
+                }
             }
-            Backend::Full(shared) => {
-                let mut guard = lock_full(&shared);
-                let mut s = guard.clone();
-                merge_items(&mut s.items, items);
-                let out = self.full_session_pass(key, &mut s, Vec::new(), want_bibliography)?;
-                *guard = s;
-                Ok(out)
+        }
+    }
+
+    /// Replace the list of item ids shown in the bibliography without being cited.
+    pub fn session_set_uncited(
+        &self,
+        key: &CiteSessionKey,
+        uncited: &[String],
+        want_bibliography: bool,
+    ) -> Result<CiteSessionUpdate> {
+        let skey = key.as_string();
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    let args = json!({
+                        "key": skey,
+                        "uncited": uncited,
+                        "wantBibliography": want_bibliography,
+                    });
+                    return self.js_op(&skey, "setUncited", &args);
+                }
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let filtered: Vec<String> = uncited
+                        .iter()
+                        .filter(|id| guard.known_item_ids.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    let res = guard_citeproc_rs(|| {
+                        guard.session.set_uncited(filtered, want_bibliography)
+                    })
+                    .and_then(|r| r.map_err(|e| anyhow!("citeproc-rs set_uncited failed: {e}")));
+                    return match res {
+                        Ok(upd) => {
+                            guard.uncited = uncited.to_vec();
+                            Ok(apply_rs_update(
+                                &mut guard,
+                                upd,
+                                Vec::new(),
+                                want_bibliography,
+                            ))
+                        }
+                        Err(err) => {
+                            let next_items = guard.items.clone();
+                            let next_clusters = guard.clusters.clone();
+                            self.fallback_rs_to_full(
+                                &skey,
+                                key,
+                                &mut guard,
+                                next_items,
+                                next_clusters,
+                                uncited.to_vec(),
+                                Vec::new(),
+                                want_bibliography,
+                                "set_uncited",
+                                &err,
+                            )
+                        }
+                    };
+                }
+                Backend::Full(shared) => {
+                    let mut guard = lock_full(&shared);
+                    let mut s = guard.clone();
+                    s.uncited = uncited.to_vec();
+                    let out = self.full_session_pass(key, &mut s, Vec::new(), want_bibliography)?;
+                    *guard = s;
+                    return Ok(out);
+                }
             }
         }
     }
@@ -733,53 +1064,97 @@ impl CiteRuntime {
     /// The document's bibliography as the session currently stands.
     pub fn session_bibliography(&self, key: &CiteSessionKey) -> Result<String> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => {
-                let out = self.js_op(&skey, "bibliography", &json!({ "key": skey }))?;
-                Ok(out.bibliography.unwrap_or_default())
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    let out = self.js_op(&skey, "bibliography", &json!({ "key": skey }))?;
+                    return Ok(out.bibliography.unwrap_or_default());
+                }
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let (bib, _) = self.rs_bibliography(&skey, key, &mut guard)?;
+                    return Ok(bib);
+                }
+                Backend::Full(s) => return Ok(lock_full(&s).bibliography.clone()),
             }
-            Backend::Full(s) => Ok(lock_full(&s).bibliography.clone()),
         }
     }
 
     /// The document's bibliography entry by entry (`None` when the engine reports no entries).
     pub fn session_bibliography_detail(&self, key: &CiteSessionKey) -> Result<Option<BibliographyDetail>> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => Ok(self
-                .js_op(&skey, "bibliography", &json!({ "key": skey }))?
-                .bibliography_detail),
-            Backend::Full(s) => Ok(lock_full(&s).bibliography_detail.clone()),
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    return Ok(self
+                        .js_op(&skey, "bibliography", &json!({ "key": skey }))?
+                        .bibliography_detail);
+                }
+                Backend::Rs(shared) => {
+                    let mut guard = lock_rs(&shared);
+                    if guard.failed {
+                        drop(guard);
+                        continue;
+                    }
+                    let (_, detail) = self.rs_bibliography(&skey, key, &mut guard)?;
+                    return Ok(detail);
+                }
+                Backend::Full(s) => return Ok(lock_full(&s).bibliography_detail.clone()),
+            }
         }
     }
 
     /// Every cluster's current `(id, text)` in document order.
     pub fn session_citations(&self, key: &CiteSessionKey) -> Result<Vec<(String, String)>> {
         let skey = key.as_string();
-        match self.sessions.touch(&skey).ok_or_else(missing)? {
-            Backend::Js => {
-                #[derive(Deserialize)]
-                struct Out {
-                    ids: Vec<String>,
-                    citations: Vec<String>,
+        loop {
+            match self.sessions.touch(&skey).ok_or_else(missing)? {
+                Backend::Js => {
+                    #[derive(Deserialize)]
+                    struct Out {
+                        ids: Vec<String>,
+                        citations: Vec<String>,
+                    }
+                    let raw = js_session_call(self, "citations", &json!({ "key": skey }))
+                        .ok_or_else(missing)?
+                        .map_err(|e| self.session_failed(&skey, e))?;
+                    let out: Out = serde_json::from_str(&raw)?;
+                    return Ok(out.ids.into_iter().zip(out.citations).collect());
                 }
-                let raw = js_session_call(self, "citations", &json!({ "key": skey }))
-                    .ok_or_else(missing)?
-                    .map_err(|e| self.session_failed(&skey, e))?;
-                let out: Out = serde_json::from_str(&raw)?;
-                Ok(out.ids.into_iter().zip(out.citations).collect())
-            }
-            Backend::Full(s) => {
-                let s = lock_full(&s);
-                Ok(s.clusters
-                .iter()
-                .map(|c| {
-                    (
-                        c.id.clone(),
-                        s.texts.get(&c.id).cloned().unwrap_or_default(),
-                    )
-                })
-                .collect())
+                Backend::Rs(shared) => {
+                    let s = lock_rs(&shared);
+                    if s.failed {
+                        drop(s);
+                        continue;
+                    }
+                    return Ok(s
+                        .clusters
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.id.clone(),
+                                s.texts.get(&c.id).cloned().unwrap_or_default(),
+                            )
+                        })
+                        .collect());
+                }
+                Backend::Full(s) => {
+                    let s = lock_full(&s);
+                    return Ok(s
+                        .clusters
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.id.clone(),
+                                s.texts.get(&c.id).cloned().unwrap_or_default(),
+                            )
+                        })
+                        .collect());
+                }
             }
         }
     }
@@ -798,9 +1173,126 @@ impl CiteRuntime {
                 let _ = js_session_call(self, "close", &json!({ "key": skey }));
                 true
             }
-            Some(Backend::Full(_)) => true,
+            Some(Backend::Rs(_)) | Some(Backend::Full(_)) => true,
             None => false,
         }
+    }
+
+    /// Return the current bibliography string and detail for an [`RsSession`], fetching it lazily
+    /// from `ZincDocSession::bibliography` when earlier edits skipped bibliography formatting.
+    fn rs_bibliography(
+        &self,
+        skey: &str,
+        key: &CiteSessionKey,
+        guard: &mut RsSession,
+    ) -> Result<(String, Option<BibliographyDetail>)> {
+        if !guard.bibliography_dirty {
+            return Ok((
+                guard.bibliography.clone(),
+                guard.bibliography_detail.clone(),
+            ));
+        }
+        match guard_citeproc_rs(|| guard.session.bibliography()) {
+            Ok(bib_opt) => {
+                let (bib, detail) =
+                    format_citeproc_rs_bibliography(bib_opt.as_ref(), guard.format);
+                guard.bibliography = bib.clone();
+                guard.bibliography_detail = detail.clone();
+                guard.bibliography_dirty = false;
+                Ok((bib, detail))
+            }
+            Err(err) => {
+                let next_items = guard.items.clone();
+                let next_clusters = guard.clusters.clone();
+                let next_uncited = guard.uncited.clone();
+                let out = self.fallback_rs_to_full(
+                    skey,
+                    key,
+                    guard,
+                    next_items,
+                    next_clusters,
+                    next_uncited,
+                    Vec::new(),
+                    true,
+                    "bibliography",
+                    &err,
+                )?;
+                Ok((out.bibliography.unwrap_or_default(), out.bibliography_detail))
+            }
+        }
+    }
+
+    /// Drop a failing persistent `citeproc-rs` session and complete the request with a full
+    /// document pass (`Backend::Full`, `rebuilt: true`) so a fork error or panic never loses a
+    /// document.
+    #[allow(clippy::too_many_arguments)]
+    /// Reopen a citeproc-rs document in its new state (a fresh kept engine) and report only the
+    /// citations whose text differs from before, as an incremental edit would.
+    #[allow(clippy::too_many_arguments)]
+    fn reopen_rs(
+        &self,
+        skey: &str,
+        key: &CiteSessionKey,
+        guard: &mut RsSession,
+        items: Vec<Value>,
+        clusters: Vec<CiteCluster>,
+        uncited: Vec<String>,
+        removed: Vec<String>,
+        want_bibliography: bool,
+    ) -> Result<CiteSessionUpdate> {
+        let before = guard.texts.clone();
+        guard.failed = true;
+        self.sessions.remove(skey);
+        let (mut upd, backend) = self.open_document(
+            skey,
+            key,
+            CiteRuntimeEngine::CiteprocRs,
+            &items,
+            &clusters,
+            &uncited,
+            want_bibliography,
+            // "open" so the document gets a kept (persistent) engine again
+            "open",
+        )?;
+        upd.changes.retain(|c| before.get(&c.id) != Some(&c.text));
+        upd.removed = removed;
+        upd.citations = None;
+        upd.rebuilt = true;
+        self.sessions.insert(skey.to_owned(), backend);
+        Ok(upd)
+    }
+
+    fn fallback_rs_to_full(
+        &self,
+        skey: &str,
+        key: &CiteSessionKey,
+        guard: &mut RsSession,
+        items: Vec<Value>,
+        clusters: Vec<CiteCluster>,
+        uncited: Vec<String>,
+        removed: Vec<String>,
+        want_bibliography: bool,
+        op: &str,
+        err: &anyhow::Error,
+    ) -> Result<CiteSessionUpdate> {
+        log::warn!(
+            "citeproc-rs persistent session {op} failed ({err:#}); dropping persistent session and falling back to full document pass"
+        );
+        guard.failed = true;
+        self.sessions.remove(skey);
+        let mut full = FullSession {
+            engine: CiteRuntimeEngine::CiteprocRs,
+            items,
+            clusters,
+            uncited,
+            texts: guard.texts.clone(),
+            bibliography: guard.bibliography.clone(),
+            bibliography_detail: guard.bibliography_detail.clone(),
+        };
+        let out = self.full_session_pass(key, &mut full, removed, want_bibliography)?;
+        self.sessions
+            .insert(skey.to_owned(), Backend::Full(Arc::new(Mutex::new(full))));
+        Ok(out)
     }
 
     fn js_op(&self, skey: &str, op: &str, args: &Value) -> Result<CiteSessionUpdate> {
@@ -891,6 +1383,176 @@ impl CiteRuntime {
             rebuilt: true,
             citation_count: s.clusters.len(),
         })
+    }
+}
+
+fn cluster_order(clusters: &[CiteCluster]) -> Vec<(String, u32)> {
+    clusters
+        .iter()
+        .map(|c| (c.id.clone(), c.note_index.unwrap_or(0)))
+        .collect()
+}
+
+fn cluster_has_known_item(c: &CiteCluster, known_item_ids: &HashSet<String>) -> bool {
+    c.items
+        .iter()
+        .any(|item| !item.id.is_empty() && known_item_ids.contains(&item.id))
+}
+
+/// Apply an incremental [`citeproc::ZincDocUpdate`] to `s`, returning only the clusters whose
+/// rendered text changed (each with its position in `s.clusters` after the update).
+fn apply_rs_update(
+    s: &mut RsSession,
+    upd: citeproc::ZincDocUpdate,
+    removed: Vec<String>,
+    want_bibliography: bool,
+) -> CiteSessionUpdate {
+    let prev_texts = std::mem::take(&mut s.texts);
+    let mut next_texts = HashMap::with_capacity(s.clusters.len());
+    let mut changes = Vec::new();
+    for (index, c) in s.clusters.iter().enumerate() {
+        let text = if let Some(raw_html) = upd.citations.get(&c.id) {
+            format_citeproc_rs_html(raw_html, s.format)
+        } else if cluster_has_known_item(c, &s.known_item_ids) {
+            prev_texts.get(&c.id).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if prev_texts.get(&c.id) != Some(&text) {
+            changes.push(ClusterChange {
+                index,
+                id: c.id.clone(),
+                text: text.clone(),
+            });
+        }
+        next_texts.insert(c.id.clone(), text);
+    }
+    s.texts = next_texts;
+    let (bibliography, bibliography_detail) = if want_bibliography {
+        let (bib, detail) = format_citeproc_rs_bibliography(upd.bibliography.as_ref(), s.format);
+        s.bibliography = bib.clone();
+        s.bibliography_detail = detail.clone();
+        s.bibliography_dirty = false;
+        (Some(bib), detail)
+    } else {
+        s.bibliography_dirty = true;
+        (None, None)
+    };
+    CiteSessionUpdate {
+        engine_used: CiteRuntimeEngine::CiteprocRs,
+        changes,
+        removed,
+        citations: None,
+        bibliography,
+        bibliography_detail,
+        rebuilt: false,
+        citation_count: s.clusters.len(),
+    }
+}
+
+/// Whether the citations present both before and after an edit are in a different order (a
+/// citation was moved), as opposed to one inserted, edited in place or removed.
+fn citations_moved(before: &[CiteCluster], after: &[CiteCluster]) -> bool {
+    let in_after: HashSet<&str> = after.iter().map(|c| c.id.as_str()).collect();
+    let in_before: HashSet<&str> = before.iter().map(|c| c.id.as_str()).collect();
+    let old: Vec<&str> = before.iter().map(|c| c.id.as_str()).filter(|id| in_after.contains(id)).collect();
+    let new: Vec<&str> = after.iter().map(|c| c.id.as_str()).filter(|id| in_before.contains(id)).collect();
+    old != new
+}
+
+/// Validate `pre` / `post` against `current` and build the post-update cluster order plus the ids
+/// dropped because they appeared in neither `pre`, `cluster`, nor `post`.
+fn resolve_update_clusters(
+    current: &[CiteCluster],
+    cluster: &CiteCluster,
+    pre: &[ClusterRef],
+    post: &[ClusterRef],
+) -> Result<(Vec<CiteCluster>, Vec<String>)> {
+    let by_id: HashMap<&str, &CiteCluster> =
+        current.iter().map(|c| (c.id.as_str(), c)).collect();
+    for (id, _) in pre.iter().chain(post) {
+        if !by_id.contains_key(id.as_str()) {
+            return Err(anyhow!("ZN_SESSION_STALE: unknown citation {id}"));
+        }
+    }
+    let mut seen = HashSet::with_capacity(pre.len() + 1 + post.len());
+    for id in pre
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(std::iter::once(cluster.id.as_str()))
+        .chain(post.iter().map(|(id, _)| id.as_str()))
+    {
+        if !seen.insert(id) {
+            return Err(anyhow!("ZN_SESSION_BAD: a citation appears twice"));
+        }
+    }
+    let from_ctx = |list: &[ClusterRef]| -> Vec<CiteCluster> {
+        list.iter()
+            .filter_map(|(id, ni)| {
+                let mut c = (*by_id.get(id.as_str())?).clone();
+                if *ni > 0 {
+                    c.note_index = Some(*ni);
+                }
+                Some(c)
+            })
+            .collect()
+    };
+    let mut next = from_ctx(pre);
+    next.push(cluster.clone());
+    next.extend(from_ctx(post));
+    let removed: Vec<String> = current
+        .iter()
+        .filter(|c| !seen.contains(c.id.as_str()))
+        .map(|c| c.id.clone())
+        .collect();
+    Ok((next, removed))
+}
+
+/// Build the post-removal cluster order plus the removed citation ids.
+fn resolve_remove_clusters(
+    current: &[CiteCluster],
+    ids: &[String],
+    order: Option<&[ClusterRef]>,
+) -> Result<(Vec<CiteCluster>, Vec<String>)> {
+    match order {
+        Some(order) => {
+            let by_id: HashMap<&str, &CiteCluster> =
+                current.iter().map(|c| (c.id.as_str(), c)).collect();
+            let mut seen = HashSet::with_capacity(order.len());
+            let mut next = Vec::with_capacity(order.len());
+            for (id, ni) in order {
+                let Some(existing) = by_id.get(id.as_str()) else {
+                    return Err(anyhow!("ZN_SESSION_STALE: unknown citation {id}"));
+                };
+                if !seen.insert(id.as_str()) {
+                    return Err(anyhow!("ZN_SESSION_BAD: a citation appears twice"));
+                }
+                let mut c = (*existing).clone();
+                if *ni > 0 {
+                    c.note_index = Some(*ni);
+                }
+                next.push(c);
+            }
+            let removed: Vec<String> = current
+                .iter()
+                .filter(|c| !seen.contains(c.id.as_str()))
+                .map(|c| c.id.clone())
+                .collect();
+            Ok((next, removed))
+        }
+        None => {
+            let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let mut next = Vec::with_capacity(current.len());
+            let mut removed = Vec::new();
+            for c in current {
+                if gone.contains(c.id.as_str()) {
+                    removed.push(c.id.clone());
+                } else {
+                    next.push(c.clone());
+                }
+            }
+            Ok((next, removed))
+        }
     }
 }
 
