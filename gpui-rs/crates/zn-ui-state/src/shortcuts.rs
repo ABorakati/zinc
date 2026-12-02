@@ -555,8 +555,9 @@ mod tests {
     #[test]
     fn defaults_apply_until_changed() {
         let reg = ShortcutRegistry::new();
-        assert_eq!(reg.display("app.settings"), "Ctrl+,");
-        assert_eq!(reg.display("app.shortcut_help"), "F1 / Ctrl+/");
+        assert_eq!(reg.display_for("app.settings", false), "Ctrl+,");
+        assert_eq!(reg.display_for("app.settings", true), "Cmd+,");
+        assert_eq!(reg.display_for("app.shortcut_help", false), "F1 / Ctrl+/");
         assert!(reg.matches("app.toggle_sidebar", &ks("ctrl-b")));
         assert!(reg.matches("app.toggle_sidebar", &ks("cmd-b")), "cmd counts as the main key");
         assert!(!reg.matches("app.toggle_sidebar", &ks("ctrl-shift-b")));

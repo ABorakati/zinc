@@ -680,42 +680,64 @@ pub fn seed_large_library(count: usize) -> Result<TempLibraryFixture> {
     Ok(fixture)
 }
 
-/// RAII guard isolating process config environment variables (`APPDATA`, `ZN_COLLECTION_STYLE`,
-/// `ZN_READ_STATE`) under `GPUI_TEST_LOCK` so tests never touch real desktop user config files.
+/// RAII guard isolating process config environment variables under `GPUI_TEST_LOCK` so tests never
+/// touch real desktop user config files, and never see each other's saved preferences (the UI tests
+/// run as one program, so a preference one test saves is otherwise read by the next).
+///
+/// Every place the app looks for its config and data folders points inside a test folder:
+/// `APPDATA` / `LOCALAPPDATA` (Windows), `XDG_CONFIG_HOME` / `XDG_DATA_HOME` (Linux) and `HOME`
+/// (macOS keeps them under `~/Library/Application Support`). With a fixture that folder is the
+/// fixture's, and `ZN_COLLECTION_STYLE` / `ZN_READ_STATE` point at its files. Without one, the
+/// guard makes an empty scratch folder (removed on drop) and turns those two stores off, so even a
+/// reader's saved page or a preference never reaches the real user folders or the next test.
 pub struct EnvIsolationGuard {
     _lock: MutexGuard<'static, ()>,
-    prev_appdata: Option<String>,
-    prev_col_style: Option<String>,
-    prev_read_state: Option<String>,
+    prev: Vec<(&'static str, Option<String>)>,
+    scratch: Option<PathBuf>,
 }
 
 impl EnvIsolationGuard {
     pub fn enter(fixture: Option<&TempLibraryFixture>) -> Self {
+        static SCRATCH_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let lock = GPUI_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let prev_appdata = std::env::var("APPDATA").ok();
-        let prev_col_style = std::env::var("ZN_COLLECTION_STYLE").ok();
-        let prev_read_state = std::env::var("ZN_READ_STATE").ok();
-
-        // SAFETY: Protected by `GPUI_TEST_LOCK`; no other test thread mutates these env vars while held.
-        unsafe {
-            if let Some(f) = fixture {
-                std::env::set_var("APPDATA", &f.appdata_dir);
-                std::env::set_var("ZN_COLLECTION_STYLE", &f.collection_style_path);
-                std::env::set_var("ZN_READ_STATE", &f.read_state_path);
-            } else {
-                std::env::set_var("ZN_COLLECTION_STYLE", "off");
-                std::env::set_var("ZN_READ_STATE", "off");
+        let (config_dir, scratch) = match fixture {
+            Some(f) => (f.appdata_dir.clone(), None),
+            None => {
+                let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("zn-ui-test-env-{}-{seq}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("create scratch config folder");
+                (dir.clone(), Some(dir))
+            }
+        };
+        let mut set: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+        for var in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            set.push((var, config_dir.clone().into_os_string()));
+        }
+        if cfg!(target_os = "macos") {
+            set.push(("HOME", config_dir.into_os_string()));
+        }
+        match fixture {
+            Some(f) => {
+                set.push(("ZN_COLLECTION_STYLE", f.collection_style_path.clone().into_os_string()));
+                set.push(("ZN_READ_STATE", f.read_state_path.clone().into_os_string()));
+            }
+            None => {
+                set.push(("ZN_COLLECTION_STYLE", "off".into()));
+                set.push(("ZN_READ_STATE", "off".into()));
             }
         }
-
-        Self {
-            _lock: lock,
-            prev_appdata,
-            prev_col_style,
-            prev_read_state,
+        let prev = set.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+        // SAFETY: Protected by `GPUI_TEST_LOCK`; no other test thread mutates these env vars while held.
+        unsafe {
+            for (k, v) in &set {
+                std::env::set_var(k, v);
+            }
         }
+        Self { _lock: lock, prev, scratch }
     }
 }
 
@@ -723,18 +745,15 @@ impl Drop for EnvIsolationGuard {
     fn drop(&mut self) {
         // SAFETY: Protected by `GPUI_TEST_LOCK` until after this drop completes.
         unsafe {
-            match &self.prev_appdata {
-                Some(v) => std::env::set_var("APPDATA", v),
-                None => std::env::remove_var("APPDATA"),
+            for (k, v) in &self.prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
             }
-            match &self.prev_col_style {
-                Some(v) => std::env::set_var("ZN_COLLECTION_STYLE", v),
-                None => std::env::remove_var("ZN_COLLECTION_STYLE"),
-            }
-            match &self.prev_read_state {
-                Some(v) => std::env::set_var("ZN_READ_STATE", v),
-                None => std::env::remove_var("ZN_READ_STATE"),
-            }
+        }
+        if let Some(dir) = self.scratch.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
