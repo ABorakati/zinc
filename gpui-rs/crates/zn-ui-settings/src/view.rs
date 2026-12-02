@@ -3792,7 +3792,7 @@ impl SettingsView {
                         .child(detail(
                             "citeproc-rs",
                             "Recommended",
-                            "A rewrite in Rust of citeproc-js, Zotero's formatter, built into Zinc. A document with 1,000 citations formats in about a second, against about 8 seconds with citeproc-js. In our checks it gave exactly Zotero's result in all 70 styles and languages tested in Word. A few rarely used style features may still come out differently; if a citation looks different from Zotero, switch to Zotero's formatter.",
+                            "A rewrite in Rust of citeproc-js, Zotero's formatter, built into Zinc. A document with 1,000 citations formats in about a second, against about 8 seconds with citeproc-js. In our Word tests it gave exactly Zotero's result for all 84 citations and reference lists checked, in six common styles. A few rarely used style features may still come out differently; if a citation looks different from Zotero, switch to Zotero's formatter.",
                         ))
                         .child(detail(
                             "citeproc-js",
