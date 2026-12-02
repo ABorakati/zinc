@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 
 use zn_base::error::{CoreError, CoreResult};
 use crate::mcp::http::dispatch_jsonrpc_str;
-use crate::mcp::tools::McpOptions;
+use crate::mcp::tools::{BibliographyFormatter, McpOptions};
 use zn_base::traits::SqlBackend;
 
 /// Process one newline-delimited JSON-RPC message.
@@ -60,6 +60,16 @@ pub fn serve_stdio(db: &dyn SqlBackend, opts: &McpOptions<'_>) -> CoreResult<()>
 /// Open a SQLite library file (with WAL enabled) and serve MCP over stdio (no plugin tools).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_stdio_db(db_path: &str) -> CoreResult<()> {
+    run_stdio_db_with(db_path, None)
+}
+
+/// Open a SQLite library file (with WAL enabled) and serve MCP over stdio with an optional
+/// bibliography formatter (no plugin tools).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_stdio_db_with(
+    db_path: &str,
+    cite: Option<&dyn BibliographyFormatter>,
+) -> CoreResult<()> {
     if !std::path::Path::new(db_path).exists() {
         return Err(CoreError::InvalidInput(format!(
             "database not found: {db_path}"
@@ -67,7 +77,11 @@ pub fn run_stdio_db(db_path: &str) -> CoreResult<()> {
     }
     let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(db_path)?;
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
-    serve_stdio(&db, &McpOptions::default())
+    let opts = McpOptions {
+        cite,
+        ..Default::default()
+    };
+    serve_stdio(&db, &opts)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -122,5 +136,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(search_body["total"], 1);
+    }
+
+    struct EchoFormatter;
+
+    impl BibliographyFormatter for EchoFormatter {
+        fn format(
+            &self,
+            _db: &dyn SqlBackend,
+            req: &crate::mcp::tools::BibliographyRequest,
+        ) -> CoreResult<String> {
+            Ok(format!(
+                "{}:{}:{}:{}",
+                req.style.as_deref().unwrap_or("default"),
+                req.mode.as_deref().unwrap_or("bibliography"),
+                req.format,
+                req.keys.join(",")
+            ))
+        }
+    }
+
+    #[test]
+    fn stdio_loop_dispatches_format_bibliography_to_formatter() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let formatter = EchoFormatter;
+        let opts = McpOptions {
+            cite: Some(&formatter),
+            ..Default::default()
+        };
+        let input = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "format_bibliography",
+                "arguments": {
+                    "keys": ["ITEM0001", "ITEM0002"],
+                    "style": "apa",
+                    "format": "text",
+                    "mode": "citation"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+
+        let mut out = Vec::new();
+        serve_reader_writer(&db, &opts, Cursor::new(input.as_bytes()), &mut out).unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["id"], 7);
+        assert!(lines[0]["result"]["isError"].is_null());
+        assert_eq!(
+            lines[0]["result"]["content"][0]["text"],
+            "apa:citation:text:ITEM0001,ITEM0002"
+        );
     }
 }

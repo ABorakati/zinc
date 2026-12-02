@@ -571,7 +571,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "required": ["keys"]
             }),
             output_schema: None,
-            annotations: read_only_hints(),
+            // Can download a missing style from zotero.org and save it in the user's styles folder.
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
         },
     ]
 }

@@ -193,7 +193,8 @@ fn main() {
                 }
             };
             // stdout carries the protocol, so nothing else may print there.
-            match zn_mcp::mcp::stdio::run_stdio_db(&path.to_string_lossy()) {
+            let formatter = zn_gpui_app::mcp_cite::CiteBibliographyFormatter::new();
+            match zn_mcp::mcp::stdio::run_stdio_db_with(&path.to_string_lossy(), Some(&formatter)) {
                 Ok(()) => std::process::exit(0),
                 Err(err) => {
                     eprintln!("zinc-gpui --mcp-stdio: {err}");

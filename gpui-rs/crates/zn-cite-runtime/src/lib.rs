@@ -333,6 +333,20 @@ pub(crate) fn citeproc_failure_falls_back(_err: &anyhow::Error) -> bool {
     false
 }
 
+/// A citation style could not be downloaded from the Zotero style repository (offline, unknown
+/// style id, bad response). Tell it apart from a formatting error with
+/// `anyhow::Error::downcast_ref::<StyleDownloadError>()`.
+#[derive(Debug)]
+pub struct StyleDownloadError(String);
+
+impl std::fmt::Display for StyleDownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StyleDownloadError {}
+
 impl Default for CiteRuntime {
     fn default() -> Self {
         Self::new()
@@ -762,6 +776,105 @@ impl CiteRuntime {
         }
     }
 
+    /// Resolve `style_id` from installed/bundled styles. When `download_if_missing` is true and
+    /// the style is not found locally, downloads and installs it once from the Zotero style
+    /// repository (`download_and_install_repo_style`), then resolves it again. Inline style XML
+    /// (starting with `<`) is never downloaded. A failed download is a [`StyleDownloadError`].
+    fn resolve_style_or_download(
+        &self,
+        style_id: &str,
+        download_if_missing: bool,
+    ) -> Result<(String, String)> {
+        match self.styles.resolve_style(style_id) {
+            Ok(resolved) => Ok(resolved),
+            Err(first_err) => {
+                let trimmed = style_id.trim();
+                if !download_if_missing || trimmed.is_empty() || trimmed.starts_with('<') {
+                    return Err(first_err);
+                }
+                download_and_install_repo_style(trimmed)
+                    .map_err(|e| anyhow::Error::new(StyleDownloadError(e)))?;
+                self.styles.resolve_style(style_id)
+            }
+        }
+    }
+
+    /// Format Zotero (or CSL-JSON) items with `citeproc-rs` for a single `mode`
+    /// (`"bibliography"` or `"citation"`) and output `format` (`"text"`, `"html"`, or `"rtf"`).
+    ///
+    /// When `download_if_missing` is true, styles not installed locally or bundled are downloaded
+    /// once from the Zotero style repository and installed into `user_styles_dir()`.
+    pub fn format_items_citeproc_rs_for(
+        &self,
+        style_id: &str,
+        items: &[Value],
+        mode: &str,
+        format: &str,
+        download_if_missing: bool,
+    ) -> Result<String> {
+        let mode_norm = match mode.trim() {
+            "bibliography" => "bibliography",
+            "citation" => "citation",
+            other => return Err(anyhow!("unsupported citation mode '{other}'")),
+        };
+        let fmt_norm = match format.trim() {
+            "text" | "plain" => "text",
+            "html" => "html",
+            "rtf" => "rtf",
+            other => return Err(anyhow!("unsupported output format '{other}'")),
+        };
+        let (style_xml, default_locale) =
+            self.resolve_style_or_download(style_id, download_if_missing)?;
+        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+        if csl_items.is_empty() {
+            return Ok(String::new());
+        }
+        match self.run_zinc_format(&style_xml, &default_locale, csl_items, mode_norm, fmt_norm)? {
+            Some(out) => Ok(out.trim().to_owned()),
+            None => Err(anyhow!(
+                "This citation style has no reference list, only in-text citations. \
+                 Ask for mode \"citation\" instead of \"bibliography\"."
+            )),
+        }
+    }
+
+    /// One `citeproc-rs` call: `mode` is `"bibliography"` or `"citation"`, `fmt` is `"text"`,
+    /// `"html"` or `"rtf"`. Returns the untrimmed output, or `None` when `mode` is
+    /// `"bibliography"` and the style has no `<bibliography>` (some note-only styles).
+    fn run_zinc_format(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        mut items: Vec<Value>,
+        mode: &str,
+        fmt: &str,
+    ) -> Result<Option<String>> {
+        keep_names_whole(&mut items);
+        let locales = self.styles.all_locales_map();
+
+        let result = guard_citeproc_rs(|| {
+            citeproc::zinc_format_items(citeproc::ZincFormatRequest {
+                style_xml: style_xml.to_owned(),
+                locales,
+                lang: lang.to_owned(),
+                items,
+                mode: mode.to_owned(),
+                formats: vec![fmt.to_owned()],
+            })
+        })?;
+
+        match result {
+            Ok(resp) => Ok(Some(match fmt {
+                "text" => resp.text.unwrap_or_default(),
+                "html" => resp.html.unwrap_or_default(),
+                "rtf" => resp.rtf.unwrap_or_default(),
+                _ => String::new(),
+            })),
+            Err(citeproc::ZincError::NoBibliography(_)) if mode == "bibliography" => Ok(None),
+            Err(e) => Err(anyhow!("citeproc-rs {mode} formatting failed: {e}")),
+        }
+    }
+
     /// Format a list of Zotero (or CSL-JSON) items into an in-text citation and bibliography.
     ///
     /// Gracefully falls back to `CiteRuntimeEngine::Hayagriva` if `CiteprocJs` is requested
@@ -1132,44 +1245,14 @@ impl CiteRuntime {
             });
         }
 
-        let mut csl_items = csl_items;
-        keep_names_whole(&mut csl_items);
-        let locales = self.styles.all_locales_map();
-        let fmt_name = format.as_str().to_owned();
-
-        let cite_resp = guard_citeproc_rs(|| citeproc::zinc_format_items(citeproc::ZincFormatRequest {
-            style_xml: style_xml.to_owned(),
-            locales: locales.clone(),
-            lang: lang.to_owned(),
-            items: csl_items.clone(),
-            mode: "citation".to_owned(),
-            formats: vec![fmt_name.clone()],
-        }))?
-        .map_err(|e| anyhow!("citeproc-rs citation formatting failed: {e}"))?;
-
-        let citation = match format {
-            CiteOutputFormat::Text => cite_resp.text.unwrap_or_default(),
-            CiteOutputFormat::Html => cite_resp.html.unwrap_or_default(),
-        };
-
-        let bib_result = guard_citeproc_rs(|| citeproc::zinc_format_items(citeproc::ZincFormatRequest {
-            style_xml: style_xml.to_owned(),
-            locales,
-            lang: lang.to_owned(),
-            items: csl_items,
-            mode: "bibliography".to_owned(),
-            formats: vec![fmt_name],
-        }))?;
-
-        let bibliography = match bib_result {
-            Ok(resp) => match format {
-                CiteOutputFormat::Text => resp.text.unwrap_or_default(),
-                CiteOutputFormat::Html => resp.html.unwrap_or_default(),
-            },
-            // Some note-only styles omit `<bibliography>`; return empty string rather than failing.
-            Err(citeproc::ZincError::NoBibliography(_)) => String::new(),
-            Err(e) => return Err(anyhow!("citeproc-rs bibliography formatting failed: {e}")),
-        };
+        let fmt_name = format.as_str();
+        let citation = self
+            .run_zinc_format(style_xml, lang, csl_items.clone(), "citation", fmt_name)?
+            .unwrap_or_default();
+        // Some note-only styles omit `<bibliography>`; return an empty string rather than failing.
+        let bibliography = self
+            .run_zinc_format(style_xml, lang, csl_items, "bibliography", fmt_name)?
+            .unwrap_or_default();
 
         Ok(FormattedCitation {
             engine_used: CiteRuntimeEngine::CiteprocRs,
@@ -1576,7 +1659,14 @@ mod tests {
         assert_eq!(csl["issue"], "5");
         assert_eq!(csl["page"], "123-130");
         assert_eq!(csl["DOI"], "10.1000/xyz123");
-        assert_eq!(csl["URL"], "https://example.org/articles/xyz123");
+        // A paper article with pages is cited without its URL, as in Zotero.
+        assert!(csl.get("URL").is_none(), "{csl}");
+        let mut no_pages = sample_zotero_article();
+        no_pages.as_object_mut().unwrap().remove("pages");
+        assert_eq!(
+            zotero_item_to_csl_json(&no_pages)["URL"],
+            "https://example.org/articles/xyz123"
+        );
         assert_eq!(csl["ISSN"], "0028-4793");
         assert_eq!(csl["issued"]["date-parts"], json!([[2020, 3, 15]]));
         assert_eq!(csl["author"][0]["family"], "Smith");
