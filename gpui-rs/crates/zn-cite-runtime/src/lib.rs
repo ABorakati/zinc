@@ -58,7 +58,7 @@ pub use cite_session::{
     CiteSessionKey, CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef,
     session_error_kind,
 };
-pub use csl_convert::zotero_item_to_csl_json;
+pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
 #[cfg(not(target_arch = "wasm32"))]
 pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
 #[cfg(not(target_arch = "wasm32"))]
@@ -281,6 +281,9 @@ pub struct CiteRuntime {
     /// Engine for documents whose request names none (Word, LibreOffice, Google Docs and the
     /// browser connector): the app keeps it in step with its own citation engine setting.
     document_engine: std::sync::atomic::AtomicU8,
+    /// Zotero's "Include URLs of paper articles in references" (off by default): keeps `URL` and
+    /// `accessed` on journal, magazine and newspaper articles that have pages.
+    include_paper_urls: std::sync::atomic::AtomicBool,
     styles: StyleRegistry,
     /// Open document citation sessions (`cite_session`).
     sessions: cite_session::SessionRegistry,
@@ -401,8 +404,16 @@ pub(crate) fn csl_items_to_citeproc_rs_map(mut csl_items: Vec<Value>) -> HashMap
 }
 
 /// Converts raw Zotero or CSL-JSON items into the id-keyed map citeproc-rs expects.
-pub(crate) fn items_to_citeproc_rs_map(items: &[Value]) -> HashMap<String, Value> {
-    csl_items_to_citeproc_rs_map(items.iter().map(zotero_item_to_csl_json).collect())
+pub(crate) fn items_to_citeproc_rs_map(
+    items: &[Value],
+    include_paper_urls: bool,
+) -> HashMap<String, Value> {
+    csl_items_to_citeproc_rs_map(
+        items
+            .iter()
+            .map(|item| zotero_item_to_csl_json_with(item, include_paper_urls))
+            .collect(),
+    )
 }
 
 /// Maps one Zinc citation cluster (with its locators, affixes, flags and note index) to the
@@ -520,6 +531,7 @@ impl CiteRuntime {
 
             Self {
                 document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
+                include_paper_urls: std::sync::atomic::AtomicBool::new(false),
                 styles,
                 sessions: Default::default(),
                 citeproc_path,
@@ -538,6 +550,7 @@ impl CiteRuntime {
             let _ = backend;
             Self {
                 document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
+                include_paper_urls: std::sync::atomic::AtomicBool::new(false),
                 styles,
                 sessions: Default::default(),
             }
@@ -560,6 +573,27 @@ impl CiteRuntime {
         };
         self.document_engine
             .store(engine_code(engine), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether journal, magazine and newspaper articles with pages keep their URL in references
+    /// (Zotero's "Include URLs of paper articles in references"). Off until the app sets it.
+    pub fn include_paper_urls(&self) -> bool {
+        self.include_paper_urls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Follow the app's "Include URLs of paper articles in references" setting.
+    pub fn set_include_paper_urls(&self, include: bool) {
+        self.include_paper_urls
+            .store(include, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Converts library items to CSL-JSON for formatting, with this runtime's URL setting.
+    pub(crate) fn library_items_to_csl(&self, items: &[Value]) -> Vec<Value> {
+        let include = self.include_paper_urls();
+        items
+            .iter()
+            .map(|item| zotero_item_to_csl_json_with(item, include))
+            .collect()
     }
 
     /// Engine citeproc-js runs on, starting it if needed (`None`: citeproc-js unavailable, or
@@ -825,7 +859,7 @@ impl CiteRuntime {
         };
         let (style_xml, default_locale) =
             self.resolve_style_or_download(style_id, download_if_missing)?;
-        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+        let csl_items: Vec<Value> = self.library_items_to_csl(items);
         if csl_items.is_empty() {
             return Ok(String::new());
         }
@@ -891,7 +925,7 @@ impl CiteRuntime {
     ) -> Result<FormattedCitation> {
         let started = ElapsedTimer::start();
         let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
-        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+        let csl_items: Vec<Value> = self.library_items_to_csl(items);
 
         if csl_items.is_empty() {
             let effective_engine = match engine {
@@ -997,7 +1031,7 @@ impl CiteRuntime {
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String, CiteRuntimeEngine)> {
         let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
-        let csl_items: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+        let csl_items: Vec<Value> = self.library_items_to_csl(items);
 
         if clusters.is_empty() {
             return Ok((Vec::new(), String::new(), engine));
@@ -2441,6 +2475,44 @@ mod tests {
         assert!(doc_cites[0].contains('1'), "cluster 0: {}", doc_cites[0]);
         assert!(doc_cites[1].contains('2'), "cluster 1: {}", doc_cites[1]);
         assert!(doc_bib.contains("Smith") && doc_bib.contains("Schwartz"));
+    }
+
+    #[test]
+    fn paper_article_urls_follow_the_runtime_setting() {
+        let runtime = CiteRuntime::new();
+        assert!(!runtime.include_paper_urls(), "Zotero's default is off");
+        // Without a DOI, so Vancouver cites the URL when it is allowed to.
+        let mut article = sample_zotero_article();
+        article.as_object_mut().unwrap().remove("DOI");
+        let items = vec![article];
+        let bibliography = |runtime: &CiteRuntime| {
+            runtime
+                .format_items(
+                    CiteRuntimeEngine::CiteprocRs,
+                    "vancouver",
+                    &items,
+                    CiteOutputFormat::Text,
+                )
+                .expect("citeproc-rs Vancouver formatting should succeed")
+                .bibliography
+        };
+
+        let without = bibliography(&runtime);
+        assert!(
+            !without.contains("Available from"),
+            "a paper article with pages must not print its URL by default: {without}"
+        );
+
+        runtime.set_include_paper_urls(true);
+        assert!(runtime.include_paper_urls());
+        let with = bibliography(&runtime);
+        assert!(
+            with.contains("Available from") && with.contains("example.org/articles/xyz123"),
+            "the URL must print once the setting is on: {with}"
+        );
+
+        runtime.set_include_paper_urls(false);
+        assert!(!bibliography(&runtime).contains("Available from"));
     }
 
     #[test]

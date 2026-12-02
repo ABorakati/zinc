@@ -588,6 +588,11 @@ pub struct PersistedPrefs {
     pub sidebar_width: f32,
     pub itempane_width: f32,
     pub cite_engine: CiteEngine,
+    /// Zotero's "Include URLs of paper articles in references": keep the web address on journal,
+    /// magazine and newspaper articles that have pages. Off by default, as in Zotero; older
+    /// preference files have no such field.
+    #[serde(default)]
+    pub cite_paper_article_urls: bool,
     pub cite_style: String,
     pub card_density: CardDensity,
     pub show_unread_dots: bool,
@@ -644,6 +649,7 @@ impl Default for PersistedPrefs {
             sidebar_width: 244.0,
             itempane_width: 390.0,
             cite_engine: CiteEngine::CiteprocRs,
+            cite_paper_article_urls: false,
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
             show_unread_dots: true,

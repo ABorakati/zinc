@@ -515,6 +515,13 @@ fn parse_extra_field(extra: &str) -> ParsedExtra {
 /// "Include URLs of paper articles in references" off), a journal, magazine or newspaper article
 /// that has pages loses `URL` and `accessed`, so styles do not print "[Internet] … Available from".
 pub fn zotero_item_to_csl_json(item: &Value) -> Value {
+    zotero_item_to_csl_json_with(item, false)
+}
+
+/// Like [`zotero_item_to_csl_json`], with Zotero's preference "Include URLs of paper articles in
+/// references" (`export.citePaperJournalArticleURL`) as `include_paper_urls`. When `true`, `URL` and
+/// `accessed` stay on paper articles that have pages.
+pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> Value {
     let Some(root) = item.as_object() else {
         return json!({ "id": "item-0", "type": "document" });
     };
@@ -790,10 +797,12 @@ pub fn zotero_item_to_csl_json(item: &Value) -> Value {
             out.insert(k, parsed);
         }
     }
-    if matches!(
-        item_type.as_str(),
-        "journalArticle" | "magazineArticle" | "newspaperArticle"
-    ) && first_str(obj, &["pages"]).is_some()
+    if !include_paper_urls
+        && matches!(
+            item_type.as_str(),
+            "journalArticle" | "magazineArticle" | "newspaperArticle"
+        )
+        && first_str(obj, &["pages"]).is_some()
     {
         out.remove("URL");
         out.remove("accessed");

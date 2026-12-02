@@ -449,6 +449,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["recommended", "zotero", "quick", "preview", "standard", "fast", "citation", "formatting", "csl", "mode"],
     },
     SettingMeta {
+        id: "cite.paper_urls",
+        section: SectionId::Cite,
+        group: Some("Citation formatting"),
+        label: "Include URLs of paper articles in references",
+        description: Some("Off by default, as in Zotero: articles with page numbers leave out their web address. Turn on to print it."),
+        keywords: &["url", "link", "web address", "available from", "journal", "article", "pages", "paper", "references", "bibliography"],
+    },
+    SettingMeta {
         id: "cite.style",
         section: SectionId::Cite,
         group: Some("Citation Style"),

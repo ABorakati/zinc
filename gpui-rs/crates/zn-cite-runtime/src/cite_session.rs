@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use crate::{
     CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, citeproc_failure_falls_back,
     cluster_to_citeproc_rs_input, format_citeproc_rs_bibliography, format_citeproc_rs_html,
-    guard_citeproc_rs, items_to_citeproc_rs_map, zotero_item_to_csl_json,
+    guard_citeproc_rs, items_to_citeproc_rs_map,
 };
 
 /// Session glue shared by the QuickJS worker and the browser page (after `citeproc_helpers.js`).
@@ -541,7 +541,7 @@ impl CiteRuntime {
         if engine == CiteRuntimeEngine::CiteprocJs {
             let (style_xml, locale) =
                 self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+            let csl: Vec<Value> = self.library_items_to_csl(items);
             let args = json!({
                 "key": skey,
                 "styleXml": style_xml,
@@ -594,7 +594,7 @@ impl CiteRuntime {
             }
             let (style_xml, lang) =
                 self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let items_map = items_to_citeproc_rs_map(items);
+            let items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
             let known_item_ids: HashSet<String> = items_map.keys().cloned().collect();
             let req = self.build_citeproc_rs_doc_request(
                 &style_xml,
@@ -711,7 +711,7 @@ impl CiteRuntime {
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
                 Backend::Js => {
-                    let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+                    let csl: Vec<Value> = self.library_items_to_csl(items);
                     let args = json!({
                         "key": skey,
                         "cluster": cluster,
@@ -760,7 +760,7 @@ impl CiteRuntime {
                     }
                     let citation_input = cluster_to_citeproc_rs_input(cluster, cluster.id.clone());
                     let order = cluster_order(&next_clusters);
-                    let new_items_map = items_to_citeproc_rs_map(items);
+                    let new_items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
                     let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
                     let res = guard_citeproc_rs(|| {
                         guard.session.update_citation(
@@ -923,7 +923,7 @@ impl CiteRuntime {
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
                 Backend::Js => {
-                    let csl: Vec<Value> = items.iter().map(zotero_item_to_csl_json).collect();
+                    let csl: Vec<Value> = self.library_items_to_csl(items);
                     let args = json!({
                         "key": skey,
                         "items": csl,
@@ -937,7 +937,7 @@ impl CiteRuntime {
                         drop(guard);
                         continue;
                     }
-                    let new_items_map = items_to_citeproc_rs_map(items);
+                    let new_items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
                     let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
                     let res = guard_citeproc_rs(|| {
                         guard.session.update_items(new_items_map, want_bibliography)
@@ -1334,7 +1334,7 @@ impl CiteRuntime {
             // (a bare id list would drop them).
             let (style_xml, lang) =
                 self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let csl: Vec<Value> = s.items.iter().map(zotero_item_to_csl_json).collect();
+            let csl: Vec<Value> = self.library_items_to_csl(&s.items);
             let (t, b, d) = self.format_document_citeproc_rs(
                 &style_xml,
                 &lang,

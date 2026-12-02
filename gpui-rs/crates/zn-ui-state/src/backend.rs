@@ -215,6 +215,8 @@ pub struct AppState {
     pub font_choice: FontChoice,
     pub base_font_size: f32,
     pub cite_engine: CiteEngine,
+    /// Zotero's "Include URLs of paper articles in references" (off by default).
+    pub cite_paper_article_urls: bool,
     pub cite_style: String,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
@@ -507,6 +509,7 @@ impl AppState {
         let cite_runtime = Arc::new(CiteRuntime::new());
         // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
         cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
+        cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
         let translators = TranslatorCatalog::discover_background();
         let defer_services = fast_boot && !is_demo;
         let (plugin_host, services) = if defer_services {
@@ -648,6 +651,7 @@ impl AppState {
             font_choice: prefs.font_choice,
             base_font_size: prefs.base_font_size,
             cite_engine: prefs.cite_engine,
+            cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
             reader_default_zoom: "fit-width".into(),
             reader_appearance: "normal".into(),
@@ -792,6 +796,7 @@ impl AppState {
                 sidebar_width: self.sidebar_width,
                 itempane_width: self.itempane_width,
                 cite_engine: self.cite_engine,
+                cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),
                 card_density: self.card_density,
                 show_unread_dots: self.show_unread_dots,
@@ -818,6 +823,16 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Turn "Include URLs of paper articles in references" on or off, save it, and refresh the
+    /// citation preview so it shows the change.
+    pub fn set_cite_paper_article_urls(&mut self, include: bool, cx: &mut Context<Self>) {
+        self.cite_paper_article_urls = include;
+        self.cite_runtime.set_include_paper_urls(include);
+        self.refresh_cite_preview(cx);
+        self.save_prefs_now();
+        cx.notify();
     }
 
     /// Change a shortcut and save it. `replace` lets the new keys take over from another command
@@ -3349,6 +3364,8 @@ impl AppState {
             // 10. Documents (Word, LibreOffice, Google Docs) follow the engine setting.
             self.cite_runtime
                 .set_document_engine(runtime_engine(self.cite_engine));
+            self.cite_runtime
+                .set_include_paper_urls(self.cite_paper_article_urls);
 
             // 11. Re-warm citations when the default style changes (after the launch warm-up).
             if self.cite_prewarmed_style.is_some() {
@@ -5394,6 +5411,21 @@ mod tests {
         // Files saved before shortcuts could be changed still load, with every default in force.
         assert!(prefs.shortcut_overrides.is_empty());
         assert!(!ShortcutRegistry::from_overrides(&prefs.shortcut_overrides).any_customised());
+        // Files saved before the paper-article URL setting existed load with it off, as in Zotero.
+        assert!(!prefs.cite_paper_article_urls);
+    }
+
+    #[test]
+    fn paper_article_url_setting_survives_a_save_and_load() {
+        assert!(!PersistedPrefs::default().cite_paper_article_urls);
+        let prefs = PersistedPrefs {
+            cite_paper_article_urls: true,
+            ..PersistedPrefs::default()
+        };
+        let text = serde_json::to_string_pretty(&prefs).unwrap();
+        assert!(text.contains("\"cite_paper_article_urls\": true"), "{text}");
+        let back: PersistedPrefs = serde_json::from_str(&text).unwrap();
+        assert!(back.cite_paper_article_urls);
     }
 
     #[test]

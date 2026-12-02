@@ -405,6 +405,7 @@ struct SettingsSnapshot {
     base_font_size: f32,
 
     cite_engine: CiteEngine,
+    cite_paper_article_urls: bool,
     cite_style: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
     cite_preview_compare_all: bool,
@@ -458,6 +459,7 @@ impl SettingsSnapshot {
             font_choice: s.font_choice,
             base_font_size: s.base_font_size,
             cite_engine: s.cite_engine,
+            cite_paper_article_urls: s.cite_paper_article_urls,
             cite_style: s.cite_style.clone(),
             cite_preview_comparison: s.cite_preview_comparison.clone(),
             cite_preview_compare_all: s.cite_preview_compare_all,
@@ -2379,6 +2381,17 @@ impl SettingsView {
             "cite.engine" => {
                 let ctrl = self.render_cite_engine_cards(snap, theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.paper_urls" => {
+                let ctrl = toggle_switch("settings-cite-paper-urls", snap.cite_paper_article_urls, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            let include = !s.cite_paper_article_urls;
+                            s.set_cite_paper_article_urls(include, cx);
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.style" => {
                 let ctrl = self
