@@ -12,18 +12,19 @@
 // needs a test Zinc (an empty in-memory library, never the user's):
 //   cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api
 // then, from word/sidebar (build the harness first: pwsh word/build.ps1 -Harness):
-//   ZN_WORD_E2E=1 ZN_CITE_API=http://127.0.0.1:<port> [ZN_CITE_ENGINE=citeproc-rs] bun test test/word-e2e-identical.test.ts
+//   ZN_WORD_E2E=1 ZN_CITE_API=http://127.0.0.1:<port> [ZN_CITE_ENGINE=citeproc-rs] [ZN_WORD_WORKERS=4] bun test test/word-e2e-identical.test.ts
+// Runs styles across 3-4 parallel workers (default 4; set ZN_WORD_WORKERS=1..5 to override), each with its own
+// harness process and hidden Word closed by PID on completion, failure, or interrupt.
 // With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1.
 // ZN_WORD_IDENTICAL_REPORT=<path> writes every comparison (also the matching ones) as Markdown.
 // Builds a synthetic library in a temp folder; never touches data/library.sqlite.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { App, type Pick } from "../src/app";
 import { type CitationData, keysOfCitationItem, parseFieldCode } from "../src/fields";
-import { HARNESS_EXE, HarnessHost } from "./harness-host";
-
+import { HARNESS_EXE, WordHarnessHost } from "./word-e2e-harness";
 const ENABLED = process.env.ZN_WORD_E2E === "1" && !!process.env.ZN_CITE_API;
 const d = ENABLED ? describe : describe.skip;
 const ROOT = join(import.meta.dir, "..", "..", "..");
@@ -38,6 +39,16 @@ const STYLES: { id: string; file: string }[] = [
 	{ id: "zn-test-chicago-note", file: join(RT_FIX, "chicago-note.csl") },
 	{ id: "zn-test-oscola", file: join(RT_FIX, "oscola.csl") },
 ];
+// Run the slower footnote styles first so 4 parallel workers finish together instead of trailing on a note style.
+const RUN_ORDER = [
+	...STYLES.filter((s) => s.id.includes("note") || s.id.includes("oscola")),
+	...STYLES.filter((s) => !s.id.includes("note") && !s.id.includes("oscola")),
+];
+const REQUESTED_WORKERS = Number(process.env.ZN_WORD_WORKERS || 4);
+const WORKER_COUNT = Math.max(
+	1,
+	Math.min(STYLES.length, Number.isFinite(REQUESTED_WORKERS) && REQUESTED_WORKERS >= 1 ? Math.floor(REQUESTED_WORKERS) : 4),
+);
 
 // ---------------------------------------------------------------- the library
 
@@ -180,7 +191,7 @@ function htmlRuns(html: string): Run[] {
 	const stack: Partial<Fmt>[] = [];
 	const cur = (): Fmt => stack.reduce<Fmt>((f, s) => ({ ...f, ...s }), { ...NOFMT });
 	const re = /<(\/?)([a-z]+)([^>]*)>|([^<]+)/gi;
-	for (let m: RegExpExecArray | null; (m = re.exec(html)); ) {
+	for (let m: RegExpExecArray | null; (m = re.exec(html));) {
 		if (m[4] !== undefined) {
 			out.push({ ...cur(), t: unescape(m[4]) });
 			continue;
@@ -236,7 +247,7 @@ function fieldsOf(xml: string, story: WordField["story"]): WordField[] {
 	// open fields, innermost last; only the outermost one collects its result
 	const stack: { code: string; inResult: boolean; runs: Run[] }[] = [];
 	const re = /<w:r\b[^>]*>([\s\S]*?)<\/w:r>|<w:r\b[^>]*\/>|<\/w:p>/g;
-	for (let m: RegExpExecArray | null; (m = re.exec(xml)); ) {
+	for (let m: RegExpExecArray | null; (m = re.exec(xml));) {
 		if (m[0] === "</w:p>") {
 			if (stack.length && stack[0]!.inResult) stack[0]!.runs.push({ ...NOFMT, t: "\n" });
 			continue;
@@ -323,55 +334,166 @@ async function zoteroReference(
 
 type Row = { style: string; what: string; word: string; zotero: string; same: boolean };
 
+type IdenticalWorker = {
+	id: number;
+	h: WordHarnessHost;
+	app: App;
+	picks: Pick[];
+	cslItems: Map<string, Record<string, unknown>>;
+};
+
 d("real Word shows exactly what Zotero's formatter produces", () => {
-	let h: HarnessHost;
-	let app: App;
-	const picks: Pick[] = [];
-	const cslItems = new Map<string, any>();
+	let tmp = "";
+	let templateDb = "";
+	let templateCache = "";
 	const locales = new Map<string, string>();
-	const rows: Row[] = [];
+	const rowsByStyle = new Map<string, Row[]>();
+
+	const allWorkers = new Set<IdenticalWorker>();
+	const idleWorkers: IdenticalWorker[] = [];
+	const waiters: ((worker: IdenticalWorker | null) => void)[] = [];
+	let createdCount = 0;
+	let nextWorkerId = 0;
+	let firstWordGate: PromiseWithResolvers<void> | null = null;
+
+	async function createWorker(): Promise<IdenticalWorker> {
+		const id = nextWorkerId++;
+		const isFirst = id === 0;
+		if (isFirst) {
+			firstWordGate = Promise.withResolvers<void>();
+		} else if (firstWordGate) {
+			// Wait until worker 0 passes the "no user Word open" check before starting sibling Word processes.
+			await firstWordGate.promise;
+		}
+
+		const workDir = join(tmp, `worker-${id}`);
+		const dbPath = join(workDir, "lib.sqlite");
+		const cache = join(workDir, "cache");
+		const settings = join(workDir, "settings.json");
+		mkdirSync(workDir, { recursive: true });
+		cpSync(templateDb, dbPath);
+		cpSync(templateCache, cache, { recursive: true });
+		writeFileSync(settings, JSON.stringify({ dbPath }));
+
+		const allowOtherWord = !isFirst || process.env.ZN_HARNESS_ALLOW_OTHER_WORD === "1";
+		let h: WordHarnessHost | null = null;
+		try {
+			h = await WordHarnessHost.start({ db: dbPath, settings, cache, workDir, allowOtherWord });
+			await h.startWord({ allowOtherWord });
+			if (isFirst) firstWordGate?.resolve();
+			const app = new App(h);
+			await app.init();
+			// which of Zinc's formatters the add-in uses (default: the add-in's own default)
+			const engine = process.env.ZN_CITE_ENGINE;
+			if (engine === "citeproc-js" || engine === "citeproc-rs") app.engine = engine;
+			const picks: Pick[] = [];
+			const cslItems = new Map<string, Record<string, unknown>>();
+			for (const it of ITEMS) {
+				const p = (await app.pickFromKey(it.key))!;
+				picks.push(p);
+				// the same CSL item the add-in builds from the library item (Zotero's item -> CSL conversion), so only the
+				// formatting and the way it reaches Word are compared
+				cslItems.set(it.key, { ...p.csl, id: it.key });
+			}
+			const worker: IdenticalWorker = { id, h, app, picks, cslItems };
+			allWorkers.add(worker);
+			return worker;
+		} catch (err) {
+			if (isFirst) firstWordGate?.reject(err);
+			if (h) await h.stop();
+			throw err;
+		}
+	}
+
+	async function acquireWorker(): Promise<IdenticalWorker> {
+		for (; ;) {
+			const idle = idleWorkers.pop();
+			if (idle) return idle;
+			if (createdCount < WORKER_COUNT) {
+				createdCount++;
+				try {
+					return await createWorker();
+				} catch (err) {
+					createdCount--;
+					const next = waiters.shift();
+					if (next) next(null);
+					throw err;
+				}
+			}
+			const { promise, resolve } = Promise.withResolvers<IdenticalWorker | null>();
+			waiters.push(resolve);
+			const w = await promise;
+			if (w) return w;
+		}
+	}
+
+	async function releaseWorker(worker: IdenticalWorker, healthy: boolean): Promise<void> {
+		if (!healthy) {
+			allWorkers.delete(worker);
+			createdCount = Math.max(0, createdCount - 1);
+			try {
+				await worker.h.stop();
+			} catch { }
+			const next = waiters.shift();
+			if (next) next(null);
+			return;
+		}
+		const next = waiters.shift();
+		if (next) next(worker);
+		else idleWorkers.push(worker);
+	}
+
+	async function withWorker<T>(fn: (worker: IdenticalWorker) => Promise<T>): Promise<T> {
+		const worker = await acquireWorker();
+		let healthy = true;
+		try {
+			await worker.h.call("h.newDoc");
+			try {
+				return await fn(worker);
+			} finally {
+				try {
+					await worker.h.call("h.close");
+				} catch {
+					healthy = false;
+				}
+			}
+		} finally {
+			await releaseWorker(worker, healthy);
+		}
+	}
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
 		const { openDb } = await import(join(CORE, "src", "db.ts"));
 		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
 		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
-		const tmp = mkdtempSync(join(tmpdir(), "zn-word-iden-"));
-		const dbPath = join(tmp, "lib.sqlite");
-		const db = openDb(dbPath);
+		tmp = mkdtempSync(join(tmpdir(), "zn-word-iden-"));
+		templateDb = join(tmp, "template-lib.sqlite");
+		const db = openDb(templateDb);
 		for (const it of ITEMS) insertItem(db, it);
 		rebuildSearchIndex(db);
 		db.close();
-		const cache = join(tmp, "cache");
-		mkdirSync(join(cache, "styles"), { recursive: true });
-		mkdirSync(join(cache, "locales"), { recursive: true });
-		for (const s of STYLES) cpSync(s.file, join(cache, "styles", `${s.id}.csl`));
+		templateCache = join(tmp, "template-cache");
+		mkdirSync(join(templateCache, "styles"), { recursive: true });
+		mkdirSync(join(templateCache, "locales"), { recursive: true });
+		for (const s of STYLES) cpSync(s.file, join(templateCache, "styles", `${s.id}.csl`));
 		// US and British English (OSCOLA asks for en-GB)
 		for (const [lang, file] of [
 			["en-US", join(CORE_FIX, "locales-en-US.xml")],
 			["en-GB", join(ROOT, "website", "word-demo", "locales", "locales-en-GB.xml")],
 		] as const) {
-			cpSync(file, join(cache, "locales", `locales-${lang}.xml`));
+			cpSync(file, join(templateCache, "locales", `locales-${lang}.xml`));
 			locales.set(lang, readFileSync(file, "utf8"));
 		}
-		writeFileSync(join(tmp, "settings.json"), JSON.stringify({ dbPath }));
-		h = await HarnessHost.start({ db: dbPath, settings: join(tmp, "settings.json"), cache });
-		await h.call("h.start");
-		app = new App(h);
-		await app.init();
-		// which of Zinc's formatters the add-in uses (default: the add-in's own default)
-		const engine = process.env.ZN_CITE_ENGINE;
-		if (engine === "citeproc-js" || engine === "citeproc-rs") app.engine = engine;
-		for (const it of ITEMS) {
-			const p = (await app.pickFromKey(it.key))!;
-			picks.push(p);
-			// the same CSL item the add-in builds from the library item (Zotero's item -> CSL conversion), so only the
-			// formatting and the way it reaches Word are compared
-			cslItems.set(it.key, { ...p.csl, id: it.key });
-		}
-	}, 180_000);
+	}, 60_000);
 
 	afterAll(async () => {
+		const workers = [...allWorkers];
+		allWorkers.clear();
+		idleWorkers.length = 0;
+		await Promise.allSettled(workers.map((w) => w.h.stop()));
+
+		const rows = STYLES.flatMap((s) => rowsByStyle.get(s.id) ?? []);
 		const path = process.env.ZN_WORD_IDENTICAL_REPORT;
 		if (path && rows.length) {
 			const esc = (s: string) => s.replace(/\|/g, "\\|").replace(/\n/g, " ⏎ ");
@@ -382,63 +504,71 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 			];
 			writeFileSync(path, lines.join("\n") + "\n");
 		}
-		await h?.stop();
-	}, 60_000);
+		try {
+			if (tmp) rmSync(tmp, { recursive: true, force: true });
+		} catch { }
+	}, 90_000);
 
-	for (const style of STYLES) {
-		test(`${style.id}: every citation and bibliography entry in Word matches Zotero's formatter`, async () => {
-			await h.call("h.newDoc");
-			await app.setStyle(style.id, "en-US");
-			for (const part of DOC) {
-				await h.call("h.type", { text: part.text });
-				await app.insertCitation(
-					part.cite.map((c) => ({
-						...picks[c.i]!,
-						locator: c.locator ?? "",
-						label: "page",
-						prefix: c.prefix ?? "",
-						suppressAuthor: !!c.suppress,
-					})),
-				);
-				await h.call("h.cursorEnd");
-			}
-			await h.call("h.type", { text: " End." });
-			await h.call("h.para");
-			await app.insertBibliography();
-			await app.refreshAll();
+	for (const style of RUN_ORDER) {
+		test.concurrent(`${style.id}: every citation and bibliography entry in Word matches Zotero's formatter`, async () => {
+			const captured = await withWorker(async ({ h, app, picks, cslItems }) => {
+				await app.setStyle(style.id, "en-US");
+				for (const part of DOC) {
+					await h.call("h.type", { text: part.text });
+					await app.insertCitation(
+						part.cite.map((c) => ({
+							...picks[c.i]!,
+							locator: c.locator ?? "",
+							label: "page",
+							prefix: c.prefix ?? "",
+							suppressAuthor: !!c.suppress,
+						})),
+					);
+					await h.call("h.cursorEnd");
+				}
+				await h.call("h.type", { text: " End." });
+				await h.call("h.para");
+				await app.insertBibliography();
+				await app.refreshAll();
 
-			// what the document holds: the clusters in document order, as the field codes store them
-			const fields = await app.readFields();
-			const clusters = fields
-				.filter((f) => f.parsed?.kind === "item")
-				.map((f) => {
-					const data = (f.parsed as { kind: "item"; data: CitationData }).data;
-					return {
+				// what the document holds: the clusters in document order, as the field codes store them
+				const fields = await app.readFields();
+				const clusters: { citationID: string; noteIndex: number; items: Record<string, unknown>[] }[] = [];
+				for (const f of fields) {
+					if (f.parsed?.kind !== "item") continue;
+					const data: CitationData = f.parsed.data;
+					clusters.push({
 						citationID: data.citationID,
 						noteIndex: Number(data.properties?.noteIndex ?? 0),
 						items: data.citationItems.map((ci) => {
 							const { id: _id, uris: _u, uri: _uri, itemData: _d, ...rest } = ci as Record<string, unknown>;
-							return { ...rest, id: keysOfCitationItem(ci as any)[0]! };
+							return { ...rest, id: keysOfCitationItem(ci)[0]! };
 						}),
-					};
-				});
-			expect(clusters.length).toBe(DOC.length);
-			const styleXml = readFileSync(style.file, "utf8");
-			const ref = await zoteroReference(styleXml, locales, cslItems, clusters);
+					});
+				}
+				const pkg = (await h.call<{ xml: string }>("h.docXml")).xml;
+				// h.docXml is the main story's content; notes come with it as their own parts
+				const inWord = wordFields(pkg);
+				const hasBibl = inWord.some((wf) => parseFieldCode(wf.code)?.kind === "bibl");
+				const layout = hasBibl ? await h.call<{ firstLineIndent: number; leftIndent: number }>("h.biblStyle") : null;
+				return { clusters, inWord, layout, cslItems };
+			});
 
-			const pkg = (await h.call<{ xml: string }>("h.docXml")).xml;
-			// h.docXml is the main story's content; notes come with it as their own parts
-			const inWord = wordFields(pkg);
+			expect(captured.clusters.length).toBe(DOC.length);
+			const styleXml = readFileSync(style.file, "utf8");
+			const ref = await zoteroReference(styleXml, locales, captured.cslItems, captured.clusters);
+
+			const styleRows: Row[] = [];
 			const failures: string[] = [];
 			let n = 0;
-			for (const wf of inWord) {
+			for (const wf of captured.inWord) {
 				const p = parseFieldCode(wf.code);
 				if (p?.kind === "item") {
 					n++;
 					const want = ref.citations.get(p.data.citationID) ?? [];
 					const got = canon(wf.runs);
 					const same = show(got) === show(want);
-					rows.push({ style: style.id, what: `citation ${n} (${wf.story})`, word: show(got), zotero: show(want), same });
+					styleRows.push({ style: style.id, what: `citation ${n} (${wf.story})`, word: show(got), zotero: show(want), same });
 					if (!same) failures.push(`citation ${n}: Word "${show(got)}" / Zotero "${show(want)}"`);
 				} else if (p?.kind === "bibl") {
 					// one paragraph per entry
@@ -453,17 +583,16 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 						const g = got[i] ?? [];
 						const w = ref.bibliography[i] ?? [];
 						const same = show(g) === show(w);
-						rows.push({ style: style.id, what: `bibliography ${i + 1}`, word: show(g), zotero: show(w), same });
+						styleRows.push({ style: style.id, what: `bibliography ${i + 1}`, word: show(g), zotero: show(w), same });
 						if (!same) failures.push(`bibliography ${i + 1}: Word "${show(g)}" / Zotero "${show(w)}"`);
 					}
 					// the bibliography's paragraph layout follows the style, as Zotero lays it out: a hanging indent when the
 					// style asks for one, and also for numbered lists (second-field-align), where the text lines up after the
 					// number
-					if (ref.params) {
-						const layout = await h.call<{ firstLineIndent: number; leftIndent: number }>("h.biblStyle");
-						const hanging = layout.firstLineIndent < 0 && layout.leftIndent > 0;
+					if (ref.params && captured.layout) {
+						const hanging = captured.layout.firstLineIndent < 0 && captured.layout.leftIndent > 0;
 						const wantHanging = !!ref.params.hangingindent || !!ref.params["second-field-align"];
-						rows.push({
+						styleRows.push({
 							style: style.id,
 							what: "bibliography hanging indent",
 							word: String(hanging),
@@ -474,12 +603,12 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 					}
 				}
 			}
+			rowsByStyle.set(style.id, styleRows);
 			expect(n).toBe(DOC.length);
 			expect(ref.bibliography.length).toBeGreaterThan(0);
-			await h.call("h.close");
 			expect(failures).toEqual([]);
 			// plain-text sanity: nothing came out empty
-			for (const r of rows.filter((x) => x.style === style.id)) expect(r.word.length).toBeGreaterThan(0);
+			for (const r of styleRows) expect(r.word.length).toBeGreaterThan(0);
 			void plain;
 		}, 600_000);
 	}

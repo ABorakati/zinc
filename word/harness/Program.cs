@@ -19,6 +19,7 @@ internal static class Program
 {
     static dynamic _app;
     static int _pid;
+    static IntPtr _job;
     static Bridge _bridge;
     static System.Windows.Forms.Form _form;
     static PaneControl _paneCtl;
@@ -48,9 +49,18 @@ internal static class Program
             if (args[i] == "--settings") Settings.OverrideFile = args[i + 1];
             if (args[i] == "--cache") Settings.CacheDir = args[i + 1];
         }
+        bool hasPort = false;
         int port = 0;
-        for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--port") port = int.Parse(args[i + 1]);
-        if (port == 0) throw new ArgumentException("--port N is required (loopback TCP, one client, newline-delimited JSON)");
+        string portFile = null;
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "--port") { hasPort = true; port = int.Parse(args[i + 1]); }
+            if (args[i] == "--port-file") portFile = args[i + 1];
+        }
+        if (!hasPort || port < 0 || (port == 0 && string.IsNullOrEmpty(portFile)))
+            throw new ArgumentException("--port N (or --port 0 --port-file PATH) is required (loopback TCP, one client, newline-delimited JSON)");
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => KillWordByPid(0);
+        Console.CancelKeyPress += (s, e) => KillWordByPid(0);
         // Like Word's own UI thread, the STA thread that owns the Word object pumps messages (a blocking read
         // here deadlocks COM callbacks from Word). Requests are read on a worker thread and run on this one.
         var inv = new System.Windows.Forms.Control();
@@ -58,23 +68,41 @@ internal static class Program
         _inv = inv;
         var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
         listener.Start();
+        if (!string.IsNullOrEmpty(portFile))
+        {
+            int actualPort = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            string tmpPort = portFile + ".tmp";
+            File.WriteAllText(tmpPort, actualPort.ToString());
+            if (File.Exists(portFile)) File.Delete(portFile);
+            File.Move(tmpPort, portFile);
+        }
         var reader = new Thread(() =>
         {
-            using (var client = listener.AcceptTcpClient())
+            try
             {
-                var ns = client.GetStream();
-                var stdin = new StreamReader(ns, new UTF8Encoding(false));
-                var stdout = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-                string line;
-                while ((line = stdin.ReadLine()) != null)
+                using (var client = listener.AcceptTcpClient())
                 {
-                    if (line.Trim().Length == 0) continue;
-                    string l = line; bool stop = false;
-                    inv.Invoke((Action)(() => { stop = HandleLine(l, stdout); }));
-                    if (stop) break;
+                    try { listener.Stop(); } catch { }
+                    var ns = client.GetStream();
+                    var stdin = new StreamReader(ns, new UTF8Encoding(false));
+                    var stdout = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+                    string line;
+                    while ((line = stdin.ReadLine()) != null)
+                    {
+                        if (line.Trim().Length == 0) continue;
+                        string l = line; bool stop = false;
+                        inv.Invoke((Action)(() => { stop = HandleLine(l, stdout); }));
+                        if (stop) break;
+                    }
                 }
             }
-            inv.Invoke((Action)(() => { Cleanup(); System.Windows.Forms.Application.ExitThread(); }));
+            catch { }
+            finally
+            {
+                try { listener.Stop(); } catch { }
+                try { inv.Invoke((Action)(() => { Cleanup(); System.Windows.Forms.Application.ExitThread(); })); }
+                catch { KillWordByPid(0); }
+            }
         }) { IsBackground = true };
         reader.Start();
         System.Windows.Forms.Application.Run();
@@ -120,23 +148,46 @@ internal static class Program
         {
             case "h.start":
                 {
-                    if (Process.GetProcessesByName("WINWORD").Length > 0 && Environment.GetEnvironmentVariable("ZN_HARNESS_ALLOW_OTHER_WORD") != "1")
-                        throw new InvalidOperationException("Word is already running (the user's?). Refusing to start: this harness never attaches to or touches an existing Word.");
-                    var before = new HashSet<int>(Process.GetProcessesByName("WINWORD").Select(x => x.Id));
-                    var t = Type.GetTypeFromProgID("Word.Application");
-                    _app = Activator.CreateInstance(t);
-                    Thread.Sleep(300);
-                    var mine = Process.GetProcessesByName("WINWORD").Select(x => x.Id).Where(x => !before.Contains(x)).ToList();
-                    // Not provably our own Word (no new process, or a fresh one that already has documents: COM attached to
-                    // someone else's): let go of it WITHOUT Quit, which would close that Word and its unsaved work.
-                    bool fresh = false;
-                    if (mine.Count == 1) { try { fresh = (int)_app.Documents.Count == 0; } catch { } }
-                    if (!fresh) { try { Marshal.ReleaseComObject((object)_app); } catch { } _app = null; throw new InvalidOperationException("could not identify the Word process this harness started"); }
-                    _pid = mine[0];
-                    _app.Visible = false;
-                    _app.DisplayAlerts = 0;
-                    _bridge = new Bridge(new WordDoc((object)_app));
-                    return Json.Map("pid", _pid, "version", (string)_app.Version);
+                    bool allowOther = Json.Bool(p, "allowOtherWord") || Environment.GetEnvironmentVariable("ZN_HARNESS_ALLOW_OTHER_WORD") == "1";
+                    // Serialize Word creation + PID discovery across concurrent harnesses so each instance observes
+                    // exactly the one WINWORD.EXE it started and never collides with a sibling harness.
+                    using (var startLock = new Mutex(false, @"Local\ZoteroNextWordHarnessStart"))
+                    {
+                        bool locked = false;
+                        try
+                        {
+                            try { locked = startLock.WaitOne(TimeSpan.FromSeconds(60)); }
+                            catch (AbandonedMutexException) { locked = true; }
+                            if (!locked) throw new TimeoutException("timed out waiting for another harness to start Word");
+                            if (Process.GetProcessesByName("WINWORD").Length > 0 && !allowOther)
+                                throw new InvalidOperationException("Word is already running (the user's?). Refusing to start: this harness never attaches to or touches an existing Word.");
+                            var before = new HashSet<int>(Process.GetProcessesByName("WINWORD").Select(x => x.Id));
+                            var t = Type.GetTypeFromProgID("Word.Application");
+                            _app = Activator.CreateInstance(t);
+                            List<int> mine = null;
+                            for (int i = 0; i < 40; i++)
+                            {
+                                Thread.Sleep(i == 0 ? 300 : 100);
+                                mine = Process.GetProcessesByName("WINWORD").Select(x => x.Id).Where(x => !before.Contains(x)).ToList();
+                                if (mine.Count > 0) break;
+                            }
+                            // Not provably our own Word (no new process, or a fresh one that already has documents: COM attached to
+                            // someone else's): let go of it WITHOUT Quit, which would close that Word and its unsaved work.
+                            bool fresh = false;
+                            if (mine != null && mine.Count == 1) { try { fresh = (int)_app.Documents.Count == 0; } catch { } }
+                            if (!fresh) { try { Marshal.ReleaseComObject((object)_app); } catch { } _app = null; throw new InvalidOperationException("could not identify the Word process this harness started"); }
+                            _pid = mine[0];
+                            AttachKillOnCloseJob(_pid);
+                            _app.Visible = false;
+                            _app.DisplayAlerts = 0;
+                            _bridge = new Bridge(new WordDoc((object)_app));
+                            return Json.Map("pid", _pid, "version", (string)_app.Version);
+                        }
+                        finally
+                        {
+                            if (locked) try { startLock.ReleaseMutex(); } catch { }
+                        }
+                    }
                 }
             case "h.newDoc": _app.Documents.Add(); return Json.Map("ok", true);
             case "h.open": _app.Documents.Open(Json.Str(p, "path")); return Json.Map("ok", true);
@@ -520,17 +571,122 @@ internal static class Program
             if (_app != null)
             {
                 try { while ((int)_app.Documents.Count > 0) _app.Documents.Item(1).Close(0); } catch { }
+                try { _app.NormalTemplate.Saved = true; } catch { }
                 try { _app.Quit(0); } catch { }
                 try { Marshal.ReleaseComObject((object)_app); } catch { }
                 _app = null;
             }
         }
         catch { }
-        if (_pid != 0)
+        KillWordByPid(3000);
+    }
+
+    static void KillWordByPid(int waitMs)
+    {
+        int pid = Interlocked.Exchange(ref _pid, 0);
+        if (pid != 0)
         {
             // only the process this harness started, and only if Quit left it behind
-            try { Thread.Sleep(1500); var pr = Process.GetProcessById(_pid); if (!pr.HasExited && pr.ProcessName.Equals("WINWORD", StringComparison.OrdinalIgnoreCase)) pr.Kill(); } catch { }
-            _pid = 0;
+            try
+            {
+                using (var pr = Process.GetProcessById(pid))
+                {
+                    if (waitMs > 0) pr.WaitForExit(waitMs);
+                    if (!pr.HasExited && pr.ProcessName.Equals("WINWORD", StringComparison.OrdinalIgnoreCase)) pr.Kill();
+                }
+            }
+            catch { }
+        }
+        IntPtr job = Interlocked.Exchange(ref _job, IntPtr.Zero);
+        if (job != IntPtr.Zero) try { CloseHandle(job); } catch { }
+    }
+
+    const uint PROCESS_SET_QUOTA = 0x0100;
+    const uint PROCESS_TERMINATE = 0x0001;
+    const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    const int JobObjectExtendedLimitInformation = 9;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    /// <summary>Attach the started WINWORD.EXE to a per-harness Job Object so even a hard kill terminates only our Word.</summary>
+    static void AttachKillOnCloseJob(int pid)
+    {
+        IntPtr job = IntPtr.Zero;
+        IntPtr hProc = IntPtr.Zero;
+        IntPtr infoPtr = IntPtr.Zero;
+        try
+        {
+            job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) return;
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            infoPtr = Marshal.AllocHGlobal(size);
+            Marshal.StructureToPtr(info, infoPtr, false);
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, infoPtr, (uint)size))
+            {
+                CloseHandle(job);
+                return;
+            }
+            hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid);
+            if (hProc == IntPtr.Zero || !AssignProcessToJobObject(job, hProc))
+            {
+                CloseHandle(job);
+                return;
+            }
+            _job = job;
+            job = IntPtr.Zero;
+        }
+        catch { if (job != IntPtr.Zero) try { CloseHandle(job); } catch { } }
+        finally
+        {
+            if (infoPtr != IntPtr.Zero) Marshal.FreeHGlobal(infoPtr);
+            if (hProc != IntPtr.Zero) CloseHandle(hProc);
         }
     }
 
