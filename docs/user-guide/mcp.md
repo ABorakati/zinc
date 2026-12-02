@@ -44,7 +44,13 @@ Read-only:
 | `get_annotations` | Highlights and notes on an item's PDF: text, comment, page label, colour |
 | `list_collections` | The collection tree with keys and counts |
 | `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item) |
-| `format_bibliography` | Format items as a bibliography or one in-text citation in any CSL style (default: your Quick Copy style); text, HTML or RTF. Over stdio it formats with citeproc-rs. See the note below the table. |
+
+Formatting (these tools can download a missing style from zotero.org, so they are not read-only):
+
+| Tool | Purpose |
+| --- | --- |
+| `format_bibliography` | Format items as a bibliography or one in-text citation in any CSL style (default: your Quick Copy style); text, HTML or RTF. See the note below the tables. |
+| `format_document` | Format a whole document in one call: citation clusters in document order, plus uncited items. Follows the Zotero Word plugin's rules for numbering, Ibid and the 2020a/2020b suffixes. Text or HTML only. |
 
 Write:
 
@@ -58,7 +64,7 @@ Write:
 
 Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in `core/MCP.md` and the tool schemas themselves, which the agent reads from the server.
 
-**`format_bibliography` and the formatter.** Over stdio (`zinc-gpui --mcp-stdio`), `format_bibliography` always uses citeproc-rs, whatever **Formatting mode** is set to in Settings. As in Zotero, a journal, magazine or newspaper article that has page numbers is cited without its web address and access date, so styles do not print "[Internet]" or "Available from" after it. Over HTTP the tool is listed but answers "bibliography formatting is not configured in this host", so use the stdio route for formatted citations.
+**Which formatter the formatting tools use.** Over stdio (`zinc-gpui --mcp-stdio`), `format_bibliography` and `format_document` use the formatter chosen under **Settings > Cite > Formatting mode**. Zinc reads that choice on every call, so a change applies to the next call. With Quick preview, `format_document` uses citeproc-rs instead, as documents do. Exception: `format_bibliography` with `format` set to `rtf` always uses citeproc-rs. `format_document` does not return RTF. As in Zotero, a journal, magazine or newspaper article that has page numbers is cited without its web address and access date, unless **Settings > Cite > Include URLs of paper articles in references** is on. Over HTTP both tools answer "bibliography formatting is not configured in this host", so use the stdio route for formatted citations.
 
 ### Tools from plugins
 

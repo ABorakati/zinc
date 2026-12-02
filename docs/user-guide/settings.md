@@ -153,11 +153,12 @@ Formatting mode, Quick Copy and citation style defaults. Changes save immediatel
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Formatting mode | Which formatter writes your citations and reference lists, as three cards. **Recommended** (citeproc-rs, badge Default) is fast and gives the same result as Zotero for almost every style. **Zotero's formatter** (citeproc-js, badge Slower) is the formatter Zotero itself uses, so it gives Zotero's result for every style, but it is slower and uses more memory. **Quick preview** (Hayagriva, badge Basic) is the fastest but handles fewer style details. **How do these differ?** opens a longer description. Word and the browser connector use this choice too; with Quick preview they use Recommended, so documents still match Zotero's. See [Formatting mode](citations.md#formatting-mode). | **Recommended** |
+| Formatting mode | Which formatter writes your citations and reference lists, as three cards. **Recommended** (citeproc-rs, badge Default) is fast and gives the same result as Zotero for almost every style. **Zotero's formatter** (citeproc-js, badge Slower) is the formatter Zotero itself uses, so it gives Zotero's result for every style, but it is slower and uses more memory. **Quick preview** (Hayagriva, badge Basic) is the fastest but handles fewer style details. **How do these differ?** opens a longer description. Word, the browser connector and the MCP formatting tools use this choice too. With Quick preview, documents (Word, the browser connector and `format_document`) use Recommended, so they still match Zotero's. See [Formatting mode](citations.md#formatting-mode). | **Recommended** |
 | Quick Copy style | Citation style for Copy Citation (Ctrl+Shift+A) and Copy Bibliography (Ctrl+Shift+C). **Browse all styles...** opens the full style picker. | **Vancouver**; other installed styles are listed |
 | Language | Locale for citations. Empty uses the style's own. | **Style default**, English (US), English (UK), and others (Deutsch, Francais, Espanol, Italiano, Nederlands, Portugues (Brasil), Svenska, Polski, Russian, Chinese (Simplified), Japanese) |
 | Quick Copy output | Preselected in the Create Bibliography dialog. | **Bibliography**, Citations |
 | Quick Copy format | Preselected in the Create Bibliography dialog. | **HTML**, Plain text, Rich Text (RTF) |
+| Include URLs of paper articles in references | Off, as in Zotero: journal, magazine and newspaper articles that have page numbers leave out their web address and access date. Turn on to print them. Applies to every formatter and to the MCP tools. See [Citations and bibliographies](citations.md). | **Off** |
 
 ## Better BibTeX
 
