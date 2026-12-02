@@ -1453,6 +1453,9 @@ impl<'a> OutlineWalker<'a> {
     }
 
     fn norm_y(&self, page: usize, x: f32, y: f32) -> Option<f32> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         let pages = self.pdf.pages();
         let p = pages.get(page)?;
         let (_, ph) = p.render_dimensions();
@@ -1465,17 +1468,30 @@ impl<'a> OutlineWalker<'a> {
 
     fn dest_from_array(&self, arr: &Array<'a>) -> Option<PdfDest> {
         let mut it = arr.raw_iter();
-        let MaybeRef::Ref(r) = it.next()? else {
-            return None;
+        let page = match it.next()? {
+            MaybeRef::Ref(r) => {
+                let id: ObjectIdentifier = r.into();
+                *self.page_ids.get(&id)?
+            }
+            MaybeRef::NotRef(Object::Number(n)) => {
+                let f = n.as_f32();
+                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+                    return None;
+                }
+                let idx = f as usize;
+                if idx >= self.pdf.pages().len() {
+                    return None;
+                }
+                idx
+            }
+            _ => return None,
         };
-        let id: ObjectIdentifier = r.into();
-        let page = *self.page_ids.get(&id)?;
-        let kind = match it.next() {
-            Some(MaybeRef::NotRef(Object::Name(n))) => n.as_str().to_owned(),
+        let kind = match it.next().and_then(|m| self.resolve(m)) {
+            Some(Object::Name(n)) => n.as_str().to_owned(),
             _ => String::new(),
         };
-        let num = |m: Option<MaybeRef<Object<'_>>>| match m {
-            Some(MaybeRef::NotRef(Object::Number(n))) => Some(n.as_f32()),
+        let num = |m: Option<MaybeRef<Object<'a>>>| match m.and_then(|o| self.resolve(o)) {
+            Some(Object::Number(n)) => Some(n.as_f32()),
             _ => None,
         };
         let (left, top) = match kind.as_str() {
@@ -1543,8 +1559,9 @@ impl<'a> OutlineWalker<'a> {
         if let Some(arr) = node.get::<Array>("Names") {
             let mut it = arr.raw_iter();
             while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                let key = match k {
-                    MaybeRef::NotRef(Object::String(s)) => s.as_bytes().to_vec(),
+                let key = match self.resolve(k) {
+                    Some(Object::String(s)) => s.as_bytes().to_vec(),
+                    Some(Object::Name(n)) => n.as_str().as_bytes().to_vec(),
                     _ => continue,
                 };
                 if let Some(dest) = self.resolve(v).and_then(|o| self.dest_from_obj(o)) {
@@ -1563,6 +1580,9 @@ impl<'a> OutlineWalker<'a> {
         if let Some(a) = holder.get::<Array>("Dest") {
             return self.dest_from_array(&a);
         }
+        if let Some(d) = holder.get::<Dict>("Dest") {
+            return self.dest_from_obj(Object::Dict(d));
+        }
         if let Some(n) = holder.get::<Name>("Dest") {
             return self.named().get(n.as_str().as_bytes()).copied();
         }
@@ -1575,6 +1595,9 @@ impl<'a> OutlineWalker<'a> {
         }
         if let Some(a) = action.get::<Array>("D") {
             return self.dest_from_array(&a);
+        }
+        if let Some(d) = action.get::<Dict>("D") {
+            return self.dest_from_obj(Object::Dict(d));
         }
         if let Some(n) = action.get::<Name>("D") {
             return self.named().get(n.as_str().as_bytes()).copied();
@@ -1671,6 +1694,22 @@ fn fallback_outline(page_count: usize, title: &str) -> Vec<OutlineEntry> {
         });
     }
     out
+}
+
+/// Compute the vertical scroll offset (px, >= 0) that places a PDF page destination at the
+/// top of the viewport (respecting the canvas's top padding `canvas_pad_y`).
+pub fn pdf_scroll_offset_for_destination(
+    row_top: f32,
+    page_disp_h: f32,
+    y_frac: Option<f32>,
+    canvas_pad_y: f32,
+) -> f32 {
+    let frac = y_frac
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let extra_y = page_disp_h.max(0.0) * frac;
+    (row_top - canvas_pad_y + extra_y).max(0.0)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2482,5 +2521,129 @@ mod tests {
 
         assert!(unregister_memory_pdf(key).is_some());
         assert!(lookup_memory_pdf(key).is_none());
+    }
+
+    #[test]
+    fn outline_extraction_resolves_explicit_named_and_integer_destinations() {
+        let mut out = Vec::new();
+        let mut offsets = vec![0usize; 14];
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        offsets[1] = out.len();
+        out.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Dests 11 0 R /Names << /Dests 12 0 R >> >>\nendobj\n",
+        );
+        offsets[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R 4 0 R ] /Count 2 >>\nendobj\n");
+        offsets[3] = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        offsets[4] = out.len();
+        out.extend_from_slice(b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        offsets[5] = out.len();
+        out.extend_from_slice(b"5 0 obj\n<< /Type /Outlines /First 6 0 R /Last 10 0 R /Count 5 >>\nendobj\n");
+        // 1) Explicit /XYZ with indirect top number (712.8 -> top-left y_frac = 0.10)
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            b"6 0 obj\n<< /Title (1. Intro) /Parent 5 0 R /Next 7 0 R /Dest [ 3 0 R /XYZ 0 13 0 R null ] >>\nendobj\n",
+        );
+        // 2) Explicit /Fit -> page 0, y_frac = None (page top)
+        offsets[7] = out.len();
+        out.extend_from_slice(
+            b"7 0 obj\n<< /Title (2. Methods) /Parent 5 0 R /Prev 6 0 R /Next 8 0 R /Dest [ 3 0 R /Fit ] >>\nendobj\n",
+        );
+        // 3) Named destination in catalog /Dests dict (/FitH 594 -> y_frac = 0.25 on page 1)
+        offsets[8] = out.len();
+        out.extend_from_slice(
+            b"8 0 obj\n<< /Title (3. Results) /Parent 5 0 R /Prev 7 0 R /Next 9 0 R /Dest /CatNamed >>\nendobj\n",
+        );
+        // 4) Named destination in /Names /Dests tree via /GoTo action (/XYZ 72 396 -> y_frac = 0.50 on page 1)
+        offsets[9] = out.len();
+        out.extend_from_slice(
+            b"9 0 obj\n<< /Title (4. Discussion) /Parent 5 0 R /Prev 8 0 R /Next 10 0 R /A << /S /GoTo /D (tree_sec) >> >>\nendobj\n",
+        );
+        // 5) Integer 0-based page index with /FitR (top = 198 -> y_frac = 0.75 on page 1)
+        offsets[10] = out.len();
+        out.extend_from_slice(
+            b"10 0 obj\n<< /Title (5. Appendix) /Parent 5 0 R /Prev 9 0 R /Dest [ 1 /FitR 0 100 612 198 ] >>\nendobj\n",
+        );
+        offsets[11] = out.len();
+        out.extend_from_slice(b"11 0 obj\n<< /CatNamed [ 4 0 R /FitH 594 ] >>\nendobj\n");
+        offsets[12] = out.len();
+        out.extend_from_slice(
+            b"12 0 obj\n<< /Names [ (tree_sec) [ 4 0 R /XYZ 72 396 null ] ] >>\nendobj\n",
+        );
+        offsets[13] = out.len();
+        out.extend_from_slice(b"13 0 obj\n712.8\nendobj\n");
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 14\n0000000000 65535 f \n");
+        for off in &offsets[1..14] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 14 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = PdfDocumentData::from_pdf_bytes(out, false, "Outline Test")
+            .expect("synthetic outlined PDF should load");
+        assert_eq!(doc.outline.len(), 5, "all 5 outline entries should resolve: {:?}", doc.outline);
+
+        assert_eq!(doc.outline[0].title, "1. Intro");
+        assert_eq!(doc.outline[0].page, 0);
+        assert!((doc.outline[0].y_frac.unwrap() - 0.10).abs() < 1e-3);
+
+        assert_eq!(doc.outline[1].title, "2. Methods");
+        assert_eq!(doc.outline[1].page, 0);
+        assert_eq!(doc.outline[1].y_frac, None);
+
+        assert_eq!(doc.outline[2].title, "3. Results");
+        assert_eq!(doc.outline[2].page, 1);
+        assert!((doc.outline[2].y_frac.unwrap() - 0.25).abs() < 1e-3);
+
+        assert_eq!(doc.outline[3].title, "4. Discussion");
+        assert_eq!(doc.outline[3].page, 1);
+        assert!((doc.outline[3].y_frac.unwrap() - 0.50).abs() < 1e-3);
+
+        assert_eq!(doc.outline[4].title, "5. Appendix");
+        assert_eq!(doc.outline[4].page, 1);
+        assert!((doc.outline[4].y_frac.unwrap() - 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pdf_scroll_offset_maps_page_and_y_frac_at_any_zoom() {
+        let pad = 16.0;
+        let gap = 12.0;
+
+        for zoom in [0.75_f32, 1.0, 1.5, 2.0] {
+            let page_h = (792.0 * (96.0 / 72.0) * zoom).round();
+            let row0_top = pad;
+            let row1_top = pad + page_h + gap;
+
+            // Page 0 top (None -> 0.0)
+            assert_eq!(pdf_scroll_offset_for_destination(row0_top, page_h, None, pad), 0.0);
+
+            // Page 0 mid-page (y_frac = 0.45): destination sits at pad below viewport top.
+            let scroll_p0_mid =
+                pdf_scroll_offset_for_destination(row0_top, page_h, Some(0.45), pad);
+            let dest_y_p0_mid = row0_top + page_h * 0.45;
+            assert!((dest_y_p0_mid - scroll_p0_mid - pad).abs() < 1e-3);
+
+            // Page 1 top (None -> top of page 1 sits at pad below viewport top).
+            let scroll_p1_top = pdf_scroll_offset_for_destination(row1_top, page_h, None, pad);
+            assert!((row1_top - scroll_p1_top - pad).abs() < 1e-3);
+
+            // Page 1 lower section (y_frac = 0.80): destination sits at pad below viewport top.
+            let scroll_p1_low =
+                pdf_scroll_offset_for_destination(row1_top, page_h, Some(0.80), pad);
+            let dest_y_p1_low = row1_top + page_h * 0.80;
+            assert!((dest_y_p1_low - scroll_p1_low - pad).abs() < 1e-3);
+            assert!(scroll_p1_low > scroll_p1_top);
+        }
+
+        // Clamping & non-finite safety
+        assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(-0.5), 16.0), 0.0);
+        assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(f32::NAN), 16.0), 0.0);
+        assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(1.5), 16.0), 1000.0);
     }
 }

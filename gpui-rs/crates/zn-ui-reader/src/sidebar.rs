@@ -1,14 +1,22 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, px,
+    AnyView, App, AppContext as _, Bounds, Context, Div, Element, ElementId, Entity, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    MouseButton, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Style, Styled, StyledImage, Window, div, img, px, relative,
 };
-use zn_ui_theme::{ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, with_alpha};
+use zn_ui_theme::{ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, v_divider, with_alpha};
 
 use crate::pdf_engine::PageAppearance;
 use crate::reader_view::ReaderView;
+use crate::right_panel::{
+    RightPanelAction, RightPanelProps, RightPanelTab, render_cited_by_tab, render_figures_tab,
+    render_info_tab, render_references_tab,
+};
+use crate::session_and_ops::summarize_pdf_pages;
 
 /// Standard Zotero 5-color highlight palette used in the Annotations color filter strip.
 pub const ANNOTATION_FILTER_COLORS: [(&str, &str); 5] = [
@@ -70,14 +78,36 @@ pub enum SidebarTab {
     Outline,
     Annotations,
     FindResults,
+    References,
+    CitedBy,
+    Figures,
+    Info,
 }
 
 impl SidebarTab {
+    pub const NAV_TABS: &'static [SidebarTab] = &[
+        SidebarTab::Thumbnails,
+        SidebarTab::Outline,
+        SidebarTab::Annotations,
+        SidebarTab::FindResults,
+    ];
+
+    pub const EXTRA_TABS: &'static [SidebarTab] = &[
+        SidebarTab::References,
+        SidebarTab::CitedBy,
+        SidebarTab::Figures,
+        SidebarTab::Info,
+    ];
+
     pub const ALL: &'static [SidebarTab] = &[
         SidebarTab::Thumbnails,
         SidebarTab::Outline,
         SidebarTab::Annotations,
         SidebarTab::FindResults,
+        SidebarTab::References,
+        SidebarTab::CitedBy,
+        SidebarTab::Figures,
+        SidebarTab::Info,
     ];
 
     pub fn id(self) -> &'static str {
@@ -86,6 +116,43 @@ impl SidebarTab {
             Self::Outline => "outline",
             Self::Annotations => "annotations",
             Self::FindResults => "find",
+            Self::References => "references",
+            Self::CitedBy => "cited-by",
+            Self::Figures => "figures",
+            Self::Info => "info",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "thumbnails" => Some(Self::Thumbnails),
+            "outline" => Some(Self::Outline),
+            "annotations" => Some(Self::Annotations),
+            "find" => Some(Self::FindResults),
+            "references" => Some(Self::References),
+            "cited-by" => Some(Self::CitedBy),
+            "figures" => Some(Self::Figures),
+            "info" => Some(Self::Info),
+            _ => None,
+        }
+    }
+
+    pub fn from_right_panel_tab(tab: RightPanelTab) -> Self {
+        match tab {
+            RightPanelTab::References => Self::References,
+            RightPanelTab::CitedBy => Self::CitedBy,
+            RightPanelTab::Figures => Self::Figures,
+            RightPanelTab::Info => Self::Info,
+        }
+    }
+
+    pub fn as_right_panel_tab(self) -> Option<RightPanelTab> {
+        match self {
+            Self::References => Some(RightPanelTab::References),
+            Self::CitedBy => Some(RightPanelTab::CitedBy),
+            Self::Figures => Some(RightPanelTab::Figures),
+            Self::Info => Some(RightPanelTab::Info),
+            _ => None,
         }
     }
 
@@ -95,6 +162,10 @@ impl SidebarTab {
             Self::Outline => "list-tree",
             Self::Annotations => "highlighter",
             Self::FindResults => "search",
+            Self::References => "book-open",
+            Self::CitedBy => "quote",
+            Self::Figures => "image",
+            Self::Info => "info",
         }
     }
 
@@ -104,8 +175,148 @@ impl SidebarTab {
             Self::Outline => "Outline",
             Self::Annotations => "Annotations",
             Self::FindResults => "Find Results",
+            Self::References => "References",
+            Self::CitedBy => "Cited by",
+            Self::Figures => "Figures",
+            Self::Info => "Info",
         }
     }
+}
+
+struct SidebarTabTooltip(SharedString);
+
+impl Render for SidebarTabTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .max_w(px(240.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+fn sidebar_tab_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| SidebarTabTooltip(text.clone())).into()
+}
+
+/// Invisible full-size overlay element recording each sidebar tab button's painted bounds.
+struct SidebarTabBoundsTracker {
+    tab_id: &'static str,
+    bounds_map: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+}
+
+impl Element for SidebarTabBoundsTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.bounds_map.borrow_mut().insert(self.tab_id, bounds);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+fn render_tab_button(
+    tab: SidebarTab,
+    active_tab: SidebarTab,
+    theme: &ThemeTokens,
+    hover_bg: Hsla,
+    bounds_map: &Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    cx: &mut Context<ReaderView>,
+) -> Stateful<Div> {
+    let active = active_tab == tab;
+    let fg = if active {
+        theme.primary
+    } else {
+        theme.muted_foreground
+    };
+    let active_bg = theme.primary_soft;
+    let active_border = theme.primary_line;
+
+    div()
+        .id(SharedString::from(format!("reader-sb-tab-{}", tab.id())))
+        .relative()
+        .flex()
+        .flex_none()
+        .size(px(26.))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(active_bg).border_1().border_color(active_border)
+        })
+        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+        .tooltip(sidebar_tab_tooltip(tab.label()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.sidebar_tab = tab;
+            if tab == SidebarTab::FindResults {
+                this.needs_sidebar_find_focus = true;
+            }
+            this.persist_session();
+            cx.notify();
+        }))
+        .child(icon(tab.icon_name(), 14., fg))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(SidebarTabBoundsTracker {
+                    tab_id: tab.id(),
+                    bounds_map: Rc::clone(bounds_map),
+                }),
+        )
 }
 
 #[allow(dead_code)]
@@ -138,41 +349,32 @@ pub fn render_sidebar_with_controls(
         .min_h(px(36.))
         .border_b_1()
         .border_color(theme.border)
-        .px(px(6.))
+        .px(px(4.))
         .py(px(4.))
-        .gap(px(4.));
+        .gap(px(2.));
 
-    for tab in SidebarTab::ALL {
-        let tab = *tab;
-        let active = active_tab == tab;
-        let fg = if active {
-            theme.foreground
-        } else {
-            theme.muted_foreground
-        };
-        let active_bg = theme.accent;
+    for &tab in SidebarTab::NAV_TABS {
+        tab_strip = tab_strip.child(render_tab_button(
+            tab,
+            active_tab,
+            theme,
+            hover_bg,
+            &view.sidebar_tab_bounds,
+            cx,
+        ));
+    }
 
-        tab_strip = tab_strip.child(
-            div()
-                .id(SharedString::from(format!("reader-sb-tab-{}", tab.id())))
-                .flex()
-                .flex_none()
-                .size(px(28.))
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(active_bg))
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sidebar_tab = tab;
-                    if tab == SidebarTab::FindResults {
-                        this.needs_sidebar_find_focus = true;
-                    }
-                    cx.notify();
-                }))
-                .child(icon(tab.icon_name(), 15., fg)),
-        );
+    tab_strip = tab_strip.child(v_divider(16., theme).id("reader-sb-tab-divider"));
+
+    for &tab in SidebarTab::EXTRA_TABS {
+        tab_strip = tab_strip.child(render_tab_button(
+            tab,
+            active_tab,
+            theme,
+            hover_bg,
+            &view.sidebar_tab_bounds,
+            cx,
+        ));
     }
 
     let header_right = if active_tab == SidebarTab::Annotations {
@@ -234,6 +436,10 @@ pub fn render_sidebar_with_controls(
                 ),
                 SidebarTab::Annotations => format!("{}", view.annotations.len()),
                 SidebarTab::FindResults => format!("{}", view.find_matches.len()),
+                SidebarTab::References => format!("{}", view.doc_analysis.references.len()),
+                SidebarTab::CitedBy => format!("{}", view.doc_analysis.cited_by.len()),
+                SidebarTab::Figures => format!("{}", view.doc_analysis.figures.len()),
+                SidebarTab::Info => String::new(),
             })
             .into_any_element()
     };
@@ -269,6 +475,37 @@ pub fn render_sidebar_with_controls(
         }
         SidebarTab::FindResults => {
             render_find_results_body(view, theme, sidebar_scroll, cx).into_any_element()
+        }
+        SidebarTab::References | SidebarTab::CitedBy | SidebarTab::Figures | SidebarTab::Info => {
+            let item_detail = view.state.read(cx).selected_detail.clone();
+            let page_ops_summary = view.doc.as_deref().map(summarize_pdf_pages);
+            let rp_tab = active_tab
+                .as_right_panel_tab()
+                .unwrap_or(RightPanelTab::References);
+            let props = RightPanelProps {
+                active_tab: rp_tab,
+                analysis: &view.doc_analysis,
+                figure_thumbs: &view.figure_thumbs,
+                filter_query: &view.ref_filter_query,
+                hide_in_library: view.hide_in_library,
+                expanded_ref_index: view.expanded_ref_index,
+                filter_input: view.ref_filter_input.clone(),
+                item_detail: item_detail.as_ref(),
+                item_title: &view.title,
+                page_ops_summary,
+                current_page: view.current_page,
+            };
+            let entity = cx.entity();
+            let on_action = move |act: RightPanelAction, _win: &mut Window, cx: &mut App| {
+                entity.update(cx, |this, cx| this.handle_right_panel_action(act, cx));
+            };
+            match rp_tab {
+                RightPanelTab::References => render_references_tab(&props, theme, on_action),
+                RightPanelTab::CitedBy => render_cited_by_tab(&props, theme, on_action),
+                RightPanelTab::Figures => render_figures_tab(&props, theme, on_action),
+                RightPanelTab::Info => render_info_tab(&props, theme, on_action),
+            }
+            .into_any_element()
         }
     };
 
@@ -443,6 +680,7 @@ fn render_outline_body(
 
     for (idx, entry) in entries.iter().enumerate() {
         let target_page = entry.page;
+        let clicked_entry = entry.clone();
         let is_current = target_page == current_page;
         let indent = 8.0 + (entry.level.min(4) as f32) * 12.0;
 
@@ -464,7 +702,7 @@ fn render_outline_body(
                 .when(is_current, |d| d.bg(theme.primary_soft))
                 .when(!is_current, |d| d.hover(move |s| s.bg(hover_bg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.go_to_page(target_page, cx);
+                    this.jump_to_outline_entry(&clicked_entry, cx);
                 }))
                 .child(
                     div()

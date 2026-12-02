@@ -35,8 +35,9 @@ use crate::ink_and_area::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pdf_engine::rasterize_page_bgra;
 use crate::pdf_engine::{
-    NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch, TextWord,
-    crop_figure_thumbnails_batch, extract_page_to_file, rasterize_page,
+    NormalizedRect, OutlineEntry, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch,
+    TextWord, crop_figure_thumbnails_batch, extract_page_to_file,
+    pdf_scroll_offset_for_destination, rasterize_page,
 };
 use crate::reading_view::{
     ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, render_reading_view,
@@ -47,10 +48,8 @@ use crate::references_engine::{
     fetch_openalex_cited_by, match_cited_by_to_library, match_references_to_library,
     reference_to_bibtex,
 };
-use crate::right_panel::{RightPanelAction, RightPanelProps, RightPanelTab, render_right_panel};
-use crate::session_and_ops::{
-    ReaderSession, load_reader_session, save_reader_session, summarize_pdf_pages,
-};
+use crate::right_panel::RightPanelAction;
+use crate::session_and_ops::{ReaderSession, load_reader_session, save_reader_session};
 use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with_controls};
 
 mod reading_hover;
@@ -89,7 +88,6 @@ const SPREAD_GAP: f32 = 14.0;
 const CANVAS_PAD_Y: f32 = 16.0;
 const CANVAS_PAD_X: f32 = 24.0;
 const SIDEBAR_WIDTH: f32 = 236.0;
-const RIGHT_PANEL_WIDTH: f32 = 320.0;
 const MAX_CACHED_PAGES: usize = 24;
 
 const ZOTERO_COLORS: [(&str, &str); 5] = [
@@ -465,6 +463,7 @@ pub struct ReaderView {
 
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_tab: SidebarTab,
+    pub(crate) sidebar_tab_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pub(crate) current_page: usize,
 
     zoom_mode: ZoomMode,
@@ -499,16 +498,14 @@ pub struct ReaderView {
     tagging_annotation_id: Option<String>,
     annot_tag_input: Entity<ZnTextInput>,
 
-    // Right-hand inspector panel (References, Cited-By, Figures, Info)
-    right_panel_open: bool,
-    right_panel_tab: RightPanelTab,
-    doc_analysis: ReaderDocumentAnalysis,
+    // Sidebar document tabs (References, Cited by, Figures, Info)
+    pub(crate) doc_analysis: ReaderDocumentAnalysis,
     doc_intel: DocumentIntelligence,
-    figure_thumbs: HashMap<String, Arc<RenderImage>>,
-    ref_filter_input: Entity<ZnTextInput>,
-    ref_filter_query: String,
-    hide_in_library: bool,
-    expanded_ref_index: Option<usize>,
+    pub(crate) figure_thumbs: HashMap<String, Arc<RenderImage>>,
+    pub(crate) ref_filter_input: Entity<ZnTextInput>,
+    pub(crate) ref_filter_query: String,
+    pub(crate) hide_in_library: bool,
+    pub(crate) expanded_ref_index: Option<usize>,
     active_popover: Option<ActiveReaderPopover>,
     popover_pinned: bool,
     popover_key: Option<String>,
@@ -614,20 +611,13 @@ impl ReaderView {
             .map(|s| s.zoom_scale.clamp(MIN_ZOOM, MAX_ZOOM))
             .unwrap_or(1.0);
         let initial_rotation = saved_session.as_ref().map(|s| s.rotation).unwrap_or(0);
-        let initial_sidebar_open = saved_session.as_ref().map(|s| s.sidebar_open).unwrap_or(true);
-        let initial_right_open = saved_session
+        let (initial_sidebar_open, initial_sidebar_tab) = saved_session
             .as_ref()
-            .map(|s| s.right_panel_open)
-            .unwrap_or(true);
-        let initial_right_tab = saved_session
-            .as_ref()
-            .map(|s| match s.right_panel_tab.as_str() {
-                "cited-by" => RightPanelTab::CitedBy,
-                "figures" => RightPanelTab::Figures,
-                "info" => RightPanelTab::Info,
-                _ => RightPanelTab::References,
+            .map(|s| {
+                let (open, tab_id) = s.resolved_sidebar_state();
+                (open, SidebarTab::from_id(tab_id).unwrap_or(SidebarTab::Thumbnails))
             })
-            .unwrap_or(RightPanelTab::References);
+            .unwrap_or((true, SidebarTab::Thumbnails));
         let initial_reading_options = saved_session
             .as_ref()
             .map(|s| ReadingViewOptions {
@@ -869,7 +859,8 @@ impl ReaderView {
             annotations: Vec::new(),
             next_user_ann_id: 1,
             sidebar_open: initial_sidebar_open,
-            sidebar_tab: SidebarTab::Thumbnails,
+            sidebar_tab: initial_sidebar_tab,
+            sidebar_tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             current_page: 0,
             zoom_mode,
             zoom: initial_zoom,
@@ -895,8 +886,6 @@ impl ReaderView {
             annot_filter_color: None,
             tagging_annotation_id: None,
             annot_tag_input,
-            right_panel_open: initial_right_open,
-            right_panel_tab: initial_right_tab,
             doc_analysis: ReaderDocumentAnalysis::default(),
             doc_intel: DocumentIntelligence::empty(0),
             figure_thumbs: HashMap::new(),
@@ -1081,7 +1070,7 @@ impl ReaderView {
             .display_page_for_raw(raw_or_display_page)
             .unwrap_or_else(|| raw_or_display_page.min(count - 1));
         self.current_page = target;
-        self.pending_scroll_target = Some((target, y_frac.clamp(0.0, 0.92)));
+        self.pending_scroll_target = Some((target, y_frac.clamp(0.0, 1.0)));
         cx.notify();
     }
 
@@ -2042,7 +2031,7 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn persist_session(&self) {
+    pub(crate) fn persist_session(&self) {
         if self.doc.as_ref().is_some_and(|d| d.is_demo) {
             return;
         }
@@ -2062,8 +2051,13 @@ impl ReaderView {
             },
             spread_two_up: self.spread_mode == SpreadMode::Spread,
             sidebar_open: self.sidebar_open,
-            right_panel_open: self.right_panel_open,
-            right_panel_tab: self.right_panel_tab.id().to_owned(),
+            sidebar_tab: Some(self.sidebar_tab.id().to_owned()),
+            right_panel_open: false,
+            right_panel_tab: self
+                .sidebar_tab
+                .as_right_panel_tab()
+                .map_or("references", |t| t.id())
+                .to_owned(),
             reading_view: self.reading_view,
             reading_font: self.reading_options.font_family.clone(),
             reading_font_size: self.reading_options.font_size,
@@ -2294,10 +2288,15 @@ impl ReaderView {
         .detach();
     }
 
-    fn handle_right_panel_action(&mut self, action: RightPanelAction, cx: &mut Context<Self>) {
+    pub(crate) fn handle_right_panel_action(
+        &mut self,
+        action: RightPanelAction,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             RightPanelAction::SwitchTab(tab) => {
-                self.right_panel_tab = tab;
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::from_right_panel_tab(tab);
                 self.persist_session();
                 cx.notify();
             }
@@ -2361,8 +2360,8 @@ impl ReaderView {
             }
             PopoverAction::ShowInReferences(idx) => {
                 self.close_popover(cx);
-                self.right_panel_open = true;
-                self.right_panel_tab = RightPanelTab::References;
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::References;
                 self.expanded_ref_index = Some(idx);
                 self.ref_filter_query.clear();
                 self.ref_filter_input.update(cx, |i, cx| i.set_text("", cx));
@@ -2429,9 +2428,9 @@ impl ReaderView {
             return;
         };
         let Some(page) = entry.page_index else {
-            // Position in the reference list is unknown: fall back to the References panel.
-            self.right_panel_open = true;
-            self.right_panel_tab = RightPanelTab::References;
+            // Position in the reference list is unknown: fall back to the References tab.
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::References;
             self.expanded_ref_index = Some(ref_index);
             self.persist_session();
             cx.notify();
@@ -2462,19 +2461,28 @@ impl ReaderView {
 
     /// Where the reader is right now, for the navigation history.
     fn current_nav_location(&self) -> NavLocation {
+        if self.reading_view {
+            let scroll_y = (-f32::from(self.reading_scroll.offset().y)).max(0.0);
+            return NavLocation {
+                page: self.current_page,
+                scroll_y,
+                y_frac: None,
+                reading_view: true,
+            };
+        }
         match self.pending_scroll_target {
             // A jump is queued but not yet laid out: that queued place is where the reader is.
             Some((page, y_frac)) => NavLocation {
                 page,
                 scroll_y: self.last_scroll_y,
                 y_frac: Some(y_frac),
-                reading_view: self.reading_view,
+                reading_view: false,
             },
             None => NavLocation {
                 page: self.current_page,
                 scroll_y: self.last_scroll_y,
                 y_frac: None,
-                reading_view: self.reading_view,
+                reading_view: false,
             },
         }
     }
@@ -2499,6 +2507,37 @@ impl ReaderView {
         self.go_to_page_at(page, y_frac, cx);
     }
 
+    /// Jump to an outline (table of contents) entry in either the normal PDF view or Reading View,
+    /// recording the previous location in navigation history.
+    pub(crate) fn jump_to_outline_entry(&mut self, entry: &OutlineEntry, cx: &mut Context<Self>) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        if self.reading_view {
+            self.push_nav_history();
+            let target = self
+                .display_page_for_raw(entry.page)
+                .unwrap_or_else(|| entry.page.min(count - 1));
+            self.current_page = target;
+            if let Some(new_y) = crate::reading_view::request_reading_outline_jump(
+                &self.reading_ref_bounds,
+                &self.reading_scroll,
+                &entry.title,
+                entry.page,
+                self.doc.as_deref(),
+                &self.title,
+            ) {
+                self.last_scroll_y = new_y;
+            }
+            self.persist_session();
+            cx.notify();
+        } else {
+            self.jump_to_page_at(entry.page, entry.y_frac.unwrap_or(0.0), cx);
+            self.persist_session();
+        }
+    }
+
     /// Jump to a page, leaving Reading View, remembering where the reader was.
     fn jump_to_pdf_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.push_nav_history();
@@ -2511,15 +2550,23 @@ impl ReaderView {
         self.jump_highlight = None;
         self.reading_view = loc.reading_view;
         self.current_page = loc.page.min(self.page_count().saturating_sub(1));
-        match loc.y_frac {
-            Some(y_frac) => {
-                self.pending_scroll_target = Some((self.current_page, y_frac));
-            }
-            None => {
-                self.pending_scroll_target = None;
-                self.last_scroll_y = loc.scroll_y;
-                self.canvas_scroll
-                    .set_offset(point(px(0.), px(-loc.scroll_y.max(0.0))));
+        if loc.reading_view {
+            self.pending_scroll_target = None;
+            crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
+            self.last_scroll_y = loc.scroll_y;
+            self.reading_scroll
+                .set_offset(point(px(0.), px(-loc.scroll_y.max(0.0))));
+        } else {
+            match loc.y_frac {
+                Some(y_frac) => {
+                    self.pending_scroll_target = Some((self.current_page, y_frac));
+                }
+                None => {
+                    self.pending_scroll_target = None;
+                    self.last_scroll_y = loc.scroll_y;
+                    self.canvas_scroll
+                        .set_offset(point(px(0.), px(-loc.scroll_y.max(0.0))));
+                }
             }
         }
         self.persist_session();
@@ -2592,12 +2639,59 @@ impl ReaderView {
         self.jump_to_page_at(page, y_frac, cx);
     }
 
+    /// Test hook: snapshot of the document's outline entries as `(title, page, y_frac)`.
+    #[doc(hidden)]
+    pub fn outline_entries_for_test(&self) -> Vec<(String, usize, Option<f32>)> {
+        self.doc
+            .as_ref()
+            .map(|d| {
+                d.outline
+                    .iter()
+                    .map(|e| (e.title.clone(), e.page, e.y_frac))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Test hook: click outline entry `index` exactly as `render_outline_body` does.
+    #[doc(hidden)]
+    pub fn click_outline_entry_for_test(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.outline.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.jump_to_outline_entry(&entry, cx);
+        true
+    }
+
+    /// Test hook: last Reading View anchor matched by an outline click, as
+    /// `(child_index, page_index, heading_text)`.
+    #[doc(hidden)]
+    pub fn last_reading_outline_match_for_test(&self) -> Option<(usize, usize, Option<String>)> {
+        crate::reading_view::last_reading_outline_match(&self.reading_ref_bounds)
+            .map(|a| (a.child_index, a.page_index, a.heading))
+    }
+
+    /// Test hook: current vertical scroll offset (px, >= 0) of the Reading View canvas.
+    #[doc(hidden)]
+    pub fn reading_scroll_y_for_test(&self) -> f32 {
+        (-f32::from(self.reading_scroll.offset().y)).max(0.0)
+    }
+
     /// Test hook: simulate the user scrolling to `scroll_y` px on `page` (not a history entry).
     #[doc(hidden)]
     pub fn scroll_to_for_test(&mut self, page: usize, scroll_y: f32) {
         self.pending_scroll_target = None;
         self.current_page = page.min(self.page_count().saturating_sub(1));
         self.last_scroll_y = scroll_y;
+        if self.reading_view {
+            self.reading_scroll
+                .set_offset(point(px(0.), px(-scroll_y.max(0.0))));
+        }
     }
 
     /// Test hook: where the reader is: `(page, scroll offset px, Reading View on)`.
@@ -2731,6 +2825,50 @@ impl ReaderView {
         self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
     }
 
+    /// Test hook: whether the left sidebar is open.
+    #[doc(hidden)]
+    pub fn sidebar_open_for_test(&self) -> bool {
+        self.sidebar_open
+    }
+
+    /// Test hook: id of the active left sidebar tab.
+    #[doc(hidden)]
+    pub fn sidebar_tab_id_for_test(&self) -> &'static str {
+        self.sidebar_tab.id()
+    }
+
+    /// Test hook: open or close the left sidebar.
+    #[doc(hidden)]
+    pub fn set_sidebar_open_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Test hook: painted window bounds of a left sidebar tab button by id.
+    #[doc(hidden)]
+    pub fn sidebar_tab_bounds_for_test(&self, tab_id: &str) -> Option<Bounds<Pixels>> {
+        self.sidebar_tab_bounds.borrow().get(tab_id).copied()
+    }
+
+    /// Test hook: painted window bounds of the main PDF canvas pane.
+    #[doc(hidden)]
+    pub fn pane_bounds_for_test(&self) -> Option<Bounds<Pixels>> {
+        *self.pane_bounds.borrow()
+    }
+
+    /// Test hook: dispatch a former right-panel action into the reader view.
+    #[doc(hidden)]
+    pub fn right_panel_action_for_test(&mut self, action: RightPanelAction, cx: &mut Context<Self>) {
+        self.handle_right_panel_action(action, cx);
+    }
+
+    /// Test hook: trigger the "Show in References" popover action for `ref_index`.
+    #[doc(hidden)]
+    pub fn show_reference_in_sidebar_for_test(&mut self, ref_index: usize, cx: &mut Context<Self>) {
+        self.handle_popover_action(PopoverAction::ShowInReferences(ref_index), cx);
+    }
+
     fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
         match action {
             ReadingViewAction::SetFont(font) => {
@@ -2754,8 +2892,8 @@ impl ReaderView {
                 cx.notify();
             }
             ReadingViewAction::ClickCitation(idx) => {
-                self.right_panel_open = true;
-                self.right_panel_tab = RightPanelTab::References;
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::References;
                 self.expanded_ref_index = Some(idx);
                 self.persist_session();
                 cx.notify();
@@ -2940,7 +3078,6 @@ impl ReaderView {
         let (pw, ph) = doc.rotated_dims(raw_cur, self.effective_page_rotation(raw_cur));
         let avail_w = (viewport_w
             - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
-            - if self.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 }
             - CANVAS_PAD_X * 2.0)
             .max(240.0);
         let avail_h = (viewport_h - 110.0).max(240.0);
@@ -3168,6 +3305,7 @@ impl ReaderView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_open = !this.sidebar_open;
+                    this.persist_session();
                     cx.notify();
                 })),
             )
@@ -3720,62 +3858,7 @@ impl ReaderView {
                     .child("Reading view"),
             );
 
-        let right_open = self.right_panel_open;
-        let refs_count = self.doc_analysis.references.len();
-        let right_panel_btn = div()
-            .id("reader-toggle-right-panel")
-            .flex()
-            .flex_none()
-            .h(px(32.))
-            .items_center()
-            .gap(px(5.))
-            .px(px(9.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if right_open {
-                theme.primary
-            } else {
-                theme.input
-            })
-            .bg(if right_open {
-                theme.primary_soft
-            } else {
-                theme.background
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.right_panel_open = !this.right_panel_open;
-                this.persist_session();
-                cx.notify();
-            }))
-            .child(icon(
-                "book-marked",
-                14.,
-                if right_open {
-                    theme.primary_deep
-                } else {
-                    theme.muted_foreground
-                },
-            ))
-            .child(
-                div()
-                    .text_size(px(11.5 * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if right_open {
-                        theme.primary_deep
-                    } else {
-                        theme.foreground
-                    })
-                    .whitespace_nowrap()
-                    .child(if refs_count > 0 {
-                        format!("Refs ({refs_count})")
-                    } else {
-                        "Inspector".to_owned()
-                    }),
-            );
-
-        right_group = right_group.child(reading_btn).child(right_panel_btn);
+        right_group = right_group.child(reading_btn);
 
         div()
             .flex()
@@ -4074,8 +4157,17 @@ impl ReaderView {
         // Apply pending programmatic jump-to-page / search-match scroll (supports vertical fraction).
         if let Some((target_disp_page, y_frac)) = self.pending_scroll_target.take() {
             if let Some(row_idx) = rows.iter().position(|r| r.contains(&target_disp_page)) {
-                let extra_y = row_heights[row_idx] * y_frac.clamp(0.0, 0.92);
-                let target_y = (row_tops[row_idx] - CANVAS_PAD_Y + extra_y).max(0.0);
+                let raw_p = self.raw_page_index(target_disp_page);
+                let page_h = page_layout
+                    .get(&raw_p)
+                    .map(|(_, _, h)| *h)
+                    .unwrap_or(row_heights[row_idx]);
+                let target_y = pdf_scroll_offset_for_destination(
+                    row_tops[row_idx],
+                    page_h,
+                    Some(y_frac),
+                    CANVAS_PAD_Y,
+                );
                 self.canvas_scroll.set_offset(point(px(0.), px(-target_y)));
                 self.last_scroll_y = target_y;
             }
@@ -4876,8 +4968,7 @@ impl ReaderView {
 
         // Helper closure to compute pane-relative normalized rect for anchored floating cards.
         let est_pane_w = (viewport_w
-            - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
-            - if self.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 })
+            - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 })
             .max(320.0);
         let est_pane_h = (viewport_h - 84.0).max(280.0);
         let pane_b_opt = *self.pane_bounds.borrow();
@@ -5365,6 +5456,8 @@ impl ReaderView {
                 row = row.child(render_sidebar_with_controls(
                     self, &theme, &sb_scroll, &controls, cx,
                 ));
+            } else {
+                self.sidebar_tab_bounds.borrow_mut().clear();
             }
 
             if self.reading_view {
@@ -5402,32 +5495,6 @@ impl ReaderView {
                 ));
             } else {
                 row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_w, vp_h, cx));
-            }
-
-            if self.right_panel_open {
-                let item_detail = self.state.read(cx).selected_detail.clone();
-                let page_ops_summary = self.doc.as_deref().map(summarize_pdf_pages);
-                let entity = cx.entity();
-                let panel = render_right_panel(
-                    RightPanelProps {
-                        active_tab: self.right_panel_tab,
-                        analysis: &self.doc_analysis,
-                        figure_thumbs: &self.figure_thumbs,
-                        filter_query: &self.ref_filter_query,
-                        hide_in_library: self.hide_in_library,
-                        expanded_ref_index: self.expanded_ref_index,
-                        filter_input: self.ref_filter_input.clone(),
-                        item_detail: item_detail.as_ref(),
-                        item_title: &self.title,
-                        page_ops_summary,
-                        current_page: self.current_page,
-                    },
-                    &theme,
-                    move |act, _win, cx| {
-                        entity.update(cx, |this, cx| this.handle_right_panel_action(act, cx));
-                    },
-                );
-                row = row.child(panel);
             }
             row
         };

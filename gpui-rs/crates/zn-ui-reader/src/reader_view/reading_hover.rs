@@ -158,8 +158,8 @@ impl ReaderView {
     fn scroll_reading_to_reference(&mut self, ref_index: usize, cx: &mut Context<Self>) {
         let bounds = self.reading_ref_bounds.borrow().get(&ref_index).copied();
         let Some(b) = bounds else {
-            self.right_panel_open = true;
-            self.right_panel_tab = RightPanelTab::References;
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::References;
             self.expanded_ref_index = Some(ref_index);
             self.persist_session();
             cx.notify();

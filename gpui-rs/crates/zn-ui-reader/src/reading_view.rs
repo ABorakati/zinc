@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use gpui::{
@@ -168,6 +168,390 @@ pub struct ReadingOverlay<'a> {
     /// Filled while painting: window bounds of each reference-list row, keyed by reference
     /// number, so the reader can scroll to a reference.
     pub ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+}
+
+const ARTICLE_PAD_TOP: f32 = 32.0;
+const READING_JUMP_TOP_MARGIN: f32 = 16.0;
+
+/// Anchor metadata for one direct child of the Reading View `article` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingBlockAnchor {
+    /// Direct child index inside the Reading View `article` container.
+    pub child_index: usize,
+    /// 0-based PDF page this block came from.
+    pub page_index: usize,
+    /// Heading text if this child represents a section heading (including the document title
+    /// banner at child 0 or a synthesized "References" header).
+    pub heading: Option<String>,
+}
+
+/// Normalize an outline title or Reading View heading for resilient matching:
+/// lowercase Unicode characters, keep alphanumerics, and collapse whitespace/punctuation into
+/// single ASCII spaces.
+pub fn normalize_outline_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_outline_section_number(norm: &str) -> &str {
+    let mut rest = norm;
+    let mut stripped_num = false;
+    while let Some(first_tok) = rest.split_whitespace().next() {
+        if first_tok.chars().all(|c| c.is_ascii_digit()) {
+            stripped_num = true;
+            rest = rest[first_tok.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if stripped_num && !rest.is_empty() {
+        rest
+    } else {
+        norm
+    }
+}
+
+/// 0-based PDF page index of a reflowed Reading View block.
+pub fn block_page_index(block: &ReflowBlock) -> usize {
+    match block {
+        ReflowBlock::Heading { page_index, .. }
+        | ReflowBlock::Paragraph { page_index, .. }
+        | ReflowBlock::FigureCallout { page_index, .. }
+        | ReflowBlock::Table { page_index, .. }
+        | ReflowBlock::ReferenceListItem { page_index, .. } => *page_index,
+    }
+}
+
+/// Match an outline entry (by normalized title text, breaking ties by proximity to
+/// `target_page`) to a Reading View anchor, falling back to the first block from
+/// `target_page` (or nearest available block so a click never does nothing).
+pub fn match_outline_to_reading_anchor(
+    anchors: &[ReadingBlockAnchor],
+    outline_title: &str,
+    target_page: usize,
+) -> Option<usize> {
+    if anchors.is_empty() {
+        return None;
+    }
+
+    let needle = normalize_outline_title(outline_title);
+    if !needle.is_empty() {
+        let needle_unnum = strip_outline_section_number(&needle);
+        let needle_compact: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+        let needle_unnum_compact: String =
+            needle_unnum.chars().filter(|c| !c.is_whitespace()).collect();
+
+        let mut best: Option<(u8, usize, usize)> = None;
+        for anchor in anchors {
+            let Some(heading) = anchor.heading.as_deref() else {
+                continue;
+            };
+            let h_norm = normalize_outline_title(heading);
+            if h_norm.is_empty() {
+                continue;
+            }
+            let h_unnum = strip_outline_section_number(&h_norm);
+            let page_dist = anchor.page_index.abs_diff(target_page);
+
+            let tier = if h_norm == needle {
+                Some(0)
+            } else {
+                let h_compact: String = h_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                let h_unnum_compact: String =
+                    h_unnum.chars().filter(|c| !c.is_whitespace()).collect();
+                if (!needle_compact.is_empty() && h_compact == needle_compact)
+                    || (needle_unnum.len() >= 3 && h_unnum == needle_unnum)
+                    || (needle_unnum_compact.len() >= 3
+                        && h_unnum_compact == needle_unnum_compact)
+                {
+                    Some(1)
+                } else {
+                    let (shorter, longer) = if h_unnum.len() <= needle_unnum.len() {
+                        (h_unnum, needle_unnum)
+                    } else {
+                        (needle_unnum, h_unnum)
+                    };
+                    if shorter.len() >= 5
+                        && longer.contains(shorter)
+                        && (shorter.len() * 2 >= longer.len() || page_dist <= 1)
+                    {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(t) = tier {
+                let key = (t, page_dist, anchor.child_index);
+                if best.map_or(true, |b| key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+
+        if let Some((_, _, child_idx)) = best {
+            return Some(child_idx);
+        }
+    }
+
+    // Fallback 1: first block from the destination page.
+    if let Some(a) = anchors.iter().find(|a| a.page_index == target_page) {
+        return Some(a.child_index);
+    }
+    // Fallback 2: earliest block on a subsequent page, else the last block (never no-op).
+    if let Some(a) = anchors.iter().find(|a| a.page_index > target_page) {
+        return Some(a.child_index);
+    }
+    anchors.last().map(|a| a.child_index)
+}
+
+/// Match an outline entry directly against a slice of reflowed Reading View blocks.
+pub fn match_outline_to_reading_block(
+    blocks: &[ReflowBlock],
+    outline_title: &str,
+    target_page: usize,
+) -> Option<usize> {
+    let anchors: Vec<ReadingBlockAnchor> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| ReadingBlockAnchor {
+            child_index: i,
+            page_index: block_page_index(b),
+            heading: match b {
+                ReflowBlock::Heading { text, .. } => Some(text.clone()),
+                _ => None,
+            },
+        })
+        .collect();
+    match_outline_to_reading_anchor(&anchors, outline_title, target_page)
+}
+
+/// Compute the Reading View vertical scroll offset (px, >= 0) for a matched `article` child.
+pub fn reading_scroll_offset_for_child(
+    child_index: usize,
+    child_top: f32,
+    max_scroll_y: Option<f32>,
+) -> f32 {
+    if child_index == 0 || !child_top.is_finite() {
+        return 0.0;
+    }
+    let raw = (child_top - READING_JUMP_TOP_MARGIN).max(0.0);
+    match max_scroll_y {
+        Some(max_y) if max_y > 0.0 && max_y.is_finite() => raw.min(max_y),
+        _ => raw,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReadingOutlineRequest {
+    title: String,
+    page: usize,
+}
+
+struct ReadingNavSlot {
+    owner: Weak<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    anchors: Vec<ReadingBlockAnchor>,
+    child_tops: Vec<f32>,
+    pending_jump: Option<ReadingOutlineRequest>,
+    last_matched: Option<ReadingBlockAnchor>,
+}
+
+thread_local! {
+    static READING_NAV: RefCell<Vec<ReadingNavSlot>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_reading_nav_slot<R>(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    f: impl FnOnce(&mut ReadingNavSlot) -> R,
+) -> R {
+    READING_NAV.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        slots.retain(|s| s.owner.strong_count() > 0);
+        let target_ptr = Rc::as_ptr(owner);
+        if let Some(pos) = slots.iter().position(|s| s.owner.as_ptr() == target_ptr) {
+            f(&mut slots[pos])
+        } else {
+            slots.push(ReadingNavSlot {
+                owner: Rc::downgrade(owner),
+                anchors: Vec::new(),
+                child_tops: Vec::new(),
+                pending_jump: None,
+                last_matched: None,
+            });
+            let last = slots.len() - 1;
+            f(&mut slots[last])
+        }
+    })
+}
+
+fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<ReadingBlockAnchor> {
+    let mut blocks = build_structured_blocks(doc);
+    let norm_title = normalize_outline_title(title);
+    if norm_title.len() >= 12 {
+        let mut skip_leading = 0usize;
+        for block in &blocks {
+            if let ReflowBlock::Heading {
+                page_index: 0,
+                text,
+                ..
+            } = block
+            {
+                let norm_h = normalize_outline_title(text);
+                if norm_h.len() >= 6 && norm_title.contains(&norm_h) {
+                    skip_leading += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if skip_leading > 0 {
+            blocks.drain(..skip_leading);
+        }
+    }
+
+    let mut anchors = Vec::with_capacity(blocks.len() + 1);
+    anchors.push(ReadingBlockAnchor {
+        child_index: 0,
+        page_index: 0,
+        heading: Some(title.to_owned()),
+    });
+    let mut next_child_idx = 1usize;
+    let mut references_section_started = false;
+    let mut refs_first_page: Option<usize> = None;
+    let mut refs_header = false;
+
+    for block in blocks {
+        let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
+        if !is_ref_item {
+            if let Some(pg) = refs_first_page.take() {
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index: pg,
+                    heading: refs_header.then(|| "References".to_owned()),
+                });
+                next_child_idx += 1;
+            }
+        }
+        match block {
+            ReflowBlock::Heading {
+                page_index, text, ..
+            } => {
+                if is_references_heading(&text) {
+                    references_section_started = true;
+                }
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index,
+                    heading: Some(text),
+                });
+                next_child_idx += 1;
+            }
+            ReflowBlock::ReferenceListItem { page_index, .. } => {
+                if refs_first_page.is_none() {
+                    refs_first_page = Some(page_index);
+                    refs_header = !references_section_started;
+                    references_section_started = true;
+                }
+            }
+            other => {
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index: block_page_index(&other),
+                    heading: None,
+                });
+                next_child_idx += 1;
+            }
+        }
+    }
+    if let Some(pg) = refs_first_page.take() {
+        anchors.push(ReadingBlockAnchor {
+            child_index: next_child_idx,
+            page_index: pg,
+            heading: refs_header.then(|| "References".to_owned()),
+        });
+    }
+    anchors
+}
+
+/// Scroll Reading View to the section matching an outline entry (immediately when layout bounds
+/// are already measured, or queued to apply right after the next prepaint otherwise).
+pub(crate) fn request_reading_outline_jump(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    outline_title: &str,
+    target_page: usize,
+    doc: Option<&PdfDocumentData>,
+    doc_title: &str,
+) -> Option<f32> {
+    with_reading_nav_slot(owner, |slot| {
+        if !slot.anchors.is_empty() && slot.child_tops.len() >= slot.anchors.len() {
+            if let Some(child_idx) =
+                match_outline_to_reading_anchor(&slot.anchors, outline_title, target_page)
+            {
+                if let Some(&top) = slot.child_tops.get(child_idx) {
+                    let max_y = f32::from(scroll_handle.max_offset().y);
+                    let target_y = reading_scroll_offset_for_child(
+                        child_idx,
+                        top,
+                        (max_y > 0.0).then_some(max_y),
+                    );
+                    let off = scroll_handle.offset();
+                    scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+                    slot.pending_jump = None;
+                    slot.last_matched = slot
+                        .anchors
+                        .iter()
+                        .find(|a| a.child_index == child_idx)
+                        .cloned();
+                    return Some(target_y);
+                }
+            }
+        }
+
+        slot.pending_jump = Some(ReadingOutlineRequest {
+            title: outline_title.to_owned(),
+            page: target_page,
+        });
+        let fallback_anchors = if !slot.anchors.is_empty() {
+            slot.anchors.clone()
+        } else if let Some(d) = doc {
+            build_reading_anchors_for_doc(d, doc_title)
+        } else {
+            Vec::new()
+        };
+        slot.last_matched =
+            match_outline_to_reading_anchor(&fallback_anchors, outline_title, target_page)
+                .and_then(|idx| fallback_anchors.into_iter().find(|a| a.child_index == idx));
+        None
+    })
+}
+
+pub(crate) fn clear_pending_reading_jump(owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>) {
+    with_reading_nav_slot(owner, |slot| {
+        slot.pending_jump = None;
+    });
+}
+
+pub(crate) fn last_reading_outline_match(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+) -> Option<ReadingBlockAnchor> {
+    with_reading_nav_slot(owner, |slot| slot.last_matched.clone())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2615,6 +2999,14 @@ pub fn render_reading_view(
         )
     };
 
+    let mut article_anchors: Vec<ReadingBlockAnchor> = Vec::new();
+    article_anchors.push(ReadingBlockAnchor {
+        child_index: 0,
+        page_index: 0,
+        heading: Some(title.to_owned()),
+    });
+    let mut next_child_idx = 1usize;
+
     // Document title header separated cleanly by a subtle hairline.
     let (display_title, title_rtl) = format_bidi_display(title);
     article = article.child(
@@ -2700,6 +3092,7 @@ pub fn render_reading_view(
         let mut references_section_started = false;
         let mut refs_container: Option<Div> = None;
         let mut refs_order: Vec<usize> = Vec::new();
+        let mut refs_first_page: Option<usize> = None;
         let mut refs_header = false;
         let mut used_assets: HashSet<usize> = HashSet::new();
 
@@ -2707,6 +3100,12 @@ pub fn render_reading_view(
             match item {
                 RenderItem::InjectedAsset(asset) => {
                     if let Some(rc) = refs_container.take() {
+                        article_anchors.push(ReadingBlockAnchor {
+                            child_index: next_child_idx,
+                            page_index: refs_first_page.take().unwrap_or(0),
+                            heading: refs_header.then(|| "References".to_owned()),
+                        });
+                        next_child_idx += 1;
                         article = article.child(attach_ref_bounds(
                             rc,
                             std::mem::take(&mut refs_order),
@@ -2714,6 +3113,12 @@ pub fn render_reading_view(
                             &overlay.ref_bounds,
                         ));
                     }
+                    article_anchors.push(ReadingBlockAnchor {
+                        child_index: next_child_idx,
+                        page_index: asset.page_index,
+                        heading: None,
+                    });
+                    next_child_idx += 1;
                     article = article.child(render_inline_figure_block(
                         item_idx,
                         asset.page_index,
@@ -2743,6 +3148,12 @@ pub fn render_reading_view(
                     let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
                     if !is_ref_item {
                         if let Some(rc) = refs_container.take() {
+                            article_anchors.push(ReadingBlockAnchor {
+                                child_index: next_child_idx,
+                                page_index: refs_first_page.take().unwrap_or(0),
+                                heading: refs_header.then(|| "References".to_owned()),
+                            });
+                            next_child_idx += 1;
                             article = article.child(attach_ref_bounds(
                                 rc,
                                 std::mem::take(&mut refs_order),
@@ -2754,10 +3165,16 @@ pub fn render_reading_view(
 
                     match block {
                         ReflowBlock::Heading {
-                            page_index: _,
+                            page_index,
                             level,
                             text,
                         } => {
+                            article_anchors.push(ReadingBlockAnchor {
+                                child_index: next_child_idx,
+                                page_index,
+                                heading: Some(text.clone()),
+                            });
+                            next_child_idx += 1;
                             let (display_heading, heading_rtl) = format_bidi_display(&text);
                             if is_references_heading(&text) {
                                 references_section_started = true;
@@ -2807,6 +3224,12 @@ pub fn render_reading_view(
                             text,
                             inline_citations: _,
                         } => {
+                            article_anchors.push(ReadingBlockAnchor {
+                                child_index: next_child_idx,
+                                page_index,
+                                heading: None,
+                            });
+                            next_child_idx += 1;
                             let rich = render_rich_inline_text(
                                 format!("reading-para-{item_idx}"),
                                 text,
@@ -2834,6 +3257,12 @@ pub fn render_reading_view(
                             label,
                             caption,
                         } => {
+                            article_anchors.push(ReadingBlockAnchor {
+                                child_index: next_child_idx,
+                                page_index,
+                                heading: None,
+                            });
+                            next_child_idx += 1;
                             let kind = if label.to_ascii_lowercase().starts_with("table") {
                                 "table"
                             } else {
@@ -2889,6 +3318,12 @@ pub fn render_reading_view(
                             headers,
                             rows,
                         } => {
+                            article_anchors.push(ReadingBlockAnchor {
+                                child_index: next_child_idx,
+                                page_index,
+                                heading: None,
+                            });
+                            next_child_idx += 1;
                             let matched_asset = match_figure_asset_index(
                                 label.as_deref(),
                                 Some("table"),
@@ -2929,6 +3364,7 @@ pub fn render_reading_view(
                             index,
                             text,
                         } => {
+                            refs_first_page.get_or_insert(page_index);
                             refs_order.push(index);
                             let container = refs_container.get_or_insert_with(|| {
                                 let mut c = div().flex().flex_col().w_full().gap(px(10.));
@@ -3044,6 +3480,12 @@ pub fn render_reading_view(
         }
 
         if let Some(rc) = refs_container.take() {
+            article_anchors.push(ReadingBlockAnchor {
+                child_index: next_child_idx,
+                page_index: refs_first_page.take().unwrap_or(0),
+                heading: refs_header.then(|| "References".to_owned()),
+            });
+            next_child_idx += 1;
             article = article.child(attach_ref_bounds(
                 rc,
                 std::mem::take(&mut refs_order),
@@ -3052,6 +3494,7 @@ pub fn render_reading_view(
             ));
         }
     }
+    let _ = next_child_idx;
 
     // Reader Annotations summary at bottom
     if !annotations.is_empty() {
@@ -3157,6 +3600,13 @@ pub fn render_reading_view(
         }
         article = article.child(notes_block);
     }
+
+    let article = attach_reading_nav_bounds(
+        article,
+        article_anchors,
+        &overlay.ref_bounds,
+        scroll_handle,
+    );
 
     let scroll_canvas = div()
         .id("reader-reading-canvas")
@@ -3335,6 +3785,55 @@ pub fn render_reading_view(
     }
 
     root
+}
+
+/// Record the content-space top offset of every direct child of `article` after layout so
+/// outline clicks in Reading View scroll directly to the matched heading or page block.
+fn attach_reading_nav_bounds(
+    article: Div,
+    anchors: Vec<ReadingBlockAnchor>,
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+) -> Div {
+    with_reading_nav_slot(owner, |slot| {
+        slot.anchors = anchors;
+    });
+    let owner = Rc::clone(owner);
+    let scroll_handle = scroll_handle.clone();
+    article.on_children_prepainted(move |bounds, window, _| {
+        let origin_y = bounds
+            .first()
+            .map(|b| f32::from(b.origin.y) - ARTICLE_PAD_TOP)
+            .unwrap_or(0.0);
+        let tops: Vec<f32> = bounds
+            .iter()
+            .map(|b| (f32::from(b.origin.y) - origin_y).max(0.0))
+            .collect();
+        let scrolled = with_reading_nav_slot(&owner, |slot| {
+            slot.child_tops = tops;
+            let req = slot.pending_jump.take()?;
+            let child_idx =
+                match_outline_to_reading_anchor(&slot.anchors, &req.title, req.page)?;
+            let top = slot.child_tops.get(child_idx).copied()?;
+            let max_y = f32::from(scroll_handle.max_offset().y);
+            let target_y = reading_scroll_offset_for_child(
+                child_idx,
+                top,
+                (max_y > 0.0).then_some(max_y),
+            );
+            let off = scroll_handle.offset();
+            scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+            slot.last_matched = slot
+                .anchors
+                .iter()
+                .find(|a| a.child_index == child_idx)
+                .cloned();
+            Some(())
+        });
+        if scrolled.is_some() {
+            window.refresh();
+        }
+    })
 }
 
 /// Record the window bounds of each reference-list row after layout so the reader can scroll
@@ -4451,5 +4950,130 @@ mod tests {
             let truncated = safe_truncate_chars(&format!("{text} 🧬مرحبا"), 10);
             assert!(truncated.ends_with('…'));
         }
+    }
+
+    #[test]
+    fn outline_matching_handles_spacing_case_numbering_and_page_fallback() {
+        let blocks = vec![
+            ReflowBlock::Heading {
+                page_index: 0,
+                level: 1,
+                text: "1. Background & Rationale".into(),
+            },
+            ReflowBlock::Paragraph {
+                page_index: 0,
+                text: "Opening paragraph.".into(),
+                inline_citations: Vec::new(),
+            },
+            ReflowBlock::Heading {
+                page_index: 1,
+                level: 1,
+                text: "2.1.  Methods and Materials:".into(),
+            },
+            ReflowBlock::Paragraph {
+                page_index: 1,
+                text: "Study design details.".into(),
+                inline_citations: Vec::new(),
+            },
+            // Page 2 has NO heading — only prose and a figure callout.
+            ReflowBlock::Paragraph {
+                page_index: 2,
+                text: "Page three starts directly with prose.".into(),
+                inline_citations: Vec::new(),
+            },
+            ReflowBlock::FigureCallout {
+                page_index: 2,
+                label: "Figure 1".into(),
+                caption: "Cohort diagram.".into(),
+            },
+            // Duplicate heading title on page 3 vs page 0/4 test:
+            ReflowBlock::Heading {
+                page_index: 3,
+                level: 2,
+                text: "Overview".into(),
+            },
+            ReflowBlock::Heading {
+                page_index: 5,
+                level: 2,
+                text: "Overview".into(),
+            },
+            ReflowBlock::Heading {
+                page_index: 5,
+                level: 1,
+                text: "References".into(),
+            },
+        ];
+
+        // Normalization collapses case, whitespace, and punctuation.
+        assert_eq!(
+            normalize_outline_title("  2.1.  METHODS &  Materials: "),
+            "2 1 methods materials"
+        );
+
+        // Exact normalized match with different case and spacing.
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "  1.   background  &   RATIONALE ", 0),
+            Some(0)
+        );
+
+        // Section-number-stripped match ("Methods and Materials" -> "2.1. Methods and Materials:").
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "METHODS   and materials", 1),
+            Some(2)
+        );
+
+        // Page with NO heading falls back to the first block from that destination page.
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "Supplementary Data", 2),
+            Some(4)
+        );
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "Page 3", 2),
+            Some(4)
+        );
+
+        // Duplicate headings break ties by proximity to the outline entry's destination page.
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "Overview", 3),
+            Some(6)
+        );
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "Overview", 5),
+            Some(7)
+        );
+
+        // Page with no blocks at all (page 4) still falls back to a valid block (never None).
+        assert_eq!(
+            match_outline_to_reading_block(&blocks, "Blank Scanned Page", 4),
+            Some(7)
+        );
+
+        // Missing-space mismatch (like demo-article.pdf's "demoreview" vs "demo review").
+        let title_anchors = vec![
+            ReadingBlockAnchor {
+                child_index: 0,
+                page_index: 0,
+                heading: Some("Deep learning in clinical research: a short demo review".into()),
+            },
+            ReadingBlockAnchor {
+                child_index: 1,
+                page_index: 0,
+                heading: Some("1. Background".into()),
+            },
+        ];
+        assert_eq!(
+            match_outline_to_reading_anchor(
+                &title_anchors,
+                "Deep learning in clinical research: a short demoreview",
+                0,
+            ),
+            Some(0)
+        );
+
+        // Scroll offset helper: child 0 -> 0.0; child k > 0 -> top minus margin, clamped by max.
+        assert_eq!(reading_scroll_offset_for_child(0, 32.0, Some(900.0)), 0.0);
+        assert_eq!(reading_scroll_offset_for_child(3, 420.0, Some(900.0)), 404.0);
+        assert_eq!(reading_scroll_offset_for_child(8, 1200.0, Some(900.0)), 900.0);
+        assert_eq!(reading_scroll_offset_for_child(3, 420.0, None), 404.0);
     }
 }

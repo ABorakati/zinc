@@ -29,14 +29,42 @@ pub struct ReaderSession {
     pub appearance: String,
     pub spread_two_up: bool,
     pub sidebar_open: bool,
+    /// `"thumbnails"` | `"outline"` | `"annotations"` | `"find"` | `"references"` | `"cited-by"` | `"figures"` | `"info"`
+    /// `None` in legacy sessions saved before the right panel merged into the left sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_tab: Option<String>,
+    /// Legacy persisted visibility of the former right panel (mapped into the left sidebar on load).
     pub right_panel_open: bool,
-    /// `"references"` | `"cited-by"` | `"figures"` | `"info"`
+    /// Legacy `"references"` | `"cited-by"` | `"figures"` | `"info"`
     pub right_panel_tab: String,
     pub reading_view: bool,
     /// `"Source Serif 4"` | `"Literata"` | `"Inter"`
     pub reading_font: String,
     pub reading_font_size: f32,
     pub reading_measure: f32,
+}
+
+impl ReaderSession {
+    /// Resolve `(sidebar_open, sidebar_tab_id)` for the merged left sidebar.
+    ///
+    /// Legacy sessions saved before the right panel merged into the left sidebar have
+    /// `sidebar_tab == None`: if `right_panel_open` was true, open the left sidebar on
+    /// the mapped former right-panel tab so saved settings keep working.
+    pub fn resolved_sidebar_state(&self) -> (bool, &str) {
+        if let Some(tab) = self.sidebar_tab.as_deref().filter(|s| !s.is_empty()) {
+            return (self.sidebar_open, tab);
+        }
+        if self.right_panel_open {
+            let mapped = match self.right_panel_tab.as_str() {
+                "cited-by" => "cited-by",
+                "figures" => "figures",
+                "info" => "info",
+                _ => "references",
+            };
+            return (true, mapped);
+        }
+        (self.sidebar_open, "thumbnails")
+    }
 }
 
 impl Default for ReaderSession {
@@ -49,6 +77,7 @@ impl Default for ReaderSession {
             appearance: "normal".to_owned(),
             spread_two_up: false,
             sidebar_open: true,
+            sidebar_tab: None,
             right_panel_open: false,
             right_panel_tab: "references".to_owned(),
             reading_view: false,
@@ -630,7 +659,8 @@ mod tests {
             appearance: "sepia".to_owned(),
             spread_two_up: true,
             sidebar_open: false,
-            right_panel_open: true,
+            sidebar_tab: Some("figures".to_owned()),
+            right_panel_open: false,
             right_panel_tab: "figures".to_owned(),
             reading_view: true,
             reading_font: "Source Serif 4".to_owned(),
@@ -652,6 +682,39 @@ mod tests {
         assert_eq!(partial.reading_font, "Literata");
         assert_eq!(partial.reading_font_size, 17.0);
         assert_eq!(partial.reading_measure, 720.0);
+        assert_eq!(partial.resolved_sidebar_state(), (true, "thumbnails"));
+    }
+
+    #[test]
+    fn legacy_right_panel_session_maps_to_merged_sidebar_tab() {
+        for (legacy_tab, expected) in [
+            ("references", "references"),
+            ("cited-by", "cited-by"),
+            ("figures", "figures"),
+            ("info", "info"),
+            ("unknown-legacy", "references"),
+        ] {
+            let json = format!(
+                r#"{{"sidebar_open": false, "right_panel_open": true, "right_panel_tab": "{legacy_tab}"}}"#
+            );
+            let decoded: ReaderSession = serde_json::from_str(&json).expect("decode legacy");
+            assert_eq!(decoded.sidebar_tab, None);
+            assert_eq!(decoded.resolved_sidebar_state(), (true, expected));
+        }
+
+        // Legacy session with the right panel closed preserves the left sidebar's open flag.
+        let closed: ReaderSession = serde_json::from_str(
+            r#"{"sidebar_open": false, "right_panel_open": false, "right_panel_tab": "figures"}"#,
+        )
+        .expect("decode closed legacy");
+        assert_eq!(closed.resolved_sidebar_state(), (false, "thumbnails"));
+
+        // New sessions with an explicit sidebar_tab take precedence over legacy fields.
+        let explicit: ReaderSession = serde_json::from_str(
+            r#"{"sidebar_open": false, "sidebar_tab": "outline", "right_panel_open": true, "right_panel_tab": "figures"}"#,
+        )
+        .expect("decode explicit");
+        assert_eq!(explicit.resolved_sidebar_state(), (false, "outline"));
     }
 
     #[test]

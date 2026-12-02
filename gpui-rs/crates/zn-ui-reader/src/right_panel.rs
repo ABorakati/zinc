@@ -281,7 +281,7 @@ fn format_ref_meta(authors: &[String], year: Option<&str>, venue: Option<&str>) 
     parts.join(" · ")
 }
 
-fn render_references_tab(
+pub(crate) fn render_references_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
@@ -791,7 +791,7 @@ fn render_reference_card(
 // Cited-By Tab
 // ------------------------------------------------------------------------------------------------
 
-fn render_cited_by_tab(
+pub(crate) fn render_cited_by_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
@@ -998,7 +998,7 @@ fn render_cited_by_card(
 // Figures & Tables Tab
 // ------------------------------------------------------------------------------------------------
 
-fn render_figures_tab(
+pub(crate) fn render_figures_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
@@ -1215,7 +1215,7 @@ fn detail_venue(detail: &ItemDetail) -> &str {
     ""
 }
 
-fn render_info_tab(
+pub(crate) fn render_info_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,

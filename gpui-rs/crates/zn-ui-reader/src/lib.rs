@@ -31,3 +31,4 @@ pub use references_engine::{
 };
 pub use right_panel::{RightPanelAction, RightPanelTab};
 pub use session_and_ops::{AnnotationFilter, PageOpsSummary, ReaderSession};
+pub use sidebar::SidebarTab;
