@@ -189,9 +189,10 @@ describe("Zotero.Utilities.Item", () => {
 		// zotero-next maps an unknown item type to CSL "document" instead of throwing (itemToCsl is used on imported data)
 		test.todo('should refuse to convert unexpected item types (throws /^Unexpected Zotero Item type ".*"$/)');
 
-		// itemToCSLJSON splits "Jean de" / "la Fontaine" into dropping/non-dropping particles itself; zotero-next hands
-		// the name to citeproc-js unsplit, and citeproc-js parses the particles (see the rendering test below)
-		test.todo("should parse particles in creator names (CSL-JSON shape)");
+		test("should parse particles in creator names (CSL-JSON shape)", () => {
+			const item = { ...newItem("book"), creators: [{ creatorType: "author", firstName: "Jean de", lastName: "la Fontaine" }] };
+			expect(toCsl(item).author).toEqual([{ given: "Jean", "dropping-particle": "de", "non-dropping-particle": "la", family: "Fontaine" }]);
+		});
 
 		test("particles in creator names render the same as with Zotero's pre-split names", () => {
 			const style = readFileSync(join(here, "..", "cite", "fixtures", "apa.csl"), "utf8");
@@ -331,6 +332,32 @@ describe("itemToCsl agrees with Zotero's own Zotero.Utilities.Item.itemToCSLJSON
 				],
 			},
 			{ ...newItem("book"), title: "T", date: "2019-2021" },
+			{
+				...newItem("book"),
+				title: "T",
+				creators: [
+					{ creatorType: "author", lastName: "van der Berg", firstName: "Pieter" },
+					{ creatorType: "author", lastName: "van der Berg", firstName: "Pieter van" },
+					{ creatorType: "author", lastName: "Humboldt", firstName: "Alexander von" },
+					{ creatorType: "author", lastName: "d'Alembert", firstName: "Jean" },
+					{ creatorType: "author", lastName: "d’Alembert", firstName: "Jean" },
+					{ creatorType: "author", lastName: "de la Cruz", firstName: "María del Carmen" },
+					{ creatorType: "author", lastName: "al-Khwārizmī", firstName: "Muḥammad ibn Mūsā" },
+					{ creatorType: "author", lastName: "Van Gogh", firstName: "Vincent" },
+					{ creatorType: "author", lastName: "Smith", firstName: "John, Jr." },
+					{ creatorType: "author", lastName: "Smith", firstName: "John,! Jr." },
+					{ creatorType: "author", lastName: "Smith", firstName: "John, et al." },
+					{ creatorType: "author", lastName: "Smith", firstName: "Jr., John" },
+					{ creatorType: "author", lastName: "\"van der Berg\"", firstName: "Pieter" },
+					{ creatorType: "author", lastName: "van der Berg", firstName: "" },
+					{ creatorType: "author", lastName: "", firstName: "Pieter van" },
+					{ creatorType: "author", lastName: "van  der Berg", firstName: "Pieter  van" },
+					{ creatorType: "author", lastName: "Fontaine", firstName: "Jean de" },
+					{ creatorType: "author", lastName: "O'Neil", firstName: "Sean" },
+					{ creatorType: "author", lastName: "van der Berg", fieldMode: 1 },
+					{ creatorType: "editor", name: "van der Berg Group" },
+				],
+			},
 			{ ...newItem("book"), title: "T", date: "n.d." },
 		];
 		// Not compared, by design: Extra variable lines (Zotero leaves "PMID: 1" in `note` for citeproc-js to read; zotero-next

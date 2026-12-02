@@ -246,3 +246,48 @@ describe("toCslDate", () => {
 		expect(toCslDate("  ")).toBeNull();
 	});
 });
+
+// Zotero turns citeproc-js parse_names off and splits particles itself (Zotero.Utilities.Item.itemToCSLJSON ->
+// parseParticles). The Rust twin has the same cases: gpui-rs/crates/zn-cite-runtime/src/csl_convert.rs (creator_tests).
+describe("itemToCsl creator names (Zotero parseParticles)", () => {
+	const author = (creator: Record<string, unknown>) =>
+		itemToCsl(d({ itemType: "book", creators: [{ creatorType: "author", ...creator }] as never })).author;
+
+	test("a family-name particle becomes a non-dropping particle", () => {
+		expect(author({ lastName: "van der Berg", firstName: "Pieter" })).toEqual([
+			{ family: "Berg", given: "Pieter", "non-dropping-particle": "van der" },
+		]);
+		expect(author({ lastName: "d'Alembert", firstName: "Jean" })).toEqual([
+			{ family: "Alembert", given: "Jean", "non-dropping-particle": "d'" },
+		]);
+		expect(author({ lastName: "Van Gogh", firstName: "Vincent" })).toEqual([{ family: "Van Gogh", given: "Vincent" }]);
+		expect(author({ lastName: "Smith", firstName: "Jane" })).toEqual([{ family: "Smith", given: "Jane" }]);
+	});
+
+	test("a trailing given-name particle becomes a dropping particle", () => {
+		expect(author({ lastName: "Humboldt", firstName: "Alexander von" })).toEqual([
+			{ family: "Humboldt", given: "Alexander", "dropping-particle": "von" },
+		]);
+		expect(author({ lastName: "van der Berg", firstName: "Pieter van" })).toEqual([
+			{ family: "Berg", given: "Pieter", "non-dropping-particle": "van der", "dropping-particle": "van" },
+		]);
+	});
+
+	test("a comma in the given name splits off the suffix (parseSuffix)", () => {
+		expect(author({ lastName: "Smith", firstName: "John, Jr." })).toEqual([{ family: "Smith", given: "John", suffix: "Jr." }]);
+		// ",!" is citeproc-js's explicit "comma before the suffix" mark
+		expect(author({ lastName: "Smith", firstName: "John,! Jr." })).toEqual([
+			{ family: "Smith", given: "John", suffix: "Jr.", "comma-suffix": true },
+		]);
+		expect(author({ lastName: "Smith", firstName: "John, et al." })).toEqual([
+			{ family: "Smith", given: "John", "dropping-particle": "et al.", "comma-dropping-particle": "," },
+		]);
+	});
+
+	test("a quoted family name, a one-field name and a family-only name are not parsed", () => {
+		expect(author({ lastName: '"van der Berg"', firstName: "Pieter" })).toEqual([{ family: "van der Berg", given: "Pieter" }]);
+		expect(author({ lastName: "van der Berg", fieldMode: 1 })).toEqual([{ literal: "van der Berg" }]);
+		expect(author({ name: "van der Berg" })).toEqual([{ literal: "van der Berg" }]);
+		expect(author({ lastName: "van der Berg" })).toEqual([{ family: "van der Berg", given: "" }]);
+	});
+});

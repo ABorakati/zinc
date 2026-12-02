@@ -2,6 +2,7 @@
 import type { ZoteroItemData } from "../api-types";
 import raw from "../schema-data/schema.json" with { type: "json" };
 import { noteToTitle } from "../zotero-db/mapping";
+import { parseParticles, type ParsedName } from "./name-particles";
 
 export type CslItem = Record<string, unknown> & { id: string; type: string };
 
@@ -414,13 +415,21 @@ function toCslAccessDate(v: string): Record<string, unknown> | null {
 
 // ---------------------------------------------------------------- names
 
-function toCslName(c: { firstName?: string; lastName?: string; name?: string }): Record<string, unknown> | null {
+function toCslName(c: { firstName?: string; lastName?: string; name?: string; fieldMode?: number }): Record<string, unknown> | null {
 	if (c.name != null && c.name !== "") return { literal: c.name };
 	const family = (c.lastName ?? "").trim();
 	const given = (c.firstName ?? "").trim();
 	if (!family && !given) return null;
+	// Zotero's one-field (institutional) name: the whole name sits in lastName
+	if (c.fieldMode === 1 && family && !given) return { literal: family };
 	if (!given) return { family, given: "" };
-	return { family, given };
+	if (!family) return { family, given };
+	// Zotero turns citeproc-js `parse_names` off and splits particles itself (itemToCSLJSON): a quoted family name
+	// stays whole, anything else goes through parseParticles.
+	if (family.length > 1 && family.startsWith('"') && family.endsWith('"')) return { family: family.slice(1, -1), given };
+	const name: ParsedName = { family, given };
+	parseParticles(name);
+	return { ...name };
 }
 
 function parseExtraName(v: string): Record<string, unknown> | null {

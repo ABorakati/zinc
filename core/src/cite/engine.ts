@@ -558,6 +558,8 @@ function acquireEngine(styleXml: string, locales: Map<string, string>, lang: str
 		retrieveItem: (id: string) => holder.items.get(id),
 	};
 	holder.engine = new CSL.Engine(sys, styleXml, lang, false);
+	// Zotero.Style.getCiteProc: names are split by itemToCsl (parseParticles), so citeproc-js must not parse them again
+	holder.engine.opt.development_extensions.parse_names = false;
 	if (engineCache.has(key)) engineCache.delete(key);
 	else if (engineCache.size >= ENGINE_CACHE_MAX) {
 		const oldest = engineCache.keys().next().value;

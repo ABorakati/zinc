@@ -352,6 +352,215 @@ fn has_four_digit_year(s: &str) -> bool {
     b.windows(4).any(|w| w.iter().all(|c| c.is_ascii_digit()))
 }
 
+// ---- Zotero name-particle parsing ----------------------------------------------------------------
+//
+// Port of Zotero.Utilities.Item.parseParticles (zotero/utilities, utilities_item.js), itself a port of
+// citeproc-js splitParticles/parseSuffix. Zotero turns citeproc-js's parse_names off and splits
+// particles and suffixes itself in itemToCSLJSON, so every engine must receive names parsed the
+// same way. The TypeScript twin is core/src/cite/name-particles.ts; keep the two in step.
+//
+// The two regexps are matched by hand (this crate has no regex dependency), over chars:
+//   PARTICLE_FAMILY_REGEXP  /^([^ ]+(?:\-|\u02bb|\u2019| |\') *)(.+)$/
+//   PARTICLE_GIVEN_REGEXP   /^([^ ]+(?:\u02bb |\u2019 | |\' ) *)(.+)$/   (run on the reversed given name)
+// Known divergence: JavaScript counts UTF-16 units, so for a name starting with an astral-plane
+// letter (outside the BMP) the particle test sees half a surrogate pair there and never finds a
+// particle; here the whole char is tested.
+
+/// JavaScript `\s` (also what `String.prototype.trim` strips).
+fn js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+    )
+}
+
+/// The chars a JavaScript regexp `.` does not match.
+fn js_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(js_space)
+}
+
+/// Tail shared by both particle regexps, ` *(.+)$`: `from` is the index just past the separator.
+/// Returns where group 2 starts.
+fn particle_rest_start(chars: &[char], from: usize) -> Option<usize> {
+    let spaces = chars[from..].iter().take_while(|c| **c == ' ').count();
+    let mut start = from + spaces;
+    if start == chars.len() {
+        // `.+` needs one char: the last space goes back to it.
+        if spaces == 0 {
+            return None;
+        }
+        start -= 1;
+    }
+    if chars[start..].iter().any(|c| js_line_terminator(*c)) {
+        None
+    } else {
+        Some(start)
+    }
+}
+
+/// Matches a particle regexp (family, or reversed given) against `chars`, with the same greedy-then-backtrack
+/// order as JavaScript. Returns the end of group 1 (= start of group 2).
+fn particle_match(chars: &[char], given: bool) -> Option<usize> {
+    let run = chars.iter().take_while(|c| **c != ' ').count();
+    let longest = run.min(chars.len().saturating_sub(1));
+    for k in (1..=longest).rev() {
+        let c = chars[k];
+        let after = if given {
+            if c == ' ' {
+                k + 1
+            } else if matches!(c, '\u{02bb}' | '\u{2019}' | '\'') && chars.get(k + 1) == Some(&' ') {
+                k + 2
+            } else {
+                continue;
+            }
+        } else if matches!(c, '-' | '\u{02bb}' | '\u{2019}' | ' ' | '\'') {
+            k + 1
+        } else {
+            continue;
+        };
+        if let Some(rest) = particle_rest_start(chars, after) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// `m1.replace(/^[-'\u02bb\u2019\s]*(.).*$/, "$1")`: the first char past leading punctuation and
+/// whitespace, or all of `m1` when the pattern does not match (a line terminator in the way).
+fn particle_first_char(m1: &[char]) -> String {
+    let skip = |c: char| matches!(c, '-' | '\'' | '\u{02bb}' | '\u{2019}') || js_space(c);
+    let run = m1.iter().take_while(|c| skip(**c)).count();
+    for start in (0..=run).rev() {
+        if start < m1.len()
+            && !js_line_terminator(m1[start])
+            && !m1[start + 1..].iter().any(|c| js_line_terminator(*c))
+        {
+            return m1[start].to_string();
+        }
+    }
+    m1.iter().collect()
+}
+
+/// citeproc-js splitParticles (without its unused `caseOverride`): returns the name left after removing
+/// leading particles of a family name, or trailing particles of a given name (`first_name`), and the
+/// particles removed, in name order.
+fn split_particles(name: &str, first_name: bool) -> (String, Vec<String>) {
+    let mut orig: Vec<char> = name.chars().collect();
+    let mut value: Vec<char> = if first_name { orig.iter().rev().copied().collect() } else { orig.clone() };
+    let mut list: Vec<String> = Vec::new();
+    while let Some(rest) = particle_match(&value, first_name) {
+        let m1: Vec<char> =
+            if first_name { value[..rest].iter().rev().copied().collect() } else { value[..rest].to_vec() };
+        let first = particle_first_char(&m1);
+        if first.to_uppercase() == first {
+            break;
+        }
+        let n = m1.len();
+        if first_name {
+            let keep = orig.len() - n;
+            list.push(orig[keep..].iter().collect());
+            orig.truncate(keep);
+        } else {
+            list.push(orig[..n].iter().collect());
+            orig.drain(..n);
+        }
+        value.drain(..rest);
+    }
+    if first_name {
+        list.reverse();
+        for i in 1..list.len() {
+            if list[i].starts_with(' ') {
+                list[i - 1].push(' ');
+            }
+        }
+        for particle in list.iter_mut() {
+            if particle.starts_with(' ') {
+                particle.remove(0);
+            }
+        }
+    }
+    // `value` always mirrors what is left of `orig`, so what is left is the name.
+    (orig.into_iter().collect(), list)
+}
+
+fn trim_last(s: &str) -> String {
+    let last = s.chars().last();
+    let mut out = js_trim(s).to_owned();
+    if last == Some(' ') && matches!(out.chars().last(), Some('\'' | '\u{2019}')) {
+        out.push(' ');
+    }
+    out
+}
+
+/// Zotero.Utilities.Item.parseParticles: splits particles and a suffix out of `family` / `given`
+/// (both non-empty) and returns the CSL-JSON name.
+fn parse_particles(family: &str, given: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let (family, family_particles) = split_particles(family, false);
+    let non_dropping = trim_last(&family_particles.concat());
+
+    // parseSuffix: ", Jr." / ",! Jr." in the given name; an explicit "et al." becomes a dropping particle.
+    let mut given: Vec<char> = given.chars().collect();
+    let mut suffix: Option<String> = None;
+    let mut comma_suffix = false;
+    let mut dropping_et_al: Option<String> = None;
+    if !given.is_empty() {
+        if let Some(comma) = given.iter().position(|c| *c == ',') {
+            // The first match of /\s*,!*\s*/
+            let mut start = comma;
+            while start > 0 && js_space(given[start - 1]) {
+                start -= 1;
+            }
+            let mut end = comma + 1;
+            while end < given.len() && given[end] == '!' {
+                end += 1;
+            }
+            let bangs = end - (comma + 1);
+            while end < given.len() && js_space(given[end]) {
+                end += 1;
+            }
+            let possible_suffix: String = given[end..].iter().collect();
+            if possible_suffix.replace('.', "") == "et al" {
+                dropping_et_al = Some(possible_suffix);
+            } else {
+                comma_suffix = bangs == 1;
+                suffix = Some(possible_suffix);
+            }
+            given.truncate(start);
+        }
+    }
+
+    let given: String = given.into_iter().collect();
+    let (given, given_particles) = split_particles(&given, true);
+    let dropping = js_trim(&given_particles.concat()).to_owned();
+
+    out.insert("family".to_owned(), Value::String(family));
+    out.insert("given".to_owned(), Value::String(given));
+    if !non_dropping.is_empty() {
+        out.insert("non-dropping-particle".to_owned(), Value::String(non_dropping));
+    }
+    if let Some(suffix) = suffix {
+        if comma_suffix {
+            out.insert("comma-suffix".to_owned(), Value::Bool(true));
+        }
+        out.insert("suffix".to_owned(), Value::String(suffix));
+    }
+    if let Some(et_al) = dropping_et_al {
+        out.insert("dropping-particle".to_owned(), Value::String(et_al));
+        out.insert("comma-dropping-particle".to_owned(), Value::String(",".to_owned()));
+    }
+    // As in Zotero, a dropping particle found in the given name replaces the "et al." one
+    if !dropping.is_empty() {
+        out.insert("dropping-particle".to_owned(), Value::String(dropping));
+    }
+    out
+}
+
 fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
     let obj = creator.as_object()?;
     if let Some(name) = str_val(obj.get("name")) {
@@ -380,9 +589,27 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
         let literal = if given.is_empty() { family } else { format!("{given} {family}") };
         return Some(json!({ "literal": literal }));
     }
-    let mut out = serde_json::Map::new();
-    out.insert("family".to_owned(), Value::String(family));
-    out.insert("given".to_owned(), Value::String(given));
+    // Zotero splits particles and suffixes itself (itemToCSLJSON -> parseParticles) because it turns
+    // citeproc-js's parse_names off. A creator that already carries explicit particles, a suffix or a
+    // parse-names flag is CSL-JSON that someone already parsed (or chose not to): keep it as it is.
+    let pre_parsed = ["non-dropping-particle", "dropping-particle", "suffix", "parse-names"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    let quoted_family = family.chars().count() > 1 && family.starts_with('"') && family.ends_with('"');
+    let mut out = if pre_parsed || family.is_empty() || given.is_empty() {
+        let mut out = serde_json::Map::new();
+        out.insert("family".to_owned(), Value::String(family));
+        out.insert("given".to_owned(), Value::String(given));
+        out
+    } else if quoted_family {
+        // A quoted family name is never parsed
+        let mut out = serde_json::Map::new();
+        out.insert("family".to_owned(), Value::String(family[1..family.len() - 1].to_owned()));
+        out.insert("given".to_owned(), Value::String(given));
+        out
+    } else {
+        parse_particles(&family, &given)
+    };
     // CSL-JSON creators can carry name particles and suffixes; keep them so both engines see them.
     for key in ["non-dropping-particle", "dropping-particle", "suffix", "comma-suffix", "static-ordering", "parse-names"] {
         if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
@@ -419,6 +646,87 @@ mod creator_tests {
         let c = json!({ "lastName": "Smith", "fieldMode": 0 });
         assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "family": "Smith", "given": "" })));
         assert_eq!(zotero_creator_to_csl(&json!({ "lastName": "" })), None);
+    }
+
+    fn name(last: &str, first: &str) -> Option<serde_json::Value> {
+        zotero_creator_to_csl(&json!({ "creatorType": "author", "lastName": last, "firstName": first }))
+    }
+
+    #[test]
+    fn family_particles_are_split_like_zotero() {
+        assert_eq!(
+            name("van der Berg", "Pieter"),
+            Some(json!({ "family": "Berg", "given": "Pieter", "non-dropping-particle": "van der" }))
+        );
+        assert_eq!(
+            name("van Gogh", "Vincent"),
+            Some(json!({ "family": "Gogh", "given": "Vincent", "non-dropping-particle": "van" }))
+        );
+        // d'Alembert: the apostrophe belongs to the particle
+        assert_eq!(
+            name("d'Alembert", "Jean"),
+            Some(json!({ "family": "Alembert", "given": "Jean", "non-dropping-particle": "d'" }))
+        );
+        // Uppercase first letter: not a particle
+        assert_eq!(name("Van Gogh", "Vincent"), Some(json!({ "family": "Van Gogh", "given": "Vincent" })));
+        assert_eq!(name("Smith", "Jane"), Some(json!({ "family": "Smith", "given": "Jane" })));
+    }
+
+    #[test]
+    fn given_particles_and_suffixes_are_split_like_zotero() {
+        assert_eq!(
+            name("Humboldt", "Alexander von"),
+            Some(json!({ "family": "Humboldt", "given": "Alexander", "dropping-particle": "von" }))
+        );
+        assert_eq!(
+            name("Fontaine", "Jean de"),
+            Some(json!({ "family": "Fontaine", "given": "Jean", "dropping-particle": "de" }))
+        );
+        assert_eq!(
+            name("van der Berg", "Pieter van"),
+            Some(json!({
+                "family": "Berg", "given": "Pieter", "non-dropping-particle": "van der", "dropping-particle": "van"
+            }))
+        );
+        // A comma in the given name splits off the suffix; ",!" marks a comma before it
+        assert_eq!(name("Smith", "John, Jr."), Some(json!({ "family": "Smith", "given": "John", "suffix": "Jr." })));
+        assert_eq!(
+            name("Smith", "John,! Jr."),
+            Some(json!({ "family": "Smith", "given": "John", "suffix": "Jr.", "comma-suffix": true }))
+        );
+        // An explicit "et al." becomes a dropping particle
+        assert_eq!(
+            name("Smith", "John, et al."),
+            Some(json!({
+                "family": "Smith", "given": "John", "dropping-particle": "et al.", "comma-dropping-particle": ","
+            }))
+        );
+    }
+
+    #[test]
+    fn quoted_one_field_and_family_only_names_are_not_parsed() {
+        assert_eq!(
+            name("\"van der Berg\"", "Pieter"),
+            Some(json!({ "family": "van der Berg", "given": "Pieter" }))
+        );
+        let c = json!({ "creatorType": "author", "lastName": "van der Berg", "fieldMode": 1 });
+        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "van der Berg" })));
+        assert_eq!(name("van der Berg", ""), Some(json!({ "family": "van der Berg", "given": "" })));
+        assert_eq!(name("", "Pieter van"), Some(json!({ "family": "", "given": "Pieter van" })));
+    }
+
+    #[test]
+    fn explicit_particles_or_parse_names_are_kept_as_they_are() {
+        let c = json!({ "family": "van der Berg", "given": "Pieter", "parse-names": false });
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "family": "van der Berg", "given": "Pieter", "parse-names": false }))
+        );
+        let c = json!({ "family": "van der Berg", "given": "Pieter", "suffix": "Jr." });
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "family": "van der Berg", "given": "Pieter", "suffix": "Jr." }))
+        );
     }
 }
 
