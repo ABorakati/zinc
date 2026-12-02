@@ -4,6 +4,7 @@
 //   - ibid./subsequent notes in real footnotes, then footnotes -> endnotes with Track Changes on
 //   - a document whose field codes are in the shape Zotero's Word plugin writes (MERGEFORMAT, schema, Zotero ids) is read and refreshed
 //   - author-year disambiguation (2021a/2021b) in real field results
+//   - citations inside a Word table: document-order discovery and numbering (body, cells, after table, bibliography), and Track Changes in a cell
 // Off by default (it starts WINWORD.EXE and shows nothing on screen, but needs Word installed). Run with:
 //   ZN_WORD_E2E=1 bun test test/word-e2e-coverage.test.ts          (from word/sidebar; build the harness first: pwsh word/build.ps1 -Harness)
 // With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1 (the harness then starts a second private Word).
@@ -13,7 +14,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { App, type Pick } from "../src/app";
-import { parseFieldCode } from "../src/fields";
+import { parseFieldCode, uriToKey } from "../src/fields";
 import { HARNESS_EXE, HarnessHost } from "./harness-host";
 
 const ENABLED = process.env.ZN_WORD_E2E === "1";
@@ -201,6 +202,76 @@ d("coverage scenarios in an invisible Word", () => {
 		const p = second.parsed!;
 		await app.deleteCitation({ story: "main", idx: second.idx }, p.kind === "item" ? p.data.citationID : "");
 		expect(await texts()).toEqual(["(Same, 2020)"]);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("citations inside a table follow document order, stay idempotent on refresh, and populate the bibliography", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "Body claim " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.table", { rows: 2, cols: 2 });
+		// insert the later cell before the earlier one so numbering must follow document order, not insertion order
+		await h.call("h.cell", { table: 1, row: 2, col: 2 });
+		await h.call("h.type", { text: "Cell 2,2 " });
+		await app.insertCitation([picks[2]!, picks[3]!]);
+		await h.call("h.cell", { table: 1, row: 1, col: 1 });
+		await h.call("h.type", { text: "Cell 1,1 " });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: "After table " });
+		await app.insertCitation([picks[4]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.para");
+		await app.insertBibliography();
+
+		const fields = await app.readFields();
+		expect(fields.map((f) => f.kind)).toEqual(["item", "item", "item", "item", "bibl"]);
+		const items = fields.filter((f) => f.kind === "item");
+		for (let i = 1; i < items.length; i++) expect(items[i]!.start).toBeGreaterThan(items[i - 1]!.end);
+		const itemKeys = items.map((f) =>
+			f.parsed?.kind === "item" ? f.parsed.data.citationItems.map((ci) => uriToKey(ci.uris[0] ?? "")) : [],
+		);
+		expect(itemKeys).toEqual([[key(1)], [key(2)], [key(3), key(4)], [key(5)]]);
+		expect(items.map((f) => f.text)).toEqual(["(1)", "(2)", "(3,4)", "(5)"]);
+
+		await app.refreshAll();
+		expect(await texts()).toEqual(["(1)", "(2)", "(3,4)", "(5)"]);
+		const second = await app.refreshAll();
+		expect(second.updated).toBe(0);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3,4)", "(5)"]);
+
+		const bib = (await app.readFields()).find((f) => f.kind === "bibl")!;
+		expect(bib).toBeDefined();
+		expect(bib.text.split("\r").filter((l) => l.trim().length > 0).length).toBe(5);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("table cell with Track Changes on: inserting a citation records an insertion only and a refresh adds no JSON to revisions", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "Body claim " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.table", { rows: 2, cols: 2 });
+		await h.call("h.cell", { table: 1, row: 1, col: 1 });
+		await h.call("h.type", { text: "Cell 1,1 " });
+		await h.call("h.cell", { table: 1, row: 2, col: 1 });
+		await h.call("h.type", { text: "Cell 2,1 " });
+		await app.insertCitation([picks[2]!]);
+
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		await h.call("h.cell", { table: 1, row: 1, col: 1 });
+		await app.insertCitation([picks[1]!]);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)"]);
+
+		await app.refreshAll();
+		const revs = await revisions();
+		expect(revs.length).toBeGreaterThan(0);
+		expect(revs.every((r) => r.type === 1)).toBe(true); // tracked insertion only, no deletion or tracked formatting
+		expect(revs.some((r) => /CSL_CITATION|ZOTERO_ITEM|ZOTERO_BIBL|citationID/.test(r.text))).toBe(false);
+		expect((await app.readFields({ checkTracked: true })).every((f) => f.parsed !== null && !f.tracked)).toBe(true);
+		expect((await app.refreshAll()).updated).toBe(0);
+		expect((await h.call<{ on: boolean }>("h.track")).on).toBe(true);
 		await h.call("h.close");
 	}, 120_000);
 });

@@ -38,6 +38,8 @@ const STYLES: { id: string; file: string }[] = [
 	{ id: "zn-test-ieee", file: join(RT_FIX, "ieee.csl") },
 	{ id: "zn-test-chicago-note", file: join(RT_FIX, "chicago-note.csl") },
 	{ id: "zn-test-oscola", file: join(RT_FIX, "oscola.csl") },
+	// superscript citation numbers: the one run shape the others do not produce
+	{ id: "zn-test-nature", file: join(ROOT, "gpui-rs", "crates", "zn-cite-runtime", "styles", "nature.csl") },
 ];
 // Run the slower footnote styles first so 4 parallel workers finish together instead of trailing on a note style.
 const RUN_ORDER = [
@@ -144,8 +146,16 @@ const NOFMT: Fmt = { i: false, b: false, sc: false, sup: false, sub: false };
 
 /** Collapse whitespace (tabs, no-break spaces, line ends) and merge runs with the same formatting. */
 function canon(runs: Run[]): Run[] {
-	const out: Run[] = [];
+	// first join neighbours with the same formatting, so a space is judged by the run it really sits in: "<i>T</i> <a>url</a>"
+	// gives one plain " url" run (as the add-in writes it), not a lone space that would join the italic title
+	const joined: Run[] = [];
 	for (const r of runs) {
+		const l = joined[joined.length - 1];
+		if (l && sameFmt(l, r)) l.t += r.t;
+		else joined.push({ ...r });
+	}
+	const out: Run[] = [];
+	for (const r of joined) {
 		const t = r.t.replace(/[\s   ]+/g, " ");
 		if (!t) continue;
 		const l = out[out.length - 1];

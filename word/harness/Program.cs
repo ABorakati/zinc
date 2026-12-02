@@ -13,6 +13,8 @@ using ZoteroNext.Word;
 //   {"id":1,"method":"h.start"}                       start a private invisible Word (refuses if any WINWORD.EXE already runs)
 //   {"id":2,"method":"h.newDoc"} / h.open {path} / h.saveAs {path} / h.close / h.quit
 //   {"id":3,"method":"h.type","params":{"text":"..."}}   type at the cursor;  h.cursorEnd;  h.text
+//   h.table {rows, cols}                              insert a table at the end of the document (after a paragraph)
+//   h.cell {table, row, col}                          put the cursor at the end of the text in cell (row, col) of 1-based table
 //   anything else goes to the add-in Bridge (lib.*, style.*, doc.*), exactly what the sidebar sends.
 // The user's own Word is never touched: with one running, h.start fails before creating anything.
 internal static class Program
@@ -191,13 +193,40 @@ internal static class Program
                 }
             case "h.newDoc": _app.Documents.Add(); return Json.Map("ok", true);
             case "h.open": _app.Documents.Open(Json.Str(p, "path")); return Json.Map("ok", true);
-            case "h.saveAs": _app.ActiveDocument.SaveAs2(Json.Str(p, "path"), 16); return Json.Map("ok", true);
+            case "h.saveAs":
+                {
+                    // Drop personal info before saving so committed fixtures never carry user names.
+                    dynamic doc = _app.ActiveDocument;
+                    try { doc.RemovePersonalInformation = true; } catch { }
+                    try { doc.BuiltInDocumentProperties.Item("Author").Value = ""; } catch { }
+                    try { doc.BuiltInDocumentProperties.Item("Last Author").Value = ""; } catch { }
+                    doc.SaveAs2(Json.Str(p, "path"), 16);
+                    return Json.Map("ok", true);
+                }
             case "h.close": _app.ActiveDocument.Close(0); return Json.Map("ok", true);
             case "h.text": { dynamic r = _app.ActiveDocument.Content; r.TextRetrievalMode.IncludeFieldCodes = false; return Json.Map("text", (string)r.Text); }
             case "h.type": _app.Selection.TypeText(Json.Str(p, "text")); return Json.Map("ok", true);
             case "h.para": _app.Selection.TypeParagraph(); return Json.Map("ok", true);
             case "h.cursorEnd": _app.Selection.EndKey(6); return Json.Map("ok", true);
             case "h.cursor": { int s = Json.Int(p, "start"); int e = p.ContainsKey("end") ? Json.Int(p, "end") : s; _app.Selection.SetRange(s, e); return Json.Map("ok", true); }
+            case "h.table":
+                {
+                    dynamic doc = _app.ActiveDocument;
+                    dynamic r = doc.Content;
+                    r.Collapse(0);
+                    r.InsertParagraphAfter();
+                    r.Collapse(0);
+                    doc.Tables.Add(r, Json.Int(p, "rows", 2), Json.Int(p, "cols", 2));
+                    return Json.Map("ok", true);
+                }
+            case "h.cell":
+                {
+                    dynamic r = _app.ActiveDocument.Tables.Item(Json.Int(p, "table", 1)).Cell(Json.Int(p, "row", 1), Json.Int(p, "col", 1)).Range;
+                    r.MoveEnd(1, -1);   // drop the cell's trailing \r\x07 end-of-cell marker
+                    r.Collapse(0);
+                    r.Select();
+                    return Json.Map("ok", true);
+                }
             case "h.find":
                 {
                     // position of text in the main story (for placing the cursor in tests)
