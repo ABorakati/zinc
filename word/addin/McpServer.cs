@@ -251,7 +251,7 @@ namespace ZoteroNext.Word
                 {
                     Request req;
                     try { req = ReadRequest(conn, client); }
-                    catch (HttpError he) { WriteJson(conn.Stream, he.Status, Json.Dump(Json.Map("error", he.Message)), false); return; }
+                    catch (HttpError he) { WriteJson(conn.Stream, he.Status, Json.Dump(Json.Map("error", he.Message)), false, he.Status == 401 ? "WWW-Authenticate: Bearer realm=\"zotero-next-word\"\r\n" : null); return; }
                     catch { return; }   // closed, timed out, or malformed
                     if (req == null) return;
                     bool keep;

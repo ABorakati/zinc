@@ -5,7 +5,9 @@
 //   dotnet build word/harness -c Release -p:OutputPath=<dir>/harness/
 //   bun C:/Users/abora/zn-ws/copy-lib.ts <copy.sqlite>
 //   ZN_WORD_DIST=<dir> ZN_MCP_E2E=1 ZN_TEST_DB=<copy.sqlite> bun test test/mcp-e2e.test.ts          # part 1: HTTP layer + library tools, no Word
-//   ... plus ZN_WORD_E2E=1 for part 2 (the full citation flow in a private Word; skipped when any WINWORD.EXE is running).
+// Part 2 (the full citation flow in a private Word) formats citations through a test Zinc (an empty in-memory library, never the user's):
+//   cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api
+// then add ZN_WORD_E2E=1 ZN_CITE_API=http://127.0.0.1:<port> (skipped when ZN_CITE_API is unset or any WINWORD.EXE is running).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,18 +18,23 @@ import spec from "../../addin/McpTools.json";
 
 const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
 const DB = process.env.ZN_TEST_DB ?? "";
+const CITE_API = process.env.ZN_CITE_API ?? "";
 const PART1 = process.env.ZN_MCP_E2E === "1" || process.env.ZN_WORD_E2E === "1";
 
 function wordRunning(): boolean {
 	const r = Bun.spawnSync(["tasklist", "/FI", "IMAGENAME eq WINWORD.EXE", "/NH"]);
 	return /WINWORD\.EXE/i.test(new TextDecoder().decode(r.stdout));
 }
-const PART2 = process.env.ZN_WORD_E2E === "1" && !wordRunning();
-if (process.env.ZN_WORD_E2E === "1" && !PART2)
-	console.warn("mcp-e2e part 2 skipped: WINWORD.EXE is running (the harness never touches an existing Word)");
+const PART2 = process.env.ZN_WORD_E2E === "1" && !!CITE_API && !wordRunning();
+if (process.env.ZN_WORD_E2E === "1" && !PART2) {
+	const reason = !CITE_API
+		? "ZN_CITE_API is not set (start zinc-cite-api; see the header of this file)"
+		: "WINWORD.EXE is running (the harness never touches an existing Word)";
+	console.warn(`mcp-e2e part 2 skipped: ${reason}`);
+}
 
 function freePort(): number {
-	const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+	const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() { } } });
 	const p = s.port;
 	s.stop(true);
 	return p;
@@ -56,7 +63,7 @@ class Mcp {
 	constructor(
 		readonly port: number,
 		readonly token: string,
-	) {}
+	) { }
 	get url() {
 		return `http://127.0.0.1:${this.port}/mcp`;
 	}
@@ -133,6 +140,7 @@ d1("MCP server: HTTP layer and library tools (no Word needed)", () => {
 		expect(noAuth.headers.get("www-authenticate")).toContain("Bearer");
 		const wrong = await fetch(mcp.url, { method: "POST", headers: mcp.headers({ authorization: "Bearer " + "0".repeat(64) }), body });
 		expect(wrong.status).toBe(401);
+		expect(wrong.headers.get("www-authenticate")).toContain("Bearer");
 		const withOrigin = await raw(
 			mcp.port,
 			`POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${mcp.port}\r\nOrigin: http://evil.example\r\nAuthorization: Bearer ${mcp.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
@@ -249,7 +257,7 @@ d2("MCP server: the citation flow in a private Word", () => {
 		for (const s of ["vancouver.csl", "apa.csl"]) cpSync(join(FIX, s), join(cache, "styles", s));
 		cpSync(join(FIX, "locales-en-US.xml"), join(cache, "locales", "locales-en-US.xml"));
 		const settings = join(tmp, "settings.json");
-		writeFileSync(settings, JSON.stringify({ apiBase: "http://127.0.0.1:9", mcpTimeoutMs: 120000, style: "vancouver" }));
+		writeFileSync(settings, JSON.stringify({ apiBase: CITE_API, mcpTimeoutMs: 120000, style: "vancouver" }));
 		h = await HarnessHost.start({ db: DB, settings, cache });
 		const started = await h.call<{ pid: number }>("h.start");
 		expect(started.pid).toBeGreaterThan(0);
