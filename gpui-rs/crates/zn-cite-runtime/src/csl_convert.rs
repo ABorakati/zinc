@@ -506,11 +506,14 @@ fn parse_extra_field(extra: &str) -> ParsedExtra {
     }
 }
 
-/// Convert a Zotero Web API item JSON (or already-CSL-JSON / `{key, data}` wrapper) into CSL-JSON.
+/// Convert a Zotero Web API item JSON (or already-CSL-JSON / `{key, data}` wrapper) into CSL-JSON
+/// for citing.
 ///
 /// Covers `creators` (`author`/`editor`/etc.), `issued.date-parts`, `title`, `container-title`,
 /// `volume`, `issue`, `page`, `DOI`, `URL`, `publisher`, `ISSN`, `ISBN`, `type` mapping, and
-/// CSL variable overrides embedded in `extra`.
+/// CSL variable overrides embedded in `extra`. Like Zotero's citation processor (with its default
+/// "Include URLs of paper articles in references" off), a journal, magazine or newspaper article
+/// that has pages loses `URL` and `accessed`, so styles do not print "[Internet] … Available from".
 pub fn zotero_item_to_csl_json(item: &Value) -> Value {
     let Some(root) = item.as_object() else {
         return json!({ "id": "item-0", "type": "document" });
@@ -786,6 +789,14 @@ pub fn zotero_item_to_csl_json(item: &Value) -> Value {
         if let Some(parsed) = to_csl_date(&v) {
             out.insert(k, parsed);
         }
+    }
+    if matches!(
+        item_type.as_str(),
+        "journalArticle" | "magazineArticle" | "newspaperArticle"
+    ) && first_str(obj, &["pages"]).is_some()
+    {
+        out.remove("URL");
+        out.remove("accessed");
     }
 
     Value::Object(out)
