@@ -79,6 +79,9 @@ namespace ZoteroNext.Word
         {
             var b = Connect.Shared;
             if (b == null) return;
+            // Skip all Word reads while a Begin/End batch is open (layout/view state is suspended and mid-batch reads stall
+            // Word's UI thread between async RPCs); mark dirty so the cursor is refreshed right after End().
+            if ((b.Doc != null && b.Doc.InBatch) || WordDoc.AnyBatchOpen) { _dirty = true; return; }
             bool fg = !RequireForeground || WordIsForeground();
             // the popup hides itself when Word loses the foreground, is minimised or Esc is pressed: no Word calls needed
             bool popupWants = Popup.PreTick(fg);

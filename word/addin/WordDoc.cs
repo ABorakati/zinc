@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace ZoteroNext.Word
 {
@@ -18,8 +21,14 @@ namespace ZoteroNext.Word
     /// </summary>
     internal sealed class WordDoc
     {
-        const int wdFieldEmpty = -1, wdFieldAddin = 81, wdMainTextStory = 1, wdFootnotesStory = 2, wdEndnotesStory = 3;
+        const int wdFieldEmpty = -1, wdFieldQuote = 35, wdFieldAddin = 81, wdMainTextStory = 1, wdFootnotesStory = 2, wdEndnotesStory = 3;
         const int wdInFieldCode = 44, wdInFieldResult = 45;
+        const int wdNormalView = 1, wdPrintView = 3;
+        const int wdUnderlineNone = 0, wdUnderlineDash = 7;
+        const float wdUndefined = 9999999f;
+        const byte FlagItalic = 1, FlagBold = 2, FlagSup = 4, FlagSub = 8, FlagSmallCaps = 16, FlagUnderlineDash = 32;
+        // Minimum number of styled runs before SetResult uses a single-shot RTF Range.InsertFile instead of per-run Font calls.
+        const int RtfRunThreshold = 8;
         const string PrefName = "ZOTERO_PREF_";
         static readonly Regex ItemCode = new Regex(@"^\s*ADDIN\s+ZOTERO_ITEM\b");
         static readonly Regex BiblCode = new Regex(@"^\s*ADDIN\s+ZOTERO_BIBL\b");
@@ -376,7 +385,7 @@ namespace ZoteroNext.Word
         void RebuildBibliography(dynamic f, string code, object[] runs)
         {
             if (code != null) f.Code.Text = Wrap(code);
-            SetResult(f, runs);
+            SetResult((object)f, runs, isBibl: true);
             var span = FieldParagraphs(f);
             if (span == null) return;
             dynamic res = f.Result;
@@ -420,8 +429,10 @@ namespace ZoteroNext.Word
             {
                 i++;
                 // one call to pass over every other field (cross-references, captions, page numbers, a TOC: a thesis has
-                // hundreds): a Zotero code starts with ADDIN, which Word types as wdFieldAddin
-                try { if ((int)f.Type != wdFieldAddin) continue; } catch { }
+                // hundreds): a Zotero code starts with ADDIN, which Word types as wdFieldAddin. A field this add-in has just
+                // made (NewField: a QUOTE field whose code is then replaced) keeps reporting wdFieldQuote until Word parses
+                // its code again, so a read in the same edit (the refresh after an insert) must not skip it.
+                try { int type = (int)f.Type; if (type != wdFieldAddin && type != wdFieldQuote) continue; } catch { }
                 string code;
                 dynamic cr;
                 try { cr = f.Code; code = (string)cr.Text; } catch { continue; }
@@ -431,24 +442,25 @@ namespace ZoteroNext.Word
                 string text = ""; int s = 0, e = 0;
                 try
                 {
-                    int cs = (int)cr.Start, ce = (int)cr.End;
+                    int cs = (int)cr.Start;
+                    dynamic res = f.Result;
+                    int re = (int)res.End;
                     List<int[]> revs = null;
                     if (checkTracked || LooksDoubled(code))
                     {
                         // the whole field, field characters included, so a deletion of the whole citation is seen too
                         dynamic whole = ((dynamic)storyRange).Duplicate;
-                        whole.SetRange(cs - 1, (int)f.Result.End + 1);
+                        whole.SetRange(cs - 1, re + 1);
                         revs = RangeRevisions((object)whole);
                     }
                     if (revs != null)
                     {
                         // a citation the user deleted with Track Changes on is gone from the document as it will read: skip it
                         bool deleted;
-                        code = FinalText(code, cs, ce, revs, out tracked, out deleted);
+                        code = FinalText(code, cs, (int)cr.End, revs, out tracked, out deleted);
                         if (deleted) continue;
                     }
-                    dynamic res = f.Result; text = (string)res.Text ?? ""; s = cs - 1;
-                    int re = (int)res.End;
+                    text = (string)res.Text ?? ""; s = cs - 1;
                     e = re + 1;
                     // a renumbering an older tracked refresh left in the result ("16" deleted, "15" inserted) is flagged as
                     // well, so the next refresh writes the result back clean (the result's start is needed only then)
@@ -521,12 +533,13 @@ namespace ZoteroNext.Word
                 int cnt;
                 try { cnt = (int)sr.Fields.Count; } catch { continue; }
                 if (cnt == 0) continue;
+                var found = ScanStory((object)sr, (object)sr.Fields, pair.Item1, p => p, checkTracked);
+                if (found.Count == 0) continue;
                 // map each note field to the position of its reference mark in the main text
                 var notes = new List<int[]>(); // start, end, refStart
                 dynamic coll = pair.Item1 == "fn" ? d.Footnotes : d.Endnotes;
                 // the enumerator walks the notes once; coll.Item(i) walks from the first note every time (quadratic in the notes)
                 foreach (dynamic nt in coll) { dynamic nr = nt.Range; notes.Add(new[] { (int)nr.Start, (int)nr.End, (int)nt.Reference.Start }); }
-                var found = ScanStory((object)sr, (object)sr.Fields, pair.Item1, p => p, checkTracked);
                 foreach (var e in found)
                 {
                     var slot = FieldOrder.Place(false, e.Start, notes);
@@ -550,60 +563,388 @@ namespace ZoteroNext.Word
 
         dynamic FieldByRef(Dictionary<string, object> r)
         {
+            string kind, existingCode;
+            object codeRange;
+            return FieldByRef(r, out kind, out codeRange, out existingCode);
+        }
+
+        dynamic FieldByRef(Dictionary<string, object> r, out string kind, out object codeRange, out string existingCode)
+        {
             dynamic fields = StoryFields(Json.Str(r, "story", "main"));
             int idx = Json.Int(r, "idx");
             // no Fields.Count first (Word walks the story to count): Item throws for an index past the end just as well
-            dynamic f = null;
-            if (idx >= 1) { try { f = fields.Item(idx); } catch { } }
-            return CheckField(f, r);
+            object f = null;
+            if (idx >= 1) { try { f = (object)fields.Item(idx); } catch { } }
+            return CheckField(f, r, out kind, out codeRange, out existingCode);
         }
 
         /// <summary>f is the field r names (same kind, same citationID), or the document changed under the sidebar: throw.</summary>
-        static dynamic CheckField(dynamic f, Dictionary<string, object> r)
+        static dynamic CheckField(object fObj, Dictionary<string, object> r)
         {
-            if (f == null) throw new InvalidOperationException("The document changed: field " + Json.Int(r, "idx") + " no longer exists. Refresh and try again.");
-            string code = (string)f.Code.Text;
-            string kind = KindOf(code);
+            string kind, existingCode;
+            object codeRange;
+            return CheckField(fObj, r, out kind, out codeRange, out existingCode);
+        }
+
+        static dynamic CheckField(object fObj, Dictionary<string, object> r, out string kind, out object codeRange, out string existingCode)
+        {
+            if (fObj == null) throw new InvalidOperationException("The document changed: field " + Json.Int(r, "idx") + " no longer exists. Refresh and try again.");
+            dynamic f = fObj;
+            dynamic cr = f.Code;
+            codeRange = (object)cr;
+            existingCode = (string)cr.Text;
+            kind = KindOf(existingCode);
             string expectKind = Json.Str(r, "kind");
             string cid = Json.Str(r, "cid");
-            if (kind == null || (expectKind != null && kind != expectKind) || (cid != null && code.IndexOf("\"" + cid + "\"", StringComparison.Ordinal) < 0))
+            if (kind == null || (expectKind != null && kind != expectKind) || (cid != null && existingCode.IndexOf("\"" + cid + "\"", StringComparison.Ordinal) < 0))
                 throw new InvalidOperationException("The document changed under the sidebar. Refresh and try again.");
             return f;
         }
 
-        /// <summary>Set the visible result of a field; runs = [{t, i, b, sup, sub, sc}], text may contain \r for paragraphs.</summary>
-        void SetResult(dynamic f, object[] runs)
+        struct RunSpan
+        {
+            public string Text;
+            public int Offset;
+            public byte Flags;
+        }
+
+        /// <summary>Set the visible result of a field; runs = [{t, i, b, sup, sub, sc, uld}], text may contain \r for paragraphs.</summary>
+        void SetResult(object fObj, object[] runs, bool isBibl = false)
         {
             var sb = new StringBuilder();
-            foreach (var o in runs) sb.Append(Json.Str(Json.Obj(o), "t", ""));
-            string text = sb.ToString().Replace("\r\n", "\r").Replace('\n', '\r');
-            // Each property read or write below is a call into Word (a slow one from outside Word's process), so objects are
-            // fetched once and reused.
-            dynamic res = f.Result;
-            res.Text = text;
-            res = f.Result;
-            int start = (int)res.Start;
-            // clear inherited character effects, then apply the runs
-            dynamic font = res.Font;
-            font.Italic = 0; font.Bold = 0; font.Superscript = 0; font.Subscript = 0; font.SmallCaps = 0;
+            var spans = new List<RunSpan>(runs.Length);
+            int styledCount = 0;
+            int nonEmptyCount = 0;
+            byte uniformFlags = 0;
+            bool uniform = true;
             int off = 0;
-            dynamic r = null;
             foreach (var o in runs)
             {
                 var run = Json.Obj(o);
                 string t = Json.Str(run, "t", "").Replace("\r\n", "\r").Replace('\n', '\r');
-                if (t.Length > 0 && (Json.Int(run, "i") + Json.Int(run, "b") + Json.Int(run, "sup") + Json.Int(run, "sub") + Json.Int(run, "sc")) > 0)
+                byte flags = 0;
+                if (Json.Int(run, "i") == 1) flags |= FlagItalic;
+                if (Json.Int(run, "b") == 1) flags |= FlagBold;
+                if (Json.Int(run, "sup") == 1) flags |= FlagSup;
+                if (Json.Int(run, "sub") == 1) flags |= FlagSub;
+                if (Json.Int(run, "sc") == 1) flags |= FlagSmallCaps;
+                if (Json.Int(run, "uld") == 1) flags |= FlagUnderlineDash;
+                if (t.Length > 0)
                 {
-                    if (r == null) r = res.Duplicate;
-                    r.SetRange(start + off, start + off + t.Length);
-                    dynamic rf = r.Font;
-                    if (Json.Int(run, "i") == 1) rf.Italic = 1;
-                    if (Json.Int(run, "b") == 1) rf.Bold = 1;
-                    if (Json.Int(run, "sup") == 1) rf.Superscript = 1;
-                    if (Json.Int(run, "sub") == 1) rf.Subscript = 1;
-                    if (Json.Int(run, "sc") == 1) rf.SmallCaps = 1;
+                    if (nonEmptyCount == 0) uniformFlags = flags;
+                    else if (flags != uniformFlags) uniform = false;
+                    nonEmptyCount++;
+                    if (flags != 0) styledCount++;
                 }
+                spans.Add(new RunSpan { Text = t, Offset = off, Flags = flags });
+                sb.Append(t);
                 off += t.Length;
+            }
+            string text = sb.ToString();
+
+            // Fetch f.Result once: setting res.Text resizes res in place to the new text.
+            dynamic f = fObj;
+            dynamic res = f.Result;
+
+            // Plain text or one uniform style covering the whole result (e.g. Nature/AMA superscript, or delayed dashed underline):
+            // apply directly to res.Font with no res.Start, res.Duplicate or SetRange calls.
+            if (styledCount == 0 || uniform)
+            {
+                res.Text = text;
+                ApplyUniformFont((object)res.Font, uniformFlags);
+                return;
+            }
+
+            // Many styled runs (bibliographies, long rich citations): write once via RTF + Range.InsertFile, as Zotero does,
+            // collapsing hundreds of SetRange/Font COM writes into one Word import. Only used when Track Changes is off
+            // (the Word 2013+ two-space dance deletes a helper space and trailing \r, which must not become tracked deletions),
+            // and only for bibliographies (whose paragraph formatting ApplyBibliographyFormat resets) or single-paragraph fields.
+            if (styledCount >= RtfRunThreshold && (isBibl || text.IndexOf('\r') < 0))
+            {
+                bool tracked = false;
+                try { tracked = (bool)res.Document.TrackRevisions; } catch { tracked = true; }
+                if (!tracked)
+                {
+                    try
+                    {
+                        SetResultRtf(fObj, (object)res, text, spans);
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error("RTF SetResult failed; falling back to per-run formatting", e);
+                        res = f.Result;
+                    }
+                }
+            }
+
+            SetResultRuns((object)res, text, spans);
+        }
+
+        /// <summary>
+        /// Match the six character effects on font to flags, reading each property first and writing only when it differs.
+        /// In Word a Font property write dirties layout and appends to the undo record, while a read does neither (returns 0
+        /// for off, -1 or 1 for on, wdUnderlineDash = 7 for dashed underline, or 9999999 / wdUndefined for mixed).
+        /// </summary>
+        static void ApplyUniformFont(object fontObj, byte flags)
+        {
+            dynamic font = fontObj;
+            bool wantI = (flags & FlagItalic) != 0;
+            bool wantB = (flags & FlagBold) != 0;
+            bool wantSup = (flags & FlagSup) != 0;
+            bool wantSub = (flags & FlagSub) != 0;
+            bool wantSc = (flags & FlagSmallCaps) != 0;
+            bool wantUld = (flags & FlagUnderlineDash) != 0;
+
+            if (!wantI && (int)font.Italic != 0) font.Italic = 0;
+            if (!wantB && (int)font.Bold != 0) font.Bold = 0;
+            if (!wantSup && (int)font.Superscript != 0) font.Superscript = 0;
+            if (!wantSub && (int)font.Subscript != 0) font.Subscript = 0;
+            if (!wantSc && (int)font.SmallCaps != 0) font.SmallCaps = 0;
+            if (!wantUld && (int)font.Underline != wdUnderlineNone) font.Underline = wdUnderlineNone;
+
+            if (wantI) { int v = (int)font.Italic; if (v != -1 && v != 1) font.Italic = 1; }
+            if (wantB) { int v = (int)font.Bold; if (v != -1 && v != 1) font.Bold = 1; }
+            if (wantSup) { int v = (int)font.Superscript; if (v != -1 && v != 1) font.Superscript = 1; }
+            if (wantSub) { int v = (int)font.Subscript; if (v != -1 && v != 1) font.Subscript = 1; }
+            if (wantSc) { int v = (int)font.SmallCaps; if (v != -1 && v != 1) font.SmallCaps = 1; }
+            if (wantUld && (int)font.Underline != wdUnderlineDash) font.Underline = wdUnderlineDash;
+        }
+
+        /// <summary>Per-run character formatting path (used for small rich citations and as fallback if RTF import fails).</summary>
+        static void SetResultRuns(object resObj, string text, List<RunSpan> spans)
+        {
+            dynamic res = resObj;
+            res.Text = text;
+            ApplyUniformFont((object)res.Font, 0);
+            int start = (int)res.Start;
+            dynamic r = null;
+            for (int k = 0; k < spans.Count; k++)
+            {
+                var sp = spans[k];
+                if (sp.Text.Length == 0 || sp.Flags == 0) continue;
+                if (r == null) r = res.Duplicate;
+                r.SetRange(start + sp.Offset, start + sp.Offset + sp.Text.Length);
+                // Range exposes Italic and Bold directly, avoiding an extra r.Font COM call for italic/bold-only runs.
+                if ((sp.Flags & (FlagSup | FlagSub | FlagSmallCaps | FlagUnderlineDash)) == 0)
+                {
+                    if ((sp.Flags & FlagItalic) != 0) r.Italic = 1;
+                    if ((sp.Flags & FlagBold) != 0) r.Bold = 1;
+                }
+                else
+                {
+                    dynamic rf = r.Font;
+                    if ((sp.Flags & FlagItalic) != 0) rf.Italic = 1;
+                    if ((sp.Flags & FlagBold) != 0) rf.Bold = 1;
+                    if ((sp.Flags & FlagSup) != 0) rf.Superscript = 1;
+                    if ((sp.Flags & FlagSub) != 0) rf.Subscript = 1;
+                    if ((sp.Flags & FlagSmallCaps) != 0) rf.SmallCaps = 1;
+                    if ((sp.Flags & FlagUnderlineDash) != 0) rf.Underline = wdUnderlineDash;
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------- single-shot RTF insert (Zotero field.cpp / utilities.cpp)
+
+        string _rtfTempPath;
+        int _wordVersion;
+
+        int WordVersion()
+        {
+            if (_wordVersion > 0) return _wordVersion;
+            try
+            {
+                string v = (string)_app.Version;
+                int dot = v.IndexOf('.');
+                int maj;
+                if (int.TryParse(dot > 0 ? v.Substring(0, dot) : v, out maj) && maj > 0) { _wordVersion = maj; return maj; }
+            }
+            catch { }
+            return 16;
+        }
+
+        static float GetRangeFontSize(object rangeObj)
+        {
+            // Word returns wdUndefined (9999999) for mixed sizes AND for uniform ranges over ~50 paragraphs;
+            // fall back to the first character and then its style (see Zotero's field.cpp:getRangeFontSize).
+            try
+            {
+                dynamic range = rangeObj;
+                float sz = Convert.ToSingle(range.Font.Size);
+                if (sz != wdUndefined) return sz;
+                dynamic first = range.Duplicate;
+                first.Collapse(1);  // wdCollapseStart
+                first.MoveEnd(1, 1); // wdCharacter, 1
+                sz = Convert.ToSingle(first.Font.Size);
+                if (sz != wdUndefined) return sz;
+                dynamic st = first.Style;
+                if (st != null) sz = Convert.ToSingle(st.Font.Size);
+                return sz;
+            }
+            catch { return wdUndefined; }
+        }
+
+        static string GetRangeFontName(object rangeObj)
+        {
+            try
+            {
+                dynamic range = rangeObj;
+                string name = (string)range.Font.Name;
+                if (!string.IsNullOrEmpty(name)) return name;
+                dynamic first = range.Duplicate;
+                first.Collapse(1);
+                first.MoveEnd(1, 1);
+                name = (string)first.Font.Name;
+                if (!string.IsNullOrEmpty(name)) return name;
+                dynamic st = range.Style;
+                if (st != null) name = (string)st.Font.Name;
+                return name;
+            }
+            catch { return null; }
+        }
+
+        static string BuildRtf(List<RunSpan> spans)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\\rtf1\\ansi\\uc1\\plain\\ulnone ");
+            for (int k = 0; k < spans.Count; k++)
+            {
+                var sp = spans[k];
+                if (sp.Text.Length == 0) continue;
+                if (sp.Flags != 0)
+                {
+                    sb.Append('{');
+                    if ((sp.Flags & FlagItalic) != 0) sb.Append("\\i");
+                    if ((sp.Flags & FlagBold) != 0) sb.Append("\\b");
+                    if ((sp.Flags & FlagSup) != 0) sb.Append("\\super");
+                    if ((sp.Flags & FlagSub) != 0) sb.Append("\\sub");
+                    if ((sp.Flags & FlagSmallCaps) != 0) sb.Append("\\scaps");
+                    if ((sp.Flags & FlagUnderlineDash) != 0) sb.Append("\\uldash");
+                    sb.Append(' ');
+                    AppendRtfText(sb, sp.Text);
+                    sb.Append('}');
+                }
+                else
+                {
+                    AppendRtfText(sb, sp.Text);
+                }
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        static void AppendRtfText(StringBuilder sb, string s)
+        {
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '{') sb.Append("\\{");
+                else if (c == '}') sb.Append("\\}");
+                else if (c == '\r') sb.Append("\\par ");
+                else if (c == '\t') sb.Append("\\tab ");
+                else if (c == '\v') sb.Append("\\line ");
+                else if (c > 127)
+                {
+                    // RTF \u takes a signed 16-bit UTF-16 code unit; '?' is the single ANSI fallback skipped under \uc1.
+                    sb.Append("\\u");
+                    sb.Append(unchecked((short)c));
+                    sb.Append('?');
+                }
+                else if (c >= 32 && c < 127) sb.Append(c);
+            }
+        }
+
+        string WriteTempRtf(string rtf)
+        {
+            if (string.IsNullOrEmpty(_rtfTempPath))
+                _rtfTempPath = Path.Combine(Path.GetTempPath(), "zinc-rtf-" + Guid.NewGuid().ToString("N") + ".rtf");
+            byte[] bytes = Encoding.ASCII.GetBytes(rtf);
+            using (var fs = new FileStream(_rtfTempPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                fs.Write(bytes, 0, bytes.Length);
+            try { File.SetAttributes(_rtfTempPath, FileAttributes.Temporary); } catch { }
+            return _rtfTempPath;
+        }
+
+        void DeleteTempRtf()
+        {
+            if (string.IsNullOrEmpty(_rtfTempPath)) return;
+            string p = _rtfTempPath;
+            _rtfTempPath = null;
+            try { if (File.Exists(p)) File.Delete(p); } catch { }
+        }
+
+        static void InsertRtfFile(object range, string path)
+        {
+            // InvokeMember without ParameterModifier passes by-value VARIANTs (VT_BSTR, DISP_E_PARAMNOTFOUND, 3x VARIANT_FALSE),
+            // avoiding VT_BYREF on ConfirmConversions which triggers Word's Convert File dialog after the June 2026 update
+            // (see Zotero's utilities.cpp:115-148).
+            range.GetType().InvokeMember(
+                "InsertFile",
+                BindingFlags.InvokeMethod,
+                null,
+                range,
+                new object[] { path, Missing.Value, false, false, false });
+        }
+
+        void SetResultRtf(object fObj, object resObj, string text, List<RunSpan> spans)
+        {
+            dynamic f = fObj;
+            dynamic res = resObj;
+            string fontName = GetRangeFontName(resObj);
+            float fontSize = GetRangeFontSize(resObj);
+            string path = WriteTempRtf(BuildRtf(spans));
+            try
+            {
+                if (WordVersion() >= 15)
+                {
+                    // Word 2013+: InsertFile on an empty field result places text outside the field. Writing two spaces,
+                    // importing over the first, and removing the second keeps everything inside the field result.
+                    res.Text = "  ";
+                    dynamic toDelete = res.Duplicate;
+                    toDelete.Collapse(0); // wdCollapseEnd
+                    dynamic ins = res.Duplicate;
+                    ins.MoveEnd(1, -1);   // wdCharacter, -1
+                    InsertRtfFile((object)ins, path);
+                    toDelete.MoveStart(1, -1);
+                    toDelete.Text = "";
+                }
+                else
+                {
+                    res.Text = "";
+                    InsertRtfFile((object)res, path);
+                }
+
+                res = f.Result;
+                int curLen = (int)res.End - (int)res.Start;
+                // Trim the trailing paragraph mark Word's InsertFile appends, when it adds one character beyond text.
+                if (curLen == text.Length + 1)
+                {
+                    dynamic tail = res.Duplicate;
+                    tail.Collapse(0);
+                    tail.MoveStart(1, -1);
+                    if ((string)tail.Text == "\r")
+                    {
+                        tail.Text = "";
+                        res = f.Result;
+                        curLen = (int)res.End - (int)res.Start;
+                    }
+                }
+                if (curLen != text.Length)
+                    throw new InvalidOperationException("RTF insert length mismatch (" + curLen + " != " + text.Length + ")");
+
+                // Restore font name/size so Word does not leave RTF's default Times New Roman 12pt on the field,
+                // and ensure any previous delayed dashed underline is cleared when none of the written runs asks for it.
+                dynamic rf = res.Font;
+                if (!string.IsNullOrEmpty(fontName)) rf.Name = fontName;
+                if (fontSize > 0 && fontSize != wdUndefined) rf.Size = fontSize;
+                if (!spans.Any(s => (s.Flags & FlagUnderlineDash) != 0) && (int)rf.Underline != wdUnderlineNone)
+                    rf.Underline = wdUnderlineNone;
+            }
+            finally
+            {
+                // Inside a batch, reuse the temp file until End(); outside a batch, remove it right away.
+                if (_depth == 0) DeleteTempRtf();
             }
         }
 
@@ -634,7 +975,7 @@ namespace ZoteroNext.Word
                 // from the field's own range, so the position is in its story (a story range is only the first of linked stories)
                 dynamic at = prev.Result.Duplicate;
                 at.SetRange(pos, pos);
-                NewField(at, code, runs);
+                NewField((object)at, code, runs);
                 return Json.Map("ok", true, "story", afterStory);
             }
             bool footnote = placement == "footnote", endnote = placement == "endnote";
@@ -679,12 +1020,12 @@ namespace ZoteroNext.Word
                     range.Collapse(1);
                 }
             }
-            dynamic f = NewField(range, code, runs);
+            dynamic f = NewField((object)range, code, runs, isBibl: kind == "bibl");
             // the bibliography's style and indents are our formatting, not the user's edit: applied with Track Changes on,
             // Word records them as tracked formatting changes, and one of those in a bibliography makes Word's list of
             // tracked changes loop without end (a refresh froze; Office.js never answers getTrackedChanges). The new
             // bibliography itself stays a tracked insertion.
-            if (kind == "bibl") Untracked((object)d, () => ApplyBibliographyFormat(f, Json.Obj(Json.Get(p, "format"))));
+            if (kind == "bibl") Untracked((object)d, () => ApplyBibliographyFormat((object)d, (object)f, Json.Obj(Json.Get(p, "format"))));
             int endPos = (int)f.Result.End + 1;
             if (kind == "bibl")
             {
@@ -697,11 +1038,12 @@ namespace ZoteroNext.Word
         }
 
         /// <summary>Create a Zotero field at a collapsed range: QUOTE field, its code replaced, the result set to the runs.</summary>
-        dynamic NewField(dynamic range, string code, object[] runs)
+        dynamic NewField(object rangeObj, string code, object[] runs, bool isBibl = false)
         {
+            dynamic range = rangeObj;
             dynamic f = range.Fields.Add(range, wdFieldEmpty, "QUOTE \"x\"", false);
             f.Code.Text = Wrap(code);
-            SetResult(f, runs);
+            SetResult((object)f, runs, isBibl: isBibl);
             return f;
         }
 
@@ -712,39 +1054,57 @@ namespace ZoteroNext.Word
         /// </summary>
         public object ConvertField(Dictionary<string, object> p)
         {
-            EnsureTrackingUnlocked();
             dynamic d = Doc;
+            if (TrackingLocked(d)) throw new InvalidOperationException(TrackingLockedMessage);
             var r = Json.Obj(Json.Get(p, "ref"));
             string target = Json.Str(p, "target");
             if (target != "inline" && target != "footnote" && target != "endnote") throw new ArgumentException("target must be inline, footnote or endnote");
             string fromStory = Json.Str(r, "story", "main");
-            dynamic f = FieldByRef(r);
-            string code = Json.Str(p, "code") ?? ((string)f.Code.Text).Trim();
+            string kind, existingCode;
+            object codeRangeObj;
+            dynamic f = FieldByRef(r, out kind, out codeRangeObj, out existingCode);
+            dynamic codeRange = codeRangeObj;
+            string code = Json.Str(p, "code") ?? existingCode.Trim();
             if (KindOf(code) != "item") throw new ArgumentException("only citations can be converted");
             string now = fromStory == "main" ? "inline" : (fromStory == "fn" ? "footnote" : "endnote");
             string targetStory = target == "inline" ? "main" : (target == "footnote" ? "fn" : "en");
             if (now == target) return Json.Map("ok", true, "story", fromStory);
+            dynamic res = f.Result;
             string text = "";
-            try { text = (string)f.Result.Text ?? ""; } catch { }
-            int fStart = (int)f.Code.Start - 1, fEnd = (int)f.Result.End + 1;
+            try { text = (string)res.Text ?? ""; } catch { }
+            int fStart = (int)codeRange.Start - 1, fEnd = (int)res.End + 1;
             int anchor;
             dynamic note = null;
             bool wholeNote = false;
             if (fromStory == "main") anchor = fStart;
             else
             {
-                // the note this field sits in, and where its reference mark is in the main text
-                dynamic coll = fromStory == "fn" ? d.Footnotes : d.Endnotes;
+                // the note this field sits in, and where its reference mark is in the main text:
+                // res.Footnotes.Item(1) / res.Endnotes.Item(1) resolves the containing note in O(1) (Zotero's field.cpp:631-644),
+                // avoiding an O(N^2) Coll.Item(i) scan per citation on note -> inline style switches.
                 anchor = -1;
-                int nn = (int)coll.Count;
-                for (int i = 1; i <= nn; i++)
+                int noteStart = 0, noteEnd = 0;
+                try
                 {
-                    dynamic nt = coll.Item(i);
-                    if (fStart >= (int)nt.Range.Start - 1 && fStart <= (int)nt.Range.End) { note = nt; anchor = (int)nt.Reference.Start; break; }
+                    dynamic nt = (fromStory == "fn" ? res.Footnotes : res.Endnotes).Item(1);
+                    dynamic nr = nt.Range;
+                    int ns = (int)nr.Start, ne = (int)nr.End;
+                    if (fStart >= ns - 1 && fStart <= ne) { note = nt; noteStart = ns; noteEnd = ne; anchor = (int)nt.Reference.Start; }
+                }
+                catch { }
+                if (anchor < 0)
+                {
+                    dynamic coll = fromStory == "fn" ? d.Footnotes : d.Endnotes;
+                    foreach (dynamic nt in coll)
+                    {
+                        dynamic nr = nt.Range;
+                        int ns = (int)nr.Start, ne = (int)nr.End;
+                        if (fStart >= ns - 1 && fStart <= ne) { note = nt; noteStart = ns; noteEnd = ne; anchor = (int)nt.Reference.Start; break; }
+                    }
                 }
                 if (anchor < 0) throw new InvalidOperationException("Could not find the note this citation is in.");
                 // a note holding only this citation (plus its leading space) goes away with it; any other text keeps the note
-                wholeNote = ((int)note.Range.End - (int)note.Range.Start) - (fEnd - fStart) <= 2;
+                wholeNote = (noteEnd - noteStart) - (fEnd - fStart) <= 2;
             }
             // the replacement is created first and the original removed only once it exists, so a failure here never loses the citation
             dynamic range = d.Range(anchor, anchor);
@@ -757,7 +1117,7 @@ namespace ZoteroNext.Word
                     range = newNote.Range;
                     range.Collapse(1);
                 }
-                NewField(range, code, new object[] { Json.Map("t", text) });
+                NewField((object)range, code, new object[] { Json.Map("t", text) });
             }
             catch
             {
@@ -802,12 +1162,25 @@ namespace ZoteroNext.Word
         /// an earlier tracked rewrite left as old + new.</summary>
         public object SetField(Dictionary<string, object> p)
         {
-            EnsureTrackingUnlocked();
-            dynamic f = FieldByRef(Json.Obj(Json.Get(p, "ref")));
+            dynamic d = Doc;
+            if (TrackingLocked(d)) throw new InvalidOperationException(TrackingLockedMessage);
+            string kind, existingCode;
+            object codeRange;
+            dynamic f = FieldByRef(Json.Obj(Json.Get(p, "ref")), out kind, out codeRange, out existingCode);
             string code = Json.Str(p, "code");
             if (code != null && KindOf(code) == null) throw new ArgumentException("not a Zotero field code");
-            Untracked((object)Doc, () => WriteField((object)f, p));
+            Untracked((object)d, () => WriteField((object)d, (object)f, p, kind, codeRange, existingCode, storyHasRevs: true));
             return Json.Map("ok", true);
+        }
+
+        sealed class FieldWrite
+        {
+            public object Field;
+            public object CodeRange;
+            public string ExistingCode;
+            public string Kind;
+            public bool StoryHasRevs;
+            public Dictionary<string, object> Item;
         }
 
         /// <summary>
@@ -819,8 +1192,10 @@ namespace ZoteroNext.Word
         /// </summary>
         public object SetFields(Dictionary<string, object> p)
         {
-            EnsureTrackingUnlocked();
+            dynamic d = Doc;
+            if (TrackingLocked(d)) throw new InvalidOperationException(TrackingLockedMessage);
             var items = Json.Arr(Json.Get(p, "items")).Select(o => Json.Obj(o)).ToList();
+            if (items.Count == 0) return Json.Map("ok", true, "count", 0);
             var wanted = new Dictionary<string, HashSet<int>>();
             foreach (var it in items)
             {
@@ -830,53 +1205,74 @@ namespace ZoteroNext.Word
                 wanted[story].Add(Json.Int(r, "idx"));
             }
             var found = new Dictionary<string, object>();
+            var storyHasRevs = new Dictionary<string, bool>();
             foreach (var kv in wanted)
             {
+                dynamic storyRange = kv.Key == "main" ? d.Content : d.StoryRanges.Item(kv.Key == "fn" ? wdFootnotesStory : wdEndnotesStory);
+                bool hasRevs = true;
+                try { hasRevs = (int)storyRange.Revisions.Count > 0; } catch { }
+                storyHasRevs[kv.Key] = hasRevs;
+                dynamic fieldsObj = kv.Key == "main" ? d.Fields : storyRange.Fields;
                 int last = kv.Value.Max(), i = 0;
-                foreach (dynamic f in StoryFields(kv.Key))
+                foreach (dynamic f in fieldsObj)
                 {
                     i++;
                     if (kv.Value.Contains(i)) found[kv.Key + "|" + i] = f;
                     if (i >= last) break;
                 }
             }
-            var todo = new List<Tuple<object, Dictionary<string, object>>>();
+            var todo = new List<FieldWrite>(items.Count);
             foreach (var it in items)
             {
                 var r = Json.Obj(Json.Get(it, "ref"));
+                string story = Json.Str(r, "story", "main");
                 object f;
-                found.TryGetValue(Json.Str(r, "story", "main") + "|" + Json.Int(r, "idx"), out f);
+                found.TryGetValue(story + "|" + Json.Int(r, "idx"), out f);
                 string code = Json.Str(it, "code");
                 if (code != null && KindOf(code) == null) throw new ArgumentException("not a Zotero field code");
-                todo.Add(Tuple.Create((object)CheckField(f, r), it));
+                string kind, existingCode;
+                object codeRange;
+                object checkedField = (object)CheckField(f, r, out kind, out codeRange, out existingCode);
+                bool hasRevs;
+                storyHasRevs.TryGetValue(story, out hasRevs);
+                todo.Add(new FieldWrite { Field = checkedField, CodeRange = codeRange, ExistingCode = existingCode, Kind = kind, StoryHasRevs = hasRevs, Item = it });
             }
-            Untracked((object)Doc, () => { foreach (var t in todo) WriteField(t.Item1, t.Item2); });
+            Untracked((object)d, () => { foreach (var t in todo) WriteField((object)d, t.Field, t.Item, t.Kind, t.CodeRange, t.ExistingCode, t.StoryHasRevs); });
             return Json.Map("ok", true, "count", todo.Count);
         }
 
         /// <summary>Write p.code and/or p.runs (+ p.format for a bibliography) into field f. Called inside Untracked.</summary>
-        void WriteField(dynamic f, Dictionary<string, object> p)
+        void WriteField(object docObj, object fObj, Dictionary<string, object> p, string fieldKind, object codeRangeObj, string existingCode, bool storyHasRevs)
         {
+            dynamic f = fObj;
+            dynamic codeRange = codeRangeObj;
             string code = Json.Str(p, "code");
+            string wrapped = code != null ? Wrap(code) : null;
+            // Skip rewriting an identical code when the story has no tracked changes (with tracked changes present, an
+            // untracked rewrite is still needed to clear a hidden tracked deletion inside the code).
+            bool writeCode = wrapped != null && (storyHasRevs || !string.Equals(existingCode, wrapped, StringComparison.Ordinal));
             var runs = Json.Arr(Json.Get(p, "runs"));
             if (runs.Length > 0)
             {
-                string src = code ?? (string)f.Code.Text;
-                if (KindOf(src) == "bibl")
+                string kind = code != null ? KindOf(code) : fieldKind;
+                if (kind == "bibl")
                 {
                     // a bibliography holding tracked formatting changes is rebuilt rather than rewritten (see RebuildBibliography)
                     bool rebuild = false;
-                    try { rebuild = BibliographyNeedsRebuild(f); }
-                    catch (Exception e) { Log.Error("could not check the bibliography for tracked formatting; rewriting it in place", e); }
+                    if (storyHasRevs)
+                    {
+                        try { rebuild = BibliographyNeedsRebuild(f); }
+                        catch (Exception e) { Log.Error("could not check the bibliography for tracked formatting; rewriting it in place", e); }
+                    }
                     if (rebuild) RebuildBibliography(f, code, runs);
-                    else { if (code != null) f.Code.Text = Wrap(code); SetResult(f, runs); }
-                    ApplyBibliographyFormat(f, Json.Obj(Json.Get(p, "format")), Json.Obj(Json.Get(p, "styleFormat")));
+                    else { if (writeCode) codeRange.Text = wrapped; SetResult(fObj, runs, isBibl: true); }
+                    ApplyBibliographyFormat(docObj, fObj, Json.Obj(Json.Get(p, "format")), Json.Obj(Json.Get(p, "styleFormat")));
                     return;
                 }
-                if (code != null) f.Code.Text = Wrap(code);
-                SetResult(f, runs);
+                if (writeCode) codeRange.Text = wrapped;
+                SetResult(fObj, runs, isBibl: false);
             }
-            else if (code != null) f.Code.Text = Wrap(code);
+            else if (writeCode) codeRange.Text = wrapped;
         }
 
         public object DeleteField(Dictionary<string, object> p)
@@ -913,16 +1309,17 @@ namespace ZoteroNext.Word
 
         const int wdStyleBibliography = -266, wdStyleTypeParagraph = 1, wdAlignTabLeft = 0, wdTabLeaderSpaces = 0;
 
-        void ApplyBibliographyFormat(dynamic f, Dictionary<string, object> fmt, Dictionary<string, object> styleFormat = null)
+        void ApplyBibliographyFormat(object docObj, object fObj, Dictionary<string, object> fmt, Dictionary<string, object> styleFormat = null)
         {
-            dynamic d = Doc;
+            dynamic d = docObj;
+            dynamic f = fObj;
             dynamic style = BibliographyStyle(d);
             if (styleFormat != null && style != null) SetBibliographyStyleFormat(style, styleFormat);
             dynamic res = f.Result;
             try { if (style != null) res.Style = style; } catch (Exception e) { Log.Error("could not give the bibliography its style", e); }
             // no direct paragraph formatting (older add-ins put a fixed hanging indent and spacing on every entry): the style's
             // format shows through, as in a document Zotero wrote
-            try { ((dynamic)f.Result).Paragraphs.Reset(); } catch { }
+            try { res.Paragraphs.Reset(); } catch { }
         }
 
         /// <summary>The document's Bibliography paragraph style, made when the template has none (as Zotero does).</summary>
@@ -1118,6 +1515,7 @@ namespace ZoteroNext.Word
         {
             dynamic d = Doc;
             string xml = Json.Str(p, "xml");
+            if (xml != null && string.Equals(xml, ReadPrefsXml(d), StringComparison.Ordinal)) return Json.Map("ok", true);
             dynamic props = d.CustomDocumentProperties;
             for (int i = 1; i < 200; i++)
             {
@@ -1134,17 +1532,73 @@ namespace ZoteroNext.Word
 
         // ---------------------------------------------------------------- batching
 
+        static int _activeBatches;
         dynamic _undo;
+        dynamic _batchView;
+        bool _restoreFieldCodes, _restoreSpell, _restoreGrammar, _restorePagination;
+        int _restoreViewType;
         int _depth;
 
-        /// <summary>Start a batch: one Undo step and no screen flicker. Calls nest; only the outermost one acts.</summary>
+        /// <summary>True while this WordDoc is inside an open Begin/End batch.</summary>
+        public bool InBatch { get { return _depth > 0; } }
+
+        /// <summary>True while any WordDoc instance in this process (sidebar or MCP) holds an open Begin/End batch.</summary>
+        public static bool AnyBatchOpen { get { return Volatile.Read(ref _activeBatches) > 0; } }
+
+        /// <summary>Start a batch: one Undo step, no screen flicker, and paused layout/proofing. Calls nest; only the outermost one acts.</summary>
         public object Begin(Dictionary<string, object> p)
         {
             if (_depth++ == 0)
             {
+                Interlocked.Increment(ref _activeBatches);
                 bool trace = Environment.GetEnvironmentVariable("ZN_HARNESS_TRACE") == "1";
                 if (trace) Log.Write("begin: screen updating off");
                 try { _app.ScreenUpdating = false; } catch { }
+
+                // Pause view/layout/proofing work while many fields are rewritten: ScreenUpdating=false stops painting but
+                // not Print Layout repagination or background spell/grammar checks. Each property is guarded so a missing
+                // window (invisible Word in tests) or protected view never breaks the batch.
+                dynamic win = null;
+                dynamic view = null;
+                try
+                {
+                    if ((int)_app.Windows.Count > 0)
+                    {
+                        win = string.IsNullOrEmpty(Target) ? _app.ActiveWindow : Doc.ActiveWindow;
+                        if (win != null) view = win.View;
+                    }
+                }
+                catch { }
+                _batchView = view;
+                if (view != null)
+                {
+                    try
+                    {
+                        if ((bool)view.ShowFieldCodes) { view.ShowFieldCodes = false; _restoreFieldCodes = true; }
+                    }
+                    catch { }
+                    try
+                    {
+                        // Switching Print Layout to Draft view kicks Selection out of footnotes, endnotes, headers,
+                        // footers, text boxes, and comments back into wdMainTextStory, so only switch from the main story.
+                        int vt = (int)view.Type;
+                        if (vt == wdPrintView && (int)win.Selection.StoryType == wdMainTextStory)
+                        {
+                            view.Type = wdNormalView;
+                            _restoreViewType = vt;
+                        }
+                    }
+                    catch { }
+                }
+                dynamic opts = null;
+                try { opts = _app.Options; } catch { }
+                if (opts != null)
+                {
+                    try { if ((bool)opts.Pagination) { opts.Pagination = false; _restorePagination = true; } } catch { }
+                    try { if ((bool)opts.CheckSpellingAsYouType) { opts.CheckSpellingAsYouType = false; _restoreSpell = true; } } catch { }
+                    try { if ((bool)opts.CheckGrammarAsYouType) { opts.CheckGrammarAsYouType = false; _restoreGrammar = true; } } catch { }
+                }
+
                 if (trace) Log.Write("begin: undo record");
                 if (Environment.GetEnvironmentVariable("ZN_NO_UNDO") != "1")
                     try { _undo = _app.UndoRecord; _undo.StartCustomRecord(Json.Str(p, "name", "Zinc")); } catch { _undo = null; }
@@ -1157,9 +1611,43 @@ namespace ZoteroNext.Word
         {
             if (_depth > 0 && --_depth == 0)
             {
-                try { if (_undo != null) _undo.EndCustomRecord(); } catch { }
-                _undo = null;
-                try { _app.ScreenUpdating = true; } catch { }
+                try
+                {
+                    dynamic undo = _undo; _undo = null;
+                    if (undo != null) { try { undo.EndCustomRecord(); } catch { } }
+
+                    bool rPag = _restorePagination; _restorePagination = false;
+                    bool rGram = _restoreGrammar; _restoreGrammar = false;
+                    bool rSpell = _restoreSpell; _restoreSpell = false;
+                    if (rPag || rGram || rSpell)
+                    {
+                        dynamic opts = null;
+                        try { opts = _app.Options; } catch { }
+                        if (opts != null)
+                        {
+                            if (rPag) { try { opts.Pagination = true; } catch { } }
+                            if (rGram) { try { opts.CheckGrammarAsYouType = true; } catch { } }
+                            if (rSpell) { try { opts.CheckSpellingAsYouType = true; } catch { } }
+                        }
+                    }
+
+                    dynamic view = _batchView; _batchView = null;
+                    int rViewType = _restoreViewType; _restoreViewType = 0;
+                    bool rCodes = _restoreFieldCodes; _restoreFieldCodes = false;
+                    if (view != null)
+                    {
+                        if (rViewType != 0) { try { view.Type = rViewType; } catch { } }
+                        if (rCodes) { try { view.ShowFieldCodes = true; } catch { } }
+                    }
+
+                    DeleteTempRtf();
+                    try { _app.ScreenUpdating = true; } catch { }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeBatches);
+                    CursorWatch.Invalidate();
+                }
             }
             return Json.Map("ok", true);
         }
