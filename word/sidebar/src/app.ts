@@ -35,11 +35,15 @@ import {
 	buildItemCode,
 	buildPrefsXml,
 	defaultPrefs,
+	isDelayedFormatted,
 	isHandEdited,
 	itemUri,
+	jsonEqual,
 	keysOfCitationItem,
+	markRunsDelayed,
 	mergeCitationData,
 	newCitationID,
+	normFieldText,
 	numericId,
 	parseFieldCode,
 	parsePrefsXml,
@@ -51,6 +55,7 @@ import {
 	styleIdToUrl,
 	styleUrlToId,
 	uriToKey,
+	wrapDelayedRtf,
 } from "./fields";
 import type { Host } from "./host";
 
@@ -135,6 +140,8 @@ export interface RefreshReport {
 	merged?: number;
 	/** hand-edited citations left alone (their text is not rewritten) */
 	kept?: number;
+	/** true when a slow automatic update (>15 s) suggests offering to turn off automatic updates for this document */
+	suggestDelayUpdates?: boolean;
 }
 
 /** A citation whose text in the document differs from what was last written there (the user typed into it). */
@@ -213,9 +220,15 @@ export interface HostInfo {
 
 const DEFAULT_STYLE = "vancouver";
 
+/** Notice written into the bibliography on the first delayed edit after the document was up to date (Zotero's wording). */
+export const DELAYED_BIBLIOGRAPHY_NOTICE = "Bibliography is not up to date. Click Refresh in Zinc to update it.";
+
+/** Elapsed time (ms) for an automatic update before suggesting turning off automatic updates (Zotero: 15 s). */
+export const DELAY_PROMPT_TIMEOUT_MS = 15_000;
+
 // ---------------------------------------------------------------- helpers
 
-/** The "citeEngine" setting ("citeproc-js" or "citeproc-rs"); anything else leaves the default. */
+/** The add-in's own "citeEngine" override ("citeproc-js" or "citeproc-rs"); anything else follows the app's setting. */
 export function citeEngineSetting(settings: Record<string, unknown> | undefined): CiteEngineName | undefined {
 	const v = settings?.citeEngine;
 	return v === "citeproc-js" || v === "citeproc-rs" ? v : undefined;
@@ -287,13 +300,27 @@ export class App {
 	private formatters = new Map<string, Promise<AppFormatter>>();
 	/** Citations are formatted by Zinc: each request goes through the host to the app's document API. */
 	readonly cite: CiteTransport;
-	/** Which of the app's engines formats this sidebar's documents (the "citeEngine" setting, else citeproc-js). */
+	/** Which of the app's engines formats this sidebar's documents: an override (tests, or the "citeEngine" setting); otherwise the app's own setting. */
 	engine: CiteEngineName | undefined;
 	/** Names this sidebar's documents in the app's sessions (one app serves every Word window). */
 	private readonly instance = Math.random().toString(36).slice(2, 10);
+	/** Documents whose bibliography has already been marked out of date since the last full refresh, mapped to the post-edit field-count signature (or null when no bibliography/signature). */
+	private delayedDirtyDocs = new Map<string, string | null>();
+	/** Documents for which the slow-update prompt has already been shown in this session. */
+	private delayPromptedDocs = new Set<string>();
+	/** Clock used to time automatic updates for the slow-update prompt (tests may override). */
+	now: () => number = () => Date.now();
+	/** Threshold (ms) after which a slow automatic update offers to turn off automatic updates (tests may override). */
+	delayPromptTimeoutMs: number = DELAY_PROMPT_TIMEOUT_MS;
+	/** Optional UI callback fired when a slow automatic update suggests turning off automatic updates. */
+	onSuggestDelayUpdates?: (docName: string) => void;
 
 	constructor(readonly host: Host) {
 		this.cite = (action, body) => host.call("cite.document", { action, body });
+	}
+
+	private docKey(st: DocState): string {
+		return st.fullName ?? st.name ?? "document";
 	}
 
 	/** `light`: skip the probe of a running zotero-next app (the agent API never needs it). */
@@ -393,14 +420,7 @@ export class App {
 	// ---- document --------------------------------------------------------------------------------------------
 
 	/** trackingLocked: Track Changes is locked (Lock Tracking), so the add-in refuses every change to the citations */
-	async docState(): Promise<{
-		hasDoc: boolean;
-		name?: string;
-		fullName?: string;
-		prefs: DocPrefs | null;
-		readOnly?: boolean;
-		trackingLocked?: boolean;
-	}> {
+	async docState(): Promise<DocState> {
 		const s = await this.host.call<{
 			hasDoc: boolean;
 			name?: string;
@@ -414,23 +434,28 @@ export class App {
 			name: s.name,
 			fullName: s.fullName,
 			prefs: parsePrefsXml(s.prefsXml),
+			prefsXml: s.prefsXml ?? null,
 			readOnly: s.readOnly,
 			trackingLocked: !!s.trackingLocked,
 		};
 	}
 
 	/**
-	 * Every Zotero field in document order. checkTracked (a refresh) also asks Word about each field's tracked changes, to
-	 * find and flag damage left by an older tracked rewrite: seconds of Word time in a document under review, so a plain
-	 * read (popup labels, edits) leaves it out.
+	 * Every Zotero field in document order. checkTracked (refreshes and edits) also asks Word about each field's tracked
+	 * changes so tracked-deleted citations are skipped and damaged codes are flagged (the add-in skips the per-field
+	 * lookups when a story has no revisions); a plain read (popup labels) leaves it out.
 	 */
 	async readFields(opts: { checkTracked?: boolean } = {}): Promise<DocField[]> {
 		const infos = await this.host.call<FieldInfo[]>("doc.fields", opts.checkTracked ? { checkTracked: true } : {});
 		return infos.map((f) => ({ ...f, parsed: parseFieldCode(f.code) }));
 	}
 
-	private async writePrefs(p: DocPrefs): Promise<void> {
-		await this.host.call("doc.setPrefs", { xml: buildPrefsXml(p) });
+	/** Write document preferences XML, skipping the Word COM call when the serialized XML is unchanged. */
+	private async writePrefs(p: DocPrefs, prevXml?: string | null): Promise<boolean> {
+		const xml = buildPrefsXml(p);
+		if (prevXml != null && xml === prevXml) return false;
+		await this.host.call("doc.setPrefs", { xml });
+		return true;
 	}
 
 	// ---- resolving cited items -------------------------------------------------------------------------------
@@ -617,15 +642,6 @@ export class App {
 		};
 	}
 
-	/** Make sure the document carries style preferences (Zotero needs them to refresh it). Returns them. */
-	private async ensurePrefs(): Promise<DocPrefs> {
-		const st = await this.docState();
-		if (st.prefs) return st.prefs;
-		const p = this.newPrefs();
-		await this.writePrefs(p);
-		return p;
-	}
-
 	/** Preferences for a document that has none: the default style, and the field type of this word processor (Word's
 	 * "Field", LibreOffice's "ReferenceMark"; host.info names it), which Zotero checks before it touches the document. */
 	private newPrefs(): DocPrefs {
@@ -660,36 +676,130 @@ export class App {
 		return { runs, plain: runsToPlain(runs), rtf: runsToRtf(runs), noteIndex };
 	}
 
+	/**
+	 * Load one citation field for delayed edit/split without scanning the whole document when possible:
+	 * uses caller-supplied code first, then O(1) doc.cursor if the cursor sits on `ref`, and falls back to readFields().
+	 */
+	private async readSingleCitation(
+		ref: { story: string; idx: number },
+		citationID: string,
+		hint?: { code?: string; text?: string; needText?: boolean },
+	): Promise<{ data: CitationData; text: string; fields?: DocField[] }> {
+		const parseChecked = (code: string): CitationData => {
+			const parsed = parseFieldCode(code);
+			if (!parsed || parsed.kind !== "item" || parsed.data.citationID !== citationID)
+				throw new Error("The document changed under the sidebar. Refresh and try again.");
+			return parsed.data;
+		};
+		if (hint?.code && (!hint.needText || hint.text !== undefined)) {
+			return { data: parseChecked(hint.code), text: hint.text ?? "" };
+		}
+		const c = await this.host.call<any>("doc.cursor").catch(() => null);
+		if (c?.inField && c.kind === "item" && c.ref?.story === ref.story && c.ref?.idx === ref.idx && typeof c.code === "string") {
+			return { data: parseChecked(c.code), text: String(c.text ?? "") };
+		}
+		const fields = await this.readFields({ checkTracked: true });
+		const cur = fields.find((f) => f.story === ref.story && f.idx === ref.idx);
+		if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
+			throw new Error("The document changed under the sidebar. Refresh and try again.");
+		return { data: cur.parsed.data, text: cur.text, fields };
+	}
+
+	private async docFieldsSignature(): Promise<string | null> {
+		const s = await this.host.call<{ fields?: string }>("doc.signature").catch(() => null);
+		return typeof s?.fields === "string" ? s.fields : null;
+	}
+
+	/** Drop a cached delayed-dirty mark if Word's field counts changed externally (e.g. Ctrl+Z undid the first delayed edit and its bibliography notice). */
+	private async checkDelayedDirtyBeforeEdit(st: DocState): Promise<void> {
+		const key = this.docKey(st);
+		const prev = this.delayedDirtyDocs.get(key);
+		if (prev == null) return;
+		const cur = await this.docFieldsSignature();
+		if (cur !== null && cur !== prev) this.delayedDirtyDocs.delete(key);
+	}
+
+	/**
+	 * Record that a delayed edit made the document out of date. On the first delayed edit after the document was up to
+	 * date, replace any bibliography field's text with Zotero's out-of-date notice so the user is not misled; subsequent
+	 * delayed edits skip scanning and touch nothing else. Returns how many bibliography fields were updated.
+	 */
+	private async markDelayedEdit(
+		st: DocState,
+		prefs: DocPrefs,
+		opts: { knownFields?: DocField[]; fieldsChanged?: boolean } = {},
+	): Promise<number> {
+		const key = this.docKey(st);
+		if (this.delayedDirtyDocs.has(key)) {
+			if (opts.fieldsChanged && this.delayedDirtyDocs.get(key) !== null) {
+				this.delayedDirtyDocs.set(key, await this.docFieldsSignature());
+			}
+			return 0;
+		}
+		if (!prefs.hasBibliography && !opts.knownFields) {
+			this.delayedDirtyDocs.set(key, null);
+			return 0;
+		}
+		const fields = opts.knownFields ?? (await this.readFields({ checkTracked: true }));
+		const bibls = fields.filter((f) => f.kind === "bibl");
+		const writes: Record<string, unknown>[] = [];
+		for (const b of bibls) {
+			if (normFieldText(b.text) === normFieldText(DELAYED_BIBLIOGRAPHY_NOTICE)) continue;
+			writes.push({
+				ref: { story: b.story, idx: b.idx, kind: "bibl" },
+				runs: [{ t: DELAYED_BIBLIOGRAPHY_NOTICE }],
+			});
+		}
+		if (writes.length === 1) await this.host.call("doc.set", writes[0]!);
+		else if (writes.length > 1) await this.host.call("doc.setMany", { items: writes });
+		this.delayedDirtyDocs.set(key, bibls.length > 0 ? await this.docFieldsSignature() : null);
+		return writes.length;
+	}
+
 	/** Insert a citation at the cursor, then format the whole document (or only the new citation when automatic updates are off). */
 	async insertCitation(picks: Pick[], opts: InsertOptions = {}): Promise<RefreshReport> {
 		if (picks.length === 0) throw new Error("Pick at least one item.");
-		const prefs = await this.ensurePrefs();
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		let prefsDirty = !st.prefs;
 		const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
 		const note = f.style.xclass === "note";
 		if (note && prefs.noteType === 0) {
 			prefs.noteType = 1;
-			await this.writePrefs(prefs);
+			prefsDirty = true;
 		}
 		const placement = note ? (prefs.noteType === 2 ? "endnote" : "footnote") : "inline";
-		const data = this.citationDataFromPicks(picks, opts.citationID ?? newCitationID());
+		const citationID = opts.citationID ?? newCitationID();
+		const data = this.citationDataFromPicks(picks, citationID);
 		const where = opts.at === undefined ? {} : { at: { pos: opts.at } };
 		await this.beginEdit({ name: "Insert citation" });
 		try {
 			if (prefs.delayCitationUpdates) {
 				const p = await this.previewCitation(data, f);
-				data.properties = { ...data.properties, formattedCitation: p.rtf, plainCitation: p.plain, noteIndex: p.noteIndex };
-				await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), runs: p.runs, placement, ...where });
+				data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain, noteIndex: p.noteIndex };
+				await this.checkDelayedDirtyBeforeEdit(st);
+				await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), runs: markRunsDelayed(p.runs), placement, ...where });
+				if (prefsDirty) await this.writePrefs(prefs, st.prefsXml);
+				const bibNotice = await this.markDelayedEdit(st, prefs, { fieldsChanged: true });
 				return {
 					citations: 1,
-					updated: 1,
-					bibliographies: 0,
+					updated: 1 + bibNotice,
+					bibliographies: bibNotice,
 					missing: [],
 					style: styleUrlToId(prefs.styleId),
-					changed: ["item#new:preview"],
+					changed: ["item#new:preview", ...(bibNotice ? ["bibl:notice"] : [])],
 				};
 			}
+			const startedAt = this.now();
 			await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), text: "…", placement, ...where });
-			return await this.refreshAll();
+			return await this.refreshAllInternal({
+				mode: "edit",
+				state: st,
+				prefs,
+				prefsDirty,
+				touchedIds: new Set([citationID]),
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -700,36 +810,69 @@ export class App {
 	 * automatic updates are off). Like Zotero's prepareForEditing the custom text and the item order are kept while the
 	 * cached text and the keep-my-edits flag are dropped.
 	 */
-	async updateCitation(ref: { story: string; idx: number }, citationID: string, picks: Pick[]): Promise<RefreshReport> {
+	async updateCitation(
+		ref: { story: string; idx: number },
+		citationID: string,
+		picks: Pick[],
+		opts: { code?: string } = {},
+	): Promise<RefreshReport> {
 		if (picks.length === 0) throw new Error("A citation needs at least one item (use Delete to remove it).");
-		const cur = (await this.readFields()).find((f) => f.story === ref.story && f.idx === ref.idx);
-		if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
-			throw new Error("The document changed under the sidebar. Refresh and try again.");
-		const old = cur.parsed.data.properties;
-		const data = this.citationDataFromPicks(picks, citationID, old.noteIndex ?? 0, prepareForEditing(old));
-		await this.beginEdit({ name: "Edit citation" });
-		try {
-			const prefs = await this.ensurePrefs();
-			if (prefs.delayCitationUpdates) {
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		const prefsDirty = !st.prefs;
+		if (prefs.delayCitationUpdates) {
+			const { data: origData, fields: fallbackFields } = await this.readSingleCitation(ref, citationID, { code: opts.code });
+			const old = origData.properties;
+			const data = this.citationDataFromPicks(picks, citationID, old.noteIndex ?? 0, prepareForEditing(old));
+			await this.beginEdit({ name: "Edit citation" });
+			try {
+				if (prefsDirty) await this.writePrefs(prefs, st.prefsXml);
 				const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
 				const p = await this.previewCitation(data, f);
-				data.properties = { ...data.properties, formattedCitation: p.rtf, plainCitation: p.plain };
+				data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain };
+				await this.checkDelayedDirtyBeforeEdit(st);
 				await this.host.call("doc.set", {
 					ref: { ...ref, kind: "item", cid: citationID },
 					code: buildItemCode(data),
-					runs: p.runs,
+					runs: markRunsDelayed(p.runs),
 				});
+				const bibNotice = await this.markDelayedEdit(st, prefs, { knownFields: fallbackFields });
 				return {
 					citations: 1,
-					updated: 1,
-					bibliographies: 0,
+					updated: 1 + bibNotice,
+					bibliographies: bibNotice,
 					missing: [],
 					style: styleUrlToId(prefs.styleId),
-					changed: ["item#" + ref.idx + ":preview"],
+					changed: ["item#" + ref.idx + ":preview", ...(bibNotice ? ["bibl:notice"] : [])],
 				};
+			} finally {
+				await this.host.call("doc.end");
 			}
-			await this.host.call("doc.set", { ref: { ...ref, kind: "item", cid: citationID }, code: buildItemCode(data) });
-			return await this.refreshAll();
+		}
+		const startedAt = this.now();
+		const fields = await this.readFields({ checkTracked: true });
+		const curIdx = fields.findIndex((f) => f.story === ref.story && f.idx === ref.idx);
+		const cur = curIdx >= 0 ? fields[curIdx] : undefined;
+		if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
+			throw new Error("The document changed under the sidebar. Refresh and try again.");
+		const origData = cur.parsed.data;
+		const old = origData.properties;
+		const data = this.citationDataFromPicks(picks, citationID, old.noteIndex ?? 0, prepareForEditing(old));
+		await this.beginEdit({ name: "Edit citation" });
+		try {
+			// patch the edited citation in memory so refreshAllInternal formats and writes it in one doc.setMany without a second scan or double write
+			const patched: DocField = { ...cur, parsed: { kind: "item", data } };
+			const nextFields = fields.slice();
+			nextFields[curIdx] = patched;
+			return await this.refreshAllInternal({
+				mode: "edit",
+				fields: nextFields,
+				state: st,
+				prefs,
+				prefsDirty,
+				origItemData: new Map([[patched, origData]]),
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -739,33 +882,68 @@ export class App {
 	async splitCitation(
 		ref: { story: string; idx: number },
 		citationID: string,
-		opts: { allowProtected?: boolean } = {},
+		opts: { allowProtected?: boolean; code?: string; text?: string } = {},
 	): Promise<RefreshReport> {
-		const cur = (await this.readFields()).find((f) => f.story === ref.story && f.idx === ref.idx);
-		if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
-			throw new Error("The document changed under the sidebar. Refresh and try again.");
-		if (cur.parsed.data.citationItems.length < 2) throw new Error("This citation has only one item.");
-		const pr = cur.parsed.data.properties;
-		if (!opts.allowProtected && (pr.custom || pr.dontUpdate || isHandEdited(pr, cur.text))) {
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		const prefsDirty = !st.prefs;
+		let curData: CitationData;
+		let visibleText: string;
+		let startedAt: number | undefined;
+		if (prefs.delayCitationUpdates) {
+			const hit = await this.readSingleCitation(ref, citationID, { code: opts.code, text: opts.text, needText: !opts.allowProtected });
+			curData = hit.data;
+			visibleText = hit.text;
+		} else {
+			startedAt = this.now();
+			const cur = (await this.readFields({ checkTracked: true })).find((f) => f.story === ref.story && f.idx === ref.idx);
+			if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
+				throw new Error("The document changed under the sidebar. Refresh and try again.");
+			curData = cur.parsed.data;
+			visibleText = cur.text;
+		}
+		if (curData.citationItems.length < 2) throw new Error("This citation has only one item.");
+		const pr = curData.properties;
+		if (!opts.allowProtected && (pr.custom || pr.dontUpdate || isHandEdited(pr, visibleText))) {
 			throw new Error("This citation has custom or hand-edited text that a split would replace. Confirm the split first.");
 		}
-		const parts = splitCitationData(cur.parsed.data);
+		const parts = splitCitationData(curData);
+		let delayedRuns: Run[][] | null = null;
+		if (prefs.delayCitationUpdates) {
+			const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
+			delayedRuns = [];
+			for (const part of parts) {
+				const p = await this.previewCitation(part, f);
+				part.properties = {
+					...part.properties,
+					formattedCitation: wrapDelayedRtf(p.rtf),
+					plainCitation: p.plain,
+					noteIndex: part.properties.noteIndex ?? p.noteIndex,
+				};
+				delayedRuns.push(markRunsDelayed(p.runs));
+			}
+		}
 		await this.beginEdit({ name: "Split citation" });
 		try {
 			// the new fields are inserted first and the original is rewritten last, so until the very end the original is intact
 			let inserted = 0;
 			try {
+				if (prefs.delayCitationUpdates) await this.checkDelayedDirtyBeforeEdit(st);
 				// each new field goes straight after the original, last item first, so they end up in the original order
 				for (let i = parts.length - 1; i >= 1; i--) {
 					await this.host.call("doc.insert", {
 						kind: "item",
 						code: buildItemCode(parts[i]!),
-						text: "…",
+						...(delayedRuns ? { runs: delayedRuns[i]! } : { text: "…" }),
 						after: { story: ref.story, idx: ref.idx },
 					});
 					inserted++;
 				}
-				await this.host.call("doc.set", { ref: { ...ref, kind: "item", cid: citationID }, code: buildItemCode(parts[0]!) });
+				await this.host.call("doc.set", {
+					ref: { ...ref, kind: "item", cid: citationID },
+					code: buildItemCode(parts[0]!),
+					...(delayedRuns ? { runs: delayedRuns[0]! } : {}),
+				});
 			} catch (e) {
 				const why = e instanceof Error ? e.message : String(e);
 				try {
@@ -777,7 +955,26 @@ export class App {
 				}
 				throw new Error(`The split failed (${why}). The original citation is unchanged.`);
 			}
-			return await this.refreshAll();
+			if (prefs.delayCitationUpdates) {
+				if (prefsDirty) await this.writePrefs(prefs, st.prefsXml);
+				const bibNotice = await this.markDelayedEdit(st, prefs, { fieldsChanged: true });
+				return {
+					citations: parts.length,
+					updated: parts.length + bibNotice,
+					bibliographies: bibNotice,
+					missing: [],
+					style: styleUrlToId(prefs.styleId),
+					changed: [...parts.map((_, i) => `item#split${i}:preview`), ...(bibNotice ? ["bibl:notice"] : [])],
+				};
+			}
+			return await this.refreshAllInternal({
+				mode: "edit",
+				state: st,
+				prefs,
+				prefsDirty,
+				touchedIds: new Set(parts.map((p) => p.citationID)),
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -787,7 +984,7 @@ export class App {
 	private async removeInsertedParts(ref: { story: string; idx: number }, made: CitationData[]): Promise<void> {
 		if (!made.length) return;
 		const ids = new Set(made.map((m) => m.citationID));
-		const doomed = (await this.readFields()).filter(
+		const doomed = (await this.readFields({ checkTracked: true })).filter(
 			(f) => f.story === ref.story && f.parsed?.kind === "item" && ids.has(f.parsed.data.citationID),
 		);
 		doomed.sort((a, b) => b.idx - a.idx);
@@ -852,7 +1049,7 @@ export class App {
 							ref: { story: first.story, idx: first.idx, kind: "item", cid: first.parsed.data.citationID },
 							code: first.code,
 						})
-						.catch(() => {});
+						.catch(() => { });
 				throw new Error(
 					`Merging adjacent citations failed (${e instanceof Error ? e.message : String(e)}); the citations were left as they were. Ctrl+Z in Word undoes anything partial.`,
 				);
@@ -865,7 +1062,7 @@ export class App {
 
 	/** Unlink every Zotero field (citations and bibliographies): the visible text stays, the codes go. Preferences are kept. */
 	async unlinkCitations(): Promise<{ unlinked: number }> {
-		const fields = await this.readFields();
+		const fields = await this.readFields({ checkTracked: true });
 		if (!fields.length) return { unlinked: 0 };
 		await this.beginEdit({ name: "Unlink citations" });
 		try {
@@ -886,11 +1083,18 @@ export class App {
 	 * dontUpdate and bibliographies are left alone. The caller refreshes afterwards. Returns how many were moved.
 	 */
 	async convertCitations(target: "inline" | "footnote" | "endnote"): Promise<number> {
+		return (await this.convertCitationsInternal(target)).converted;
+	}
+
+	private async convertCitationsInternal(
+		target: "inline" | "footnote" | "endnote",
+	): Promise<{ converted: number; fields: DocField[] }> {
 		const want = target === "inline" ? "main" : target === "footnote" ? "fn" : "en";
-		const todo = (await this.readFields()).filter(
+		const fields = await this.readFields({ checkTracked: true });
+		const todo = fields.filter(
 			(f) => f.parsed?.kind === "item" && f.story !== want && !f.parsed.data.properties.dontUpdate,
 		);
-		if (!todo.length) return 0;
+		if (!todo.length) return { converted: 0, fields };
 		await this.beginEdit({ name: "Convert citations" });
 		try {
 			// last first: converting a citation only renumbers fields after it, never the ones still waiting
@@ -910,14 +1114,30 @@ export class App {
 		} finally {
 			await this.host.call("doc.end");
 		}
-		return todo.length;
+		return { converted: todo.length, fields };
 	}
 
 	async deleteCitation(ref: { story: string; idx: number }, citationID: string): Promise<RefreshReport> {
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
 		await this.beginEdit({ name: "Delete citation" });
 		try {
+			if (prefs.delayCitationUpdates) {
+				await this.checkDelayedDirtyBeforeEdit(st);
+				await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
+				const bibNotice = await this.markDelayedEdit(st, prefs, { fieldsChanged: true });
+				return {
+					citations: 0,
+					updated: bibNotice,
+					bibliographies: bibNotice,
+					missing: [],
+					style: styleUrlToId(prefs.styleId),
+					changed: ["item#" + ref.idx + ":delete", ...(bibNotice ? ["bibl:notice"] : [])],
+				};
+			}
+			const startedAt = this.now();
 			await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
-			return await this.refreshAll();
+			return await this.refreshAllInternal({ mode: "edit", state: st, prefs, startedAt });
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -925,8 +1145,12 @@ export class App {
 
 	/** Insert the bibliography at the cursor (or refresh it when the document already has one). */
 	async insertBibliography(opts: { at?: number } = {}): Promise<RefreshReport> {
-		const fields = await this.readFields();
-		const prefs = await this.ensurePrefs();
+		const startedAt = this.now();
+		const fields = await this.readFields({ checkTracked: true });
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		const prefsDirty = !st.prefs;
+		const mode = prefs.delayCitationUpdates ? "refresh" : "edit";
 		if (!fields.some((f) => f.kind === "bibl")) {
 			await this.beginEdit({ name: "Insert bibliography" });
 			try {
@@ -937,18 +1161,25 @@ export class App {
 					...(opts.at === undefined ? {} : { at: { pos: opts.at } }),
 				});
 				prefs.hasBibliography = true;
-				await this.writePrefs(prefs);
-				return await this.refreshAll();
+				return await this.refreshAllInternal({
+					mode,
+					state: st,
+					prefs,
+					prefsDirty: true,
+					forceBib: true,
+					startedAt,
+				});
 			} finally {
 				await this.host.call("doc.end");
 			}
 		}
-		return this.refreshAll();
+		return this.refreshAllInternal({ mode, fields, state: st, prefs, prefsDirty, startedAt });
 	}
 
 	/** Change the document's citation style and/or locale and reformat everything. */
 	async setStyle(styleId: string, locale: string): Promise<RefreshReport> {
-		const prefs = await this.ensurePrefs(); // read from the document each time, so a failed change is not remembered here
+		const st = await this.docState(); // read from the document each time, so a failed change is not remembered here
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
 		const wasNote = prefs.noteType !== 0;
 		prefs.styleId = styleIdToUrl(styleId);
 		prefs.locale = locale;
@@ -957,15 +1188,27 @@ export class App {
 		const f = await this.formatter(styleId, locale);
 		const isNote = f.style.xclass === "note";
 		prefs.noteType = isNote ? prefs.noteType || 1 : 0;
+		const startedAt = this.now();
 		await this.beginEdit({ name: "Change citation style" });
 		try {
 			// switching between an in-text and a note style moves the existing citations into / out of the notes. Only then: within
 			// a class a citation stays where the user put it (an in-text citation inside their own footnote). The preferences are
 			// written after the move, in the same edit: a move that fails leaves the old class in the document, so asking again
 			// sees the change of class again and moves what is left.
-			if (wasNote !== isNote) await this.convertCitations(!isNote ? "inline" : prefs.noteType === 2 ? "endnote" : "footnote");
-			await this.writePrefs(prefs);
-			return await this.refreshAll();
+			let fields: DocField[] | undefined;
+			if (wasNote !== isNote) {
+				const conv = await this.convertCitationsInternal(!isNote ? "inline" : prefs.noteType === 2 ? "endnote" : "footnote");
+				if (conv.converted === 0) fields = conv.fields;
+			}
+			return await this.refreshAllInternal({
+				mode: "style",
+				fields,
+				state: st,
+				prefs,
+				prefsDirty: true,
+				forceBib: true,
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -973,15 +1216,23 @@ export class App {
 
 	/** Footnotes or endnotes for a note style: existing citations are converted, then everything is reformatted. In-text styles ignore it. */
 	async setNoteType(noteType: 1 | 2): Promise<RefreshReport | null> {
-		const prefs = await this.ensurePrefs();
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
 		const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
 		if (f.style.xclass !== "note") return null;
 		prefs.noteType = noteType;
+		const startedAt = this.now();
 		await this.beginEdit({ name: "Change note type" });
 		try {
-			await this.convertCitations(noteType === 2 ? "endnote" : "footnote");
-			await this.writePrefs(prefs);
-			return await this.refreshAll();
+			const conv = await this.convertCitationsInternal(noteType === 2 ? "endnote" : "footnote");
+			return await this.refreshAllInternal({
+				mode: "style",
+				fields: conv.converted === 0 ? conv.fields : undefined,
+				state: st,
+				prefs,
+				prefsDirty: true,
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -989,9 +1240,27 @@ export class App {
 
 	/** "Automatically update citations": off means a new or edited citation is formatted on its own and only Refresh updates the rest. */
 	async setAutoUpdate(auto: boolean): Promise<void> {
-		const prefs = await this.ensurePrefs();
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		if (st.prefs && prefs.delayCitationUpdates === !auto) return;
 		prefs.delayCitationUpdates = !auto;
-		await this.writePrefs(prefs);
+		await this.writePrefs(prefs, st.prefsXml);
+	}
+
+	/**
+	 * Apply the user's answer to the slow-update prompt (>15 s):
+	 * - "yes": turn off automatic updates for this document and don't ask again;
+	 * - "no": keep automatic updates on and don't ask again in this session;
+	 * - "dontAsk": keep automatic updates on and record dontAskDelayCitationUpdates in the document preferences.
+	 */
+	async respondDelayPrompt(choice: "yes" | "no" | "dontAsk"): Promise<void> {
+		const st = await this.docState();
+		this.delayPromptedDocs.add(this.docKey(st));
+		if (choice === "no") return;
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		if (choice === "yes") prefs.delayCitationUpdates = true;
+		prefs.dontAskDelayCitationUpdates = true;
+		await this.writePrefs(prefs, st.prefsXml);
 	}
 
 	/**
@@ -999,12 +1268,14 @@ export class App {
 	 * only reads it): read the fields, resolve the cited items, build the citation list in document order and format it.
 	 * `probes` appends one synthetic one-item citation per distinct cited item after the real ones (see docLabels).
 	 */
-	private async formatDocument(opts: { probes?: boolean; wantBib?: boolean; fields?: DocField[] } = {}): Promise<DocFormat> {
-		const fields = opts.fields ?? (await this.readFields());
+	private async formatDocument(
+		opts: { probes?: boolean; wantBib?: boolean; fields?: DocField[]; state?: DocState; prefs?: DocPrefs; sessionSuffix?: string } = {},
+	): Promise<DocFormat> {
+		const fields = opts.fields ?? (await this.readFields({ checkTracked: true }));
 		const items = fields.filter((f): f is DocField & { parsed: { kind: "item"; data: CitationData } } => f.parsed?.kind === "item");
 		const bibls = fields.filter((f): f is DocField & { parsed: { kind: "bibl"; data: BibliographyData } } => f.parsed?.kind === "bibl");
-		const st = await this.docState();
-		let prefs = st.prefs;
+		const st = opts.state ?? (await this.docState());
+		let prefs = opts.prefs ?? (st.prefs ? structuredClone(st.prefs) : null);
 		const missing: string[] = [];
 		if (!prefs) prefs = this.newPrefs();
 		const styleId = styleUrlToId(prefs.styleId);
@@ -1023,7 +1294,7 @@ export class App {
 			cslUris: new Map<string, string[]>(),
 			uncitedIds: new Set<string>(),
 		};
-		if (items.length === 0 && bibls.length === 0) return { ...base, fmt: null, out: null };
+		if (items.length === 0 && bibls.length === 0) return { ...base, docId: null, fmt: null, out: null };
 		const fmt = await this.formatter(styleId, prefs.locale);
 
 		// uncited items listed in the bibliography field(s)
@@ -1116,14 +1387,15 @@ export class App {
 				if (id && runs.length) custom.set(id, runs);
 			}
 		}
-		// the app keeps the document's engine between refreshes, so the next one sends only what changed. The probe pass of
-		// the popup labels is a document of its own, so it does not upset the real one's session.
-		const docId = `${this.instance}:${st.fullName ?? st.name ?? "document"}${opts.probes ? "#labels" : ""}`;
+		// the app keeps the document's engine between refreshes, so the next one sends only what changed. Read-only passes
+		// (popup labels, bibliography editor) use a suffix of their own so they do not advance the live document's session.
+		const suffix = opts.sessionSuffix ?? (opts.probes ? "#labels" : "");
+		const docId = `${this.instance}:${st.fullName ?? st.name ?? "document"}${suffix}`;
 		const out = await fmt.formatDocument(docId, docCitations, cslById, uncitedIds, opts.wantBib ?? bibls.length > 0, {
 			omitted,
 			custom,
 		});
-		return { ...base, resolved, docCitations, engineIds, probeIds, fmt, out, cslUris, uncitedIds: new Set(uncitedIds) };
+		return { ...base, docId, resolved, docCitations, engineIds, probeIds, fmt, out, cslUris, uncitedIds: new Set(uncitedIds) };
 	}
 
 	/** Start one undoable edit of the document (doc.begin); the cached popup labels no longer hold once it changes. */
@@ -1165,7 +1437,7 @@ export class App {
 			c.sig = sig;
 			return c.labels;
 		}
-		const labels = this.computeLabels(fields); // the fields just read: reading them again costs Word as much again
+		const labels = this.computeLabels(fields, st); // the fields and state just read: reading them again costs Word as much again
 		this.labelCache = { key, sig, at: now, labels };
 		labels.catch(() => {
 			if (this.labelCache?.labels === labels) this.labelCache = null;
@@ -1173,8 +1445,8 @@ export class App {
 		return labels;
 	}
 
-	private async computeLabels(fields: DocField[]): Promise<Map<string, string>> {
-		const d = await this.formatDocument({ probes: true, wantBib: false, fields });
+	private async computeLabels(fields: DocField[], state: DocState): Promise<Map<string, string>> {
+		const d = await this.formatDocument({ probes: true, wantBib: false, fields, state });
 		const labels = new Map<string, string>();
 		if (!d.out) return labels;
 		for (const [id, pid] of d.probeIds) {
@@ -1187,12 +1459,21 @@ export class App {
 
 	/** Re-read every Zotero field, re-resolve the items from the library, reformat the whole document and rewrite what changed. */
 	async refreshAll(opts: RefreshOptions = {}): Promise<RefreshReport> {
-		// one field read for the whole refresh (each costs Word a few calls per field), unless a merge changed the fields
-		let fields = await this.readFields({ checkTracked: true });
+		return this.refreshAllInternal(opts);
+	}
+
+	private async refreshAllInternal(opts: InternalRefreshOptions = {}): Promise<RefreshReport> {
+		const startedAt = opts.startedAt ?? this.now();
+		let pausedMs = 0;
+		const mode = opts.mode ?? "refresh";
+		// one field read for the whole refresh (each costs Word a few calls per field), unless a merge changed the fields.
+		// Always check tracked changes so fields deleted under Track Changes are excluded (Word skips lookups when a story has no revisions).
+		let fields = opts.fields ?? (await this.readFields({ checkTracked: true }));
 		const merged = opts.merge ? await this.mergeAdjacent(fields) : 0;
 		if (merged) fields = await this.readFields({ checkTracked: true });
-		const d = await this.formatDocument({ fields });
+		const d = await this.formatDocument({ fields, state: opts.state, prefs: opts.prefs });
 		const { items, bibls, st, prefs, resolved, docCitations, engineIds, out } = d;
+		const docKey = this.docKey(st);
 		const report: RefreshReport = {
 			citations: items.length,
 			updated: 0,
@@ -1203,113 +1484,217 @@ export class App {
 			merged,
 			kept: 0,
 		};
-		if (!out) return report;
+		if (!out) {
+			// e.g. setStyle on an empty document: still persist the updated preferences once
+			if (opts.prefsDirty) await this.writePrefs(prefs, st.prefsXml);
+			this.delayedDirtyDocs.delete(docKey);
+			return report;
+		}
 
-		// citations whose text the user typed into: never overwritten silently
-		const edited = items.filter((f) => !f.parsed.data.properties.dontUpdate && isHandEdited(f.parsed.data.properties, f.text));
-		let choice: ModifiedChoice = "keep";
-		if (edited.length) {
-			const on = opts.onModified ?? "keep";
-			choice =
-				typeof on === "function"
-					? await on(
+		let applied = false;
+		try {
+			// citations whose text the user typed into: never overwritten silently.
+			// In "edit" mode (Zotero's FORCE_CITATIONS_FALSE), untouched citations are not rewritten so they are not flagged either.
+			const changedIds = out.changedIds ?? null;
+			const origItemData = opts.origItemData;
+			const touchedIds = opts.touchedIds;
+			const edited = items.filter((f, idx) => {
+				if (f.parsed.data.properties.dontUpdate) return false;
+				if (mode === "edit" && changedIds !== null) {
+					const eid = engineIds[idx]!;
+					const touched = !!touchedIds?.has(f.parsed.data.citationID) || !!origItemData?.has(f);
+					if (
+						!changedIds.has(eid) &&
+						!touched &&
+						!f.tracked &&
+						!!f.parsed.data.properties.formattedCitation &&
+						!isDelayedFormatted(f.parsed.data.properties.formattedCitation)
+					)
+						return false;
+				}
+				return isHandEdited(f.parsed.data.properties, f.text);
+			});
+			let choice: ModifiedChoice = "keep";
+			if (edited.length) {
+				const on = opts.onModified ?? "keep";
+				if (typeof on === "function") {
+					const p0 = this.now();
+					try {
+						choice = await on(
 							edited.map((f) => ({
 								ref: { story: f.story, idx: f.idx },
 								citationID: f.parsed.data.citationID,
 								was: f.parsed.data.properties.plainCitation ?? "",
 								now: f.text,
 							})),
-						)
-					: on;
-		}
-		const editedSet = new Set(edited);
-
-		await this.beginEdit({ name: "Refresh citations" });
-		try {
-			const writes: Record<string, unknown>[] = [];
-			let n = 0;
-			for (const f of items) {
-				const o = out.citations.get(engineIds[n]!);
-				const dc = docCitations[n]!;
-				n++;
-				if (!o) continue;
-				const keepEdit = editedSet.has(f) && choice === "keep";
-				// hand-edited text stays as it is; the citation still took part in numbering above
-				const frozen = !!f.parsed.data.properties.dontUpdate || keepEdit;
-				const custom = f.parsed.data.properties.custom;
-				const shown = custom ? richToRuns(custom) : o.runs;
-				const data = structuredClone(f.parsed.data) as CitationData;
-				if (frozen) {
-					data.properties = { ...data.properties, noteIndex: dc.noteIndex, dontUpdate: true };
-					if (keepEdit) report.kept = (report.kept ?? 0) + 1;
+						);
+					} finally {
+						pausedMs += this.now() - p0;
+					}
 				} else {
-					data.properties = {
-						...data.properties,
-						formattedCitation: custom ? runsToRtf(shown) : o.rtf,
-						plainCitation: custom ? runsToPlain(shown) : o.plain,
-						noteIndex: dc.noteIndex,
-					};
+					choice = on;
 				}
-				data.schema ??= CITATION_SCHEMA;
-				for (const ci of data.citationItems) {
-					const orig = f.parsed.data.citationItems[data.citationItems.indexOf(ci)]!;
-					const r = resolved.get(orig);
-					if (r?.inLibrary && r.key) {
-						const nid = typeof ci.id === "number" ? ci.id : numericId(r.key);
-						ci.id = nid;
-						ci.itemData = { ...r.csl, id: nid };
-						if (r.replacedFrom) ci.uris = [this.uriForItem(r.key, r.groupId)];
+			}
+			const editedSet = new Set(edited);
+
+			await this.beginEdit({ name: "Refresh citations" });
+			try {
+				const writes: Record<string, unknown>[] = [];
+				const forceResetText = mode === "style";
+				let n = 0;
+				for (const f of items) {
+					const eid = engineIds[n]!;
+					const o = out.citations.get(eid);
+					const dc = docCitations[n]!;
+					n++;
+					if (!o) continue;
+
+					const curData = f.parsed.data;
+					const origData = origItemData?.get(f) ?? curData;
+					const origProps = origData.properties;
+					const isTouched = !!touchedIds?.has(curData.citationID) || !!origItemData?.has(f);
+					const wasDelayed = isDelayedFormatted(origProps.formattedCitation);
+
+					// Stage 1 (FORCE_CITATIONS_FALSE): on an incremental session update during insert/edit/delete,
+					// skip untouched citations whose formatted text, noteIndex and URIs did not change.
+					if (mode === "edit" && changedIds !== null && !changedIds.has(eid) && !isTouched && !f.tracked && !wasDelayed) {
+						const uriReplaced = curData.citationItems.some((ci) => !!resolved.get(ci)?.replacedFrom);
+						if (!uriReplaced && origProps.noteIndex === dc.noteIndex && !!origProps.formattedCitation) continue;
+					}
+
+					const keepEdit = editedSet.has(f) && choice === "keep";
+					// hand-edited text stays as it is; the citation still took part in numbering above
+					const frozen = !!curData.properties.dontUpdate || keepEdit;
+					const custom = curData.properties.custom;
+					const shown = custom ? richToRuns(custom) : o.runs;
+					const wantRtf = custom ? runsToRtf(shown) : o.rtf;
+					const wantPlain = custom ? runsToPlain(shown) : o.plain;
+					const textChanged = !frozen && (origProps.formattedCitation !== wantRtf || normFieldText(f.text) !== normFieldText(wantPlain));
+					const wasFrozen = !!origProps.dontUpdate;
+
+					// Cold-session Stage 1 (FORCE_CITATIONS_FALSE when no prior formatter session existed, e.g. first
+					// insert into an opened Zotero document): skip untouched citations whose visible citation, noteIndex,
+					// hand-edit state and URIs are unchanged, without rewriting their embedded itemData.
+					if (mode === "edit" && changedIds === null && !isTouched && !f.tracked && !textChanged && !keepEdit && !(wasFrozen && !frozen)) {
+						const uriReplaced = curData.citationItems.some((ci) => !!resolved.get(ci)?.replacedFrom);
+						if (!uriReplaced && origProps.noteIndex === dc.noteIndex) continue;
+					}
+
+					const data = structuredClone(curData) as CitationData;
+					if (frozen) {
+						data.properties = { ...data.properties, noteIndex: dc.noteIndex, dontUpdate: true };
+						if (keepEdit) report.kept = (report.kept ?? 0) + 1;
+					} else {
+						data.properties = {
+							...data.properties,
+							formattedCitation: wantRtf,
+							plainCitation: wantPlain,
+							noteIndex: dc.noteIndex,
+						};
+					}
+					data.schema ??= CITATION_SCHEMA;
+					for (let i = 0; i < data.citationItems.length; i++) {
+						const ci = data.citationItems[i]!;
+						const orig = curData.citationItems[i]!;
+						const r = resolved.get(orig);
+						if (r?.inLibrary && r.key) {
+							const nid = typeof ci.id === "number" ? ci.id : numericId(r.key);
+							ci.id = nid;
+							ci.itemData = { ...r.csl, id: nid };
+							if (r.replacedFrom) ci.uris = [this.uriForItem(r.key, r.groupId)];
+						}
+					}
+
+					// Stage 2: decouple code writes from visible-result writes (as Zotero's _updateDocument does).
+					// jsonEqual ignores object key order so harmless differences in itemData/properties do not rewrite
+					// the field code; when it is rewritten, buildItemCode(data) emits the exact same JSON as before.
+					const codeChanged = !jsonEqual(origData, data);
+					const writeCode = codeChanged || !!f.tracked;
+					// tracked changes can live in the field result as well as the code (WordDoc.cs ScanStory), so a
+					// tracked non-frozen field rewrites both; an edit that cleared dontUpdate resets any hand-styled text.
+					const writeRuns = !frozen && (forceResetText || textChanged || !!f.tracked || wasFrozen);
+					if (!writeCode && !writeRuns) continue;
+					writes.push({
+						ref: { story: f.story, idx: f.idx, kind: "item", cid: origData.citationID },
+						...(writeCode ? { code: buildItemCode(data) } : {}),
+						...(writeRuns ? { runs: shown } : {}),
+					});
+					report.updated++;
+					report.changed.push(`item#${f.idx}:${writeCode && writeRuns ? "code+text" : writeCode ? "code" : "text"}`);
+				}
+				// like Zotero, the document's Bibliography style gets the style's format once (bibliographyStyleHasBeenSet), so the
+				// user's own changes to that style are kept afterwards; a style change resets the flag (setStyle)
+				const setStyleFormat = !prefs.bibliographyStyleHasBeenSet && !!out.bibliography;
+				let styleFormatSent = false;
+				const bibCodes = opts.bibCodes;
+				for (const b of bibls) {
+					if (!out.bibliography) continue;
+					const bib = out.bibliography;
+					const plain = bib.runs.map((r) => r.t).join("");
+					const withStyle = setStyleFormat && !styleFormatSent;
+					const newCode = bibCodes?.get(b);
+					const writeCode = !!b.tracked || newCode !== undefined;
+					const textChanged = normFieldText(plain) !== normFieldText(b.text);
+					const writeRuns =
+						textChanged ||
+						!!b.tracked ||
+						withStyle ||
+						!!opts.forceBib ||
+						out.bibChanged === true ||
+						(newCode !== undefined && out.bibChanged === undefined);
+					if (!writeCode && !writeRuns) continue;
+					const item: Record<string, unknown> = {
+						ref: { story: b.story, idx: b.idx, kind: "bibl" },
+						// a code left as old + new by a tracked rewrite is written back as it reads with the changes accepted;
+						// saveBibliography passes the new code in bibCodes so code and result go in one write
+						...(writeCode ? { code: newCode ?? b.code } : {}),
+					};
+					if (writeRuns) {
+						// every entry left out: the field is emptied rather than left showing the old text
+						item.runs = (bib.runs.length ? bib.runs : [{ t: "" }]) as Run[];
+						item.format = { hanging: bib.hanging, secondFieldAlign: bib.secondFieldAlign, entrySpacing: bib.entrySpacing };
+						if (withStyle) item.styleFormat = bib.styleFormat;
+					}
+					writes.push(item);
+					if (writeRuns && withStyle) styleFormatSent = true;
+					report.updated++;
+					if (writeRuns) {
+						const at = [...plain].findIndex((c, i) => c !== b.text[i]);
+						report.changed.push(
+							`bibl#${b.idx}: differs at ${at}: ${JSON.stringify(b.text.slice(Math.max(0, at - 10), at + 20))} vs ${JSON.stringify(plain.slice(Math.max(0, at - 10), at + 20))} (len ${b.text.length}/${plain.length})`,
+						);
+					} else {
+						report.changed.push(`bibl#${b.idx}:code`);
 					}
 				}
-				const code = buildItemCode(data);
-				const same = JSON.stringify(f.parsed.data) === JSON.stringify(data);
-				const wantText = runsToPlain(shown);
-				if (same && (frozen || f.text === wantText) && !f.tracked) continue;
-				writes.push({
-					ref: { story: f.story, idx: f.idx, kind: "item", cid: f.parsed.data.citationID },
-					code,
-					...(frozen ? {} : { runs: shown }),
-				});
-				report.updated++;
-				report.changed.push(`item#${f.idx}:${same ? "text" : "code"}`);
+				// one call for every rewrite: the add-in finds them all in one walk of the fields (a doc.set each made Word walk
+				// the fields from the first one for every citation: seconds over a long document, more in one with footnotes)
+				if (writes.length) await this.host.call("doc.setMany", { items: writes });
+				applied = true;
+				const wantHas = bibls.length > 0;
+				if (!st.prefs || opts.prefsDirty || prefs.hasBibliography !== wantHas || styleFormatSent) {
+					prefs.hasBibliography = wantHas;
+					if (styleFormatSent) prefs.bibliographyStyleHasBeenSet = true;
+					await this.writePrefs(prefs, st.prefsXml);
+				}
+				this.delayedDirtyDocs.delete(docKey);
+			} finally {
+				await this.host.call("doc.end");
 			}
-			// like Zotero, the document's Bibliography style gets the style's format once (bibliographyStyleHasBeenSet), so the
-			// user's own changes to that style are kept afterwards; a style change resets the flag (setStyle)
-			const setStyleFormat = !prefs.bibliographyStyleHasBeenSet && !!out.bibliography;
-			let styleFormatSent = false;
-			for (const b of bibls) {
-				if (!out.bibliography) continue;
-				const bib = out.bibliography;
-				const plain = bib.runs.map((r) => r.t).join("");
-				const withStyle = setStyleFormat && !styleFormatSent;
-				if (plain === b.text && !b.tracked && !withStyle) continue;
-				writes.push({
-					ref: { story: b.story, idx: b.idx, kind: "bibl" },
-					// a code left as old + new by a tracked rewrite is written back as it reads with the changes accepted
-					...(b.tracked ? { code: b.code } : {}),
-					// every entry left out: the field is emptied rather than left showing the old text
-					runs: (bib.runs.length ? bib.runs : [{ t: "" }]) as Run[],
-					format: { hanging: bib.hanging, secondFieldAlign: bib.secondFieldAlign, entrySpacing: bib.entrySpacing },
-					...(withStyle ? { styleFormat: bib.styleFormat } : {}),
-				});
-				if (withStyle) styleFormatSent = true;
-				report.updated++;
-				const at = [...plain].findIndex((c, i) => c !== b.text[i]);
-				report.changed.push(
-					`bibl#${b.idx}: differs at ${at}: ${JSON.stringify(b.text.slice(Math.max(0, at - 10), at + 20))} vs ${JSON.stringify(plain.slice(Math.max(0, at - 10), at + 20))} (len ${b.text.length}/${plain.length})`,
-				);
-			}
-			// one call for every rewrite: the add-in finds them all in one walk of the fields (a doc.set each made Word walk
-			// the fields from the first one for every citation: seconds over a long document, more in one with footnotes)
-			if (writes.length) await this.host.call("doc.setMany", { items: writes });
-			const wantHas = bibls.length > 0;
-			if (!st.prefs || prefs.hasBibliography !== wantHas || styleFormatSent) {
-				prefs.hasBibliography = wantHas;
-				if (styleFormatSent) prefs.bibliographyStyleHasBeenSet = true;
-				await this.writePrefs(prefs);
-			}
-		} finally {
-			await this.host.call("doc.end");
+		} catch (e) {
+			if (!applied && d.fmt && d.docId) await d.fmt.close(d.docId).catch(() => { });
+			throw e;
+		}
+		const elapsedMs = this.now() - startedAt - pausedMs;
+		if (
+			elapsedMs > this.delayPromptTimeoutMs &&
+			!prefs.delayCitationUpdates &&
+			!prefs.dontAskDelayCitationUpdates &&
+			!this.delayPromptedDocs.has(docKey)
+		) {
+			this.delayPromptedDocs.add(docKey);
+			report.suggestDelayUpdates = true;
+			this.onSuggestDelayUpdates?.(st.name ?? "");
 		}
 		return report;
 	}
@@ -1321,7 +1706,7 @@ export class App {
 	 * field, in the order the style lists them, with whether each is excluded or has custom text. Null without a bibliography field.
 	 */
 	async bibliographyEditor(): Promise<BibEditorEntry[] | null> {
-		const d = await this.formatDocument({ wantBib: true });
+		const d = await this.formatDocument({ wantBib: true, sessionSuffix: "#bibed" });
 		if (!d.out?.bibliography || d.bibls.length === 0) return null;
 		const cited = new Set(d.docCitations.flatMap((c) => c.items.map((i) => i.id)));
 		return d.out.bibliography.all.map((e) => {
@@ -1344,20 +1729,37 @@ export class App {
 
 	/** Write the editor's choices into the ZOTERO_BIBL field code(s) (as Zotero stores them) and reformat. */
 	async saveBibliography(changes: BibliographyChanges): Promise<RefreshReport> {
-		const bibls = (await this.readFields()).filter((f) => f.parsed?.kind === "bibl");
+		const startedAt = this.now();
+		const fields = await this.readFields({ checkTracked: true });
+		const bibls = fields.filter((f) => f.parsed?.kind === "bibl");
 		if (!bibls.length) throw new Error("The document has no bibliography.");
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
 		const uris = (l: string[][]) => l.filter((u) => u.length);
+		const bibCodes = new Map<DocField, string>();
+		// patch the bibliography field(s) in memory so refreshAllInternal writes code and runs in one doc.setMany without a second scan
+		const patchedFields = fields.map((f) => {
+			if (f.parsed?.kind !== "bibl") return f;
+			const orig = f.parsed.data;
+			const data: BibliographyData = { ...orig };
+			if (changes.omitted) data.omitted = uris(changes.omitted);
+			if (changes.uncited) data.uncited = uris(changes.uncited);
+			if (changes.custom)
+				data.custom = changes.custom.filter((c) => c.uris.length && c.runs.length).map((c) => [c.uris, runsToRtf(c.runs)]);
+			const updated: DocField = { ...f, parsed: { kind: "bibl", data } };
+			if (!jsonEqual(orig, data)) bibCodes.set(updated, buildBiblCode(data));
+			return updated;
+		});
 		await this.beginEdit({ name: "Edit bibliography" });
 		try {
-			for (const b of bibls) {
-				const data = { ...(b.parsed as { data: BibliographyData }).data };
-				if (changes.omitted) data.omitted = uris(changes.omitted);
-				if (changes.uncited) data.uncited = uris(changes.uncited);
-				if (changes.custom)
-					data.custom = changes.custom.filter((c) => c.uris.length && c.runs.length).map((c) => [c.uris, runsToRtf(c.runs)]);
-				await this.host.call("doc.set", { ref: { story: b.story, idx: b.idx, kind: "bibl" }, code: buildBiblCode(data) });
-			}
-			return await this.refreshAll();
+			return await this.refreshAllInternal({
+				mode: prefs.delayCitationUpdates ? "refresh" : "edit",
+				fields: patchedFields,
+				state: st,
+				prefs,
+				bibCodes,
+				startedAt,
+			});
 		} finally {
 			await this.host.call("doc.end");
 		}
@@ -1394,11 +1796,51 @@ function docCitationItem(ci: CitationItem, r: Resolved): DocCitationItem {
 	};
 }
 
+export interface DocState {
+	hasDoc: boolean;
+	name?: string;
+	fullName?: string;
+	prefs: DocPrefs | null;
+	/** Raw ZOTERO_PREF XML as read from the document, so writePrefs can skip no-op writes. */
+	prefsXml?: string | null;
+	readOnly?: boolean;
+	trackingLocked?: boolean;
+}
+
+interface InternalRefreshOptions extends RefreshOptions {
+	/**
+	 * "refresh": explicit Refresh (Zotero's FORCE_CITATIONS_REGENERATE) — checks all fields including library itemData.
+	 * "style": style or note-type change (Zotero's FORCE_CITATIONS_RESET_TEXT) — forces runs rewrite on non-frozen citations,
+	 *   while still skipping unchanged field codes.
+	 * "edit": single-citation or bibliography edit (Zotero's FORCE_CITATIONS_FALSE) — updates only changed/touched fields
+	 *   and changed bibliographies.
+	 */
+	mode?: "refresh" | "style" | "edit";
+	/** Already-read document fields to reuse instead of scanning Word again. */
+	fields?: DocField[];
+	/** Already-read document state to reuse instead of calling doc.state again. */
+	state?: DocState;
+	/** Updated preferences to format with and write once at the end of the refresh. */
+	prefs?: DocPrefs;
+	/** Caller modified `prefs` (or created them for a new document) and expects them written once. */
+	prefsDirty?: boolean;
+	/** Citation IDs newly inserted, split or edited by this flow (always inspected in "edit" mode). */
+	touchedIds?: Set<string>;
+	/** For fields patched in memory before refresh (updateCitation): maps the patched DocField to what Word currently holds. */
+	origItemData?: Map<DocField, CitationData>;
+	/** For bibliography fields patched in memory (saveBibliography): maps the DocField to the new field code to write into Word. */
+	bibCodes?: Map<DocField, string>;
+	/** Force rewriting the bibliography's visible runs (style change, or newly created bibliography). */
+	forceBib?: boolean;
+	/** Timestamp captured at the start of an operation that did Word COM work before calling refreshAllInternal. */
+	startedAt?: number;
+}
+
 interface DocFormat {
 	fields: DocField[];
 	items: (DocField & { parsed: { kind: "item"; data: CitationData } })[];
 	bibls: (DocField & { parsed: { kind: "bibl"; data: BibliographyData } })[];
-	st: { hasDoc: boolean; name?: string; prefs: DocPrefs | null; readOnly?: boolean };
+	st: DocState;
 	prefs: DocPrefs;
 	styleId: string;
 	missing: string[];
@@ -1410,6 +1852,7 @@ interface DocFormat {
 	cslUris: Map<string, string[]>;
 	/** CSL ids listed as uncited in the bibliography field(s) */
 	uncitedIds: Set<string>;
+	docId: string | null;
 	fmt: AppFormatter | null;
 	out: FormatResult | null;
 }

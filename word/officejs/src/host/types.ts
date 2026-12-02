@@ -1,5 +1,5 @@
-import { parseFieldCode, type Run } from "../../../../core/src/cite/docfields";
-import type { BibliographyFormat, ResultWriter } from "../contracts";
+import { parseFieldCode } from "../../../../core/src/cite/docfields";
+import type { BibliographyFormat, ResultWriter, Run } from "../contracts";
 
 export type { BibliographyFormat, ResultWriter, Run };
 

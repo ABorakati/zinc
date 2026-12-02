@@ -48,7 +48,7 @@ const LOCALES = [
 let app: App;
 let host: Host;
 let picks: Pick[] = [];
-let editing: { ref: { story: string; idx: number }; citationID: string } | null = null;
+let editing: { ref: { story: string; idx: number }; citationID: string; code?: string } | null = null;
 let results: LibRow[] = [];
 let active = 0;
 let searchSeq = 0;
@@ -119,6 +119,65 @@ async function askAboutEdits(items: ModifiedCitation[]): Promise<"keep" | "overw
 		`${n} citation${n === 1 ? " was" : "s were"} edited by hand (${which}${n > 3 ? ", ..." : ""}).\n\nKeep your edits? OK keeps them, Cancel replaces them with the formatted citation.`,
 	);
 	return keep ? "keep" : "overwrite";
+}
+
+// ---------------------------------------------------------------- slow-update prompt (Zotero 15 s delay prompt)
+
+let delayPromptEl: HTMLElement | null = null;
+
+function hideDelayPrompt() {
+	delayPromptEl?.remove();
+	delayPromptEl = null;
+}
+
+function showDelayPrompt() {
+	if (delayPromptEl) return;
+	const respond = async (choice: "yes" | "no" | "dontAsk") => {
+		hideDelayPrompt();
+		if (choice === "no") {
+			void app.respondDelayPrompt("no").catch(() => { });
+			return;
+		}
+		const ok = await busy("Saving setting…", async () => {
+			await app.respondDelayPrompt(choice);
+			return true;
+		});
+		if (ok && choice === "yes") {
+			toast("Automatic updates are off for this document. Click Refresh all to update citations and the bibliography.");
+			const chk = $("settings").querySelector<HTMLInputElement>("input[data-auto-update]");
+			if (chk) chk.checked = false;
+		}
+	};
+	delayPromptEl = h(
+		"section",
+		{ id: "delay-prompt", class: "card", role: "region", "aria-live": "polite" },
+		h("h3", {}, "Slow citation updates"),
+		h(
+			"div",
+			{ class: "small" },
+			"Updating citations in this document is taking a long time. Turn off automatic citation updates for this document?",
+		),
+		h(
+			"div",
+			{ class: "muted small", style: "margin-top:4px" },
+			"New or edited citations will show a dashed underline until you click Refresh all. You can change this later in Settings.",
+		),
+		h(
+			"div",
+			{ class: "row", style: "margin-top:8px" },
+			h("button", { class: "primary", onclick: () => void respond("yes") }, "Yes"),
+			h("button", { class: "ghost", onclick: () => void respond("no") }, "No"),
+			h(
+				"button",
+				{ class: "ghost", title: "Don't ask again for this document", onclick: () => void respond("dontAsk") },
+				"Don't ask again",
+			),
+		),
+	);
+	const header = document.querySelector("#app > header");
+	if (header) header.after(delayPromptEl);
+	else $("app").prepend(delayPromptEl);
+	if (isBusy) lockButtons(delayPromptEl);
 }
 
 // ---------------------------------------------------------------- doc line
@@ -358,7 +417,7 @@ function resetTray() {
 async function doInsert() {
 	if (!picks.length) return;
 	const r = await busy(editing ? "Updating citation…" : "Inserting citation…", () =>
-		editing ? app.updateCitation(editing.ref, editing.citationID, picks) : app.insertCitation(picks),
+		editing ? app.updateCitation(editing.ref, editing.citationID, picks, { code: editing.code }) : app.insertCitation(picks),
 	);
 	if (r) {
 		toast(editing ? "Citation updated. " + fmtReport(r) : "Citation inserted. " + fmtReport(r));
@@ -487,7 +546,7 @@ async function startEdit() {
 	const r = await busy("Loading citation…", () => app.picksFromCitation(code));
 	if (!r) return;
 	picks = r.picks;
-	editing = { ref: v.ref, citationID: r.citationID };
+	editing = { ref: cur.ref ?? v.ref, citationID: r.citationID, code };
 	renderTray();
 	renderCited();
 	renderResults($<HTMLInputElement>("q").value);
@@ -511,11 +570,25 @@ async function editCitationAtCursor() {
 async function splitCited() {
 	const v = cursorView;
 	if (!v) return;
+	// Read the citation from the cursor when possible so delayed mode avoids scanning the whole document.
+	let code: string | undefined;
+	let text = v.text;
+	const c = await app.host.call<any>("doc.cursor").catch(() => null);
+	if (c?.inField && c.kind === "item" && c.ref?.story === v.ref.story && c.ref?.idx === v.ref.idx && typeof c.code === "string") {
+		code = c.code;
+		text = String(c.text ?? text);
+	} else {
+		const cur = (await app.readFields().catch(() => [])).find((f) => f.story === v.ref.story && f.idx === v.ref.idx);
+		if (cur) {
+			code = cur.code;
+			text = cur.text;
+		}
+	}
 	// custom or hand-edited text cannot survive a split: say so first, and show what would be replaced
-	const cur = (await app.readFields().catch(() => [])).find((f) => f.story === v.ref.story && f.idx === v.ref.idx);
-	const props = cur?.parsed?.kind === "item" ? cur.parsed.data.properties : null;
-	if (props && (props.custom || props.dontUpdate || isHandEdited(props, String(cur?.text ?? "")))) {
-		const was = String(cur?.text ?? props.plainCitation ?? "");
+	const parsed = code ? parseFieldCode(code) : null;
+	const props = parsed?.kind === "item" ? parsed.data.properties : null;
+	if (props && (props.custom || props.dontUpdate || isHandEdited(props, text))) {
+		const was = text || props.plainCitation || "";
 		const ok = window.confirm(`This citation has custom or hand-edited text:
 
 ${was}
@@ -523,7 +596,9 @@ ${was}
 Splitting replaces it with one formatted citation per item. Ctrl+Z in Word brings the original back. Split anyway?`);
 		if (!ok) return;
 	}
-	const r = await busy("Splitting citation…", () => app.splitCitation(v.ref, v.citationID, { allowProtected: true }));
+	const r = await busy("Splitting citation…", () =>
+		app.splitCitation(v.ref, v.citationID, { allowProtected: true, ...(code ? { code, text } : {}) }),
+	);
 	if (r) toast("Split into " + v.items.length + " citations (Refresh joins touching citations again). " + fmtReport(r));
 	cursorView = null;
 	renderCited();
@@ -550,6 +625,7 @@ async function onCursor(c: any) {
 		docName = "";
 		cursorDoc = null;
 		cursorView = null;
+		hideDelayPrompt();
 		renderDocLine();
 		renderCited();
 		return;
@@ -557,6 +633,7 @@ async function onCursor(c: any) {
 	const doc = String(c.doc ?? "");
 	if (doc !== cursorDoc) {
 		cursorDoc = doc;
+		hideDelayPrompt();
 		void refreshDocState();
 	}
 	let view: CitationView | null = null;
@@ -607,30 +684,30 @@ function renderBibEntries() {
 				h("button", { class: "ghost", onclick: () => editBibEntry(i) }, "Edit text"),
 				e.custom
 					? h(
-							"button",
-							{
-								class: "ghost",
-								onclick: () => {
-									e.custom = false;
-									e.runs = e.defaultRuns;
-									renderBibEntries();
-								},
+						"button",
+						{
+							class: "ghost",
+							onclick: () => {
+								e.custom = false;
+								e.runs = e.defaultRuns;
+								renderBibEntries();
 							},
-							"Revert",
-						)
+						},
+						"Revert",
+					)
 					: null,
 				e.uncited && !e.cited
 					? h(
-							"button",
-							{
-								class: "ghost",
-								onclick: () => {
-									bibState.splice(i, 1);
-									renderBibEntries();
-								},
+						"button",
+						{
+							class: "ghost",
+							onclick: () => {
+								bibState.splice(i, 1);
+								renderBibEntries();
 							},
-							"Remove",
-						)
+						},
+						"Remove",
+					)
 					: null,
 			);
 			return h(
@@ -855,16 +932,18 @@ async function openSettings() {
 	);
 	const autoChk = h("input", {
 		type: "checkbox",
+		"data-auto-update": "1",
 		checked: !st.prefs?.delayCitationUpdates,
 		onchange: (e: Event) => {
 			const on = (e.target as HTMLInputElement).checked;
+			hideDelayPrompt();
 			void app
 				.setAutoUpdate(on)
 				.then(() =>
 					toast(
 						on
 							? "Citations update automatically."
-							: "Automatic updates are off: a new citation is formatted on its own, use Refresh to update the rest.",
+							: "Automatic updates are off: new or edited citations show a dashed underline until you click Refresh all.",
 					),
 				);
 		},
@@ -978,6 +1057,7 @@ async function main() {
 		toast("Preview mode: not inside Word, using sample data.");
 	}
 	app = new App(host);
+	app.onSuggestDelayUpdates = () => showDelayPrompt();
 	// the search box and buttons work at once; the first calls answer in parallel (calls that do not need Word run on a
 	// worker thread in the add-in). Light init: no item count and no Zinc probe, which is asked afterwards.
 	const ready = app.init(true).catch((e) => toast(e instanceof Error ? e.message : String(e), true, 10000));
@@ -1031,7 +1111,7 @@ async function main() {
 	q.focus();
 	// the doc line names the default style for a new document, which comes with the host info
 	await Promise.all([ready.then(refreshDocState), runSearch()]);
-	void app.checkZinc().catch(() => {});
+	void app.checkZinc().catch(() => { });
 }
 
 void main();

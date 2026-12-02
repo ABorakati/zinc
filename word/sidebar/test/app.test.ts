@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { App, buildSearchArgs, changesFromEntries } from "../src/app";
+import { App, DELAYED_BIBLIOGRAPHY_NOTICE, type ModifiedChoice, DELAY_PROMPT_TIMEOUT_MS, buildSearchArgs, changesFromEntries } from "../src/app";
 import { buildItemCode, isHandEdited, parseFieldCode, parsePrefsXml, uriToKey } from "../src/fields";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
@@ -538,23 +538,31 @@ describe("document preferences", () => {
 		await app.insertBibliography();
 		await app.setAutoUpdate(false);
 		expect(parsePrefsXml(host.prefsXml)!.delayCitationUpdates).toBe(true);
-		const bibBefore = biblOf(host).text;
 		host.calls.length = 0;
 		await app.insertCitation([a!]);
 		expect(host.fields.filter((f: any) => f.kind === "item").map((f: any) => f.text)).toEqual(["(1)", "(1)"]); // only a standalone preview
-		expect(biblOf(host).text).toBe(bibBefore);
-		expect(host.calls.filter((c: string) => c === "doc.set").length).toBe(0); // nothing else was touched
-		// editing is the same
+		// first delayed edit after up-to-date replaces the bibliography with the notice, leaving existing citation 0 untouched
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+		expect(host.fields[2].runs).toEqual([{ t: "(1)", uld: 1 }]);
+		expect(citeData(host.fields[2].code).properties.formattedCitation).toBe("\\uldash{(1)}");
+		expect(citeData(host.fields[2].code).properties.plainCitation).toBe("(1)");
+		// editing is the same (no full doc.fields scan, bibliography is not touched a second time)
 		const cur = host.fields[2]; // the new citation (appended after the bibliography)
 		const { picks, citationID } = (await app.picksFromCitation(cur.code))!;
 		picks.push((await app.pickFromKey("CCCC3333"))!);
+		host.calls.length = 0;
 		await app.updateCitation({ story: "main", idx: 3 }, citationID, picks);
+		expect(host.calls.filter((c: string) => c === "doc.fields").length).toBe(0);
+		expect(host.calls.filter((c: string) => c === "doc.set").length).toBe(1);
 		expect(host.fields[2].text).toBe("(1,2)");
+		expect(host.fields[2].runs).toEqual([{ t: "(1,2)", uld: 1 }]);
 		expect(host.fields[0].text).toBe("(1)");
-		expect(biblOf(host).text).toBe(bibBefore);
-		// Refresh updates everything
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+		// Refresh updates everything, clears dashed underline, and restores the bibliography
 		await app.refreshAll();
 		expect(host.fields.filter((f: any) => f.kind === "item").map((f: any) => f.text)).toEqual(["(1)", "(2,3)"]);
+		expect(host.fields[2].runs?.every((r: any) => !r.uld)).toBe(true);
+		expect(citeData(host.fields[2].code).properties.formattedCitation).toBe("(2,3)");
 		expect(biblOf(host).text.split("\r").length).toBe(3);
 		await app.setAutoUpdate(true);
 		expect(parsePrefsXml(host.prefsXml)!.delayCitationUpdates).toBe(false);
@@ -769,5 +777,606 @@ describe("field type of a new document", () => {
 			await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
 			expect(parsePrefsXml(host.prefsXml)!.fieldType).toBe(want);
 		}
+	});
+});
+
+describe("minimal Word field writes (Zotero-parity filtering)", () => {
+	test("decouples code writes from runs writes (metadata-only, text-only overwrite, unchanged-text style switch)", async () => {
+		const { app, host, items } = setup();
+		const written: any[][] = [];
+		const real = host.call.bind(host);
+		host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.setMany") written.push(params.items ?? []);
+			return real(method, params);
+		}) as typeof host.call;
+		await app.init();
+		await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
+		await app.insertBibliography();
+
+		// metadata-only library edit: Vancouver "(1)" is unchanged, so citation writes code only and bibliography writes runs only
+		written.length = 0;
+		items[0]!.title = "Revised title for decoupling test";
+		await app.refreshAll();
+		expect(written.length).toBe(1);
+		expect(written[0]!.length).toBe(2);
+		expect(written[0]![0].code).toBeDefined();
+		expect(written[0]![0].runs).toBeUndefined();
+		expect(written[0]![1].runs).toBeDefined();
+		expect(written[0]![1].code).toBeUndefined();
+
+		// text-only overwrite: field code already matches, so only runs are rewritten
+		written.length = 0;
+		host.fields[0].text = "(typed by hand)";
+		await app.refreshAll({ onModified: "overwrite" });
+		expect(written.length).toBe(1);
+		expect(written[0]!.length).toBe(1);
+		expect(written[0]![0].runs).toBeDefined();
+		expect(written[0]![0].code).toBeUndefined();
+
+		// style switch that produces the same citation text: forces runs reset, skips unchanged field code
+		written.length = 0;
+		await app.setStyle("vancouver", "");
+		expect(written.length).toBe(1);
+		expect(written[0]![0].runs).toBeDefined();
+		expect(written[0]![0].code).toBeUndefined();
+		expect(written[0]![1].runs).toBeDefined();
+		expect(written[0]![1].code).toBeUndefined();
+	});
+
+	test("harmless key-order differences in itemData and properties do not trigger code rewrites", async () => {
+		const { app, host } = setup();
+		await app.init();
+		await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
+		const d = citeData(host.fields[0].code);
+		const rev = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).reverse());
+		d.properties = rev(d.properties) as typeof d.properties;
+		const itemData = d.citationItems[0]!.itemData!;
+		d.citationItems[0]!.itemData = rev(itemData) as typeof itemData;
+		host.fields[0].code = buildItemCode(d);
+		const r = await app.refreshAll();
+		expect(r.updated).toBe(0);
+	});
+
+	test("insert, edit and delete only write changed/touched fields and skip unchanged bibliography", async () => {
+		const { app, host } = setup();
+		const written: any[][] = [];
+		const real = host.call.bind(host);
+		host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.setMany") written.push(params.items ?? []);
+			return real(method, params);
+		}) as typeof host.call;
+		await app.init();
+		await app.setStyle("apa", "en-US");
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertBibliography();
+
+		// warm session: citing an already-cited item in APA writes only the 1 new citation (existing citations and bibliography untouched)
+		written.length = 0;
+		await app.insertCitation([a!]);
+		expect(written.length).toBe(1);
+		expect(written[0]!.length).toBe(1);
+		expect(written[0]![0].ref.kind).toBe("item");
+
+		// cold session (e.g. opened Zotero-authored doc with different itemData key order): still writes only the 1 new citation
+		for (const f of host.fields) {
+			if (f.kind !== "item") continue;
+			const d = citeData(f.code);
+			const itemData = d.citationItems[0]!.itemData!;
+			d.citationItems[0]!.itemData = Object.fromEntries(Object.entries(itemData).reverse()) as typeof itemData;
+			f.code = buildItemCode(d);
+		}
+		const fresh = new App(host);
+		await fresh.init();
+		written.length = 0;
+		await fresh.insertCitation([b!]);
+		expect(written.length).toBe(1);
+		expect(written[0]!.length).toBe(1);
+
+		// deleting a duplicate citation leaves all remaining citations and the bibliography unchanged (0 doc.setMany writes)
+		const lastCit = host.fields.filter((f: any) => f.kind === "item").at(-1);
+		const lastCid = citeData(lastCit.code).citationID;
+		written.length = 0;
+		await fresh.deleteCitation({ story: lastCit.story, idx: lastCit.idx }, lastCid);
+		expect(written.length).toBe(0);
+
+		// updateCitation does one scan, no separate doc.set, and writes code only when visible text is unchanged
+		const v = setup();
+		const vWritten: any[][] = [];
+		const vReal = v.host.call.bind(v.host);
+		v.host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.setMany") vWritten.push(params.items ?? []);
+			return vReal(method, params);
+		}) as typeof v.host.call;
+		await v.app.init();
+		const [va, vb] = await pickAll(v.app, "AAAA1111", "BBBB2222");
+		await v.app.insertCitation([va!]);
+		await v.app.insertCitation([vb!]);
+		const cid1 = citeData(v.host.fields[0].code).citationID;
+		const editedPick = (await v.app.pickFromKey("AAAA1111"))!;
+		editedPick.locator = "42";
+		v.host.calls.length = 0;
+		vWritten.length = 0;
+		await v.app.updateCitation({ story: "main", idx: 1 }, cid1, [editedPick]);
+		expect(v.host.calls.filter((c: string) => c === "doc.fields").length).toBe(1);
+		expect(v.host.calls.filter((c: string) => c === "doc.state").length).toBe(1);
+		expect(v.host.calls.filter((c: string) => c === "doc.set").length).toBe(0);
+		expect(vWritten.length).toBe(1);
+		expect(vWritten[0]!.length).toBe(1);
+		expect(vWritten[0]![0].code).toBeDefined();
+		expect(vWritten[0]![0].runs).toBeUndefined();
+		expect(citeData(v.host.fields[0].code).citationItems[0]!.locator).toBe("42");
+	});
+
+	test("no duplicate doc.state, doc.setPrefs, or doc.fields in insertBibliography, setStyle, and saveBibliography", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+
+		host.calls.length = 0;
+		await app.insertBibliography();
+		expect(host.calls.filter((c: string) => c === "doc.state").length).toBe(1);
+		expect(host.calls.filter((c: string) => c === "doc.setPrefs").length).toBe(1);
+
+		// bibliography already exists and is up to date: one scan, one state read, no writes
+		host.calls.length = 0;
+		await app.insertBibliography();
+		expect(host.calls.filter((c: string) => c === "doc.fields").length).toBe(1);
+		expect(host.calls.filter((c: string) => c === "doc.state").length).toBe(1);
+		expect(host.calls.filter((c: string) => c === "doc.setPrefs").length).toBe(0);
+		expect(host.calls.filter((c: string) => c === "doc.setMany").length).toBe(0);
+
+		host.calls.length = 0;
+		await app.setStyle("apa", "en-US");
+		expect(host.calls.filter((c: string) => c === "doc.state").length).toBe(1);
+		expect(host.calls.filter((c: string) => c === "doc.setPrefs").length).toBe(1);
+
+		const entries = (await app.bibliographyEditor())!;
+		entries[1]!.omitted = true;
+		host.calls.length = 0;
+		await app.saveBibliography(changesFromEntries(entries));
+		expect(host.calls.filter((c: string) => c === "doc.fields").length).toBe(1);
+		expect(host.calls.filter((c: string) => c === "doc.set").length).toBe(0);
+		expect(host.calls.filter((c: string) => c === "doc.setMany").length).toBe(1);
+	});
+});
+
+describe("delayed citation updates (Zotero parity)", () => {
+	test("delayed insert writes one field with uld: 1 and no doc.fields scan; Refresh clears uld even when text is unchanged", async () => {
+		const { app, host } = setup();
+		await app.init();
+		await app.setStyle("apa", "en-US");
+		await app.setAutoUpdate(false);
+		const [a] = await pickAll(app, "AAAA1111");
+
+		const insertedParams: any[] = [];
+		const setManyItems: any[][] = [];
+		const real = host.call.bind(host);
+		host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.insert") insertedParams.push(params);
+			if (method === "doc.setMany") setManyItems.push(params.items ?? []);
+			return real(method, params);
+		}) as typeof host.call;
+
+		host.calls.length = 0;
+		await app.insertCitation([a!]);
+		expect(host.calls.filter((c: string) => c === "doc.fields").length).toBe(0);
+		expect(host.calls.filter((c: string) => c === "doc.set").length).toBe(0);
+		expect(host.calls.filter((c: string) => c === "doc.setMany").length).toBe(0);
+		expect(insertedParams.length).toBe(1);
+		expect(insertedParams[0].runs).toEqual([{ t: "(Smith & Haddad, 2021)", uld: 1 }]);
+		const delayedData = citeData(host.fields[0].code);
+		expect(delayedData.properties.formattedCitation).toBe("\\uldash{(Smith & Haddad, 2021)}");
+		expect(delayedData.properties.plainCitation).toBe("(Smith & Haddad, 2021)");
+
+		// Refresh rewrites runs without uld and strips \uldash even though the visible text "(Smith & Haddad, 2021)" did not change
+		const r = await app.refreshAll();
+		expect(r.updated).toBe(1);
+		expect(setManyItems.length).toBe(1);
+		expect(setManyItems[0]![0].runs).toEqual([{ t: "(Smith & Haddad, 2021)" }]);
+		expect(host.fields[0].runs).toEqual([{ t: "(Smith & Haddad, 2021)" }]);
+		const clearedData = citeData(host.fields[0].code);
+		expect(clearedData.properties.formattedCitation).toBe("(Smith & Haddad, 2021)");
+		expect(clearedData.properties.plainCitation).toBe("(Smith & Haddad, 2021)");
+
+		// Second Refresh is idempotent
+		expect((await app.refreshAll()).updated).toBe(0);
+	});
+
+	test("first delayed edit replaces bibliography with the notice once; Refresh restores it; next delayed edit replaces it again", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertBibliography();
+		const bibCodeBefore = biblOf(host).code;
+		await app.setAutoUpdate(false);
+
+		// First delayed edit replaces the bibliography text with the notice while preserving its field code
+		host.calls.length = 0;
+		await app.insertCitation([b!]);
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+		expect(biblOf(host).code).toBe(bibCodeBefore);
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(1);
+		expect(host.calls.filter((x: string) => x === "doc.set").length).toBe(1);
+
+		// Second delayed edit does not scan fields or touch the bibliography again
+		host.calls.length = 0;
+		await app.insertCitation([c!]);
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(0);
+		expect(host.calls.filter((x: string) => x === "doc.set").length).toBe(0);
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+
+		// Refresh restores the full bibliography
+		await app.refreshAll();
+		expect(biblOf(host).text).not.toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+		expect(biblOf(host).text.split("\r").length).toBe(3);
+
+		// First delayed edit after Refresh (delete) replaces the bibliography with the notice again
+		const lastCit = host.fields.filter((f: any) => f.kind === "item").at(-1);
+		const lastCid = citeData(lastCit.code).citationID;
+		host.calls.length = 0;
+		await app.deleteCitation({ story: lastCit.story, idx: lastCit.idx }, lastCid);
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+		expect(host.calls.filter((x: string) => x === "doc.setMany").length).toBe(0);
+		// Refresh restores the 2 remaining entries
+		await app.refreshAll();
+		expect(biblOf(host).text.split("\r").length).toBe(2);
+	});
+
+	test("delayed delete, split, and edit with code hint avoid full scans and mark split parts with uld: 1", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!, c!]);
+		expect(host.fields.map((f: any) => f.text)).toEqual(["(1)", "(2,3)"]);
+		await app.setAutoUpdate(false);
+
+		// Split in delayed mode: each split field gets standalone dashed preview, no doc.fields scan, citation 0 untouched
+		const multi = host.fields[1];
+		const multiCid = citeData(multi.code).citationID;
+		host.calls.length = 0;
+		await app.splitCitation({ story: "main", idx: 2 }, multiCid, { code: multi.code, text: multi.text });
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(0);
+		expect(host.fields.length).toBe(3);
+		expect(host.fields.map((f: any) => f.text)).toEqual(["(1)", "(1)", "(1)"]);
+		expect(host.fields[1].runs).toEqual([{ t: "(1)", uld: 1 }]);
+		expect(host.fields[2].runs).toEqual([{ t: "(1)", uld: 1 }]);
+		expect(citeData(host.fields[1].code).properties.formattedCitation).toBe("\\uldash{(1)}");
+		expect(citeData(host.fields[2].code).properties.formattedCitation).toBe("\\uldash{(1)}");
+
+		// Edit citation 0 with { code } hint even while cursor is elsewhere: zero doc.fields and zero doc.cursor scans
+		const firstCode = host.fields[0].code;
+		const firstCid = citeData(firstCode).citationID;
+		const editedA = (await app.pickFromKey("AAAA1111"))!;
+		editedA.locator = "9";
+		host.calls.length = 0;
+		await app.updateCitation({ story: "main", idx: 1 }, firstCid, [editedA], { code: firstCode });
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(0);
+		expect(host.calls.filter((x: string) => x === "doc.cursor").length).toBe(0);
+		expect(host.fields[0].runs).toEqual([{ t: "(1)", uld: 1 }]);
+
+		// Delete citation 0 in delayed mode: zero doc.fields scan, remaining split citations stay untouched until Refresh
+		host.calls.length = 0;
+		await app.deleteCitation({ story: "main", idx: 1 }, firstCid);
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(0);
+		expect(host.fields.length).toBe(2);
+		expect(host.fields.map((f: any) => f.text)).toEqual(["(1)", "(1)"]);
+
+		// Refresh renumbers and clears dashed underlines (and merge: true folds touching split citations)
+		await app.refreshAll();
+		expect(host.fields.map((f: any) => f.text)).toEqual(["(1)", "(2)"]);
+		expect(host.fields.every((f: any) => f.runs?.every((r: any) => !r.uld))).toBe(true);
+	});
+
+	test("hand-edited delayed citation is still detected on Refresh", async () => {
+		const { app, host } = setup();
+		await app.init();
+		await app.setAutoUpdate(false);
+		await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
+		expect(citeData(host.fields[0].code).properties.plainCitation).toBe("(1)");
+		host.fields[0].text = "(my manual edit)";
+		const r = await app.refreshAll();
+		expect(r.kept).toBe(1);
+		expect(host.fields[0].text).toBe("(my manual edit)");
+		expect(citeData(host.fields[0].code).properties.dontUpdate).toBe(true);
+	});
+
+	test("15 s slow-update prompt triggers once per session and respects 'No', 'Don't ask again', and 'Yes'", async () => {
+		const { app, host } = setup();
+		await app.init();
+		expect(app.delayPromptTimeoutMs).toBe(DELAY_PROMPT_TIMEOUT_MS);
+		expect(DELAY_PROMPT_TIMEOUT_MS).toBe(15_000);
+
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		let clock = 1_000;
+		let stepMs = 1_000; // fast: 1 s per clock read
+		app.now = () => (clock += stepMs);
+		const prompts: string[] = [];
+		app.onSuggestDelayUpdates = (doc) => prompts.push(doc);
+
+		// Fast insert (under 15 s): no prompt
+		const fast = await app.insertCitation([a!]);
+		expect(fast.suggestDelayUpdates).toBeUndefined();
+		expect(prompts.length).toBe(0);
+
+		// Slow update (> 15 s): prompts once
+		stepMs = 16_000;
+		const slow1 = await app.insertCitation([b!]);
+		expect(slow1.suggestDelayUpdates).toBe(true);
+		expect(prompts.length).toBe(1);
+
+		// Answering "no" does not persist dontAskDelayCitationUpdates, and does not re-prompt in the same session
+		await app.respondDelayPrompt("no");
+		expect(parsePrefsXml(host.prefsXml)!.delayCitationUpdates).toBe(false);
+		expect(parsePrefsXml(host.prefsXml)!.dontAskDelayCitationUpdates).toBe(false);
+		const slow2 = await app.refreshAll();
+		expect(slow2.suggestDelayUpdates).toBeUndefined();
+		expect(prompts.length).toBe(1);
+
+		// A fresh session (reopened doc) still sees dontAskDelayCitationUpdates=false, so a slow update prompts again
+		const app2 = new App(host);
+		await app2.init();
+		app2.now = () => (clock += 16_000);
+		const slowReopen = await app2.refreshAll();
+		expect(slowReopen.suggestDelayUpdates).toBe(true);
+
+		// Answering "dontAsk" persists dontAskDelayCitationUpdates=true while keeping automatic updates on
+		await app2.respondDelayPrompt("dontAsk");
+		const prefsDontAsk = parsePrefsXml(host.prefsXml)!;
+		expect(prefsDontAsk.delayCitationUpdates).toBe(false);
+		expect(prefsDontAsk.dontAskDelayCitationUpdates).toBe(true);
+
+		// Another fresh session respects dontAskDelayCitationUpdates and never prompts again
+		const app3 = new App(host);
+		await app3.init();
+		app3.now = () => (clock += 20_000);
+		const slowAfterDontAsk = await app3.refreshAll();
+		expect(slowAfterDontAsk.suggestDelayUpdates).toBeUndefined();
+
+		// Fresh document: answering "yes" turns off automatic updates and sets dontAskDelayCitationUpdates
+		const t2 = setup();
+		await t2.app.init();
+		let c2 = 0;
+		t2.app.now = () => (c2 += 16_000);
+		const slowYes = await t2.app.insertCitation([(await t2.app.pickFromKey("AAAA1111"))!]);
+		expect(slowYes.suggestDelayUpdates).toBe(true);
+		await t2.app.respondDelayPrompt("yes");
+		const prefsYes = parsePrefsXml(t2.host.prefsXml)!;
+		expect(prefsYes.delayCitationUpdates).toBe(true);
+		expect(prefsYes.dontAskDelayCitationUpdates).toBe(true);
+		// A slow Refresh while delayed mode is already on does not prompt
+		const app4 = new App(t2.host);
+		await app4.init();
+		app4.now = () => (c2 += 20_000);
+		expect((await app4.refreshAll()).suggestDelayUpdates).toBeUndefined();
+	});
+
+	test("time spent waiting on the hand-edited citation prompt does not trigger the 15 s slow-update prompt", async () => {
+		const { app, host } = setup();
+		await app.init();
+		let clock = 1_000;
+		app.now = () => clock;
+		await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
+		host.fields[0].text = "(hand edited)";
+
+		const r = await app.refreshAll({
+			onModified: async (): Promise<ModifiedChoice> => {
+				// User takes 30 s to answer the confirm dialog; actual update work took 0 ms
+				clock += 30_000;
+				return "keep";
+			},
+		});
+		expect(r.kept).toBe(1);
+		expect(r.suggestDelayUpdates).toBeUndefined();
+	});
+
+	test("bibliographyEditor does not advance the live formatter session and cause skipped writes", async () => {
+		const { app, host, items } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertBibliography();
+		expect(host.fields.filter((f: { kind: string }) => f.kind === "item").map((f: { text: string }) => f.text)).toEqual(["(1)", "(2)"]);
+
+		// Simulate deleting citation 1 directly in Word (leaving citation 2 still showing "(2)"), then opening the bibliography editor
+		const firstCid = citeData(host.fields[0].code).citationID;
+		await host.call("doc.delete", { ref: { story: "main", idx: 1, kind: "item", cid: firstCid } });
+		expect(host.fields.filter((f: { kind: string }) => f.kind === "item").map((f: { text: string }) => f.text)).toEqual(["(2)"]);
+		const entries = await app.bibliographyEditor();
+		expect(entries?.length).toBe(1);
+
+		// Inserting citation 3 in edit mode must still renumber citation 2 to "(1)" instead of skipping it
+		await app.insertCitation([c!]);
+		expect(host.fields.filter((f: { kind: string }) => f.kind === "item").map((f: { text: string }) => f.text)).toEqual(["(1)", "(2)"]);
+
+		// Formatting-only bibliography change (same plain text, added italics): opening bibliographyEditor before Refresh must not skip the bibliography rewrite
+		const origTitle = items[1]!.title!;
+		items[1]!.title = `<i>${origTitle}</i>`;
+		await app.bibliographyEditor();
+		await app.refreshAll();
+		expect(biblOf(host).runs?.some((r: { i?: number; t: string }) => r.i === 1 && r.t.includes(origTitle))).toBe(true);
+	});
+
+	test("failed doc.setMany drops the out-of-sync formatter session so the next edit still updates stale citations", async () => {
+		const { app, host, items } = setup();
+		let failWrites = false;
+		const real = host.call.bind(host);
+		host.call = (async (method: string, params: Record<string, unknown> = {}) => {
+			if (method === "doc.setMany" && failWrites) throw new Error("Simulated write failure");
+			return real(method, params);
+		}) as typeof host.call;
+		await app.init();
+		await app.setStyle("apa", "en-US");
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+		await app.insertBibliography();
+		expect(host.fields[0].text).toContain("Smith");
+
+		// Library edit followed by a failed Refresh leaves Word showing "Smith"
+		items[0]!.creators = [
+			{ creatorType: "author", firstName: "Jane", lastName: "Smyth" },
+			{ creatorType: "author", firstName: "Omar", lastName: "Haddad" },
+		];
+		failWrites = true;
+		await expect(app.refreshAll()).rejects.toThrow("Simulated write failure");
+		expect(host.fields[0].text).toContain("Smith");
+
+		// Once writes succeed again, an edit-mode insert must still update citation 1 to "Smyth"
+		failWrites = false;
+		await app.insertCitation([b!]);
+		expect(host.fields[0].text).toContain("Smyth");
+	});
+
+	test("undoing the first delayed edit restores the bibliography notice on the next delayed edit", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertBibliography();
+		await app.setAutoUpdate(false);
+
+		const snapshot = structuredClone(host.fields);
+		const origBibText = biblOf(host).text;
+		await app.insertCitation([b!]);
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+
+		// Simulate Ctrl+Z in Word: removes the inserted citation and restores the original bibliography text
+		host.fields.splice(0, host.fields.length, ...structuredClone(snapshot));
+		expect(biblOf(host).text).toBe(origBibText);
+
+		// Next delayed edit detects the field-count change and re-applies the bibliography notice
+		await app.insertCitation([c!]);
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+
+		// Subsequent delayed edit without undo still avoids scanning fields or rewriting the bibliography
+		host.calls.length = 0;
+		await app.insertCitation([a!]);
+		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(0);
+		expect(host.calls.filter((x: string) => x === "doc.set").length).toBe(0);
+	});
+
+	test("citation with omitted (undefined) formattedCitation is not skipped in edit mode", async () => {
+		const { app, host } = setup();
+		await app.init();
+		await app.setStyle("apa", "en-US");
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+
+		// Strip formattedCitation and plainCitation to undefined (unformatted field, not hand-edited) and stale the visible text
+		const d = citeData(host.fields[0].code);
+		delete d.properties.formattedCitation;
+		delete d.properties.plainCitation;
+		host.fields[0].code = buildItemCode(d);
+		host.fields[0].text = "(stale)";
+
+		await app.insertCitation([c!]);
+		expect(host.fields[0].text).toContain("Smith");
+		expect(citeData(host.fields[0].code).properties.formattedCitation).toContain("Smith");
+	});
+
+	test("slow doc.fields scan inside updateCitation counts toward the 15 s slow-update prompt", async () => {
+		const { app, host } = setup();
+		let clock = 1_000;
+		const real = host.call.bind(host);
+		host.call = (async (method: string, params: Record<string, unknown> = {}) => {
+			if (method === "doc.fields") clock += 16_000;
+			return real(method, params);
+		}) as typeof host.call;
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+
+		// Reset clock and test updateCitation where only doc.fields takes > 15 s
+		app.now = () => clock;
+		const cid = citeData(host.fields[0].code).citationID;
+		const r = await app.updateCitation({ story: "main", idx: 1 }, cid, [b!]);
+		expect(r.suggestDelayUpdates).toBe(true);
+	});
+});
+
+describe("Track Changes deletions during edits", () => {
+	const liveItemTexts = (fields: { kind: string; text: string; deleted?: boolean }[]) =>
+		fields.filter((f) => f.kind === "item" && !f.deleted).map((f) => f.text);
+
+	test("deleting the middle of three numeric citations with Track Changes on renumbers the third to (2)", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertCitation([c!]);
+		await app.insertBibliography();
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)", "(3)"]);
+
+		host.trackChanges = true;
+		const secondCid = citeData(host.fields[1].code).citationID;
+		await app.deleteCitation({ story: "main", idx: 2 }, secondCid);
+
+		expect(host.fields[1].deleted).toBe(true);
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)"]);
+		expect((await app.readFields({ checkTracked: true })).filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)", "(2)"]);
+		const bibEntries = biblOf(host).text.split("\r");
+		expect(bibEntries.length).toBe(2);
+		expect(biblOf(host).text).not.toContain("Machine perfusion");
+	});
+
+	test("updateCitation, insertCitation, splitCitation, and saveBibliography ignore tracked-deleted citations", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertCitation([c!]);
+		await app.insertBibliography();
+
+		// Simulate a user deleting the middle citation directly in Word with Track Changes on (without refreshing yet)
+		host.trackChanges = true;
+		host.fields[1].deleted = true;
+
+		// updateCitation on the third citation must drop the tracked-deleted second citation and renumber to (2)
+		const thirdCid = citeData(host.fields[2].code).citationID;
+		await app.updateCitation({ story: "main", idx: 3 }, thirdCid, [c!, a!]);
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(1,2)"]);
+
+		// splitCitation must keep ignoring the tracked-deleted citation
+		await app.splitCitation({ story: "main", idx: 3 }, thirdCid);
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)", "(1)"]);
+
+		// insertCitation must keep ignoring the tracked-deleted citation
+		await app.insertCitation([b!]);
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)", "(1)", "(3)"]);
+
+		// saveBibliography must also read with checkTracked: true so deleted citations do not reappear
+		await app.saveBibliography({ omitted: [] });
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)", "(1)", "(3)"]);
+	});
+
+	test("delayed delete with Track Changes on marks the bibliography out of date and Refresh renumbers", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertCitation([c!]);
+		await app.insertBibliography();
+		await app.setAutoUpdate(false);
+
+		host.trackChanges = true;
+		const secondCid = citeData(host.fields[1].code).citationID;
+		await app.deleteCitation({ story: "main", idx: 2 }, secondCid);
+		expect(host.fields[1].deleted).toBe(true);
+		expect(host.fields[2].text).toBe("(3)");
+		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
+
+		await app.refreshAll();
+		expect(liveItemTexts(host.fields)).toEqual(["(1)", "(2)"]);
+		expect(biblOf(host).text.split("\r").length).toBe(2);
 	});
 });

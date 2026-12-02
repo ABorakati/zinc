@@ -64,7 +64,14 @@ export function escapeXmlAttr(s: string): string {
 }
 
 function sameMarks(a: Run, b: Run): boolean {
-	return !!a.i === !!b.i && !!a.b === !!b.b && !!a.sup === !!b.sup && !!a.sub === !!b.sub && !!a.sc === !!b.sc;
+	return (
+		!!a.i === !!b.i &&
+		!!a.b === !!b.b &&
+		!!a.sup === !!b.sup &&
+		!!a.sub === !!b.sub &&
+		!!a.sc === !!b.sc &&
+		!!a.uld === !!b.uld
+	);
 }
 
 function copyMarks(r: Run): Omit<Run, "t"> {
@@ -74,6 +81,7 @@ function copyMarks(r: Run): Omit<Run, "t"> {
 	if (r.sup) m.sup = 1;
 	else if (r.sub) m.sub = 1;
 	if (r.sc) m.sc = 1;
+	if (r.uld) m.uld = 1;
 	return m;
 }
 
@@ -123,7 +131,7 @@ export function splitRunsIntoParagraphs(runs: Run[]): Run[][] {
 }
 
 /**
- * `<w:rPr>` children in ECMA-376 `EG_RPrBase` sequence order: `w:b`, `w:i`, `w:smallCaps`, `w:vertAlign`.
+ * `<w:rPr>` children in ECMA-376 `EG_RPrBase` sequence order: `w:b`, `w:i`, `w:smallCaps`, `w:u`, `w:vertAlign`.
  */
 function buildRunPropertiesXml(r: Run, resetFormatting: boolean): string {
 	let inner = "";
@@ -135,6 +143,9 @@ function buildRunPropertiesXml(r: Run, resetFormatting: boolean): string {
 
 	if (r.sc) inner += "<w:smallCaps/>";
 	else if (resetFormatting) inner += '<w:smallCaps w:val="0"/>';
+
+	if (r.uld) inner += '<w:u w:val="dash"/>';
+	else if (resetFormatting) inner += '<w:u w:val="none"/>';
 
 	if (r.sup) inner += '<w:vertAlign w:val="superscript"/>';
 	else if (r.sub) inner += '<w:vertAlign w:val="subscript"/>';

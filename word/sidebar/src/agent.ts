@@ -365,7 +365,7 @@ const HANDLERS: Record<string, Handler> = {
 		const { field } = await a.findCitation(args);
 		const cid = (field.parsed as { data: CitationData }).data.citationID;
 		const picks = await a.picks(args.items);
-		const report = await a.app.updateCitation({ story: field.story, idx: field.idx }, cid, picks);
+		const report = await a.app.updateCitation({ story: field.story, idx: field.idx }, cid, picks, { code: field.code });
 		const { list } = await a.citations();
 		return { edited: list.find((c) => c.fieldId === cid) ?? null, report: reportOut(report) };
 	},

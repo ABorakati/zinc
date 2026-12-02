@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
 	CITATION_SCHEMA,
+	DELAYED_RTF_PREFIX,
 	buildBiblCode,
 	buildItemCode,
 	buildPrefsXml,
 	defaultPrefs,
 	htmlToRuns,
+	isDelayedFormatted,
 	itemUri,
+	jsonEqual,
+	markRunsDelayed,
 	newCitationID,
 	numericId,
 	parseFieldCode,
@@ -16,6 +20,7 @@ import {
 	styleIdToUrl,
 	styleUrlToId,
 	uriToKey,
+	wrapDelayedRtf,
 } from "../src/fields";
 
 const sample = {
@@ -157,5 +162,35 @@ describe("formatted text", () => {
 		// the RTF is a JSON string value inside the field: it must survive a JSON round trip unchanged
 		const rtf = runsToRtf([{ t: "é", sup: 1 }]);
 		expect(JSON.parse(JSON.stringify({ rtf })).rtf).toBe(rtf);
+	});
+	test("delayed citation helpers wrap with \\uldash and mark runs with uld: 1", () => {
+		expect(DELAYED_RTF_PREFIX).toBe("\\uldash");
+		expect(wrapDelayedRtf("(1)")).toBe("\\uldash{(1)}");
+		expect(wrapDelayedRtf("({\\i{}Smith}, 2020)")).toBe("\\uldash{({\\i{}Smith}, 2020)}");
+		expect(isDelayedFormatted("\\uldash{(1)}")).toBe(true);
+		expect(isDelayedFormatted("(1)")).toBe(false);
+		expect(isDelayedFormatted(undefined)).toBe(false);
+		expect(markRunsDelayed([{ t: "(" }, { t: "Smith", i: 1 }, { t: ", 2020)" }])).toEqual([
+			{ t: "(", uld: 1 },
+			{ t: "Smith", i: 1, uld: 1 },
+			{ t: ", 2020)", uld: 1 },
+		]);
+	});
+});
+
+describe("jsonEqual", () => {
+	test("ignores object key order and undefined properties while checking real diffs", () => {
+		expect(
+			jsonEqual(
+				{ id: 1, title: "T", author: [{ family: "Smith", given: "J" }], issued: { "date-parts": [[2020]] } },
+				{ issued: { "date-parts": [[2020]] }, author: [{ given: "J", family: "Smith" }], title: "T", id: 1 },
+			),
+		).toBe(true);
+		expect(jsonEqual({ a: 1, b: undefined }, { a: 1 })).toBe(true);
+		expect(jsonEqual({ a: null }, {})).toBe(false);
+		expect(jsonEqual([1, 2], [2, 1])).toBe(false);
+		expect(jsonEqual({ a: 1 }, { a: "1" })).toBe(false);
+		expect(jsonEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+		expect(jsonEqual([], {})).toBe(false);
 	});
 });

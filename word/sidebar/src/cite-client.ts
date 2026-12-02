@@ -45,8 +45,8 @@ export function httpCiteTransport(
 
 /** Which of the app's engines formats: citeproc-js (Zotero's own engine) or citeproc-rs. */
 export type CiteEngineName = "citeproc-js" | "citeproc-rs";
-/** citeproc-rs, as in the app: faster, and the same output for almost every style (see docs/design/word-formatting-through-zinc.md). */
-export const DEFAULT_CITE_ENGINE: CiteEngineName = "citeproc-rs";
+/** No engine named: the app formats with the engine chosen in its settings (citeproc-rs unless changed there). */
+export const DEFAULT_CITE_ENGINE: CiteEngineName | undefined = undefined;
 
 export interface ResolvedStyle {
 	xclass: "note" | "in-text";
@@ -121,6 +121,17 @@ export interface BibliographyOut {
 export interface FormatResult {
 	citations: Map<string, CitationOut>;
 	bibliography: BibliographyOut | null;
+	/**
+	 * Engine citation IDs whose formatted text or note index changed (or that were inserted/edited) in an incremental
+	 * session update; `null` when a full pass ran (new/evicted session, library item data or uncited list changed,
+	 * citations reordered, or many edits) so the caller must inspect every citation.
+	 */
+	changedIds?: Set<string> | null;
+	/**
+	 * Whether the formatted bibliography runs differ from the previous pass of this session; `undefined` on the first
+	 * bibliography pass of a session (caller compares against the field's visible text in Word).
+	 */
+	bibChanged?: boolean;
 }
 
 /** What the app answers for a formatted document (the parts used here). */
@@ -144,6 +155,12 @@ interface DocSession {
 	itemSig: Map<string, string>;
 	uncited: string;
 	texts: Map<string, string>;
+	/** Cached CitationOut per engine citation ID, invalidated only when its HTML changes. */
+	outs: Map<string, CitationOut>;
+	/** Cached raw bibliography response from the server while citations/items/uncited are unchanged. */
+	lastBibAnswer?: Pick<DocAnswer, "bibliography" | "bibliographyDetail">;
+	/** Serialized bibliography runs (after edits) from the previous formatDocument pass. */
+	lastBibSig?: string;
 }
 
 /** citeproc's bibliography parameters -> Zotero's Bibliography style format (port of getBibliographyFormatParameters). */
@@ -212,7 +229,7 @@ function mergeRuns(runs: Run[]): Run[] {
 	const out: Run[] = [];
 	for (const r of runs) {
 		const l = out[out.length - 1];
-		if (l && l.i === r.i && l.b === r.b && l.sup === r.sup && l.sub === r.sub && l.sc === r.sc) l.t += r.t;
+		if (l && l.i === r.i && l.b === r.b && l.sup === r.sup && l.sub === r.sub && l.sc === r.sc && l.uld === r.uld) l.t += r.t;
 		else out.push({ ...r });
 	}
 	return out;
@@ -249,7 +266,8 @@ export class AppFormatter {
 		readonly locale: string,
 		/** the locale the app runs the style with */
 		readonly lang: string,
-		readonly engine: CiteEngineName,
+		/** undefined: the engine chosen in the app's settings */
+		readonly engine: CiteEngineName | undefined,
 	) {}
 
 	/**
@@ -305,30 +323,53 @@ export class AppFormatter {
 		const want = wantBibliography && this.style.hasBibliography;
 		const unc = uncited.filter((id) => items.has(id));
 		let answer: DocAnswer | null = null;
+		let changedIds: Set<string> | null = null;
 		const kept = this.sessions.get(docId);
+		// remember the previous bibliography signature even if update() falls back to open()
+		const prevBibSig = kept?.lastBibSig;
 		if (kept) {
 			try {
-				answer = await this.update(docId, kept, cits, items, unc, want);
+				const upd = await this.update(docId, kept, cits, items, unc, want);
+				if (upd) {
+					answer = upd.answer;
+					changedIds = upd.changedIds;
+				}
 			} catch (e) {
 				if (!(e instanceof SessionLost)) throw e;
 				answer = null;
 			}
 		}
-		if (!answer) answer = await this.open(docId, cits, items, unc, want);
+		if (!answer) {
+			answer = await this.open(docId, cits, items, unc, want);
+			changedIds = null;
+		}
 		const st = this.sessions.get(docId)!;
 		const out = new Map<string, CitationOut>();
 		for (const c of cits) {
-			const html = st.texts.get(c.citationID);
-			if (html !== undefined) out.set(c.citationID, citationOut(html));
+			let co = st.outs.get(c.citationID);
+			if (!co) {
+				const html = st.texts.get(c.citationID);
+				if (html !== undefined) {
+					co = citationOut(html);
+					st.outs.set(c.citationID, co);
+				}
+			}
+			if (co) out.set(c.citationID, co);
 		}
 		let bibliography: BibliographyOut | null = null;
+		let bibChanged: boolean | undefined;
 		if (want) {
 			const detail = answer.bibliographyDetail;
 			if (detail) bibliography = buildBibliography(detail.entries ?? [], detail.params ?? {}, edits);
 			else if (answer.bibliography) bibliography = buildBibliography([{ ids: [], html: answer.bibliography }], {}, edits);
 			else bibliography = buildBibliography([], {}, edits);
+			const nextBibSig = JSON.stringify(bibliography.runs);
+			st.lastBibSig = nextBibSig;
+			if (prevBibSig !== undefined) bibChanged = nextBibSig !== prevBibSig;
+		} else if (prevBibSig !== undefined && st.lastBibSig === undefined) {
+			st.lastBibSig = prevBibSig;
 		}
-		return { citations: out, bibliography };
+		return { citations: out, bibliography, changedIds, bibChanged };
 	}
 
 	/** One-off formatting (previews, the popup): on a document of its own, so the app's parsed style is reused. */
@@ -377,6 +418,8 @@ export class AppFormatter {
 			itemSig: itemSigs(items),
 			uncited: JSON.stringify(uncited),
 			texts,
+			outs: new Map(),
+			...(want ? { lastBibAnswer: { bibliography: a.bibliography, bibliographyDetail: a.bibliographyDetail } } : {}),
 		});
 		return a;
 	}
@@ -392,7 +435,7 @@ export class AppFormatter {
 		items: Map<string, CslItem>,
 		uncited: string[],
 		want: boolean,
-	): Promise<DocAnswer | null> {
+	): Promise<{ answer: DocAnswer; changedIds: Set<string> } | null> {
 		const itemSig = itemSigs(items);
 		for (const [id, s] of itemSig) if (st.itemSig.has(id) && st.itemSig.get(id) !== s) return null;
 		if (JSON.stringify(uncited) !== st.uncited) return null;
@@ -412,21 +455,34 @@ export class AppFormatter {
 		if (changes > Math.max(5, Math.floor(cits.length / 4))) return null;
 
 		const ctx = (list: DocCitation[]) => list.map((c) => [c.citationID, c.noteIndex] as [string, number]);
+		const changedIds = new Set<string>();
 		let last: DocAnswer | null = null;
-		const apply = (a: DocAnswer) => {
-			for (const ch of a.changes ?? []) st.texts.set(ch.id, ch.text);
-			for (const id of a.removed ?? []) st.texts.delete(id);
-			last = a;
+		const apply = (a: DocAnswer): DocAnswer => {
+			for (const ch of a.changes ?? []) {
+				st.texts.set(ch.id, ch.text);
+				st.outs.delete(ch.id);
+				changedIds.add(ch.id);
+			}
+			for (const id of a.removed ?? []) {
+				st.texts.delete(id);
+				st.outs.delete(id);
+			}
+			return a;
 		};
 		if (todo.length === 0 && deleted.length === 0 && renumbered.length === 0) {
-			if (!want) return {};
-			apply(await this.call("bibliography", this.key(docId)));
-			return last;
+			if (!want) return { answer: {}, changedIds };
+			if (st.lastBibAnswer) return { answer: st.lastBibAnswer, changedIds };
+			const bib = await this.call("bibliography", this.key(docId));
+			st.lastBibAnswer = { bibliography: bib.bibliography, bibliographyDetail: bib.bibliographyDetail };
+			return { answer: bib, changedIds };
 		}
+		// note-index changes affect field codes (properties.noteIndex) even when formatted text stays the same
+		for (const c of renumbered) changedIds.add(c.citationID);
 		if (todo.length === 0) {
 			// only deletions (and the renumbering they caused)
-			apply(await this.call("remove", { ...this.key(docId), ids: deleted, order: ctx(cits), wantBibliography: want }));
+			last = apply(await this.call("remove", { ...this.key(docId), ids: deleted, order: ctx(cits), wantBibliography: want }));
 		} else {
+			for (const c of todo) changedIds.add(c.citationID);
 			const pending = new Set(todo.filter((c) => !known.has(c.citationID)).map((c) => c.citationID));
 			for (let k = 0; k < todo.length; k++) {
 				const c = todo[k]!;
@@ -440,7 +496,7 @@ export class AppFormatter {
 					const v = items.get(it.id);
 					if (v) mine.set(it.id, v);
 				}
-				apply(
+				last = apply(
 					await this.call("update", {
 						...this.key(docId),
 						cluster: cluster(c),
@@ -453,12 +509,16 @@ export class AppFormatter {
 				pending.delete(c.citationID);
 			}
 		}
-		for (const id of deleted) st.texts.delete(id);
+		for (const id of deleted) {
+			st.texts.delete(id);
+			st.outs.delete(id);
+		}
 		st.order = ids;
 		st.sig = new Map(cits.map((c) => [c.citationID, citationSig(c)]));
 		st.noteOf = new Map(cits.map((c) => [c.citationID, c.noteIndex]));
 		for (const [id, s] of itemSig) st.itemSig.set(id, s);
-		return last;
+		st.lastBibAnswer = want && last ? { bibliography: last.bibliography, bibliographyDetail: last.bibliographyDetail } : undefined;
+		return last ? { answer: last, changedIds } : null;
 	}
 
 	private async call(action: string, body: Record<string, unknown>): Promise<DocAnswer> {

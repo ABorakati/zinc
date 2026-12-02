@@ -62,15 +62,15 @@ describe("runsToOoxml and runsToBodyXml", () => {
 		expect(runsToBodyXml([{ t: "" }])).toBe("<w:p/>");
 	});
 
-	test("emits italic, bold, smallCaps, superscript, and subscript in ECMA-376 rPr sequence order", () => {
-		const runs: Run[] = [{ t: "all", i: 1, b: 1, sc: 1, sup: 1 }, { t: "H" }, { t: "2", sub: 1 }, { t: "O" }];
+	test("emits italic, bold, smallCaps, underline, superscript, and subscript in ECMA-376 rPr sequence order", () => {
+		const runs: Run[] = [{ t: "all", i: 1, b: 1, sc: 1, uld: 1, sup: 1 }, { t: "H" }, { t: "2", sub: 1 }, { t: "O" }];
 		expect(runsToBodyXml(runs)).toBe(
 			"<w:p>" +
-				'<w:r><w:rPr><w:b/><w:i/><w:smallCaps/><w:vertAlign w:val="superscript"/></w:rPr><w:t>all</w:t></w:r>' +
-				"<w:r><w:t>H</w:t></w:r>" +
-				'<w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>' +
-				"<w:r><w:t>O</w:t></w:r>" +
-				"</w:p>",
+			'<w:r><w:rPr><w:b/><w:i/><w:smallCaps/><w:u w:val="dash"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>all</w:t></w:r>' +
+			"<w:r><w:t>H</w:t></w:r>" +
+			'<w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>' +
+			"<w:r><w:t>O</w:t></w:r>" +
+			"</w:p>",
 		);
 	});
 
@@ -80,23 +80,31 @@ describe("runsToOoxml and runsToBodyXml", () => {
 	});
 
 	test("supports resetFormatting to explicitly turn off inactive character effects in <w:rPr>", () => {
-		const xml = runsToBodyXml([{ t: "plain" }, { t: "em", i: 1 }], { resetFormatting: true });
+		const xml = runsToBodyXml([{ t: "plain" }, { t: "em", i: 1 }, { t: "delayed", uld: 1 }], { resetFormatting: true });
 		expect(xml).toBe(
 			"<w:p>" +
-				'<w:r><w:rPr><w:b w:val="0"/><w:i w:val="0"/><w:smallCaps w:val="0"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>plain</w:t></w:r>' +
-				'<w:r><w:rPr><w:b w:val="0"/><w:i/><w:smallCaps w:val="0"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>em</w:t></w:r>' +
-				"</w:p>",
+			'<w:r><w:rPr><w:b w:val="0"/><w:i w:val="0"/><w:smallCaps w:val="0"/><w:u w:val="none"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>plain</w:t></w:r>' +
+			'<w:r><w:rPr><w:b w:val="0"/><w:i/><w:smallCaps w:val="0"/><w:u w:val="none"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>em</w:t></w:r>' +
+			'<w:r><w:rPr><w:b w:val="0"/><w:i w:val="0"/><w:smallCaps w:val="0"/><w:u w:val="dash"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>delayed</w:t></w:r>' +
+			"</w:p>",
 		);
+	});
+
+	test("preserves uld in normalizeRunsForInsertText without merging flagged and unflagged runs", () => {
+		expect(normalizeRunsForInsertText([{ t: "(", uld: 1 }, { t: "Smith", uld: 1 }, { t: ")" }])).toEqual([
+			{ t: "(Smith", uld: 1 },
+			{ t: ")" },
+		]);
 	});
 
 	test('preserves leading and trailing spaces with xml:space="preserve" and converts \\t to <w:tab/>', () => {
 		const runs: Run[] = [{ t: "1.\t" }, { t: "see ", i: 1 }, { t: "Smith & <Co.>" }];
 		expect(runsToBodyXml(runs)).toBe(
 			"<w:p>" +
-				"<w:r><w:t>1.</w:t><w:tab/></w:r>" +
-				'<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">see </w:t></w:r>' +
-				"<w:r><w:t>Smith &amp; &lt;Co.&gt;</w:t></w:r>" +
-				"</w:p>",
+			"<w:r><w:t>1.</w:t><w:tab/></w:r>" +
+			'<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">see </w:t></w:r>' +
+			"<w:r><w:t>Smith &amp; &lt;Co.&gt;</w:t></w:r>" +
+			"</w:p>",
 		);
 	});
 
@@ -111,17 +119,17 @@ describe("runsToOoxml and runsToBodyXml", () => {
 		const styleOnly = runsToBodyXml(runs, { bibliographyStyle: true });
 		expect(styleOnly).toBe(
 			"<w:p>" +
-				'<w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>' +
-				'<w:r><w:t>1.</w:t><w:tab/><w:t xml:space="preserve">Smith J. </w:t></w:r>' +
-				"<w:r><w:rPr><w:i/></w:rPr><w:t>Transplantation</w:t></w:r>" +
-				"<w:r><w:t>.</w:t></w:r>" +
-				"</w:p>" +
-				"<w:p>" +
-				'<w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>' +
-				'<w:r><w:t>2.</w:t><w:tab/><w:t xml:space="preserve">Chen L. </w:t></w:r>' +
-				"<w:r><w:rPr><w:i/></w:rPr><w:t>J Hepatol</w:t></w:r>" +
-				"<w:r><w:t>.</w:t></w:r>" +
-				"</w:p>",
+			'<w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>' +
+			'<w:r><w:t>1.</w:t><w:tab/><w:t xml:space="preserve">Smith J. </w:t></w:r>' +
+			"<w:r><w:rPr><w:i/></w:rPr><w:t>Transplantation</w:t></w:r>" +
+			"<w:r><w:t>.</w:t></w:r>" +
+			"</w:p>" +
+			"<w:p>" +
+			'<w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>' +
+			'<w:r><w:t>2.</w:t><w:tab/><w:t xml:space="preserve">Chen L. </w:t></w:r>' +
+			"<w:r><w:rPr><w:i/></w:rPr><w:t>J Hepatol</w:t></w:r>" +
+			"<w:r><w:t>.</w:t></w:r>" +
+			"</w:p>",
 		);
 
 		const withFmt = runsToBodyXml([{ t: "1.\tEntry" }], {
@@ -130,14 +138,14 @@ describe("runsToOoxml and runsToBodyXml", () => {
 		});
 		expect(withFmt).toBe(
 			"<w:p>" +
-				"<w:pPr>" +
-				'<w:pStyle w:val="Bibliography"/>' +
-				'<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>' +
-				'<w:spacing w:after="240" w:line="360" w:lineRule="auto"/>' +
-				'<w:ind w:left="720" w:hanging="720"/>' +
-				"</w:pPr>" +
-				"<w:r><w:t>1.</w:t><w:tab/><w:t>Entry</w:t></w:r>" +
-				"</w:p>",
+			"<w:pPr>" +
+			'<w:pStyle w:val="Bibliography"/>' +
+			'<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>' +
+			'<w:spacing w:after="240" w:line="360" w:lineRule="auto"/>' +
+			'<w:ind w:left="720" w:hanging="720"/>' +
+			"</w:pPr>" +
+			"<w:r><w:t>1.</w:t><w:tab/><w:t>Entry</w:t></w:r>" +
+			"</w:p>",
 		);
 	});
 });

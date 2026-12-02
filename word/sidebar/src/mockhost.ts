@@ -22,6 +22,8 @@ export interface MockOptions {
 	otherDocs?: string[];
 	/** the document's Track Changes is locked (Lock Tracking): every change to the citations is refused, as the add-in does */
 	trackingLocked?: boolean;
+	/** Track Changes is on: doc.delete marks fields deleted instead of removing them, and doc.fields only hides them when checkTracked is true */
+	trackChanges?: boolean;
 }
 
 export const SAMPLE_ITEMS: ZoteroItemData[] = [
@@ -83,6 +85,10 @@ export interface MockField {
 	anchor?: number;
 	/** the code holds tracked changes of its own (a rewrite made with Track Changes on); an untracked doc.set code clears it */
 	tracked?: boolean;
+	/** deleted while Track Changes was on: still in Word's Fields collection, hidden only when doc.fields runs with checkTracked: true */
+	deleted?: boolean;
+	/** last formatted runs written to this field (for tests inspecting character effects such as dashed underline) */
+	runs?: { t: string; i?: 1; b?: 1; sup?: 1; sub?: 1; sc?: 1; uld?: 1 }[];
 }
 
 export function createMockHost(opts: MockOptions = {}): Host & {
@@ -90,6 +96,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 	fields: any[];
 	unlinked: { story: string; text: string }[];
 	prefsXml: string | null;
+	trackChanges: boolean;
 	settings: Record<string, any>;
 	calls: string[];
 } {
@@ -105,6 +112,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 		calls: [] as string[],
 		cursor: -1,
 		target: null as string | null,
+		trackChanges: !!opts.trackChanges,
 	};
 	const body = opts.body ?? "Intro sentence one. Second sentence here. Third sentence here. Final words.";
 	const docNames = ["Preview.docx", ...(opts.otherDocs ?? [])];
@@ -215,7 +223,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 			if (p.end) return { pos: body.length };
 			let at = -1;
 			let n = 0;
-			for (;;) {
+			for (; ;) {
 				at = body.indexOf(String(p.afterText), at + 1);
 				if (at < 0) break;
 				if (++n === (p.occurrence ?? 1)) return { pos: at + String(p.afterText).length };
@@ -238,35 +246,38 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 			fields: ["main", "fn", "en"].map((s) => fields.filter((f) => f.story === s).length).join("|"),
 			writes: state.calls.filter((c) => /^doc\.(insert|set|delete|unlink|convert|setPrefs|end)$/.test(c)).length,
 		}),
-		"doc.fields": () => {
+		"doc.fields": (p) => {
 			layout();
-			return fields.map((f) => ({
-				story: f.story,
-				idx: f.idx,
-				kind: f.kind,
-				code: f.code,
-				text: f.text,
-				start: f.start,
-				end: f.end,
-				note: f.note ?? 0,
-				...(f.tracked ? { tracked: true } : {}),
-			}));
+			const checkTracked = !!p?.checkTracked;
+			return fields
+				.filter((f) => !(checkTracked && f.deleted))
+				.map((f) => ({
+					story: f.story,
+					idx: f.idx,
+					kind: f.kind,
+					code: f.code,
+					text: f.text,
+					start: f.start,
+					end: f.end,
+					note: f.note ?? 0,
+					...(f.tracked ? { tracked: true } : {}),
+				}));
 		},
 		"doc.cursor": () => {
 			const f = fields[state.cursor];
 			return f
 				? {
-						hasDoc: true,
-						doc: "Preview.docx",
-						start: 1,
-						end: 1,
-						story: 1,
-						inField: true,
-						ref: { story: f.story, idx: f.idx },
-						kind: f.kind,
-						code: f.code,
-						text: f.text,
-					}
+					hasDoc: true,
+					doc: "Preview.docx",
+					start: 1,
+					end: 1,
+					story: 1,
+					inField: true,
+					ref: { story: f.story, idx: f.idx },
+					kind: f.kind,
+					code: f.code,
+					text: f.text,
+				}
 				: { hasDoc: true, doc: "Preview.docx", start: 0, end: 0, story: 1, inField: false };
 		},
 		"doc.insert": (p) => {
@@ -278,6 +289,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				text: p.text ?? (p.runs ?? []).map((r: any) => r.t).join(""),
 				start: 0,
 				end: 0,
+				...(p.runs?.length ? { runs: structuredClone(p.runs) } : {}),
 			};
 			if (p.after) {
 				// directly after another field (same story, nothing in between)
@@ -307,7 +319,10 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				f.code = String(p.code).trim();
 				f.tracked = false; // the add-in rewrites codes untracked
 			}
-			if (p.runs?.length) f.text = p.runs.map((r: any) => r.t).join("");
+			if (p.runs?.length) {
+				f.text = p.runs.map((r: any) => r.t).join("");
+				f.runs = structuredClone(p.runs);
+			}
 			return { ok: true };
 		},
 		// as the add-in: every field checked before any is written
@@ -318,8 +333,13 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 			return { ok: true, count: items.length };
 		},
 		"doc.delete": (p) => {
-			fields.splice(fields.indexOf(find(p.ref)), 1);
-			reindex();
+			const f = find(p.ref);
+			if (state.trackChanges) {
+				f.deleted = true;
+			} else {
+				fields.splice(fields.indexOf(f), 1);
+				reindex();
+			}
 			state.cursor = -1;
 			return { ok: true };
 		},
@@ -361,6 +381,12 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 		},
 		get prefsXml() {
 			return state.prefsXml;
+		},
+		get trackChanges() {
+			return state.trackChanges;
+		},
+		set trackChanges(v: boolean) {
+			state.trackChanges = v;
 		},
 		settings: state.settings,
 		calls: state.calls,

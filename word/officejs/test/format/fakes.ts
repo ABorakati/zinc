@@ -4,7 +4,7 @@
 export type RecordedCommand =
 	| { kind: "insertText"; target: string; text: string; location: string; returnedRange: string }
 	| { kind: "insertOoxml"; target: string; ooxml: string; location: string; returnedRange: string }
-	| { kind: "setFont"; target: string; prop: string; value: boolean }
+	| { kind: "setFont"; target: string; prop: string; value: boolean | string }
 	| { kind: "setStyleBuiltIn"; target: string; style: string }
 	| { kind: "setStyle"; target: string; style: string }
 	| { kind: "setParagraphFormat"; target: string; prop: string; value: number }
@@ -30,7 +30,7 @@ export class FakeFont {
 	constructor(
 		private readonly log: RecordedCommand[],
 		private readonly owner: string,
-	) {}
+	) { }
 
 	set italic(v: boolean) {
 		this.log.push({ kind: "setFont", target: this.owner, prop: "italic", value: v });
@@ -47,13 +47,16 @@ export class FakeFont {
 	set smallCaps(v: boolean) {
 		this.log.push({ kind: "setFont", target: this.owner, prop: "smallCaps", value: v });
 	}
+	set underline(v: string) {
+		this.log.push({ kind: "setFont", target: this.owner, prop: "underline", value: v });
+	}
 }
 
 export class FakeParagraphFormat {
 	constructor(
 		private readonly log: RecordedCommand[],
 		private readonly owner: string,
-	) {}
+	) { }
 
 	set leftIndent(v: number) {
 		this.log.push({ kind: "setParagraphFormat", target: this.owner, prop: "leftIndent", value: v });
@@ -113,7 +116,7 @@ class FakeStyleProxy {
 		private readonly name: string,
 		private readonly lookup: () => FakeDocStyleInit | undefined,
 		private readonly strictUnloaded: boolean,
-	) {}
+	) { }
 
 	load(props?: unknown): this {
 		this.loadQueued = true;

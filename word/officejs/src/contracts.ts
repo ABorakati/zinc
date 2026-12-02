@@ -1,9 +1,13 @@
 // The seams between the Office.js add-in's parts. Each part lives in its own folder and is written separately; they meet only
 // here. Results and parameters of every method are exactly those of the Windows COM add-in (word/addin/Bridge.cs, WordDoc.cs),
 // which the sidebar (word/sidebar) already speaks; word/sidebar/src/mockhost.ts is an in-memory copy of the same contract.
-import type { Run } from "../../../core/src/cite/docfields";
+import type { Run as CoreRun } from "../../../core/src/cite/docfields";
 
-export type { Run };
+/** A piece of result text with its character formatting (matches word/sidebar/src/fields.ts Run). */
+export interface Run extends CoreRun {
+	/** Dashed underline shown on unrefreshed citations in delayed-update mode (Zotero's \uldash). */
+	uld?: 1;
+}
 
 /** One bridge method: params in, JSON-able result out (or a thrown Error whose message the sidebar shows). */
 export type Method = (params: Record<string, unknown>) => Promise<unknown>;
@@ -35,7 +39,7 @@ export interface BibliographyFormat {
  * the caller syncs (so a refresh writes every field in one batch). Called with Track Changes already switched off.
  */
 export interface ResultWriter {
-	/** Replace the result of `field` by `runs` (italic, bold, superscript, subscript, small caps; "\r" or "\n" = new paragraph). */
+	/** Replace the result of `field` by `runs` (italic, bold, superscript, subscript, small caps, dashed underline; "\r" or "\n" = new paragraph). */
 	queueResult(field: Word.Field, runs: Run[]): void;
 	/** Give a bibliography field's paragraphs the Bibliography style, hanging indent and entry spacing. */
 	queueBibliographyFormat(field: Word.Field, fmt: BibliographyFormat): void;

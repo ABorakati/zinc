@@ -31,6 +31,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			{ kind: "setFont", target: "r1", prop: "superscript", value: false },
 			{ kind: "setFont", target: "r1", prop: "subscript", value: false },
 			{ kind: "setFont", target: "r1", prop: "smallCaps", value: false },
+			{ kind: "setFont", target: "r1", prop: "underline", value: "None" },
 		]);
 	});
 
@@ -63,6 +64,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			{ kind: "setFont", target: "r4", prop: "superscript", value: false },
 			{ kind: "setFont", target: "r4", prop: "subscript", value: false },
 			{ kind: "setFont", target: "r4", prop: "smallCaps", value: false },
+			{ kind: "setFont", target: "r4", prop: "underline", value: "None" },
 			{ kind: "setFont", target: "r4", prop: "italic", value: true },
 			{ kind: "setFont", target: "r4", prop: "bold", value: true },
 		]);
@@ -74,6 +76,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			{ kind: "setFont", target: "r5", prop: "superscript", value: false },
 			{ kind: "setFont", target: "r5", prop: "subscript", value: false },
 			{ kind: "setFont", target: "r5", prop: "smallCaps", value: false },
+			{ kind: "setFont", target: "r5", prop: "underline", value: "None" },
 		]);
 	});
 
@@ -88,7 +91,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			location: "Replace",
 			returnedRange: "r1",
 		});
-		expect(commands.filter((c) => c.kind === "setFont")).toHaveLength(5);
+		expect(commands.filter((c) => c.kind === "setFont")).toHaveLength(6);
 	});
 
 	test("normalizes \\r and \\r\\n paragraph breaks to \\n for multiline bibliography runs", () => {
@@ -113,6 +116,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			{ kind: "setFont", target: "r2", prop: "bold", value: false },
 			{ kind: "setFont", target: "r2", prop: "superscript", value: false },
 			{ kind: "setFont", target: "r2", prop: "smallCaps", value: false },
+			{ kind: "setFont", target: "r2", prop: "underline", value: "None" },
 			{ kind: "setFont", target: "r2", prop: "subscript", value: true },
 		]);
 		expect(commands.filter((c) => c.kind === "setFont" && c.target === "r3")).toEqual([
@@ -120,6 +124,7 @@ describe("queueResult — strategy (a): insertText per run", () => {
 			{ kind: "setFont", target: "r3", prop: "bold", value: false },
 			{ kind: "setFont", target: "r3", prop: "subscript", value: false },
 			{ kind: "setFont", target: "r3", prop: "smallCaps", value: false },
+			{ kind: "setFont", target: "r3", prop: "underline", value: "None" },
 			{ kind: "setFont", target: "r3", prop: "superscript", value: true },
 		]);
 	});
@@ -136,7 +141,28 @@ describe("queueResult — strategy (a): insertText per run", () => {
 		resultWriter.queueResult(field as unknown as Word.Field, [{ t: "Author", sc: 1 }]);
 
 		const fontProps = commands.filter((c) => c.kind === "setFont").map((c) => c.prop);
-		expect(fontProps).toEqual(["italic", "bold", "superscript", "subscript"]);
+		expect(fontProps).toEqual(["italic", "bold", "superscript", "subscript", "underline"]);
+	});
+
+	test("sets font.underline to Dash for delayed runs (uld: 1) and clears it to None on later writes", () => {
+		const { field, commands } = createFakeField();
+		resultWriter.queueResult(field as unknown as Word.Field, [
+			{ t: "(", uld: 1 },
+			{ t: "Smith", i: 1, uld: 1 },
+			{ t: ", 2021)", uld: 1 },
+		]);
+
+		expect(commands.filter((c) => c.kind === "setFont" && c.prop === "underline")).toEqual([
+			{ kind: "setFont", target: "r1", prop: "underline", value: "Dash" },
+			{ kind: "setFont", target: "r2", prop: "underline", value: "Dash" },
+			{ kind: "setFont", target: "r3", prop: "underline", value: "Dash" },
+		]);
+
+		commands.length = 0;
+		resultWriter.queueResult(field as unknown as Word.Field, [{ t: "(Smith, 2021)" }]);
+		expect(commands.filter((c) => c.kind === "setFont" && c.prop === "underline")).toEqual([
+			{ kind: "setFont", target: "r4", prop: "underline", value: "None" },
+		]);
 	});
 });
 
