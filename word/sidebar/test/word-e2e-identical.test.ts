@@ -174,6 +174,8 @@ function canon(runs: Run[]): Run[] {
 const fmtOf = (r: Fmt): Fmt => ({ i: r.i, b: r.b, sc: r.sc, sup: r.sup, sub: r.sub });
 const sameFmt = (a: Fmt, b: Fmt) => a.i === b.i && a.b === b.b && a.sc === b.sc && a.sup === b.sup && a.sub === b.sub;
 const plain = (runs: Run[]) => runs.map((r) => r.t).join("");
+/** The spaces an entry ends with, as Word stores them. */
+const trailingSpace = (runs: Run[]): string => /[ \u00a0]*$/.exec(plain(runs))![0];
 /** Runs as text with the formatting marked: _italic_, *bold*, ^super^, ,sub, and [SMALL CAPS]. */
 function show(runs: Run[]): string {
 	return runs
@@ -311,7 +313,7 @@ async function zoteroReference(
 	locales: Map<string, string>,
 	cslItems: Map<string, any>,
 	clusters: { citationID: string; noteIndex: number; items: any[] }[],
-): Promise<{ citations: Map<string, Run[]>; bibliography: Run[][]; params: Record<string, unknown> | null }> {
+): Promise<{ citations: Map<string, Run[]>; bibliography: Run[][]; trailing: string[]; params: Record<string, unknown> | null }> {
 	const mod = await import(join(CORE, "node_modules", "citeproc", "citeproc_commonjs.js"));
 	const CSL = mod.default ?? mod;
 	// the locale the style asks for (citeproc-js uses a style's default-locale over the requested one), as Zotero has them all
@@ -337,7 +339,18 @@ async function zoteroReference(
 	}
 	const citations = new Map([...latest].map(([k, v]) => [k, canon(htmlRuns(v))]));
 	const bib = /<bibliography[\s>]/.test(styleXml) ? engine.makeBibliography() : null;
-	return { citations, bibliography: bib ? (bib[1] as string[]).map((h) => canon(htmlRuns(h))) : [], params: bib ? bib[0] : null };
+	const bibliography = bib ? (bib[1] as string[]).map((h) => canon(htmlRuns(h))) : [];
+	// What Zotero writes after an entry's last character. Its RTF ends an entry with "\r\n" and keeps the space a style ends
+	// with after it ("...1321.\r\n "); a style that ends an entry inside its text keeps the space before the "\r\n".
+	let trailing: string[] = [];
+	if (bib) {
+		engine.setOutputFormat("rtf");
+		trailing = (engine.makeBibliography()[1] as string[]).map((e) => {
+			const m = /( *)(?:\r\n)?( *)$/.exec(e)!;
+			return m[1]! + m[2]!;
+		});
+	}
+	return { citations, bibliography, trailing, params: bib ? bib[0] : null };
 }
 
 // ---------------------------------------------------------------- the test
@@ -587,7 +600,9 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 						if (r.t === "\n") entries.push([]);
 						else entries[entries.length - 1]!.push(r);
 					}
-					const got = entries.map(canon).filter((e) => e.length);
+					const nonEmpty = entries.filter((e) => canon(e).length);
+					const got = nonEmpty.map(canon);
+					const gotTrailing = nonEmpty.map(trailingSpace);
 					const max = Math.max(got.length, ref.bibliography.length);
 					for (let i = 0; i < max; i++) {
 						const g = got[i] ?? [];
@@ -595,6 +610,12 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 						const same = show(g) === show(w);
 						styleRows.push({ style: style.id, what: `bibliography ${i + 1}`, word: show(g), zotero: show(w), same });
 						if (!same) failures.push(`bibliography ${i + 1}: Word "${show(g)}" / Zotero "${show(w)}"`);
+						// canon() collapses whitespace and trims the ends: the space a style ends an entry with ("...1321. ") is
+						// compared as it is, so a missing or extra one shows
+						const gt = JSON.stringify(gotTrailing[i] ?? "");
+						const wt = JSON.stringify(ref.trailing[i] ?? "");
+						styleRows.push({ style: style.id, what: `bibliography ${i + 1} trailing whitespace`, word: gt, zotero: wt, same: gt === wt });
+						if (gt !== wt) failures.push(`bibliography ${i + 1} trailing whitespace: Word ${gt} / Zotero ${wt}`);
 					}
 					// the bibliography's paragraph layout follows the style, as Zotero lays it out: a hanging indent when the
 					// style asks for one, and also for numbered lists (second-field-align), where the text lines up after the

@@ -359,6 +359,9 @@ export interface Run {
 	sc?: 1;
 }
 
+/** Spaces citeproc-js indents the closing "</div>" of a bibliography entry by (see htmlToRuns). */
+const ENTRY_CLOSE_INDENT = 2;
+
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "–", mdash: "—" };
 export function decodeEntities(s: string): string {
 	return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
@@ -393,9 +396,23 @@ export function htmlToRuns(html: string): Run[] {
 		else runs.push({ t, ...st });
 	};
 	const tokens = html.match(/<\/?[a-zA-Z][^>]*>|[^<]+|</g) ?? [];
-	for (const tok of tokens) {
+	const isDiv = (tok: string | undefined) => !!tok && /^<\/?div[\s>]/i.test(tok);
+	const blank = (tok: string | undefined) => !!tok && tok[0] !== "<" && !tok.trim();
+	let lastContent = tokens.length - 1;
+	while (lastContent >= 0 && blank(tokens[lastContent])) lastContent--;
+	for (let n = 0; n < tokens.length; n++) {
+		const tok = tokens[n]!;
 		if (tok[0] !== "<" || tok.length === 1) {
-			// source newlines/indentation between tags are not content; <br> is
+			// Layout whitespace around the entry's divs (indentation, the newline after the last div) is not content.
+			// Except one thing it carries: a style's trailing space, which citeproc-js writes after the last display div, so
+			// the entry's closing "</div>" stands one space deeper than the usual two ("...1321.</div>\n   </div>" for
+			// "1321. "; Zotero's Word entry ends with that space, an entry ending in a URL has none).
+			if (blank(tok) && tokens.length > 1 && (n === 0 || isDiv(tokens[n - 1])) && (n === tokens.length - 1 || isDiv(tokens[n + 1]))) {
+				const m = n + 1 === lastContent && /^<\/div/i.test(tokens[lastContent]!) ? /[\r\n]( *)$/.exec(tok) : null;
+				if (m) push(" ".repeat(Math.max(0, m[1]!.length - ENTRY_CLOSE_INDENT)));
+				continue;
+			}
+			// other source newlines/indentation between tags are not content; <br> is
 			push(decodeEntities(tok.replace(/\s*[\r\n]+\s*/g, " ")));
 			continue;
 		}

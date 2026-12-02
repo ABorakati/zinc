@@ -463,7 +463,10 @@ pub(crate) fn format_citeproc_rs_bibliography(
             .iter()
             .map(|e| cite_session::BibliographyEntry {
                 ids: e.ids.clone(),
-                html: format_citeproc_rs_html(&e.html, format),
+                html: match format {
+                    CiteOutputFormat::Html => format_citeproc_rs_html(&e.html, format),
+                    CiteOutputFormat::Text => html_entry_to_plain_text(&e.html),
+                },
             })
             .collect();
         let p = &bib.params;
@@ -492,7 +495,7 @@ pub(crate) fn format_citeproc_rs_bibliography(
             CiteOutputFormat::Text => bib
                 .entries
                 .iter()
-                .map(|e| html_to_plain_text(&e.html))
+                .map(|e| html_entry_to_plain_text(&e.html))
                 .collect::<Vec<_>>()
                 .join("\n"),
         },
@@ -864,6 +867,11 @@ impl CiteRuntime {
             return Ok(String::new());
         }
         match self.run_zinc_format(&style_xml, &default_locale, csl_items, mode_norm, fmt_norm)? {
+            // A reference list in text or RTF keeps each entry's trailing space, the way
+            // citeproc-js writes it; only whitespace around the whole list is dropped.
+            Some(out) if mode_norm == "bibliography" && fmt_norm != "html" => {
+                Ok(out.trim_start().trim_end_matches(['\n', '\r']).to_owned())
+            }
             Some(out) => Ok(out.trim().to_owned()),
             None => Err(anyhow!(
                 "This citation style has no reference list, only in-text citations. \
@@ -1530,9 +1538,51 @@ impl CiteRuntime {
 
 /// Strip simple inline/block HTML tags and decode common HTML entities for `CiteOutputFormat::Text`.
 fn html_to_plain_text(html: &str) -> String {
+    decode_html_entities(&strip_html_tags(html, false))
+        .trim()
+        .to_owned()
+}
+
+/// Spaces the citeproc-rs HTML writer indents the closing `</div>` of a bibliography entry by.
+const ENTRY_CLOSE_INDENT: usize = 2;
+
+/// Like [`html_to_plain_text`] for one bibliography entry, but keeps the trailing space the style
+/// ends the entry with (citeproc-js: `"...1321. "`). Whitespace before the entry and line breaks
+/// after it are dropped.
+///
+/// The writer puts that space in one of two places:
+/// - directly before the entry's closing `</div>` (an entry with no display divs): it is the
+///   trailing whitespace of the stripped text.
+/// - after the last display div (`...</div>\n   </div>`): the closing `</div>` then sits one space
+///   deeper than [`ENTRY_CLOSE_INDENT`], and each space beyond that indent is the entry's own.
+fn html_entry_to_plain_text(html: &str) -> String {
+    let text = decode_html_entities(&strip_html_tags(html, true));
+    let body = text.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let tail = &text[text.trim_end().len()..];
+    let mut out = body.to_owned();
+    match tail.find('\n') {
+        None => out.push_str(tail),
+        Some(first_nl) => {
+            out.push_str(&tail[..first_nl]);
+            let last_line = &tail[tail.rfind('\n').map_or(0, |i| i + 1)..];
+            let extra = last_line.len().saturating_sub(ENTRY_CLOSE_INDENT);
+            out.extend(std::iter::repeat(' ').take(extra));
+        }
+    }
+    out
+}
+
+/// Strips HTML tags. A `</div>` adds a space before the next text (Vancouver `1.` + text); with
+/// `defer_div_space` that space is skipped when the text already starts with whitespace or
+/// nothing follows, otherwise it is added at once, as `html_to_plain_text` always did.
+fn strip_html_tags(html: &str, defer_div_space: bool) -> String {
     let mut stripped = String::with_capacity(html.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
+    let mut pending_space = false;
 
     for ch in html.chars() {
         match ch {
@@ -1548,15 +1598,24 @@ fn html_to_plain_text(html: &str) -> String {
                     && !stripped.ends_with(' ')
                     && !stripped.ends_with('\n')
                 {
-                    stripped.push(' ');
+                    if defer_div_space {
+                        pending_space = true;
+                    } else {
+                        stripped.push(' ');
+                    }
                 }
             }
             _ if in_tag => tag_buf.push(ch),
-            _ => stripped.push(ch),
+            _ => {
+                if pending_space && !ch.is_whitespace() {
+                    stripped.push(' ');
+                }
+                pending_space = false;
+                stripped.push(ch);
+            }
         }
     }
-
-    decode_html_entities(&stripped).trim().to_owned()
+    stripped
 }
 
 /// Single-pass HTML entity decoder supporting named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
@@ -2581,5 +2640,91 @@ mod tests {
         );
         // Bare ampersand before a real entity and unknown/invalid entities preserved safely
         assert_eq!(html_to_plain_text("A & B &lt; C &unknown; &#999999999;"), "A & B < C &unknown; &#999999999;");
+    }
+
+    #[test]
+    fn html_entry_to_plain_text_keeps_the_trailing_space_and_nothing_else() {
+        // citeproc-js HTML for the "transplantation" style (`tests/data/zinc-whitespace` in the
+        // citeproc-rs fork): the entry's trailing space is the extra space before the last `</div>`.
+        let with_space = "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S</span>. Expanding outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>";
+        let text = html_entry_to_plain_text(with_space);
+        assert!(text.starts_with("1. Cho S. Expanding"), "{text:?}");
+        assert!(text.ends_with("2018; 18: 1321. "), "{text:?}");
+        assert!(!text.ends_with("  "), "{text:?}");
+        // The plain-text helper still trims the whole string.
+        assert!(html_to_plain_text(with_space).ends_with("1321."));
+
+        // An entry that ends with a URL has no space to keep.
+        let no_space = "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Rivera M. Overview. https://example.org/stats</div>\n  </div>";
+        assert!(html_entry_to_plain_text(no_space).ends_with("stats"));
+
+        // No display divs: the space sits before the closing `</div>`. Line breaks around it go.
+        assert_eq!(
+            html_entry_to_plain_text("  <div class=\"csl-entry\">Smith J. Title. 2020; 1: 5. </div>\n"),
+            "Smith J. Title. 2020; 1: 5. "
+        );
+        assert_eq!(
+            html_entry_to_plain_text("  <div class=\"csl-entry\">Smith J. Title.</div>\n"),
+            "Smith J. Title."
+        );
+
+        // A margin div still gets its space before the text, and nothing is added at the end.
+        assert_eq!(
+            html_entry_to_plain_text(
+                "<div class=\"csl-entry\"><div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Smith</div></div>"
+            ),
+            "1. Smith"
+        );
+        assert_eq!(html_entry_to_plain_text("<div class=\"csl-entry\"> </div>"), "");
+    }
+
+    #[test]
+    fn reference_list_text_and_rtf_keep_each_entrys_trailing_space_like_citeproc_js() {
+        // The `right-inline-a-groupsuffix` style of the citeproc-rs fork: every entry ends with a
+        // space. citeproc-js writes `"1.  Title \n"` as text and `"1. \\tab Title\r\n "` as RTF.
+        let style = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>trailing-space</title><id>http://example.org/trailing-space</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text variable="citation-number"/></layout></citation>
+  <bibliography>
+    <layout>
+<text variable="citation-number" display="left-margin" suffix=". "/><group display="right-inline" suffix=" "><text variable="title"/></group>
+    </layout>
+  </bibliography>
+</style>"#;
+        let runtime = CiteRuntime::new();
+        let items = vec![sample_zotero_article(), sample_zotero_book()];
+        let format = |fmt: &str| {
+            runtime
+                .format_items_citeproc_rs_for(style, &items, "bibliography", fmt, false)
+                .unwrap_or_else(|e| panic!("{fmt}: {e}"))
+        };
+
+        let text = format("text");
+        assert!(text.starts_with("1."), "{text:?}");
+        assert!(
+            text.contains("liver transplantation \n2."),
+            "the first entry keeps its space: {text:?}"
+        );
+        assert!(
+            text.ends_with("Principles of Surgery "),
+            "the last entry keeps its space: {text:?}"
+        );
+
+        let rtf = format("rtf");
+        assert!(
+            rtf.contains("liver transplantation\r\n \\par\n2. \\tab "),
+            "{rtf:?}"
+        );
+        assert!(
+            rtf.trim_end_matches('}').ends_with("Principles of Surgery\r\n "),
+            "{rtf:?}"
+        );
+
+        // A citation is still trimmed whole.
+        let citation = runtime
+            .format_items_citeproc_rs_for(style, &items, "citation", "text", false)
+            .unwrap();
+        assert_eq!(citation, citation.trim());
     }
 }
