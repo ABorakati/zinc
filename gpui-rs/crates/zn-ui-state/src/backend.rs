@@ -71,9 +71,9 @@ use crate::types::*;
 
 mod cite_jobs;
 pub use cite_jobs::{
-    CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
+    CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
 };
-use cite_jobs::{format_copy_payload, is_cite_section, runtime_engine};
+use cite_jobs::{format_copy_payload, is_cite_section};
 mod pdf_metadata;
 pub use pdf_metadata::MetadataHttpHook;
 

@@ -397,7 +397,7 @@ mod tests {
         )
         .unwrap();
         let list_json: Value = serde_json::from_slice(&list.body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 18);
 
         let call = handle_mcp(
             &db,
@@ -514,7 +514,7 @@ mod tests {
                 .body,
         )
         .unwrap();
-        assert_eq!(list_before["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list_before["result"]["tools"].as_array().unwrap().len(), 18);
 
         set_plugin_tool_provider(Some(Arc::new(GlobalProv)));
         let list_with: Value = serde_json::from_slice(
@@ -523,7 +523,7 @@ mod tests {
                 .body,
         )
         .unwrap();
-        assert_eq!(list_with["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list_with["result"]["tools"].as_array().unwrap().len(), 19);
 
         let call_res: Value = serde_json::from_slice(
             &handle_mcp(
@@ -555,6 +555,6 @@ mod tests {
                 .body,
         )
         .unwrap();
-        assert_eq!(list_after["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list_after["result"]["tools"].as_array().unwrap().len(), 18);
     }
 }

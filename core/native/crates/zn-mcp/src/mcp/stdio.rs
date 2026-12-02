@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "zotero-next");
         assert_eq!(lines[1]["error"]["code"], -32700);
         assert_eq!(lines[2]["id"], 2);
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 18);
         assert_eq!(lines[3]["id"], 3);
         let search_body: Value = serde_json::from_str(
             lines[3]["result"]["content"][0]["text"].as_str().unwrap(),

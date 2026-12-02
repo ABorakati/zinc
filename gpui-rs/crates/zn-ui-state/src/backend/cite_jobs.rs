@@ -53,7 +53,8 @@ pub struct CitationCopy {
     pub start_drag: bool,
 }
 
-pub(super) fn runtime_engine(engine: CiteEngine) -> CiteRuntimeEngine {
+/// The runtime engine for a Settings > Citations choice.
+pub fn runtime_engine(engine: CiteEngine) -> CiteRuntimeEngine {
     match engine {
         CiteEngine::Citeproc => CiteRuntimeEngine::CiteprocJs,
         CiteEngine::Hayagriva => CiteRuntimeEngine::Hayagriva,

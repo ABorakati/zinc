@@ -129,9 +129,106 @@ pub struct BibliographyRequest {
     pub mode: Option<String>,
 }
 
-/// Optional host hook for `format_bibliography` (backed by `citeproc-js` / `citeService` in JS).
+/// What every host that has no formatter answers (also the default for the optional methods).
+const CITE_NOT_CONFIGURED: &str = "bibliography formatting is not configured in this host";
+
+/// Most clusters one `format_document` call may carry.
+const MAX_DOCUMENT_CLUSTERS: usize = 2000;
+/// Most items one citation cluster may carry.
+const MAX_CLUSTER_ITEMS: usize = 50;
+/// Most uncited keys one `format_document` call may carry.
+const MAX_UNCITED_KEYS: usize = 2000;
+
+/// One cited item inside a [`DocumentCluster`] (the fields of a CSL citation item).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentCitationItem {
+    /// Item key as the library knows it. A child (attachment, annotation) key cites its parent item.
+    pub key: String,
+    /// Page, chapter or similar position inside the work (`"12"`).
+    pub locator: Option<String>,
+    /// What the locator counts (`"page"`, `"chapter"`); the style's default (page) when absent.
+    pub label: Option<String>,
+    /// Text printed before this item in the citation (`"see "`).
+    pub prefix: Option<String>,
+    /// Text printed after this item in the citation.
+    pub suffix: Option<String>,
+    /// Leave the author out of the citation ("(2020)").
+    pub suppress_author: bool,
+    /// Print only the author ("Smith").
+    pub author_only: bool,
+}
+
+/// One citation in the text (a Word citation field): one or more items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentCluster {
+    /// Unique id. The tool fills `c0`, `c1`, ... (by position) for clusters that give none.
+    pub id: String,
+    /// Footnote number for note styles. `None` numbers the clusters 1, 2, 3, ... in order.
+    pub note_index: Option<u32>,
+    pub items: Vec<DocumentCitationItem>,
+}
+
+/// Arguments of `format_document`, already checked: at least one cluster, unique cluster ids,
+/// `format` is `"text"` or `"html"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentRequest {
+    /// zotero.org style id; `None` means the host's default (Quick Copy) style.
+    pub style: Option<String>,
+    pub format: String,
+    /// Citations in document order.
+    pub clusters: Vec<DocumentCluster>,
+    /// Items listed in the bibliography without being cited.
+    pub uncited: Vec<String>,
+    /// Whether to return the reference list.
+    pub bibliography: bool,
+}
+
+/// The formatted text of one cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentCitation {
+    pub id: String,
+    pub text: String,
+}
+
+/// One reference-list entry: the item keys it shows (several for a collapsed entry) and its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentBibliographyEntry {
+    pub keys: Vec<String>,
+    pub text: String,
+}
+
+/// Result of `format_document`; serialized as the tool's JSON answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentFormatted {
+    /// Citation engine that did the work (`"citeproc-rs"`, `"citeproc-js"`, `"hayagriva"`).
+    pub engine: String,
+    /// The style actually used (the default style when the request named none).
+    pub style: String,
+    pub format: String,
+    /// One entry per cluster, in document order.
+    pub citations: Vec<DocumentCitation>,
+    /// The whole reference list; absent when it was not asked for or the style has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bibliography: Option<String>,
+    /// The same reference list entry by entry, when the engine reports entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bibliography_entries: Option<Vec<DocumentBibliographyEntry>>,
+}
+
+/// Optional host hook for `format_bibliography` and `format_document` (backed by `citeproc-js` /
+/// `citeService` in JS, or `citeproc-rs` in the desktop app).
 pub trait BibliographyFormatter {
     fn format(&self, db: &dyn SqlBackend, req: &BibliographyRequest) -> CoreResult<String>;
+
+    /// Format a whole document (`format_document`). Hosts that cannot do it keep this default,
+    /// which gives the same answer as a host with no formatter at all.
+    fn format_document(
+        &self,
+        _db: &dyn SqlBackend,
+        _req: &DocumentRequest,
+    ) -> CoreResult<DocumentFormatted> {
+        Err(CoreError::http(501, CITE_NOT_CONFIGURED))
+    }
 }
 
 /// Options injected when creating / invoking the MCP server tools.
@@ -179,7 +276,7 @@ fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotations {
     }
 }
 
-/// Names of all 17 built-in library tools.
+/// Names of all 18 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -198,9 +295,10 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "restore_item",
     "get_file_path",
     "format_bibliography",
+    "format_document",
 ];
 
-/// Return the 17 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 18 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -579,6 +677,74 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 open_world_hint: true,
             },
         },
+        ToolDef {
+            name: "format_document".into(),
+            title: Some("Format document".into()),
+            description: concat!(
+                "Format a whole document the way Zotero's Word plugin does: every citation in order, with page numbers, prefixes and suffixes, ",
+                "'Ibid.' and footnote numbers, and '2020a' / '2020b' endings when authors and years repeat, plus the reference list. ",
+                "Unlike format_bibliography, which formats a list of items on its own, the result depends on the order of the clusters, so ",
+                "send them in document order. A cluster is one citation in the text; it can cite several items. ",
+                "Uses the citation engine chosen in Zinc's Settings and the Quick Copy style unless you pass a style id such as 'apa' or 'nature' ",
+                "(styles are downloaded from zotero.org on first use). Returns JSON with the text of each citation and the reference list."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "style": { "type": "string", "description": "zotero.org style id (default: Quick Copy style)" },
+                    "format": { "type": "string", "enum": ["text", "html"], "description": "Output format (default text)" },
+                    "clusters": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_DOCUMENT_CLUSTERS,
+                        "description": "Citations in document order. Each cluster is one citation in the text.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Your own id for this citation, unique in the document (default: c0, c1, ... by position)" },
+                                "note_index": { "type": "integer", "minimum": 1, "description": "Footnote number, for note styles (default: 1, 2, 3, ... in order)" },
+                                "items": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": MAX_CLUSTER_ITEMS,
+                                    "description": "The works this citation cites, in the order they should print",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "key": key_schema,
+                                            "locator": { "type": "string", "description": "Position in the work, such as a page number ('12')" },
+                                            "label": { "type": "string", "description": "What the locator counts: 'page' (default), 'chapter', 'section', ..." },
+                                            "prefix": { "type": "string", "description": "Text before this item in the citation, such as 'see '" },
+                                            "suffix": { "type": "string", "description": "Text after this item in the citation" },
+                                            "suppress_author": { "type": "boolean", "description": "Leave the author out, as in 'Smith argues (2020)'" },
+                                            "author_only": { "type": "boolean", "description": "Print only the author" }
+                                        },
+                                        "required": ["key"]
+                                    }
+                                }
+                            },
+                            "required": ["items"]
+                        }
+                    },
+                    "uncited": {
+                        "type": "array",
+                        "items": key_schema,
+                        "maxItems": MAX_UNCITED_KEYS,
+                        "description": "Items to list in the reference list without citing them"
+                    },
+                    "bibliography": { "type": "boolean", "description": "Also return the reference list (default true)" }
+                },
+                "required": ["clusters"]
+            }),
+            output_schema: None,
+            // Can download a missing style from zotero.org and save it in the user's styles folder.
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
+        },
     ]
 }
 
@@ -640,7 +806,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 17 built-in library tools.
+/// Call one of the 18 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -999,6 +1165,101 @@ fn opt_enum<'a>(
             allowed.join(", ")
         )))
     }
+}
+
+/// Prefix a field error with where it happened (`clusters[1].items[0].`), keeping other errors.
+fn at_path(path: &str, e: CoreError) -> CoreError {
+    match e {
+        CoreError::InvalidInput(m) => CoreError::InvalidInput(format!("{path}{m}")),
+        other => other,
+    }
+}
+
+/// An optional string that counts as absent when empty.
+fn opt_nonempty_str(obj: &Map<String, Value>, field: &str) -> CoreResult<Option<String>> {
+    Ok(opt_str(obj, field)?.filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
+fn parse_document_item(idx: usize, j: usize, v: &Value) -> CoreResult<DocumentCitationItem> {
+    let path = format!("clusters[{idx}].items[{j}].");
+    let Value::Object(o) = v else {
+        return Err(CoreError::InvalidInput(format!(
+            "clusters[{idx}].items[{j}] must be an object"
+        )));
+    };
+    let at = |e| at_path(&path, e);
+    Ok(DocumentCitationItem {
+        key: req_nonempty_str(o, "key").map_err(at)?.trim().to_owned(),
+        locator: opt_nonempty_str(o, "locator").map_err(at)?,
+        label: opt_nonempty_str(o, "label").map_err(at)?,
+        prefix: opt_nonempty_str(o, "prefix").map_err(at)?,
+        suffix: opt_nonempty_str(o, "suffix").map_err(at)?,
+        suppress_author: opt_bool(o, "suppress_author").map_err(at)?.unwrap_or(false),
+        author_only: opt_bool(o, "author_only").map_err(at)?.unwrap_or(false),
+    })
+}
+
+fn parse_document_cluster(idx: usize, v: &Value) -> CoreResult<DocumentCluster> {
+    let path = format!("clusters[{idx}].");
+    let Value::Object(c) = v else {
+        return Err(CoreError::InvalidInput(format!(
+            "clusters[{idx}] must be an object"
+        )));
+    };
+    let at = |e| at_path(&path, e);
+    let id = match opt_str(c, "id").map_err(at)?.map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_owned(),
+        _ => format!("c{idx}"),
+    };
+    let note_index = opt_int_range(c, "note_index", 1, Some(i64::from(u32::MAX)))
+        .map_err(at)?
+        .map(|n| n as u32);
+    let Some(Value::Array(raw_items)) = c.get("items") else {
+        return Err(CoreError::InvalidInput(format!(
+            "clusters[{idx}].items must be an array"
+        )));
+    };
+    if raw_items.is_empty() || raw_items.len() > MAX_CLUSTER_ITEMS {
+        return Err(CoreError::InvalidInput(format!(
+            "clusters[{idx}].items must have between 1 and {MAX_CLUSTER_ITEMS} items"
+        )));
+    }
+    let items = raw_items
+        .iter()
+        .enumerate()
+        .map(|(j, item)| parse_document_item(idx, j, item))
+        .collect::<CoreResult<Vec<_>>>()?;
+    Ok(DocumentCluster {
+        id,
+        note_index,
+        items,
+    })
+}
+
+/// The `clusters` argument of `format_document`: 1 to [`MAX_DOCUMENT_CLUSTERS`] clusters with
+/// unique ids (`c0`, `c1`, ... for those without one).
+fn parse_document_clusters(obj: &Map<String, Value>) -> CoreResult<Vec<DocumentCluster>> {
+    let Some(Value::Array(raw)) = obj.get("clusters") else {
+        return Err(CoreError::InvalidInput("clusters must be an array".into()));
+    };
+    if raw.is_empty() || raw.len() > MAX_DOCUMENT_CLUSTERS {
+        return Err(CoreError::InvalidInput(format!(
+            "clusters must have between 1 and {MAX_DOCUMENT_CLUSTERS} items"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, v) in raw.iter().enumerate() {
+        let cluster = parse_document_cluster(idx, v)?;
+        if !seen.insert(cluster.id.clone()) {
+            return Err(CoreError::InvalidInput(format!(
+                "clusters[{idx}].id \"{}\" is used twice; cluster ids must be unique",
+                cluster.id
+            )));
+        }
+        out.push(cluster);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- tool dispatch
@@ -1442,9 +1703,7 @@ fn dispatch_builtin(
                 .to_owned();
             let mode = opt_enum(obj, "mode", &["bibliography", "citation"])?.map(str::to_owned);
             let Some(cite) = opts.cite else {
-                return Ok(ToolResult::fail(
-                    "bibliography formatting is not configured in this host",
-                ));
+                return Ok(ToolResult::fail(CITE_NOT_CONFIGURED));
             };
             let text = cite.format(
                 db,
@@ -1456,6 +1715,33 @@ fn dispatch_builtin(
                 },
             )?;
             Ok(ToolResult::text(text))
+        }
+        "format_document" => {
+            let style = opt_str(obj, "style")?.map(str::to_owned);
+            let format = opt_enum(obj, "format", &["text", "html"])?
+                .unwrap_or("text")
+                .to_owned();
+            let bibliography = opt_bool(obj, "bibliography")?.unwrap_or(true);
+            let uncited = if matches!(obj.get("uncited"), None | Some(Value::Null)) {
+                Vec::new()
+            } else {
+                req_str_array(obj, "uncited", 0, MAX_UNCITED_KEYS)?
+            };
+            let clusters = parse_document_clusters(obj)?;
+            let Some(cite) = opts.cite else {
+                return Ok(ToolResult::fail(CITE_NOT_CONFIGURED));
+            };
+            let formatted = cite.format_document(
+                db,
+                &DocumentRequest {
+                    style,
+                    format,
+                    clusters,
+                    uncited,
+                    bibliography,
+                },
+            )?;
+            Ok(ToolResult::json_value(&serde_json::to_value(&formatted)?))
         }
         _ => Ok(ToolResult::fail(format!("Tool {name} not found"))),
     }
@@ -1678,9 +1964,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_17_tools_with_annotations() {
+    fn lists_all_18_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 17);
+        assert_eq!(defs.len(), 18);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();
@@ -1974,5 +2260,233 @@ mod tests {
         );
         assert!(denied_err);
         assert!(denied_txt.contains("read-only"));
+    }
+
+    /// Records the request it gets and answers with the keys of each cluster joined by `+`.
+    #[derive(Default)]
+    struct FakeDocFormatter {
+        seen: std::cell::RefCell<Option<DocumentRequest>>,
+    }
+
+    impl BibliographyFormatter for FakeDocFormatter {
+        fn format(&self, _db: &dyn SqlBackend, _req: &BibliographyRequest) -> CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn format_document(
+            &self,
+            _db: &dyn SqlBackend,
+            req: &DocumentRequest,
+        ) -> CoreResult<DocumentFormatted> {
+            *self.seen.borrow_mut() = Some(req.clone());
+            Ok(DocumentFormatted {
+                engine: "fake".into(),
+                style: req.style.clone().unwrap_or_else(|| "default-style".into()),
+                format: req.format.clone(),
+                citations: req
+                    .clusters
+                    .iter()
+                    .map(|c| DocumentCitation {
+                        id: c.id.clone(),
+                        text: c.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join("+"),
+                    })
+                    .collect(),
+                bibliography: req.bibliography.then(|| "BIB".to_owned()),
+                bibliography_entries: None,
+            })
+        }
+    }
+
+    /// A host formatter that only knows `format` (keeps the default `format_document`).
+    struct BibliographyOnly;
+
+    impl BibliographyFormatter for BibliographyOnly {
+        fn format(&self, _db: &dyn SqlBackend, _req: &BibliographyRequest) -> CoreResult<String> {
+            Ok("bibliography".into())
+        }
+    }
+
+    fn call_document(cite: Option<&dyn BibliographyFormatter>, args: Value) -> (String, bool) {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let opts = McpOptions {
+            cite,
+            ..Default::default()
+        };
+        let r = call_builtin_tool(&db, "format_document", &args, &opts);
+        (r.content[0].text.clone(), r.is_error.unwrap_or(false))
+    }
+
+    #[test]
+    fn format_document_parses_clusters_and_fills_defaults() {
+        let fake = FakeDocFormatter::default();
+        let (text, err) = call_document(
+            Some(&fake),
+            json!({
+                "clusters": [
+                    { "items": [{
+                        "key": "AAAAAAA1", "locator": "12", "label": "page",
+                        "prefix": "see ", "suffix": ", emphasis added", "suppress_author": true
+                    }] },
+                    { "id": "second", "note_index": 3, "items": [
+                        { "key": "BBBBBBB2" },
+                        { "key": "AAAAAAA1", "author_only": true, "locator": "" }
+                    ] }
+                ],
+                "uncited": ["CCCCCCC3"]
+            }),
+        );
+        assert!(!err, "{text}");
+
+        // Defaults: Quick Copy style (None), text, with the reference list.
+        let seen = fake.seen.borrow().clone().expect("formatter was called");
+        assert_eq!(seen.style, None);
+        assert_eq!(seen.format, "text");
+        assert!(seen.bibliography);
+        assert_eq!(seen.uncited, vec!["CCCCCCC3".to_owned()]);
+        let ids: Vec<&str> = seen.clusters.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["c0", "second"]);
+        assert_eq!(seen.clusters[0].note_index, None);
+        assert_eq!(seen.clusters[1].note_index, Some(3));
+        assert_eq!(
+            seen.clusters[0].items,
+            vec![DocumentCitationItem {
+                key: "AAAAAAA1".into(),
+                locator: Some("12".into()),
+                label: Some("page".into()),
+                prefix: Some("see ".into()),
+                suffix: Some(", emphasis added".into()),
+                suppress_author: true,
+                author_only: false,
+            }]
+        );
+        // An empty string counts as absent; flags default to false.
+        assert_eq!(
+            seen.clusters[1].items[1],
+            DocumentCitationItem {
+                key: "AAAAAAA1".into(),
+                author_only: true,
+                ..Default::default()
+            }
+        );
+
+        // The answer is the formatter's result as JSON; absent optional parts are left out.
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["engine"], "fake");
+        assert_eq!(out["style"], "default-style");
+        assert_eq!(out["format"], "text");
+        assert_eq!(
+            out["citations"],
+            json!([
+                { "id": "c0", "text": "AAAAAAA1" },
+                { "id": "second", "text": "BBBBBBB2+AAAAAAA1" }
+            ])
+        );
+        assert_eq!(out["bibliography"], "BIB");
+        assert!(out.get("bibliography_entries").is_none());
+    }
+
+    #[test]
+    fn format_document_passes_style_html_and_no_bibliography() {
+        let fake = FakeDocFormatter::default();
+        let (text, err) = call_document(
+            Some(&fake),
+            json!({
+                "style": "apa",
+                "format": "html",
+                "bibliography": false,
+                "clusters": [{ "items": [{ "key": "AAAAAAA1" }] }]
+            }),
+        );
+        assert!(!err, "{text}");
+        let seen = fake.seen.borrow().clone().unwrap();
+        assert_eq!(seen.style.as_deref(), Some("apa"));
+        assert_eq!(seen.format, "html");
+        assert!(!seen.bibliography);
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert!(out.get("bibliography").is_none(), "{text}");
+    }
+
+    #[test]
+    fn format_document_rejects_bad_arguments_before_calling_the_formatter() {
+        let item = json!({ "key": "AAAAAAA1" });
+        let cases: Vec<(Value, &str)> = vec![
+            (json!({}), "clusters must be an array"),
+            (json!({ "clusters": "AAAAAAA1" }), "clusters must be an array"),
+            (json!({ "clusters": [] }), "clusters must have between 1 and"),
+            (json!({ "clusters": [5] }), "clusters[0] must be an object"),
+            (json!({ "clusters": [{}] }), "clusters[0].items must be an array"),
+            (
+                json!({ "clusters": [{ "items": [] }] }),
+                "clusters[0].items must have between 1 and",
+            ),
+            (
+                json!({ "clusters": [{ "items": [{ "locator": "1" }] }] }),
+                "clusters[0].items[0].key must be a non-empty string",
+            ),
+            (
+                json!({ "clusters": [{ "items": [item.clone()] }, { "items": [{ "key": "" }] }] }),
+                "clusters[1].items[0].key must be a non-empty string",
+            ),
+            (
+                json!({ "clusters": [{ "items": [{ "key": "A", "suppress_author": "yes" }] }] }),
+                "clusters[0].items[0].suppress_author must be a boolean",
+            ),
+            (
+                json!({ "clusters": [{ "note_index": 0, "items": [item.clone()] }] }),
+                "clusters[0].note_index must be >= 1",
+            ),
+            (
+                json!({ "clusters": [
+                    { "id": "a", "items": [item.clone()] },
+                    { "id": "a", "items": [item.clone()] }
+                ] }),
+                "cluster ids must be unique",
+            ),
+            (
+                json!({ "format": "rtf", "clusters": [{ "items": [item.clone()] }] }),
+                "format must be one of: text, html",
+            ),
+            (
+                json!({ "bibliography": "yes", "clusters": [{ "items": [item.clone()] }] }),
+                "bibliography must be a boolean",
+            ),
+            (
+                json!({ "uncited": "AAAAAAA1", "clusters": [{ "items": [item.clone()] }] }),
+                "uncited must be an array",
+            ),
+        ];
+        for (args, expected) in cases {
+            let fake = FakeDocFormatter::default();
+            let (text, err) = call_document(Some(&fake), args.clone());
+            assert!(err, "expected an error for {args}: {text}");
+            assert!(text.contains(expected), "for {args}: {text}");
+            assert!(fake.seen.borrow().is_none(), "formatter was called for {args}");
+        }
+    }
+
+    #[test]
+    fn format_document_without_a_document_formatter_is_not_configured() {
+        let args = json!({ "clusters": [{ "items": [{ "key": "AAAAAAA1" }] }] });
+
+        let (none_text, none_err) = call_document(None, args.clone());
+        assert!(none_err);
+        assert_eq!(none_text, "bibliography formatting is not configured in this host");
+
+        // A host formatter that only does format_bibliography gives the same answer.
+        let (default_text, default_err) = call_document(Some(&BibliographyOnly), args);
+        assert!(default_err);
+        assert_eq!(default_text, none_text);
+    }
+
+    #[test]
+    fn format_document_tool_can_download_styles_and_is_not_read_only() {
+        let defs = builtin_tool_defs();
+        let def = defs.iter().find(|d| d.name == "format_document").unwrap();
+        assert!(!def.annotations.read_only_hint);
+        assert!(!def.annotations.destructive_hint);
+        assert!(def.annotations.idempotent_hint);
+        assert!(def.annotations.open_world_hint);
+        assert_eq!(def.input_schema["required"], json!(["clusters"]));
+        assert!(BUILTIN_TOOL_NAMES.contains(&"format_document"));
     }
 }
