@@ -18,6 +18,12 @@ cannot: Word for Mac and Word on the web (and Word for Windows too). The sidebar
 `src/contracts.ts` and `src/office-globals.d.ts` are shared: change them only by agreement (write the wish in your part's
 `NOTES.md`).
 
+## Formatting and the engine
+
+The task pane does not format citations. `cite.document` (`src/services/cite.ts`) sends each document to Zinc's document API (`POST /api/cite/document*`, by default `http://127.0.0.1:23120`), so Zinc must be running. Zinc formats with the engine chosen in Settings > Citations: citeproc-rs by default, or citeproc-js, the formatter Zotero uses. If Hayagriva is chosen there, documents use citeproc-rs. The page setting `citeEngine` (`"citeproc-rs"` or `"citeproc-js"`, in `PAGE_KEYS` of `src/services/settings.ts`) overrides the app's choice for this add-in. See `docs/design/word-formatting-through-zinc.md`.
+
+The sidebar's "Automatically update citations" setting is shared with the COM add-in. When it is off, `ResultWriter` (`src/format`) draws a dashed underline on citations that are not refreshed yet. Track Changes handling, including refusing every change while Lock Tracking is on, is in `src/host/tracking.ts` (see below). The Office.js tests use fakes of the Office.js objects, and the real-Word test suites (`word/sidebar/test/run-word-e2e.ts`) drive the COM add-in, not this one.
+
 ## What testing in Word for Windows established (2026-11-20)
 
 - **Fields stay the storage format** (Zotero-compatible `ADDIN ZOTERO_ITEM CSL_CITATION {json}` and `ADDIN ZOTERO_BIBL`), so

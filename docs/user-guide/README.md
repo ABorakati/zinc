@@ -20,10 +20,10 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 
 ## Citing and exchanging
 
-- [Citations and bibliographies](citations.md): Quick Copy and dragging citations
+- [Citations and bibliographies](citations.md): styles, the three formatting modes, Quick Copy and dragging citations
 - [Better BibTeX](better-bibtex.md): keys, exports, auto-export
 - [Import and export](import-export.md)
-- [The Word add-in](word.md)
+- [The Word add-in](word.md): live citations, formatter and speed, delayed updates, Track Changes
 - [Sync](sync.md): local Zotero and zotero.org
 
 ## Agents, settings and upkeep

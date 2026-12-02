@@ -1,6 +1,6 @@
 # Citations and bibliographies
 
-Zinc formats citations and bibliographies with the CSL engine (citeproc-js). You can copy a formatted citation straight from the library (Quick Copy), build a bibliography from selected items or a whole collection, or insert live citations into a Word document with the [Word add-in](word.md).
+Zinc formats citations and bibliographies with the Citation Style Language (CSL) styles that Zotero uses. The default formatter is citeproc-rs, and you can switch to Zotero's own formatter in Settings (see [Formatting mode](#formatting-mode)). You can copy a formatted citation straight from the library (Quick Copy), build a bibliography from selected items or a whole collection, or insert live citations into a Word document with the [Word add-in](word.md).
 
 ## Citation styles
 
@@ -18,6 +18,28 @@ The style picker (opened from **Browse all styles...** in [Settings > Cite](sett
 Choosing a style that is not installed downloads it. Installed styles are kept in a `styles` folder next to your library database. Offline, the picker uses the last cached index of the repository, which is refreshed at most daily. The built-in styles, the current Quick Copy style, and a parent style that other installed styles depend on cannot be removed.
 
 The built-in styles (APA, Chicago, Vancouver, IEEE, OSCOLA, MHRA and about 30 more) are the official versions from the Citation Style Language project, the same files Zotero uses, so they work offline and give the same citations, short notes and "ibid." as Zotero. A style with the same name in your Zotero `styles` folder is used instead of the built-in copy. A style that is written for one language, such as OSCOLA (British English), always uses that language, as in Zotero.
+
+## Formatting mode
+
+Zinc has three formatters that turn a style and your items into citations and reference lists. Choose one in **Settings > Cite > Formatting mode**. Each choice is a card, and the change applies at once and is saved. All three read the same style files.
+
+| Card | Formatter | Badge | What it is |
+| --- | --- | --- | --- |
+| **Recommended** | citeproc-rs | Default | A rewrite in Rust of citeproc-js, built into Zinc. Fast, and gives the same result as Zotero for almost every style. It works the same on desktop and in the browser. |
+| **Zotero's formatter** | citeproc-js | Slower | The formatter Zotero itself uses, running inside Zinc. It gives Zotero's result for every style, but it is slower and uses more memory. Choose it if a citation looks different from Zotero. |
+| **Quick preview** | Hayagriva | Basic | A separate formatter, written for the Typst typesetting system. It is the fastest, but it handles fewer style details. It suits very large libraries. |
+
+Click **How do these differ?** under the cards for the longer description.
+
+**How close to Zotero is each one?**
+
+- **Zotero's formatter (citeproc-js)** is Zotero's own code, so a document goes back and forth with Zotero without its citations changing.
+- **Recommended (citeproc-rs)** matched Zotero's own formatter on all 84 citations and reference-list entries we checked in real Word, in six common styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). A few rarely used style features can still come out differently. If a citation looks different from Zotero, switch to Zotero's formatter.
+- **Quick preview (Hayagriva)** was written independently, so details can differ from Zotero: the letters that tell apart works by the same author in the same year (2020a, 2020b), name parts such as "van" or "de", when "et al." starts, capitals in titles, and punctuation next to quotation marks.
+
+**Where the choice applies.** It sets how Copy Citation, Copy Bibliography, items dragged out of the window and the live preview in Settings are formatted. Documents in the [Word add-in](word.md) and requests from the browser connector use the same choice. If you pick Quick preview, documents use Recommended instead, so that citations in your documents still match Zotero's. LibreOffice and Google Docs are not available yet. When they ship, they will follow the same choice.
+
+A journal, magazine or newspaper article that has page numbers is cited without its web address and access date, as in Zotero's default. Styles then do not print "[Internet]" or "Available from" after such an article.
 
 ## Quick Copy
 

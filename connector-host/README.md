@@ -6,7 +6,7 @@ zotero-next library **while neither zotero-next nor Zotero is running**.
 
 Chrome starts `zotero-next-host.exe` when the extension connects (`chrome.runtime.connectNative`) and closes it with
 the connection. The host maps each extension call onto the same Zotero-7 connector handlers the app serves on port
-23119 (`core/src/connector/handlers.ts`), against the same database, so everything the app's own Connector port would
+23119 (`core/native/crates/zn-connector/src/connector/handlers.rs`), against the same database, so everything the app's own Connector port would
 create is created: items, `storage/<KEY>/` files, collections, tags, notes, and the `sync_outbox` rows that the next
 zotero-next sync pushes to Zotero.
 
@@ -30,7 +30,7 @@ Both scripts take optional `-ManifestDir <folder>` (where the manifest goes; wit
 the installed exe, and ships the built extension next to it; with the defaults nothing changes from the dev setup above. Do not run the dev
 `install.ps1` and the installed component at once: they use the same registry keys, and the last one run wins.
 
-Rebuild the exe after changing anything under `core/src/connector` or `core/src/db.ts` (the exe embeds core);
+Rebuild the exe after changing the Rust crates it embeds (`core/native/crates/zn-connector`, `zn-db` and `zn-connector-host`);
 re-running `install.ps1` is not needed, the path stays the same. Close Chrome (or reload the extension) so the old
 host process exits.
 
@@ -60,6 +60,8 @@ one a call the pages make, with the query parameters that route takes. Everythin
 (an empty segment, trailing slash, dot segment, encoded or raw slash or backslash, NUL or a bad escape is refused) and the core is handed the
 request rebuilt from what was matched, with the body bytes that were parsed. A write whose JSON (any depth) or multipart body has a `path`,
 `basePath`, `dir` (or similar) field or `linked_file` mode is refused, as is a body that does not parse: the page uploads bytes or takes text instead.
+
+The host formats no citations. A `method: "api"` request for `/api/cite/*` or `/api/translate/*` answers 501 ("this route requires the desktop app"), and `document/*` answers 404 as above. The Word add-ins and other document tools format through the running app, which uses the engine chosen in Settings > Citations (citeproc-rs by default).
 
 ## Library, writes and state
 

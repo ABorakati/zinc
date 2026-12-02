@@ -24,7 +24,7 @@ flowchart LR
     end
     subgraph rt["gpui-rs runtime & service crates"]
       svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
-      cite["zn-cite-runtime : citeproc-js on QuickJS (default) + Hayagriva"]
+      cite["zn-cite-runtime : citeproc-rs (default) + citeproc-js (V8 / QuickJS) + Hayagriva"]
       wasm["zn-wasm-runtime : Wasmtime 50 plugins + QuickJS translators"]
     end
     app --- state
@@ -50,7 +50,7 @@ flowchart LR
 
   word["Word add-in : C#, WebView2 sidebar"]
   word -->|"read-only SQLite"| db
-  word -->|"optional HTTP"| api
+  word -->|"HTTP: citation formatting, optional library calls"| api
   agents["AI agents"] -->|"MCP on 23125"| word
 
   host["zn-connector-host : zotero-next-host.exe (pure Rust)"]
@@ -58,7 +58,7 @@ flowchart LR
   host -->|"embeds zn-connector + zn-db"| db
 
   subgraph web["Browser WebAssembly edition (zn-gpui-web)"]
-    wui["Same gpui-rs UI + hayro + citeproc-js (page JS engine, hayagriva fallback) via gpui_web + gpui_wgpu"]
+    wui["Same gpui-rs UI + hayro + citeproc-rs (default), citeproc-js (page JS engine) and hayagriva via gpui_web + gpui_wgpu"]
     wdb[("@sqlite.org/sqlite-wasm")]
     wui --> wdb
   end
@@ -99,10 +99,26 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
 | `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero Connector & BBT server (port 23119), zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
-| `zn-cite-runtime` | Dual-engine CSL formatting: `citeproc-js` (Zotero's engine) on a warm embedded QuickJS-NG (`rquickjs`) worker is the default (`CiteRuntimeEngine::CiteprocJs`); on `wasm32` the same glue runs `citeproc-js` on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`); pure-Rust `hayagriva` (~5.5 ms warm APA 7th) is the fallback when citeproc is missing or fails, or when chosen in Settings. Shipped JS is precompiled to keyed QuickJS bytecode at packaging (`zinc-gpui --precompile-js`) |
+| `zn-cite-runtime` | Three CSL formatting engines behind `CiteRuntimeEngine`, chosen in Settings > Citations (the saved preference defaults to `CiteprocRs` in `zn-ui-state`): **citeproc-rs** (default; a Rust rewrite of citeproc-js, the `citeproc` git dependency in `gpui-rs/Cargo.toml`, also built for `wasm32`), **citeproc-js** (Zotero's own engine) on a warm V8 worker when built with the `v8` feature or on QuickJS-NG (`rquickjs`) otherwise or as the fallback, and pure-Rust **Hayagriva** (`zn-cite`, "Quick preview"). On `wasm32` citeproc-js runs on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`). Hayagriva also takes over per call when citeproc-js is missing or fails. Shipped JS is precompiled to keyed QuickJS bytecode at packaging (`zinc-gpui --precompile-js`). See [Citation engines](#citation-engines) |
 | `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
-| `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM |
+| `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM; its `zinc-cite-bench` binary compares the citation engines and `zinc-cite-api` serves the document API for the real-Word tests (see [Building](building.md#running-benchmarks-zn-bench)) |
+
+## Citation engines
+
+`zn-cite-runtime` formats citations and reference lists with one of three engines. Settings > Citations picks the engine and the choice is saved with the other preferences. citeproc-rs is the default.
+
+- **citeproc-rs** comes from the `citeproc` and `citeproc-locales` crates, a git dependency on a fork (`ABorakati/citeproc-rs`, branch `main`) in `gpui-rs/Cargo.toml`. `zn-cite-runtime` uses it two ways. One-shot formatting goes through `CiteRuntime::format_items_citeproc_rs_for`. Documents keep one persistent session per document (`citeproc::ZincDocSession`, `cite_session.rs`), the same session model as citeproc-js. If a citeproc-rs session fails, the runtime falls back to a session that re-formats the whole document.
+- **citeproc-js** is the engine Zotero uses. Documents round-trip with Zotero without citations changing. It is slower and uses more memory.
+- **Hayagriva** (`zn-cite`) reads the same style files but is a separate implementation, so details can differ from Zotero. It does not return per-entry bibliography data, so the Word sidebar would show the bibliography as one block.
+
+Everything that formats a document follows the engine chosen in Settings: the Word add-ins (COM and Office.js, through `POST /api/cite/document*` in `zn-services`) and the browser connector. Both local servers (ports 23120 and 23119) share the one `CiteRuntime` the app hands over (test `both_servers_share_the_apps_citation_engine` in `zn-services`). If Hayagriva is chosen, documents use citeproc-rs instead (`CiteRuntime::set_document_engine`). A request that names an engine (`engine`: `citeproc-rs`, `citeproc-js` or `hayagriva`) overrides that. The sidebar's `citeEngine` setting and the tests use this.
+
+The MCP tool `format_bibliography` (`zinc-gpui --mcp-stdio`) always formats with citeproc-rs (`gpui-rs/crates/zn-gpui-app/src/mcp_cite.rs`).
+
+Items reach every engine through `zotero_item_to_csl_json` (`csl_convert.rs`). Like Zotero with "Include URLs of paper articles in references" off, it drops `URL` and `accessed` from a journal, magazine or newspaper article that has page numbers, so styles do not print "[Internet] ... Available from".
+
+Parity: `gpui-rs/crates/zn-cite-runtime/tests/citeproc_parity.rs` formats the same documents with citeproc-js and citeproc-rs and lists the known differences. The real-Word comparison with Zotero's formatter is described in [Testing](testing.md#word-with-real-word).
 
 ## Shared core crates (`core/native/`)
 
@@ -146,7 +162,7 @@ GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUB
 
 ## Browser WebAssembly edition (`zn-gpui-web`)
 
-`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva` (fallback), and the full desktop interface. Citations use `citeproc-js` in both editions: the web build ships `citeproc-web.js` (built by `build-wasm-app.*` from `citeproc_commonjs.js` plus the same glue file the desktop QuickJS worker uses, `zn-cite-runtime/js/citeproc_helpers.js`), `zn-cite-runtime` calls it through `wasm-bindgen`, and falls back to `hayagriva` per call if it is absent or throws.
+`gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, and the full desktop interface. All three citation engines are available. citeproc-rs and Hayagriva are compiled into the wasm module. citeproc-js runs on the page's own JavaScript engine: the web build ships `citeproc-web.js` (built by `build-wasm-app.*` from `citeproc_commonjs.js` plus the same glue file the desktop JS workers use, `zn-cite-runtime/js/citeproc_helpers.js`), `zn-cite-runtime` calls it through `wasm-bindgen`, and falls back to `hayagriva` per call if it is absent or throws.
 
 - As a standalone web page, it runs a read-only demo library.
 - Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges database queries to either the browser's OPFS SQLite library or the native messaging host.
@@ -161,9 +177,13 @@ GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUB
 | `word/sidebar/` | TypeScript, bundled by `build.ts` | Sidebar UI, citation hover popup, and hidden WebView2 agent host for MCP tools |
 | `word/harness/` | C# | End-to-end test harness |
 
+The sidebar does not format citations itself. It sends each document to Zinc's document API (`POST /api/cite/document*`) and writes back what Zinc returns, so Zinc must be running, and the engine is the one chosen in Settings (see [Citation engines](#citation-engines) and the [design note](../design/word-formatting-through-zinc.md)). The Office.js add-in in `word/officejs/` hosts the same sidebar.
+
 ### Browser connector host (`core/native/crates/zn-connector-host`)
 
 `zotero-next-host.exe` is a pure-Rust native-messaging host launched by Chrome or Edge for the Zinc Connector extension. It embeds `zn-connector` and `zn-db` directly against the library SQLite file so saving pages, PDFs and references works with Zinc closed. `connector-host/install.ps1` and `uninstall.ps1` register and remove its HKCU native-messaging manifest.
+
+The host does no citation formatting: its `/api/cite/*` and `/api/translate/*` routes answer 501 ("this route requires the desktop app").
 
 ### Open in Zinc: showing an item from outside the app
 

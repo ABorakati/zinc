@@ -44,7 +44,7 @@ Read-only:
 | `get_annotations` | Highlights and notes on an item's PDF: text, comment, page label, colour |
 | `list_collections` | The collection tree with keys and counts |
 | `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item) |
-| `format_bibliography` | Format items as a bibliography or one in-text citation in any CSL style (default: your Quick Copy style); text, HTML or RTF |
+| `format_bibliography` | Format items as a bibliography or one in-text citation in any CSL style (default: your Quick Copy style); text, HTML or RTF. Over stdio it formats with citeproc-rs. See the note below the table. |
 
 Write:
 
@@ -57,6 +57,8 @@ Write:
 | `trash_item`, `restore_item` | Move an item to the trash, or bring it back. Marked as destructive, though trashing is recoverable. |
 
 Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in `core/MCP.md` and the tool schemas themselves, which the agent reads from the server.
+
+**`format_bibliography` and the formatter.** Over stdio (`zinc-gpui --mcp-stdio`), `format_bibliography` always uses citeproc-rs, whatever **Formatting mode** is set to in Settings. As in Zotero, a journal, magazine or newspaper article that has page numbers is cited without its web address and access date, so styles do not print "[Internet]" or "Available from" after it. Over HTTP the tool is listed but answers "bibliography formatting is not configured in this host", so use the stdio route for formatted citations.
 
 ### Tools from plugins
 
@@ -71,7 +73,7 @@ A plugin can offer its own tools to the same MCP server. They show up next to th
 
 ## Word MCP
 
-The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent can work on the document you have open in Word: find sources, insert and edit citations, build the bibliography and change the style. It exists only while Word is running with the add-in loaded, and is on by default.
+The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent can work on the document you have open in Word: find sources, insert and edit citations, build the bibliography and change the style. It exists only while Word is running with the add-in loaded, and is on by default. Citations are formatted as for any other document in Word, with the formatter chosen in Settings > Cite (see [Formatting mode](citations.md#formatting-mode)).
 
 ### Security
 

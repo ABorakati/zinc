@@ -82,7 +82,7 @@ Limits of this route:
 - If a second copy of the app is already running, it owns the port and the first window shows the same library.
 - The app has to be open.
 
-The same port serves the Word add-in; see [Word](word.md).
+The Word add-in does not use this port. It talks to the app on its own local address, port 23120 (see [Word](word.md)). The connector port and that address format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
 
 ### Route 2: the native-messaging connector (works with the app closed)
 

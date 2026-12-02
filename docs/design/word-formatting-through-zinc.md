@@ -2,6 +2,30 @@
 
 Status: 2026-12-01, built. Branch `claude/gifted-wilbur-59c52c`.
 
+## Status 2026-12-02
+
+The rest of this note is the record of 2026-12-01. These points changed since, and a line saying "superseded" below points back here:
+
+- **The engine follows the app.** The sidebar no longer sends a default engine (`DEFAULT_CITE_ENGINE` in `cite-client.ts` is now `undefined`). Zinc formats with the engine chosen in Settings > Citations: citeproc-rs (the default), citeproc-js, or Hayagriva, in which case documents use citeproc-rs (`CiteRuntime::set_document_engine`). The browser connector's server on port 23119 and the API on port 23120 share that one runtime (test `both_servers_share_the_apps_citation_engine` in `zn-services`). The add-in's `citeEngine` page setting still overrides it, and there is still no control for it in the sidebar's settings panel. The MCP tool `format_bibliography` (`zinc-gpui --mcp-stdio`) formats with citeproc-rs.
+- **citeproc-rs keeps a session per document** (`citeproc::ZincDocSession`, `cite_session.rs`), like citeproc-js. It no longer re-formats the whole document on every edit. A Vancouver insert at the start in a kept session took 67 ms in pure Rust when measured (test `rs_session_edit_timings` in `rs_session_timing.rs`, which prints the times).
+- **Page-numbered articles lose their URL.** Like Zotero with "Include URLs of paper articles in references" off, `csl_convert.rs` drops `URL` and `accessed` from a journal, magazine or newspaper article that has pages, so styles do not print "[Internet] ... Available from".
+- **Delayed updates.** The sidebar has an "Automatically update citations" setting (stored as `delayCitationUpdates`, the inverse), as in Zotero. When it is off, a new or edited citation is formatted on its own and drawn with a dashed underline until the user clicks Refresh all, and the first such edit writes "Bibliography is not up to date. Click Refresh in Zinc to update it." into the bibliography. When updates in a document are slow, the sidebar offers to turn automatic updates off for that document.
+- **Real Word has run.** The suites listed in [Testing](../developer-guide/testing.md#word-with-real-word) drive a hidden Word, one per suite: the core flow, Track Changes and notes, tracked edits, ibid. and citations inside tables (`word-e2e-coverage.test.ts`), the Word MCP server, and a comparison with Zotero's own formatter. In that comparison all 84 checked outputs (citations and reference-list entries in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature) matched exactly, with both citeproc-rs and citeproc-js (`word-e2e-identical.test.ts`). Track Changes that is locked (Review > Track Changes > Lock Tracking) makes the add-in refuse every change to the citations and say why. The Office.js add-in has the same Track Changes handling in code. Its unit tests use fakes of Office.js, and the real-Word suites drive the COM add-in only.
+- **Speed.** Measured on one machine in a hidden Word, on a document with 200 citations from 120 items (`word-e2e-timing.test.ts`). Each cell is the total time before and after this work. Zinc's own formatting is a small part with citeproc-rs (APA open + refresh: 0.2 s of 4.8 s, against 1.6 s with citeproc-js); the rest is Word. The Word-side changes: fewer Word calls when writing citations, and a fix for a just-inserted citation that could stay "..." after the refresh.
+
+  | Style | Action | citeproc-rs | citeproc-js |
+  | --- | --- | --- | --- |
+  | APA | open + refresh | 10.6 s -> 4.8 s | 14.6 s -> 8.3 s |
+  | APA | change style (to Vancouver and back) | 40.5 s -> 19.9 s | 55.9 s -> 31.5 s |
+  | APA | insert one citation at the start | 5.7 s -> 2.7 s | 6.4 s -> 7.4 s |
+  | Vancouver | open + refresh | 8.0 s -> 4.7 s | 10.5 s -> 6.2 s |
+  | Vancouver | change style (to APA and back) | 37.5 s -> 24.3 s | 59.0 s -> 31.4 s |
+  | Vancouver | insert one citation at the start | 13.7 s -> 9.0 s | 24.6 s -> 12.8 s |
+
+  Two slow spots remain: APA with one very large cluster in citeproc-rs, and Vancouver insert at the start, where Word needs 8.5 s of the 9.0 s because renumbering rewrites every citation.
+- **Superseded below:** the default-engine constant and "chosen by the user" (Choosing the engine, Parity), "citeproc-rs re-formats the whole document on every edit" (Parity point 2; its numbers come from `zinc-cite-bench` in pure Rust, not from Word), the 96-test table (the count of 2026-12-01; not re-run), and "None of this has run in real Word yet" (Needs a real-Word run).
+- **Not offered yet.** LibreOffice and Google Docs do not use any of this today: Settings > Integrations lists LibreOffice as Planned and Google Docs is not available. The formatter panel in Settings already names them among the apps that use the chosen formatter.
+
 ## What changed
 
 Before, the Word sidebar (used by both Word add-ins and the LibreOffice sidebar) formatted citations itself. It ran citeproc-js inside the sidebar page, through `core/src/cite/docformat.ts` in the retired Bun/TypeScript core. The app's own engines (citeproc-js on V8, citeproc-rs), its styles and its locales were never used in Word.
@@ -54,6 +78,8 @@ Formatting now needs the app, as Zotero's plugin needs Zotero.
 
 The sidebar sends `engine` when it opens a document. The default is citeproc-rs, chosen by the user (2026-12-01) to match the app, where it is also the default. A `citeEngine` setting of `"citeproc-js"` picks Zotero's own engine instead; both add-ins let the sidebar save that setting. There is no control for it in the sidebar's settings panel yet.
 
+_Superseded 2026-12-02: the sidebar names an engine only when the `citeEngine` setting overrides it. Otherwise Zinc uses the engine chosen in Settings > Citations (see Status 2026-12-02)._
+
 ## Parity
 
 The whole sidebar suite was run against a real Zinc: `zinc-cite-api` built from main with these commits, citeproc-js on V8 as in the app. It ran once per engine.
@@ -73,9 +99,13 @@ Both engines pass. **The default is citeproc-rs, by the user's choice.** Points 
 
 1. citeproc-js is Zotero's own engine, so with it a document goes back and forth with Zotero without its citations changing. citeproc-rs matches it for almost every style; the known differences are listed in the parity report (`zn-cite-runtime/tests/citeproc_parity.rs`).
 2. citeproc-js keeps an engine per document and updates it incrementally; citeproc-rs re-formats the whole document on every edit. That is still much faster for Word documents (`zinc-cite-bench`, APA: a 200-citation refresh 0.35 s against 1.8–3.5 s). Large bibliographies were about twice as slow (1,000-item APA: 14 s against 7 s). After the disambiguation speed-up in the citeproc-rs fork and formatting a citation and its bibliography with one engine, a 1,000-item citation plus bibliography is 13.5 s against 9.3 s (1.45×), and a 1,000-citation document with its bibliography is 1.0 s against 8.5 s.
+
+   _Superseded 2026-12-02: citeproc-rs now keeps a session per document and no longer re-formats the whole document on every edit. See Status 2026-12-02 for the times in Word._
 3. The suite covers the add-in's behaviour, not a corpus of styles.
 
 The default is one constant (`DEFAULT_CITE_ENGINE` in `cite-client.ts`).
+
+_Superseded 2026-12-02: `DEFAULT_CITE_ENGINE` is now `undefined`, which means "the engine chosen in Zinc's settings"._
 
 ## Testing
 
@@ -89,6 +119,8 @@ The default is one constant (`DEFAULT_CITE_ENGINE` in `cite-client.ts`).
 ## Needs a real-Word run
 
 None of this has run in real Word yet. The gated tests (`ZN_WORD_E2E=1`, `word/sidebar/test/word-e2e*.test.ts`) drive Word on screen, so they need the user's go-ahead. They should check:
+
+_Superseded 2026-12-02: the real-Word suites now exist and have run. See Status 2026-12-02 and [Testing](../developer-guide/testing.md#word-with-real-word). They drive the COM add-in. The Office.js add-in (item 4) was tried in Word for Windows on 2026-11-20 (see `word/officejs/README.md`), before the formatting moved to the app; no real-Word suite covers it._
 
 1. Insert, edit and delete citations, refresh, and the bibliography, with the COM add-in against a running Zinc. This includes the first format starting Zinc when it is closed.
 2. The same with Track Changes on (the rewrite must not leave tracked JSON in field codes) and with footnote and endnote styles.

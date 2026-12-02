@@ -10,7 +10,7 @@ const layers: { title: string; parts: Part[] }[] = [
 	{
 		title: "The app",
 		parts: [
-			{ name: "Rust", role: "The desktop app, library core, citation engine, PDF reader and browser build compile from one Rust codebase. The desktop app needs no JavaScript runtime.", logo: L("siRust") },
+			{ name: "Rust", role: "The desktop app, library core, citation engine, PDF reader and browser build compile from one Rust codebase. The desktop app needs no Node or Bun.", logo: L("siRust") },
 			{ name: "GPUI", role: "Zed's GPU-accelerated Rust UI framework (gpui on desktop, gpui_web + gpui_wgpu in the browser). No browser engine in the main window.", logo: L("siZedindustries") },
 			{ name: "WebAssembly", role: "Runs the same desktop app in a browser tab (WebGPU / WebGL2) and isolates third-party plugins in a Wasmtime sandbox.", logo: L("siWebassembly") },
 		],
@@ -19,7 +19,8 @@ const layers: { title: string; parts: Part[] }[] = [
 		title: "Your library and papers",
 		parts: [
 			{ name: "SQLite", role: "The library is one Zotero-format SQLite file on disk, or SQLite WebAssembly with IndexedDB / OPFS in the browser.", logo: L("siSqlite") },
-			{ name: "hayro & citeproc-js", role: "Pure-Rust PDF rendering (hayro), text extraction and reflowed Reading View. Citations come from citeproc-js, the CSL engine Zotero uses, in an embedded QuickJS runtime on the desktop and the page's own JavaScript engine in the browser, with the pure-Rust Hayagriva engine as the fallback.", icon: "file-text" },
+			{ name: "hayro", role: "Pure-Rust PDF rendering, text extraction and the reflowed Reading View.", icon: "file-text" },
+			{ name: "citeproc-rs", role: "Formats citations and reference lists in any CSL style, written in Rust and used by default, on the desktop and in the browser. It matched Zotero's own result on all 84 citations and reference lists checked in Word. Zotero's own citeproc-js is a choice in Settings, and Hayagriva is a quick preview.", icon: "quote" },
 			{ name: "Zotero's translators", role: "Zotero's own translators for web saving, import and export, plus native Rust importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
 		],
 	},

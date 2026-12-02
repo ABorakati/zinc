@@ -42,6 +42,8 @@ Notes:
 - If you change anything under `core/src/connector` or `core/src/db.ts`, rebuild the connector host: it embeds them.
 - If you touch a parser or anything that reads untrusted data, run the long fuzz suite once: `cd core && ZN_FUZZ_RUNS=5000 bun test test/fuzz`. See [Testing](testing.md).
 - A change to layout is checked with the headless screenshot scripts in `gpui-ui/scripts/`, not by tests.
+- The Rust workspaces have their own checks (`cargo test` for `gpui-rs` and `core/native`): see [Testing](testing.md). The UI tests are one test program, `cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui`; add `table_columns::` (a file's module name) to run one file's tests. For faster debug builds on nightly Rust, `./gpui-rs/scripts/dev-cranelift.ps1 build -p zn-gpui-app` is opt-in (see [Building](building.md#faster-debug-builds-with-cranelift-opt-in-nightly)); never use it for release builds, wasm or timings.
+- A change to citation formatting or the Word add-in has its own checks: `citeproc_parity.rs` for the engines and `cd word/sidebar && bun test/run-word-e2e.ts` for real Word. See [Testing](testing.md#word-with-real-word).
 - A change users will notice gets an entry in `CHANGELOG.md` at the repository root, under `## [Unreleased]`. See [Release notes](releasing.md#release-notes).
 - Commit messages follow Conventional Commits (`fix(word): …`), with the rules in `CONTRIBUTING.md` at the repository root, "Commit messages". `git config core.hooksPath .githooks` checks each message when you commit.
 
@@ -67,7 +69,7 @@ These are what the code does today; there is no formatter or linter configuratio
 | An API route | `core/src/api.ts` or the feature's `api.ts`; see [HTTP API](http-api.md) |
 | Importers and exporters | `core/src/io/`, `core/src/import/`, `core/src/zport/` |
 | Translators | `core/src/translate/`; see [Translators](translators.md) |
-| Citations | `core/src/cite/` |
+| Citations | `gpui-rs/crates/zn-cite-runtime/` (the three engines; see [Architecture](architecture.md#citation-engines)) and `core/src/cite/` (legacy TypeScript) |
 | Sync | `core/src/sync/` (local Zotero), `core/src/websync/` (zotero.org) |
 | PDF rendering | `gpui-ui/native/pdf/` and `gpui-ui/src/reader/pdf.ts` |
 | Per-OS code (web view, display, printing) | `gpui-ui/src/webview/` (`win32.ts`, `x11.ts`, `cocoa.ts`), `gpui-ui/src/shell/`, `gpui-ui/src/reader/printGtk.ts`, `printMac.ts`; see [Architecture](architecture.md) |

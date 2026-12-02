@@ -2,6 +2,8 @@
 
 Status: working on Windows (LibreOffice 26.8.3), 2026-11-19. Branch `claude/libreoffice-sidebar`.
 
+Update 2026-12-02: the shared sidebar no longer formats citations in the page, so `core/src/cite` in the diagram below is the retired TypeScript code. It sends each document to Zinc's document API, and Zinc formats with the engine chosen in Settings > Citations (see [Word citations formatted by Zinc](word-formatting-through-zinc.md)). Zinc's Settings > Integrations still lists LibreOffice as Planned, so this sidebar is not part of the app's offer yet.
+
 ![The Zinc sidebar docked in LibreOffice Writer, with a citation and a bibliography it inserted](libreoffice-sidebar.png)
 
 _LibreOffice running on a hidden Windows desktop with the built `.oxt` installed. The page clicked a search result, which

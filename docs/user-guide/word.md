@@ -2,7 +2,7 @@
 
 The Zinc Word add-in is Windows only. It lets you cite from your library while you write in Microsoft Word. It adds a **Zinc** tab to the ribbon and a sidebar where you search your library, insert citations, and build and refresh a bibliography. Citations are stored in the document as Zotero-compatible fields, so a document written with Zotero's own Word plug-in can be opened and refreshed with this one, and the other way round.
 
-The add-in reads your library file directly, in read-only mode, so it works whether or not the Zinc app is open. The app is only started on demand when you click **Open in Zinc** on a cited item (see [Open in Zinc](#open-in-zinc)).
+The add-in reads your library file directly, in read-only mode, so searching your library works whether or not the Zinc app is open. Citations are formatted by Zinc, as Zotero's plug-in needs Zotero. If Zinc is not running when the add-in has to format, it starts Zinc and waits up to about 40 seconds for it. It also starts Zinc on demand when you click **Open in Zinc** on a cited item (see [Open in Zinc](#open-in-zinc)). Start Zinc first if you want to avoid the wait.
 
 **Not supported:** LibreOffice and Google Docs. Settings > Integrations lists "LibreOffice and Google Docs" as a cite-while-you-write integration that is not available yet. Only Microsoft Word on Windows is supported.
 
@@ -45,7 +45,7 @@ To cite several items together in one citation, tick the checkbox beside each re
 
 Then click **Insert citation** (it counts the items, for example "Insert citation (3 items)"), or press Ctrl+Enter in the search box. **Clear** empties the tray. Use the arrow keys to move through results, Enter to cite, and Esc to clear the search.
 
-After each insertion the add-in re-formats the document so numbering and disambiguation stay correct, and reports a summary such as "N citation(s), M updated".
+After each insertion Zinc re-formats what the new citation changes (numbering, "ibid.", and the letters that tell apart works by the same author in the same year), and the add-in reports a summary such as "N citation(s), M updated".
 
 ### Edit a citation you have already inserted
 
@@ -90,7 +90,7 @@ Click the gear button. The settings panel has three parts.
 - **Search styles**: type to find a style (for example vancouver, nature, apa) and click one to apply it to this document. Styles not yet installed download on first use. The chosen style also becomes the default for new documents.
 - **Language**: the locale, or "Style default".
 - **Note styles use**: Footnotes or Endnotes. This only matters for note styles; existing citations move to match.
-- **Automatically update citations**: with this off, a new or edited citation is formatted on its own, and you use **Refresh all** to update the rest.
+- **Automatically update citations**: with this off, a new or edited citation is formatted on its own and shows a dashed underline, and you use **Refresh all** to update the rest. See [Delayed updates](#delayed-updates).
 
 Switching between an in-text style and a note style moves citations between the text and footnotes.
 
@@ -107,11 +107,49 @@ Switching between an in-text style and a note style moves citations between the 
 
 ### Add-in settings file
 
-The add-in keeps its own settings in `%APPDATA%\ZoteroNextWord\settings.json`. Besides the library path, user id and default style that the panel writes, you can set `citationPopup` (`false` turns the popup off), and the MCP keys described in [MCP for AI agents](mcp.md). A small log for diagnosing load problems is at `%LOCALAPPDATA%\ZoteroNextWord\addin.log`.
+The add-in keeps its own settings in `%APPDATA%\ZoteroNextWord\settings.json`. Besides the library path, user id and default style that the panel writes, you can set `citationPopup` (`false` turns the popup off), `citeEngine` (see [Formatting engine](#formatting-engine)), and the MCP keys described in [MCP for AI agents](mcp.md). A small log for diagnosing load problems is at `%LOCALAPPDATA%\ZoteroNextWord\addin.log`.
 
 ## Using an AI agent with Word
 
 The add-in includes an MCP server so an agent can list, insert and edit citations in the open document. It is on by default and protected by a token. See [MCP for AI agents](mcp.md).
+
+## Formatting engine
+
+Zinc formats the citations and the bibliography in your document with the formatter chosen in **Settings > Cite > Formatting mode** in the app (see [Formatting mode](citations.md#formatting-mode)). The default is **Recommended** (citeproc-rs, a fast rewrite in Rust of Zotero's formatter). Choose **Zotero's formatter** (citeproc-js) to use the formatter Zotero itself uses. If you choose **Quick preview**, documents use Recommended instead, so that citations in your documents match Zotero's.
+
+Fields stay Zotero's, so a document goes back and forth with Zotero's own Word plug-in. With Zotero's formatter the citations do not change when you move between the two. In real Word, with both Recommended and Zotero's formatter, all 84 citations and reference-list entries we checked, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature), came out exactly as Zotero's own formatter writes them. A few rarely used style features can still differ with Recommended. If a citation looks different from Zotero, switch to Zotero's formatter in the app.
+
+To make Word use one formatter whatever the app is set to, put `"citeEngine": "citeproc-js"` or `"citeEngine": "citeproc-rs"` in the add-in's `settings.json`. Leave it out to follow the app.
+
+## Speed
+
+These times are the total time from the click to a finished document, measured on one computer with a hidden Word window, a document of 200 citations and 120 library items. "Before" is before the speed work on the Word add-in, "after" is now. They include Word's own time, which is most of the total. Your times will differ with your computer and document.
+
+| Style | Action | citeproc-rs, before to after | citeproc-js, before to after |
+| --- | --- | --- | --- |
+| APA | Open the document and refresh | 10.6 s to 4.8 s | 14.6 s to 8.3 s |
+| APA | Change the style to Vancouver and back | 40.5 s to 19.9 s | 55.9 s to 31.5 s |
+| APA | Insert one citation at the start | 5.7 s to 2.7 s | 6.4 s to 7.4 s |
+| Vancouver | Open the document and refresh | 8.0 s to 4.7 s | 10.5 s to 6.2 s |
+| Vancouver | Change the style to APA and back | 37.5 s to 24.3 s | 59.0 s to 31.4 s |
+| Vancouver | Insert one citation at the start | 13.7 s to 9.0 s | 24.6 s to 12.8 s |
+
+Zinc's own formatting time is a small part of this. For APA open and refresh, Zinc spent 0.2 seconds with citeproc-rs and 1.6 seconds with citeproc-js. Word spent the rest. A numbered style such as Vancouver is slowest when you insert a citation at the start, because every later citation is renumbered and Word rewrites each one.
+
+## Delayed updates
+
+Updating a long document takes time. The sidebar setting **Automatically update citations** (in the gear panel, on by default) works as in Zotero, and applies to the document you have open:
+
+- **On.** Zinc updates the citations and the bibliography after every change.
+- **Off.** A new or edited citation is formatted on its own and shows a dashed underline. The other citations and the bibliography stay as they were until you click **Refresh all**. The first time this happens in an up-to-date document, Zinc writes a notice into the bibliography: "Bibliography is not up to date. Click Refresh in Zinc to update it." When you turn the setting off, a message says: "Automatic updates are off: new or edited citations show a dashed underline until you click Refresh all."
+
+When an automatic update takes longer than 15 seconds, the sidebar shows a **Slow citation updates** card: "Updating citations in this document is taking a long time. Turn off automatic citation updates for this document?" Click **Yes** to turn them off for this document, **No** to keep them on, or **Don't ask again** to stop the prompt for this document. You can change the setting later in the gear panel.
+
+## Tables and Track Changes
+
+- **Tables.** Citations inside tables work. The add-in finds them in document order (body text, table cells, the text after the table, then the bibliography), numbers them correctly and fills the bibliography. Clicking **Refresh all** again gives the same result.
+- **Track Changes on.** A citation you insert shows as one tracked insertion. A refresh does not add the hidden citation data to the tracked changes (checked for citations in footnotes and in table cells). A citation whose deletion is tracked no longer counts when Zinc numbers the others.
+- **Track Changes locked.** If you lock tracking (**Review > Track Changes > Lock Tracking**), Zinc cannot switch Track Changes off while it updates citations, and updating with tracking on would damage the citation fields. So it changes no citation, and the sidebar shows "Track Changes locked: citations can't be changed". Unlock tracking (it needs the password) or work on a copy without the lock.
 
 ## Things to know
 

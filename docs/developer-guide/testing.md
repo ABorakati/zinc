@@ -11,9 +11,11 @@ The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows
 | Project | Command | Notes |
 | --- | --- | --- |
 | `gpui-rs` workspace | `cargo test --offline --manifest-path gpui-rs/Cargo.toml --workspace` | All 15 crates: UI state, PDF reader, Wasmtime plugins, E2E workflows (`zn-ui-tests`), Word/connector checks |
-| `gpui-rs` fuzz suite | `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust` | 8 deterministic pure-Rust fuzz targets (`ZN_FUZZ_RUNS`, `ZN_FUZZ_SEED`) |
+| `gpui-rs` UI tests | `cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui` | One test program for every UI test (`tests/ui.rs` declares each file as a module). Each test program links the whole app, so one program per file took over an hour in release. Run one file's tests by its module name: `... --test ui table_columns::` |
+| `gpui-rs` fuzz suite | `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust` | 8 deterministic pure-Rust fuzz targets (`ZN_FUZZ_RUNS`, `ZN_FUZZ_SEED`); the only other test program in `zn-ui-tests` |
+| Citation engine parity | `cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-cite-runtime --test citeproc_parity -- --nocapture` | Formats the same documents with citeproc-js and citeproc-rs through the session API and fails on a difference not listed as known (`citeproc_parity.rs`). Needs `citeproc_commonjs.js`; with `CI` set it fails instead of skipping |
 | `zn-gpui-web` (WASM) | `cargo check --offline --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target wasm32-unknown-unknown` | Verifies the browser & MV3 extension build on stable Rust (or `./gpui-rs/scripts/check-wasm.ps1`) |
-| `zn-bench` | `cargo run --release --manifest-path gpui-rs/Cargo.toml -p zn-bench -- <db-copy>` | Reproducible startup, search, PDF rasterization, Reading View reflow & memory benchmarks |
+| `zn-bench` | `cargo run --release --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-bench -- --db <db-copy>` | Reproducible startup, search, PDF rasterization, Reading View reflow & memory benchmarks. `--bin zinc-cite-bench` compares the citation engines (see [Building](building.md#running-benchmarks-zn-bench)) |
 | `core/native` workspace | `cargo test --offline --manifest-path core/native/Cargo.toml --workspace --target-dir core/native/target` | All 20 shared Rust core crates (`zn-db`, `zn-search`, `zn-pdf`, `zn-cite`, `zn-sync`, `zn-mcp`, ...) |
 | `zn-core-wasm` | `cargo check --offline --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --target-dir core/native/target` | Ensures the shared core stays portable to `wasm32` |
 
@@ -24,7 +26,7 @@ The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows
 | `core` | `cd core && bun check && bun test --timeout 30000` | Includes the quick TypeScript fuzz suite |
 | `gpui-ui` (legacy) | `cd gpui-ui && bun check && bun test --timeout 30000` | Legacy Bun/GPUIX logic and component tests; no app is started |
 | `gpui-ui` UI harness (legacy) | `cd gpui-ui && bun run test:ui` | Legacy packaged app driven with real input (Windows and macOS). See [The legacy UI harness](#the-ui-harness) |
-| `word/sidebar` | `cd word/sidebar && bun check && bun test` | Live Word COM tests (`word-e2e.test.ts`, `word-track.test.ts`) skip unless `ZN_WORD_E2E=1` |
+| `word/sidebar` | `cd word/sidebar && bun check && bun test` | Live Word COM tests (`word-e2e*.test.ts`, `word-track.test.ts`, `mcp-e2e.test.ts`) skip unless `ZN_WORD_E2E=1`; see [Word with real Word](#word-with-real-word) |
 | `word/officejs` | `cd word/officejs && bun test` | Cross-platform Office.js host and citation formatting tests |
 | `word/addin` | `dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$TEMP/addin-out"` | `-o` keeps the build out of `word/dist` |
 | `connector-host` | `cd connector-host && bun run build && bun test` | Not in CI; the test needs the compiled exe |
@@ -38,13 +40,14 @@ The Rust and Bun commands work on Windows, Linux, and macOS, apart from `word/ad
 | Location | What |
 | --- | --- |
 | `gpui-rs/crates/*/src/**` | Unit tests across all 15 pure-Rust GPUI crates |
-| `gpui-rs/crates/zn-ui-tests/tests/` | Headless E2E workflows (`end_to_end_workflows.rs`), Word/connector/tracked-changes & WASM integration tests (`connectors_and_wasm.rs`), and the 8-target pure-Rust fuzz suite (`fuzz_rust.rs`) |
+| `gpui-rs/crates/zn-ui-tests/tests/` | Every UI test as a module of `ui.rs` (for example `end_to_end_workflows.rs`, `word_integration_coverage.rs` for the document API the Word sidebar calls, and `connectors_and_wasm.rs` for Word/connector/WASM integration), plus the 8-target pure-Rust fuzz suite (`fuzz_rust.rs`) as its own program |
+| `gpui-rs/crates/zn-cite-runtime/tests/` | `citeproc_parity.rs` (citeproc-js against citeproc-rs, with the list of known differences), `rs_session_equivalence.rs`, `rs_session_timing.rs`, `session_equivalence.rs`, and the style fixtures under `fixtures/` |
 | `core/native/crates/*/src/**` | Unit and integration tests for all 20 shared Rust core crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-cite`, `zn-sync`, `zn-zport`, `zn-mcp`, ...) |
 | `core/test/**/*.test.ts` | Core unit and integration tests, one folder per area (`sync/`, `websync/`, `translate/`, `cite/`, `connector/`, `mcp/`, `zport/`, `update/`, ...) and top-level files such as `migrations.test.ts`, `api.test.ts`, `server.test.ts` and `item-index.test.ts` |
 | `core/test/fixture.ts` | Helpers that create a temporary library and insert items and attachments |
 | `core/test/fuzz/` | TypeScript property-based tests (fast-check) |
 | `gpui-ui/src/**/*.test.ts` | Legacy GPUIX pure-logic tests (`*.fuzz.test.ts` for fuzzed ones) |
-| `word/sidebar/test/` | Sidebar, field-code, agent, and live Word COM end-to-end / Track Changes tests |
+| `word/sidebar/test/` | Sidebar, field-code, agent, and live Word COM end-to-end / Track Changes / tables / formatting-comparison tests (`word-e2e*.test.ts`, `word-track.test.ts`), the runner `run-word-e2e.ts`, and the 200-citation timing fixtures in `fixtures/` |
 | `word/officejs/test/` | Office.js task-pane host and formatting tests |
 | `connector-host/test/` | Native-messaging host tests |
 
@@ -69,7 +72,7 @@ The first two rules are in `core/test/needs.ts`. To see what a CI machine sees, 
 
 Zinc has two complementary fuzz suites:
 
-1. **Pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`): 8 deterministic, seed-replayable targets exercising BibTeX/RIS/NBIB/CSL/EndNote/MODS/RDF importers, SQLite FTS5 query parsing, plugin `.znplugin`/`.zip` & `manifest.json` installation, pure-Rust `hayro` PDF & Reading View extraction, `hayagriva` CSL formatting, Better BibTeX citekey generation, and Word tracked-changes payloads.
+1. **Pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`): 8 deterministic, seed-replayable targets: importers and format detection, notes HTML/Markdown conversion and the XSS sanitizer, Better BibTeX formulas and citekeys, bidirectional text and UTF-8 truncation, the layout editor and responsive panes, plugin ZIP/manifest/permission handling, PDF parsing and annotations, and `hayagriva` CSL formatting with Word citation clusters.
    ```
    ZN_FUZZ_RUNS=1000 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
    ```
@@ -77,9 +80,10 @@ Zinc has two complementary fuzz suites:
 
 | Variable | Effect |
 | --- | --- |
-| `ZN_FUZZ_RUNS` | Cases per property / target (default ~150 in TS, 250 in Rust) |
-| `ZN_FUZZ_SEED` | Fixed starting seed (default random) |
+| `ZN_FUZZ_RUNS` | Cases per property / target (default ~150 in TS, 200 in Rust) |
+| `ZN_FUZZ_SEED` | Fixed starting seed (TS: default random; Rust: a fixed seed locally, a fresh one when `CI` is set) |
 | `ZN_FUZZ_PATH` | With a seed (TypeScript), replays one shrunk counterexample |
+| `ZN_FUZZ_CASE` | With a seed (Rust), replays one case index |
 
 ```
 cd core
@@ -162,14 +166,41 @@ Other scripts in `gpui-ui/scripts/`: `scroll-test.tsx` and `scroll-bench.ts` (sc
 
 ### Word
 
-`word/sidebar/test/` has fast tests (`agent.test.ts`, `app.test.ts`, `fields.test.ts`, `popup.test.ts`) that run by default, and `word/officejs/test/` covers the cross-platform Office.js task-pane host and formatting logic. The live COM end-to-end tests drive the real add-in in a private invisible Word and are off by default:
+`word/sidebar/test/` has fast tests that run by default (`bun test`: for example `agent.test.ts`, `app.test.ts`, `fields.test.ts`, `popup.test.ts`), and `word/officejs/test/` covers the cross-platform Office.js task-pane host and formatting logic.
+
+### Word with real Word
+
+The real-Word tests drive the real add-in in a private invisible Word (Windows only, Word installed). They are off by default and start `WINWORD.EXE`, so they are not in CI. Formatting happens in Zinc, so they also need a test Zinc: an empty in-memory library, never yours.
+
+1. Build the harness: `pwsh word/build.ps1 -Harness`. Rebuild it when harness methods change.
+2. Build the test Zinc: `cargo build --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api`.
+3. Run every suite: `cd word/sidebar && bun test/run-word-e2e.ts`. It takes about 4 minutes and starts one hidden Word for each suite.
+
+The runner starts `zinc-cite-api` itself from `release/` under `$CARGO_TARGET_DIR` or `gpui-rs/target`, or uses the server at `ZN_CITE_API=<url>`. It runs one suite at a time (`ZN_WORD_PARALLEL=<n>` runs n at once, but suites on one machine slow each other down), keeps each suite's log in `ZN_WORD_LOG_DIR` (default a temp folder) and prints one summary. It stops while another Word is running unless `ZN_HARNESS_ALLOW_OTHER_WORD=1` is set, and each harness closes only the Word it started. The header of `run-word-e2e.ts` lists the options.
+
+| Suite (file in `word/sidebar/test/`) | What it checks |
+| --- | --- |
+| `word-e2e.test.ts` | Core flow: insert, edit, delete, refresh, bibliography. Needs `ZN_TEST_DB=<copy of a library>` and skips without it |
+| `word-track.test.ts` | Track Changes and the cursor watcher, with cursor-inside-a-citation inserts in the body, footnotes and endnotes. With Track Changes locked (Lock Tracking) it checks that inserts and refreshes are refused with the reason |
+| `word-e2e-coverage.test.ts` | The user's tracked revisions survive a refresh, ibid. and subsequent notes in real footnotes and endnotes, documents written in Zotero's own field shape, author-year disambiguation, and citations inside tables (document-order discovery, numbering, Track Changes in a cell) |
+| `mcp-e2e.test.ts` | The Word add-in's MCP server. Needs `ZN_TEST_DB` and skips without it |
+| `word-e2e-identical.test.ts` | Is what the add-in writes exactly what Zotero's formatter produces? Six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA, Nature): the test builds a document in hidden Word, reads it back as Word stores it (every run of text with its italic, bold, small caps and superscript flags) and compares each citation and reference-list entry with a separate citeproc-js run set up the way Zotero sets it up. All 84 outputs matched with citeproc-rs and with citeproc-js. The runner runs it once per engine in `ZN_WORD_ENGINES` (default `citeproc-rs`); one engine alone is `ZN_CITE_ENGINE=<engine>`, and `ZN_WORD_IDENTICAL_REPORT=<path>` writes every comparison as Markdown |
+
+Run one suite on its own from `word/sidebar` with its variables set, for example:
 
 ```
-ZN_WORD_E2E=1 ZN_TEST_DB=<copy of a library> bun test test/word-e2e.test.ts
-ZN_WORD_E2E=1 bun test test/word-track.test.ts    # Track Changes / revisions suite
+ZN_WORD_E2E=1 ZN_CITE_API=http://127.0.0.1:<port> bun test test/word-track.test.ts
+ZN_WORD_E2E=1 ZN_CITE_API=http://127.0.0.1:<port> ZN_CITE_ENGINE=citeproc-rs bun test test/word-e2e-identical.test.ts
+ZN_WORD_E2E=1 ZN_TEST_DB=<copy of a library> ZN_CITE_API=http://127.0.0.1:<port> bun test test/word-e2e.test.ts
 ```
 
-The harness refuses to start while any `WINWORD.EXE` is running (rebuild `word/harness/ZoteroNextWord.Harness.csproj` in Release if harness methods change). `mcp-e2e.test.ts` tests the add-in's MCP server in two parts: set `ZN_MCP_E2E=1` for the HTTP layer and library tools (no Word), add `ZN_WORD_E2E=1` for the full citation flow. Build into a scratch folder and set `ZN_WORD_DIST=<dir>` so the tests never use the installed add-in in `word/dist`; the header of the test file lists the steps.
+`<port>` is the one `zinc-cite-api` prints (`listening on http://127.0.0.1:<port>`). Without `ZN_CITE_API` the harness points at a closed port, so every formatting test fails with a clear error.
+
+**Timing test.** `word-e2e-timing.test.ts` is not part of the runner, because timings need a quiet machine: run it on its own and do not run `cargo` meanwhile. It times open + refresh, changing the style and back, and inserting one citation at the start, with citeproc-js and citeproc-rs, on 200-citation documents (120 items) in APA and Vancouver. It splits each time into Zinc's formatting and the rest (Word reading and writing fields). It opens the saved documents `word/sidebar/test/fixtures/timing-apa-200.docx` and `timing-vancouver-200.docx` from a scratch copy. `ZN_WORD_REBUILD_FIXTURES=1` rebuilds them and `ZN_WORD_TIMING_REPORT=<path>` writes the table as Markdown. Run it like the others with `ZN_WORD_E2E=1 ZN_CITE_API=<url> bun test test/word-e2e-timing.test.ts`.
+
+**Engines without Word.** `gpui-rs/crates/zn-cite-runtime/tests/citeproc_parity.rs` compares citeproc-js and citeproc-rs on the same documents through the session API, so engine differences show up without starting Word.
+
+The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNESS_ALLOW_OTHER_WORD=1` is set. `mcp-e2e.test.ts` tests the add-in's MCP server in two parts: set `ZN_MCP_E2E=1` for the HTTP layer and library tools (no Word), add `ZN_WORD_E2E=1` for the full citation flow. Build into a scratch folder and set `ZN_WORD_DIST=<dir>` so the tests never use the installed add-in in `word/dist`; the header of the test file lists the steps.
 
 ### Connector host
 

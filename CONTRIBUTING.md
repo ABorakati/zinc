@@ -80,6 +80,9 @@ on this machine, run `bun run docs:dev` (or `bun run docs:preview`) from the rep
 # Pure-Rust GPUI workspace (15 crates, includes headless E2E and Word/connector tests)
 cargo test --offline --manifest-path gpui-rs/Cargo.toml --workspace
 
+# The UI tests are one test program (run one file's tests with `ui <module>::`, e.g. `ui table_columns::`)
+cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui
+
 # Pure-Rust property fuzz suite (8 targets)
 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
 
@@ -89,6 +92,9 @@ cargo check --offline --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target
 # Shared 20-crate Rust core and WASM core check
 cargo test --offline --manifest-path core/native/Cargo.toml --workspace --target-dir core/native/target
 cargo check --offline --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --target-dir core/native/target
+
+# Optional, nightly: faster debug builds with Cranelift (not for release, wasm or timings; see docs/developer-guide/building.md)
+./gpui-rs/scripts/dev-cranelift.ps1 build -p zn-gpui-app
 ```
 
 ## One-time setup (Bun / Word / legacy checks)
@@ -130,6 +136,9 @@ cd word/sidebar && bun check && bun test
 # Word Office.js add-in tests
 cd word/officejs && bun test
 
+# Word, in a real invisible Word (Windows; needs a built harness and test Zinc; about 4 minutes; see docs/developer-guide/testing.md)
+cd word/sidebar && bun test/run-word-e2e.ts
+
 # Word add-in (.NET Framework 4.8). -o keeps it out of word/dist.
 dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$TEMP/addin-out"
 ```
@@ -142,7 +151,7 @@ folder, and the real-copy sync test only when that and `ZN_TEST_LIBRARY` (a libr
 
 ## Fuzzing
 
-Zinc runs both a **pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`, 8 targets covering importers, FTS5 queries, plugin ZIP/manifest installation, PDF/Reading View extraction, CSL formatting, BBT citekeys, and Word tracked-changes payloads) and the **TypeScript fast-check fuzz suite** (`core/test/fuzz`).
+Zinc runs both a **pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`, 8 targets covering importers, notes HTML/Markdown and its XSS sanitizer, BBT citekeys, bidirectional text and UTF-8 truncation, the layout editor, plugin ZIP/manifest installation, PDF parsing and annotations, and CSL formatting with Word citation clusters) and the **TypeScript fast-check fuzz suite** (`core/test/fuzz`).
 
 ```
 # Pure-Rust fuzz suite (set ZN_FUZZ_RUNS and ZN_FUZZ_SEED to reproduce)

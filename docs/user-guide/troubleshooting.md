@@ -44,7 +44,11 @@ The Word add-in and the Word MCP server are Windows only.
 
 - **The sidebar does not appear.** Check that the **Word add-in** component was installed ([Install](install.md)) and see [The Word add-in](word.md).
 - **Open in Zinc opens the PDF instead of selecting the item.** That is intended. Zinc opens the item's PDF, else its EPUB, else its web snapshot. Only an item with no file is selected in the **Library** tab ([The Word add-in](word.md#open-in-zinc)).
-- **Open in Zinc takes a long time.** If Zinc is not running, the add-in starts it and waits up to about 40 seconds. Start Zinc first to avoid the wait.- **An agent gets 401 from the Word MCP.** It needs the bearer token from the add-in's token file, and requests from a browser (with an `Origin` header) are refused ([MCP](mcp.md)).
+- **Open in Zinc takes a long time.** If Zinc is not running, the add-in starts it and waits up to about 40 seconds. Start Zinc first to avoid the wait. The same wait happens the first time the add-in formats citations while Zinc is closed.
+- **A citation in Word looks different from Zotero's.** The default formatter, citeproc-rs, matches Zotero for almost every style, but a few rarely used style features can differ. In Zinc, open **Settings > Cite > Formatting mode** and choose **Zotero's formatter** (citeproc-js), then click **Refresh all** in Word ([Formatting mode](citations.md#formatting-mode)).
+- **Updating a long document is slow.** In the sidebar's gear panel, turn off **Automatically update citations**. New or edited citations then show a dashed underline until you click **Refresh all** ([Delayed updates](word.md#delayed-updates)).
+- **"Track Changes locked: citations can't be changed".** Tracking is locked in the document. Unlock it under **Review > Track Changes > Lock Tracking**, or work on a copy ([Tables and Track Changes](word.md#tables-and-track-changes)).
+- **An agent gets 401 from the Word MCP.** It needs the bearer token from the add-in's token file, and requests from a browser (with an `Origin` header) are refused ([MCP](mcp.md)).
 
 ## Sync
 
