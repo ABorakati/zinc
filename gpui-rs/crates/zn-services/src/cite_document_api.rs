@@ -150,14 +150,16 @@ fn with_key(
     }
 }
 
-fn engine(body: &Value) -> CiteRuntimeEngine {
+fn engine(rt: &CiteRuntime, body: &Value) -> CiteRuntimeEngine {
     match str_field(body, "engine")
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
         Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
         Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
-        _ => CiteRuntimeEngine::CiteprocJs,
+        Some("citeproc-js") | Some("citeproc_js") | Some("citeproc") => CiteRuntimeEngine::CiteprocJs,
+        // no engine named (or one we do not know): the app's choice
+        _ => rt.document_engine(),
     }
 }
 
@@ -304,7 +306,7 @@ fn full(db: &dyn SqlBackend, rt: &CiteRuntime, body: &Value) -> ApiResponse {
     let doc = str_field(body, "docId");
     let key = session_key(body, doc.unwrap_or(""));
     let started = std::time::Instant::now();
-    let (engine, want) = (engine(body), want_bib(body, true));
+    let (engine, want) = (engine(rt, body), want_bib(body, true));
     // Without docId nothing is kept, and no open document session is evicted for it.
     let res = match doc {
         Some(_) => rt.session_open(&key, engine, &items, &clusters, &uncited, want),

@@ -146,6 +146,22 @@ pub enum CiteRuntimeEngine {
     CiteprocRs,
 }
 
+fn engine_code(engine: CiteRuntimeEngine) -> u8 {
+    match engine {
+        CiteRuntimeEngine::CiteprocJs => 0,
+        CiteRuntimeEngine::Hayagriva => 1,
+        CiteRuntimeEngine::CiteprocRs => 2,
+    }
+}
+
+fn engine_from_code(code: u8) -> CiteRuntimeEngine {
+    match code {
+        0 => CiteRuntimeEngine::CiteprocJs,
+        1 => CiteRuntimeEngine::Hayagriva,
+        _ => CiteRuntimeEngine::CiteprocRs,
+    }
+}
+
 /// JavaScript engine running citeproc-js on desktop (ignored in the browser, which uses the
 /// page's engine). Both format identically; V8 is much faster, QuickJS is smaller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -262,6 +278,9 @@ pub fn generate_bbt_citekey(item: &Value, pattern: Option<&str>) -> String {
 
 /// Thread-safe (`Send + Sync`) native citation runtime, cheap to wrap in `Arc<CiteRuntime>`.
 pub struct CiteRuntime {
+    /// Engine for documents whose request names none (Word, LibreOffice, Google Docs and the
+    /// browser connector): the app keeps it in step with its own citation engine setting.
+    document_engine: std::sync::atomic::AtomicU8,
     styles: StyleRegistry,
     /// Open document citation sessions (`cite_session`).
     sessions: cite_session::SessionRegistry,
@@ -486,6 +505,7 @@ impl CiteRuntime {
             }
 
             Self {
+                document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
                 styles,
                 sessions: Default::default(),
                 citeproc_path,
@@ -503,10 +523,29 @@ impl CiteRuntime {
         {
             let _ = backend;
             Self {
+                document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
                 styles,
                 sessions: Default::default(),
             }
         }
+    }
+
+    /// Engine for a document request that names none (the Word, LibreOffice and Google Docs
+    /// add-ins and the browser connector leave the choice to the app). Citeproc-rs until the app
+    /// sets it.
+    pub fn document_engine(&self) -> CiteRuntimeEngine {
+        engine_from_code(self.document_engine.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Follow the app's citation engine setting in documents. Quick preview (Hayagriva) is for
+    /// previews only and does not match Zotero's output, so documents then use citeproc-rs.
+    pub fn set_document_engine(&self, engine: CiteRuntimeEngine) {
+        let engine = match engine {
+            CiteRuntimeEngine::Hayagriva => CiteRuntimeEngine::CiteprocRs,
+            other => other,
+        };
+        self.document_engine
+            .store(engine_code(engine), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Engine citeproc-js runs on, starting it if needed (`None`: citeproc-js unavailable, or

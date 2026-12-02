@@ -499,6 +499,8 @@ impl AppState {
         };
 
         let cite_runtime = Arc::new(CiteRuntime::new());
+        // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
+        cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
         let translators = TranslatorCatalog::discover_background();
         let defer_services = fast_boot && !is_demo;
         let (plugin_host, services) = if defer_services {
@@ -3303,7 +3305,11 @@ impl AppState {
                 should_notify = true;
             }
 
-            // 10. Re-warm citations when the default style changes (after the launch warm-up).
+            // 10. Documents (Word, LibreOffice, Google Docs) follow the engine setting.
+            self.cite_runtime
+                .set_document_engine(runtime_engine(self.cite_engine));
+
+            // 11. Re-warm citations when the default style changes (after the launch warm-up).
             if self.cite_prewarmed_style.is_some() {
                 self.prewarm_citations();
             }

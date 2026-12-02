@@ -2377,7 +2377,7 @@ impl SettingsView {
 
             // ======================== CITE ========================
             "cite.engine" => {
-                let ctrl = self.render_cite_engine_cards(snap, theme).into_any_element();
+                let ctrl = self.render_cite_engine_cards(snap, theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.style" => {
@@ -3545,7 +3545,12 @@ impl SettingsView {
         )
     }
 
-    fn render_cite_engine_cards(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+    fn render_cite_engine_cards(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let state_citeproc = self.state.clone();
         let state_citeproc_rs = self.state.clone();
         let state_hayagriva = self.state.clone();
@@ -3556,6 +3561,7 @@ impl SettingsView {
 
         let make_card = |id: &'static str,
                          title: &'static str,
+                         engine_name: &'static str,
                          badge_text: &'static str,
                          badge_tone: BadgeTone,
                          summary: &'static str,
@@ -3621,7 +3627,23 @@ impl SettingsView {
                                 ),
                         ),
                 )
-                .child(status_badge(badge_text, badge_tone, theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(status_badge(badge_text, badge_tone, theme))
+                        // the formatter's own name, for people who know it or look it up
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_family(theme.font_mono.clone())
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .child(engine_name),
+                        ),
+                )
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
@@ -3630,7 +3652,33 @@ impl SettingsView {
                 )
         };
 
-        div()
+        let info_open = self.open_dropdown == Some("cite_engine_info");
+        let view_info = cx.entity();
+        let info_hover = theme.accent;
+        let info_button = div()
+            .id("settings-cite-engine-info")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(12. * theme.scale))
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(info_hover))
+            .on_click(move |_ev, _window, cx| {
+                view_info.update(cx, |this, cx| this.toggle_dropdown("cite_engine_info", cx));
+            })
+            .child(icon("info", 14., theme.muted_foreground))
+            .child(if info_open {
+                "Hide details"
+            } else {
+                "How do these differ?"
+            });
+
+        let cards = div()
             .flex()
             .flex_row()
             .gap(px(10.))
@@ -3638,6 +3686,7 @@ impl SettingsView {
             .child(make_card(
                 "settings-cite-engine-citeproc-rs",
                 "Recommended",
+                "citeproc-rs",
                 "Default",
                 BadgeTone::Success,
                 "Fast, and gives the same result as Zotero for almost every style. Works the same on desktop and in the browser.",
@@ -3654,6 +3703,7 @@ impl SettingsView {
             .child(make_card(
                 "settings-cite-engine-citeproc",
                 "Zotero's formatter",
+                "citeproc-js",
                 "Slower",
                 BadgeTone::Primary,
                 "The same formatter Zotero uses. Choose this if a citation looks different from Zotero.",
@@ -3670,6 +3720,7 @@ impl SettingsView {
             .child(make_card(
                 "settings-cite-engine-hayagriva",
                 "Quick preview",
+                "Hayagriva",
                 "Basic",
                 BadgeTone::Muted,
                 "The fastest, but it handles fewer style details. Good for very large libraries.",
@@ -3682,7 +3733,85 @@ impl SettingsView {
                         cx.notify();
                     });
                 }),
-            ))
+            ));
+
+        let detail = |name: &'static str, plain: &'static str, body: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.popover_foreground)
+                                .child(plain),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_family(theme.font_mono.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(name),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.popover_foreground)
+                        .child(body),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .child(cards)
+            .child(div().flex().flex_row().child(info_button))
+            .when(info_open, |d| {
+                d.child(
+                    div()
+                        .id("settings-cite-engine-info-panel")
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow(theme.raised_shadow())
+                        .child(detail(
+                            "citeproc-rs",
+                            "Recommended",
+                            "A rewrite in Rust of citeproc-js, Zotero's formatter, built into Zinc. A document with 1,000 citations formats in about a second, against about 8 seconds with citeproc-js. In our checks it gave exactly Zotero's result in all 70 styles and languages tested in Word. A few rarely used style features may still come out differently; if a citation looks different from Zotero, switch to Zotero's formatter.",
+                        ))
+                        .child(detail(
+                            "citeproc-js",
+                            "Zotero's formatter",
+                            "The formatter Zotero itself uses, running inside Zinc. It gives Zotero's result for every style, but it is slower and uses more memory.",
+                        ))
+                        .child(detail(
+                            "Hayagriva",
+                            "Quick preview",
+                            "A separate formatter written for the Typst typesetting system. It reads the same style files but was written independently, so details can differ from Zotero: telling apart works by the same author in the same year (2020a, 2020b), name parts such as \"van\" or \"de\", when \"et al.\" starts, capitals in titles, and punctuation next to quotation marks. It is the fastest, which suits instant previews in very large libraries.",
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child("Word, LibreOffice and Google Docs use the formatter chosen here. When Quick preview is chosen they use Recommended instead, so citations in your documents always match Zotero's."),
+                        ),
+                )
+            })
     }
 
     fn render_csl_style_picker(

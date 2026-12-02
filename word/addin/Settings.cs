@@ -42,7 +42,7 @@ namespace ZoteroNext.Word
         }
 
         /// <summary>Keys the sidebar page may change. Everything else (the launcher path, apiBase, the MCP switches) is never writable from page script.</summary>
-        // citeEngine: which of Zinc's citation engines formats ("citeproc-rs", the default, or "citeproc-js")
+        // citeEngine: an override of Zinc's citation engine ("citeproc-rs" or "citeproc-js"); unset, documents use the engine chosen in Zinc's settings
         static readonly HashSet<string> PageKeys = new HashSet<string> { "style", "locale", "noteType", "autoUpdate", "dbPath", "userId", "citeEngine" };
 
         /// <summary>settings.set from the WebView: only whitelisted keys, plain strings/numbers/booleans.</summary>

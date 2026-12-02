@@ -1389,7 +1389,9 @@ fn handle_cite_format(
     {
         Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
         Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
-        _ => CiteRuntimeEngine::CiteprocJs,
+        Some("citeproc-js") | Some("citeproc_js") | Some("citeproc") => CiteRuntimeEngine::CiteprocJs,
+        // no engine named (or one we do not know): the app's choice
+        _ => cite_runtime.document_engine(),
     };
 
     let format = match obj
