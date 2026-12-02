@@ -8,7 +8,7 @@ metadata:
   modified: 2026-12-02T18:40:00.000Z
 ---
 
-**Suspended 2026-12-02:** Antigravity access is disabled (appeal pending), so delegate to Claude Sonnet 5.5 / Haiku 5.5 subagents instead (see AGENTS.md). The rules below apply if Neon comes back.
+**Suspended 2026-12-02:** Antigravity access is disabled (appeal pending), so delegate to Claude Sonnet 5.5 subagents in fast mode, each with a small slice and a seconds-long check of its own (stated 2026-12-03; see AGENTS.md). The rules below apply if Neon comes back.
 
 For delegated/subagent work, use Gemini 4 Neon via Google's Antigravity CLI (`agy`) instead of spawning Claude subagents (stated 2026-12-01).
 
