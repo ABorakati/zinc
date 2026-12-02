@@ -102,6 +102,9 @@ struct SessionStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sessions_file_path() -> Option<PathBuf> {
+    if let Some(dir) = zn_ui_theme::platform::config_dir_override() {
+        return Some(dir.join("reader_sessions.json"));
+    }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("APPDATA")

@@ -351,7 +351,7 @@ fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
             .join(zip_plugin_id);
         assert!(
             appdata_installed_dir.join("manifest.json").is_file(),
-            "AppState must install plugin strictly under isolated APPDATA"
+            "AppState must install plugin strictly under the isolated ZN_DATA_DIR"
         );
 
         // Toggle disabled -> enabled through AppState::toggle_plugin_enabled
@@ -401,7 +401,7 @@ fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
         );
         assert!(
             !appdata_installed_dir.exists(),
-            "uninstalled plugin directory must be deleted from isolated APPDATA"
+            "uninstalled plugin directory must be deleted from the isolated ZN_DATA_DIR"
         );
     });
 }

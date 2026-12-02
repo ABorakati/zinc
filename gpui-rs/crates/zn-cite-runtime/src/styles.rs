@@ -130,8 +130,12 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     None
 }
 
-/// Platform configuration directory for Zinc GPUI (parent of `styles/`).
+/// Platform configuration directory for Zinc GPUI (parent of `styles/`). `ZN_CONFIG_DIR` (set and
+/// not blank) wins on every platform and is used as-is.
 fn app_config_dir() -> PathBuf {
+    if let Some(dir) = zn_base::util::platform_dirs::config_dir_override() {
+        return dir;
+    }
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = env::var("APPDATA") {
@@ -1406,7 +1410,13 @@ fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
     }
 
     // User styles directories (highest priority, override defaults or add custom styles).
-    if let Ok(profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+    // With `ZN_CONFIG_DIR` set (an isolated run) only `<ZN_CONFIG_DIR>/styles` is a user folder.
+    let sandboxed = zn_base::util::platform_dirs::config_dir_override().is_some();
+    if let Some(profile) = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .ok()
+        .filter(|_| !sandboxed)
+    {
         let home = PathBuf::from(profile);
         for rel in [".zinc/styles", ".zinc/locales", "Zotero/styles"] {
             push_unique(home.join(rel), true);
@@ -1421,13 +1431,13 @@ fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
         }
     }
     #[cfg(target_os = "windows")]
-    if let Ok(appdata) = env::var("APPDATA") {
+    if let Some(appdata) = env::var("APPDATA").ok().filter(|_| !sandboxed) {
         let base = PathBuf::from(&appdata);
         push_unique(base.join("zinc/styles"), true);
         push_unique(base.join("zotero-next-gpui/styles"), true);
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+    if let Some(xdg) = env::var("XDG_CONFIG_HOME").ok().filter(|_| !sandboxed) {
         let base = PathBuf::from(&xdg);
         push_unique(base.join("zinc/styles"), true);
         push_unique(base.join("zotero-next-gpui/styles"), true);

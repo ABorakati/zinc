@@ -6227,6 +6227,10 @@ fn discover_extensions_dir() -> Option<PathBuf> {
 }
 
 fn user_data_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = zn_ui_theme::platform::config_dir_override() {
+        return dir;
+    }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         if let Ok(appdata) = env::var("APPDATA") {

@@ -120,7 +120,7 @@ fn new_keys_run_the_command_and_old_keys_stop(cx: &mut TestAppContext) {
     assert_eq!(r.edit_status(), (None, None), "recording ended");
     assert!(r.sidebar_open(), "recording the keys did not run the command");
     assert!(r.revision() > before, "the app is told the shortcuts changed");
-    assert_eq!(r.shown("app.toggle_sidebar"), if MAIN == "cmd" { "Cmd+Alt+J" } else { "Ctrl+Alt+J" });
+    assert_eq!(r.shown("app.toggle_sidebar"), if MAIN == "cmd" { "Cmd+Option+J" } else { "Ctrl+Alt+J" });
 
     // New keys run it; old keys do nothing.
     r.press(&format!("{MAIN}-alt-j"));
@@ -210,6 +210,7 @@ fn changed_shortcut_survives_a_restart(cx: &mut TestAppContext) {
     drop(state);
 
     let second = AppState::open(Some(db), false).expect("reopen");
-    assert_eq!(second.shortcuts.display("app.toggle_sidebar"), "Ctrl+Alt+J");
-    assert_eq!(second.shortcuts.display("app.settings"), "Ctrl+,");
+    // The Windows/Linux spelling, so the check is the same on every platform (macOS shows Cmd+Option+J).
+    assert_eq!(second.shortcuts.display_for("app.toggle_sidebar", false), "Ctrl+Alt+J");
+    assert_eq!(second.shortcuts.display_for("app.settings", false), "Ctrl+,");
 }

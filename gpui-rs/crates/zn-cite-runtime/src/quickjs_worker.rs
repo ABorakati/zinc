@@ -1169,7 +1169,16 @@ mod tests {
         let qbc = dir.join("citeproc_commonjs.qbc");
         compile_citeproc_bytecode_file(&path, &qbc).unwrap();
         for shipped in [None, Some(qbc)] {
-            let w = CiteprocWorker::spawn_with_bytecode(&path, shipped.clone(), None).unwrap();
+            // This checks output, not speed: the unindexed tree walk on a busy CI machine can take
+            // longer than the app's per-request limit, so allow more time per call here.
+            let w = CiteprocWorker::spawn_with_limits(
+                &path,
+                shipped.clone(),
+                None,
+                MemoryPolicy::default(),
+                Duration::from_secs(300),
+            )
+            .unwrap();
             assert_eq!(w.loaded_from_cache(), shipped.is_some());
             assert!(eval_on_worker(
                 &w,

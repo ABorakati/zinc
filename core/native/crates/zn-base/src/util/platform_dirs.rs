@@ -7,6 +7,14 @@
 //! - `local data`: Windows `%LOCALAPPDATA%` (`<home>\AppData\Local`); macOS and Linux: same as data.
 //!
 //! An explicit `APPDATA` (and `LOCALAPPDATA` for local data) wins on every platform.
+//!
+//! `ZN_CONFIG_DIR` and `ZN_DATA_DIR` win over those (an explicit [`DirInput::app_data`] still
+//! wins over `ZN_CONFIG_DIR` / `ZN_DATA_DIR`): a non-blank value replaces the config or data
+//! folder outright, so tests and portable installs never depend on `HOME`. `ZN_DATA_DIR` also
+//! replaces the local-data folder, and both also move where Zotero and Mendeley are looked for.
+//! Like `APPDATA`, the override is a base folder: callers append their own subfolder
+//! (`zotero-next-gpui`, `zotero-next`). The GPUI app's own `app_config_dir` uses the same
+//! variables but takes the value as-is.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -71,6 +79,29 @@ fn non_empty(v: Option<&str>) -> Option<String> {
     v.filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// Environment variable that replaces the config folder (see the module docs).
+pub const CONFIG_DIR_ENV: &str = "ZN_CONFIG_DIR";
+/// Environment variable that replaces the data and local-data folders (see the module docs).
+pub const DATA_DIR_ENV: &str = "ZN_DATA_DIR";
+
+/// A non-blank environment value, trimmed. Reads `o.env` when given, else the process
+/// environment (nothing on wasm32).
+fn trimmed_env(o: &DirInput, key: &str) -> Option<String> {
+    env_get(o, key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// `ZN_CONFIG_DIR` from the process environment, when set and not blank.
+pub fn config_dir_override() -> Option<PathBuf> {
+    trimmed_env(&DirInput::default(), CONFIG_DIR_ENV).map(PathBuf::from)
+}
+
+/// `ZN_DATA_DIR` from the process environment, when set and not blank.
+pub fn data_dir_override() -> Option<PathBuf> {
+    trimmed_env(&DirInput::default(), DATA_DIR_ENV).map(PathBuf::from)
+}
+
 fn os_homedir() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -109,7 +140,10 @@ pub fn home_dir(o: &DirInput) -> String {
 
 /// Where small settings and state files go.
 pub fn config_dir(o: &DirInput) -> String {
-    if let Some(explicit) = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA")) {
+    if let Some(explicit) = non_empty(o.app_data.as_deref())
+        .or_else(|| trimmed_env(o, CONFIG_DIR_ENV))
+        .or_else(|| env_get(o, "APPDATA"))
+    {
         return explicit;
     }
     let home = home_dir(o);
@@ -121,8 +155,11 @@ pub fn config_dir(o: &DirInput) -> String {
 }
 
 fn data_dir_inner(o: &DirInput, allow_appdata: bool) -> String {
-    if allow_appdata
-        && let Some(explicit) = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA"))
+    let input_override = if allow_appdata { non_empty(o.app_data.as_deref()) } else { None };
+    let appdata = if allow_appdata { env_get(o, "APPDATA") } else { None };
+    if let Some(explicit) = input_override
+        .or_else(|| trimmed_env(o, DATA_DIR_ENV))
+        .or(appdata)
     {
         return explicit;
     }
@@ -141,7 +178,7 @@ pub fn data_dir(o: &DirInput) -> String {
 
 /// Machine-local data that must not roam (updates, helper binaries).
 pub fn local_data_dir(o: &DirInput) -> String {
-    if let Some(explicit) = env_get(o, "LOCALAPPDATA") {
+    if let Some(explicit) = trimmed_env(o, DATA_DIR_ENV).or_else(|| env_get(o, "LOCALAPPDATA")) {
         return explicit;
     }
     if platform_of(o) == "win32" {
@@ -153,7 +190,9 @@ pub fn local_data_dir(o: &DirInput) -> String {
 /// The folder that holds Zotero's profile folders (each with a `prefs.js`).
 pub fn zotero_profiles_dir(o: &DirInput) -> String {
     let platform = platform_of(o);
-    let explicit = non_empty(o.app_data.as_deref()).or_else(|| env_get(o, "APPDATA"));
+    let explicit = non_empty(o.app_data.as_deref())
+        .or_else(|| trimmed_env(o, CONFIG_DIR_ENV))
+        .or_else(|| env_get(o, "APPDATA"));
     if platform == "win32" {
         let base = explicit.unwrap_or_else(|| join_path(&home_dir(o), &["AppData", "Roaming"]));
         return join_path(&base, &["Zotero", "Zotero", "Profiles"]);
@@ -174,7 +213,8 @@ pub fn zotero_profiles_dir(o: &DirInput) -> String {
 pub fn mendeley_data_dirs(o: &DirInput) -> Vec<String> {
     let platform = platform_of(o);
     let mut dirs = Vec::new();
-    let local = env_get(o, "LOCALAPPDATA").or_else(|| {
+    let sandbox = trimmed_env(o, DATA_DIR_ENV);
+    let local = sandbox.clone().or_else(|| env_get(o, "LOCALAPPDATA")).or_else(|| {
         if platform == "win32" {
             Some(join_path(&home_dir(o), &["AppData", "Local"]))
         } else {
@@ -184,6 +224,10 @@ pub fn mendeley_data_dirs(o: &DirInput) -> Vec<String> {
     if let Some(loc) = local {
         dirs.push(join_path(&loc, &["Mendeley Ltd", "Mendeley Desktop"]));
         dirs.push(join_path(&loc, &["Mendeley Ltd.", "Mendeley Desktop"]));
+    }
+    if sandbox.is_some() {
+        // An isolated run looks only inside its own folder, never in the real user's.
+        return dirs;
     }
     if platform == "darwin" {
         dirs.push(join_path(
@@ -279,6 +323,79 @@ mod tests {
                 None
             )),
             "A"
+        );
+    }
+
+    #[test]
+    fn zn_config_dir_wins_over_appdata_xdg_and_home_on_every_platform() {
+        for p in ["win32", "darwin", "linux"] {
+            let env = [
+                ("ZN_CONFIG_DIR", "Z"),
+                ("APPDATA", "A"),
+                ("XDG_CONFIG_HOME", "X"),
+                ("HOME", "H2"),
+            ];
+            assert_eq!(config_dir(&dir_input(p, &env, Some("H"), None)), "Z", "{p}");
+            // An explicit `app_data` input still beats the variable.
+            assert_eq!(config_dir(&dir_input(p, &env, Some("H"), Some("O"))), "O", "{p}");
+            // Blank or whitespace-only values are ignored; a padded value is trimmed.
+            assert_eq!(
+                config_dir(&dir_input(p, &[("ZN_CONFIG_DIR", "  "), ("APPDATA", "A")], Some("H"), None)),
+                "A",
+                "{p}"
+            );
+            assert_eq!(
+                config_dir(&dir_input(p, &[("ZN_CONFIG_DIR", " Z ")], Some("H"), None)),
+                "Z",
+                "{p}"
+            );
+        }
+        // ZN_DATA_DIR does not move the config folder.
+        assert_eq!(
+            config_dir(&dir_input("linux", &[("ZN_DATA_DIR", "D")], Some("H"), None)),
+            join_path("H", &[".config"])
+        );
+    }
+
+    #[test]
+    fn zn_data_dir_wins_over_appdata_xdg_and_localappdata_on_every_platform() {
+        for p in ["win32", "darwin", "linux"] {
+            let env = [
+                ("ZN_DATA_DIR", "Z"),
+                ("APPDATA", "A"),
+                ("LOCALAPPDATA", "L"),
+                ("XDG_DATA_HOME", "X"),
+            ];
+            assert_eq!(data_dir(&dir_input(p, &env, Some("H"), None)), "Z", "{p}");
+            assert_eq!(local_data_dir(&dir_input(p, &env, Some("H"), None)), "Z", "{p}");
+            assert_eq!(data_dir(&dir_input(p, &env, Some("H"), Some("O"))), "O", "{p}");
+            assert_eq!(
+                data_dir(&dir_input(p, &[("ZN_DATA_DIR", ""), ("APPDATA", "A")], Some("H"), None)),
+                "A",
+                "{p}"
+            );
+        }
+        // ZN_CONFIG_DIR does not move the data folder.
+        assert_eq!(
+            data_dir(&dir_input("linux", &[("ZN_CONFIG_DIR", "C")], Some("H"), None)),
+            join_path("H", &[".local", "share"])
+        );
+    }
+
+    #[test]
+    fn overrides_also_sandbox_the_zotero_and_mendeley_lookups() {
+        let cfg = dir_input("darwin", &[("ZN_CONFIG_DIR", "Z")], Some("H"), None);
+        assert_eq!(
+            zotero_profiles_dir(&cfg),
+            join_path("Z", &["Zotero", "Zotero", "Profiles"])
+        );
+        let data = dir_input("darwin", &[("ZN_DATA_DIR", "Z")], Some("H"), None);
+        assert_eq!(
+            mendeley_data_dirs(&data),
+            vec![
+                join_path("Z", &["Mendeley Ltd", "Mendeley Desktop"]),
+                join_path("Z", &["Mendeley Ltd.", "Mendeley Desktop"]),
+            ]
         );
     }
 

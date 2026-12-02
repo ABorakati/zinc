@@ -235,7 +235,8 @@ pub fn collection_style_path(_is_demo: bool) -> Option<PathBuf> {
 /// - Linux: `$XDG_CONFIG_HOME/zotero-next-gpui/collection-style.json` or `$HOME/.config/zotero-next-gpui/collection-style.json`
 ///
 /// `ZN_COLLECTION_STYLE="off"` disables persistence; another non-empty value redirects it.
-/// In demo mode, returns `None` unless `ZN_COLLECTION_STYLE` is explicitly set.
+/// In demo mode, returns `None` unless `ZN_COLLECTION_STYLE` is explicitly set. `ZN_CONFIG_DIR`
+/// (set and not blank) replaces the folder above on every platform and is used as-is.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn collection_style_path(is_demo: bool) -> Option<PathBuf> {
     if let Ok(env) = std::env::var("ZN_COLLECTION_STYLE") {
@@ -249,6 +250,9 @@ pub fn collection_style_path(is_demo: bool) -> Option<PathBuf> {
     }
     if is_demo {
         return None;
+    }
+    if let Some(dir) = zn_ui_theme::platform::config_dir_override() {
+        return Some(dir.join("collection-style.json"));
     }
     #[cfg(target_os = "windows")]
     {

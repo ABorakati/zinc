@@ -1936,6 +1936,9 @@ impl Drop for ZhwBridge {
 }
 
 pub(crate) fn default_cwasm_cache_dir() -> PathBuf {
+    if let Some(dir) = zn_base::util::platform_dirs::data_dir_override() {
+        return dir.join("zotero-next").join("wasm-cache");
+    }
     if let Ok(app_data) = std::env::var("APPDATA") {
         if !app_data.trim().is_empty() {
             return PathBuf::from(app_data)

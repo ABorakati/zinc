@@ -3315,6 +3315,10 @@ fn user_plugins_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(env_dir));
         }
     }
+    // `ZN_DATA_DIR` (an isolated run) wins over `APPDATA` / `XDG_DATA_HOME` / `HOME`.
+    if let Some(dir) = zn_base::util::platform_dirs::data_dir_override() {
+        return Some(dir.join("zotero-next").join("plugins"));
+    }
     if let Ok(app_data) = std::env::var("APPDATA") {
         if !app_data.trim().is_empty() {
             return Some(PathBuf::from(app_data).join("zotero-next").join("plugins"));
@@ -3346,6 +3350,11 @@ fn bun_aot_plugins_dir() -> Option<PathBuf> {
         .is_some_and(|v| !v.trim().is_empty())
     {
         return None;
+    }
+    // `ZN_CONFIG_DIR` (an isolated run) is the app config folder as-is.
+    if let Some(dir) = zn_base::util::platform_dirs::config_dir_override() {
+        let dir = dir.join("plugins");
+        return dir.is_dir().then_some(dir);
     }
     if let Ok(app_data) = std::env::var("APPDATA") {
         if !app_data.trim().is_empty() {

@@ -4579,12 +4579,18 @@ pub fn platform_config_dir(_app_dir: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolves a cross-platform application config directory:
+/// Resolves a cross-platform application config directory. `ZN_CONFIG_DIR` (set and not blank)
+/// wins on every platform: it is Zinc's own folder (`zotero-next-gpui`) as-is, and any other
+/// `app_dir` (the legacy `zotero-next-gpui-rs` and `zotero-next` folders) is looked up inside it, so
+/// an isolated run never reads the real user's legacy files. Otherwise:
 /// - Windows: `%APPDATA%\<app_dir>` (fallback `%USERPROFILE%\AppData\Roaming\<app_dir>`)
 /// - macOS: `$HOME/Library/Application Support/<app_dir>`
 /// - Linux / Unix: `$XDG_CONFIG_HOME/<app_dir>` (fallback `$HOME/.config/<app_dir>`)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
+    if let Some(root) = zn_ui_theme::platform::config_dir_override() {
+        return Some(zn_ui_theme::platform::override_app_dir(&root, app_dir));
+    }
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {

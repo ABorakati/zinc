@@ -10,7 +10,7 @@
 //! `TopBarView` entities with real observers, subscriptions, and globals (`ThemeTokens`).
 //!
 //! All disk-backed fixtures live in isolated temporary directories and isolate `ZN_COLLECTION_STYLE`,
-//! `ZN_READ_STATE`, and `APPDATA` so tests NEVER touch `data/library.sqlite` or the user's real
+//! `ZN_READ_STATE`, `ZN_CONFIG_DIR`, and `ZN_DATA_DIR` so tests NEVER touch `data/library.sqlite` or the user's real
 //! desktop config directory.
 
 use std::fs;
@@ -94,7 +94,7 @@ pub fn find_repo_demo_pdf() -> Option<PathBuf> {
 /// Isolated temporary directory holding a throwaway SQLite database and sidecar config paths.
 ///
 /// Automatically deletes the temporary directory on `Drop`. Never touches `data/library.sqlite`
-/// or the user's real `%APPDATA%\zotero-next-gpui` directory.
+/// or the user's real config and data folders.
 pub struct TempLibraryFixture {
     pub dir: PathBuf,
     pub db_path: PathBuf,
@@ -684,12 +684,13 @@ pub fn seed_large_library(count: usize) -> Result<TempLibraryFixture> {
 /// touch real desktop user config files, and never see each other's saved preferences (the UI tests
 /// run as one program, so a preference one test saves is otherwise read by the next).
 ///
-/// Every place the app looks for its config and data folders points inside a test folder:
-/// `APPDATA` / `LOCALAPPDATA` (Windows), `XDG_CONFIG_HOME` / `XDG_DATA_HOME` (Linux) and `HOME`
-/// (macOS keeps them under `~/Library/Application Support`). With a fixture that folder is the
-/// fixture's, and `ZN_COLLECTION_STYLE` / `ZN_READ_STATE` point at its files. Without one, the
-/// guard makes an empty scratch folder (removed on drop) and turns those two stores off, so even a
-/// reader's saved page or a preference never reaches the real user folders or the next test.
+/// Every place the app looks for its config and data folders points inside a test folder through
+/// `ZN_CONFIG_DIR` and `ZN_DATA_DIR`, which the app honours on every platform. The guard never
+/// changes `HOME` or any other system variable: changing `HOME` under a running macOS app
+/// crashes AppKit / CoreText. With a fixture that folder is the fixture's, and
+/// `ZN_COLLECTION_STYLE` / `ZN_READ_STATE` point at its files. Without one, the guard makes an
+/// empty scratch folder (a plain folder, removed on drop) and turns those two stores off, so even
+/// a reader's saved page or a preference never reaches the real user folders or the next test.
 pub struct EnvIsolationGuard {
     _lock: MutexGuard<'static, ()>,
     prev: Vec<(&'static str, Option<String>)>,
@@ -714,11 +715,8 @@ impl EnvIsolationGuard {
             }
         };
         let mut set: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
-        for var in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        for var in ["ZN_CONFIG_DIR", "ZN_DATA_DIR"] {
             set.push((var, config_dir.clone().into_os_string()));
-        }
-        if cfg!(target_os = "macos") {
-            set.push(("HOME", config_dir.into_os_string()));
         }
         match fixture {
             Some(f) => {
@@ -795,7 +793,7 @@ pub fn run_headless_gpui<R: Send + 'static>(
 }
 
 /// Run a test body inside a real headless GPUI `Application` with an isolated
-/// [`TempLibraryFixture`], configuring `APPDATA`, `ZN_COLLECTION_STYLE`, and `ZN_READ_STATE`
+/// [`TempLibraryFixture`], configuring `ZN_CONFIG_DIR`, `ZN_DATA_DIR`, `ZN_COLLECTION_STYLE`, and `ZN_READ_STATE`
 /// to point inside `fixture.dir` for the duration of the test and cleaning up automatically.
 pub fn run_headless_gpui_with_fixture<R: Send + 'static>(
     fixture: TempLibraryFixture,
