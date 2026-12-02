@@ -5,7 +5,7 @@ import CSL from "citeproc";
 import type { ZoteroItemData } from "../api-types";
 import { nativeSlice, parseNativeHttpError } from "../native";
 import { itemToCsl } from "./csl";
-import { type CslItem, type Run, htmlToRuns, runsToPlain, runsToRtf } from "./docfields";
+import { type CslItem, type Run, htmlToRuns, runsToPlain, runsToRtf, trailingSpaces } from "./docfields";
 import type { CiteEngine } from "./types";
 
 /** The two host calls the engine needs (styles and locales come from the add-in; it reads data\styles and caches downloads). */
@@ -417,6 +417,8 @@ export class CslFormatter {
 			retrieveItem,
 		};
 		const engine = new CSL.Engine(sys, this.style.xml, this.lang, false);
+		// Zotero.Style.getCiteProc: names are split by itemToCsl (parseParticles), so citeproc-js must not parse them again
+		engine.opt.development_extensions.parse_names = false;
 		engine.setOutputFormat("html");
 		return engine;
 	}
@@ -477,17 +479,33 @@ export class CslFormatter {
 		const bib = engine.makeBibliography();
 		if (!bib) return null;
 		const [params, entries] = bib;
+		const trailing = entryTrailingSpaces(engine);
 		const entryIds = ((params as { entry_ids?: unknown }).entry_ids ?? []) as unknown[];
 		const rawEntries = entries.map((html, i) => ({
 			ids: ((entryIds[i] ?? []) as unknown[]).map(String),
 			html,
+			trailing: trailing[i] ?? "",
 		}));
 		return buildBibliography(rawEntries, params as Record<string, unknown>, edits);
 	}
 }
 
+/**
+ * The spaces each bibliography entry ends with, from the engine's own plain-text output: the HTML cannot tell them from
+ * layout whitespace. The engine is back on HTML when this returns.
+ */
+function entryTrailingSpaces(engine: CiteprocEngine): string[] {
+	engine.setOutputFormat("text");
+	try {
+		const bib = engine.makeBibliography();
+		return bib ? bib[1].map(trailingSpaces) : [];
+	} finally {
+		engine.setOutputFormat("html");
+	}
+}
+
 function buildBibliography(
-	rawEntries: { ids: string[]; html: string }[],
+	rawEntries: { ids: string[]; html: string; trailing?: string }[],
 	params: Record<string, unknown>,
 	edits: BibliographyEdits,
 ): BibliographyOut {
@@ -495,8 +513,8 @@ function buildBibliography(
 	const runs: Run[] = [];
 	const plain: string[] = [];
 	const all: BibEntry[] = [];
-	for (const { ids, html } of rawEntries) {
-		const defaultRuns = htmlToRuns(html);
+	for (const { ids, html, trailing } of rawEntries) {
+		const defaultRuns = htmlToRuns(html, trailing);
 		const strIds = ids.map(String);
 		// like Zotero: a custom text only applies to an entry of a single item
 		const customRuns = strIds.length === 1 ? edits.custom?.get(strIds[0]!) : undefined;

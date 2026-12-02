@@ -201,6 +201,29 @@
         return { changes, removed: removed || [] };
     }
 
+    // The spaces a bibliography entry ends with in citeproc-js's plain-text output (before the
+    // line break that ends the entry).
+    function trailingSpaces(entryText) {
+        let end = entryText.length;
+        if (entryText.endsWith("\n")) end -= entryText.endsWith("\r\n") ? 2 : 1;
+        let start = end;
+        while (start > 0 && entryText[start - 1] === " ") start--;
+        return entryText.slice(start, end);
+    }
+
+    // The spaces each entry ends with, from the engine's own plain-text output: HTML cannot tell
+    // them from layout whitespace. The engine is back on the session's format after.
+    function entryTrailing(s, entries) {
+        if (s.fmt === "text") return entries.map(trailingSpaces);
+        s.engine.setOutputFormat("text");
+        try {
+            const text = s.engine.makeBibliography();
+            return text ? text[1].map(trailingSpaces) : [];
+        } finally {
+            s.engine.setOutputFormat(s.fmt);
+        }
+    }
+
     // The bibliography as one string, and entry by entry with the item ids of each entry and the
     // style's layout settings (what a word processor needs for its bibliography editor and the
     // Bibliography paragraph style). detail is null when the style has no bibliography.
@@ -210,6 +233,7 @@
         if (!bib) return { text: "", detail: null };
         const params = bib[0] || {};
         const entries = bib[1] || [];
+        const trailing = entryTrailing(s, entries);
         const ids = Array.isArray(params.entry_ids) ? params.entry_ids : [];
         return {
             text: ((params.bibstart || "") + entries.join("") + (params.bibend || "")).trim(),
@@ -217,6 +241,7 @@
                 entries: entries.map((html, i) => ({
                     ids: (Array.isArray(ids[i]) ? ids[i] : []).map(String),
                     html: String(html),
+                    trailing: trailing[i] || "",
                 })),
                 params: {
                     hangingindent: !!params.hangingindent,

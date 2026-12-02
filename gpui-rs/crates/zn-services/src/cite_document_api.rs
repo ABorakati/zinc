@@ -12,8 +12,10 @@
 //!   bibliography or not, numbered or not, and the locale a session runs with (no session)
 //!
 //! With `wantBibliography`, answers carry `bibliography` (one string) and, for citeproc-js and
-//! citeproc-rs, `bibliographyDetail: {entries: [{ids, html}], params}` (each entry's item ids and
-//! the style's layout settings) for word processors' bibliography editors.
+//! citeproc-rs, `bibliographyDetail: {entries: [{ids, html, trailing?}], params}` (each entry's item ids,
+//! the spaces the engine's plain text ends it with, and the style's layout settings) for word
+//! processors' bibliography editors. A word processor takes an entry's ending from `trailing`,
+//! never from the HTML's indentation.
 //!
 //! Every request names its session with `docId`, `style`, `locale` and `format` (the same four
 //! values as when it was opened). Items come inline (`items`: Zotero or CSL-JSON, `id`/`key` =

@@ -356,10 +356,10 @@ impl Default for CiteRuntime {
     }
 }
 
-/// Marks every name of every item `"parse-names": false` (unless the item says otherwise), as
-/// Zotero formats with citeproc-js's `parse_names` off: a surname such as "van der Berg" stays
-/// whole ("van der Berg, Pieter", sorted under V) instead of being split into a particle
-/// ("Berg, Pieter van der"). citeproc-rs reads the flag per name.
+/// Marks every name of every item `"parse-names": false` (unless the item says otherwise).
+/// Zotero turns citeproc-js's `parse_names` off and parses names itself in `itemToCSLJSON`
+/// (`parseParticles`). Zinc pre-parses the same way in `csl_convert.rs`, so citeproc-rs must not
+/// parse again. citeproc-rs reads the flag per name.
 pub(crate) fn keep_names_whole(items: &mut [Value]) {
     for item in items.iter_mut() {
         let Some(obj) = item.as_object_mut() else { continue };
@@ -461,12 +461,16 @@ pub(crate) fn format_citeproc_rs_bibliography(
         let entries = bib
             .entries
             .iter()
-            .map(|e| cite_session::BibliographyEntry {
-                ids: e.ids.clone(),
-                html: match format {
-                    CiteOutputFormat::Html => format_citeproc_rs_html(&e.html, format),
-                    CiteOutputFormat::Text => html_entry_to_plain_text(&e.html),
-                },
+            .map(|e| {
+                let text = entry_plain_text(e);
+                cite_session::BibliographyEntry {
+                    ids: e.ids.clone(),
+                    html: match format {
+                        CiteOutputFormat::Html => format_citeproc_rs_html(&e.html, format),
+                        CiteOutputFormat::Text => text,
+                    },
+                    trailing: e.trailing.clone(),
+                }
             })
             .collect();
         let p = &bib.params;
@@ -495,7 +499,7 @@ pub(crate) fn format_citeproc_rs_bibliography(
             CiteOutputFormat::Text => bib
                 .entries
                 .iter()
-                .map(|e| html_entry_to_plain_text(&e.html))
+                .map(entry_plain_text)
                 .collect::<Vec<_>>()
                 .join("\n"),
         },
@@ -1543,36 +1547,17 @@ fn html_to_plain_text(html: &str) -> String {
         .to_owned()
 }
 
-/// Spaces the citeproc-rs HTML writer indents the closing `</div>` of a bibliography entry by.
-const ENTRY_CLOSE_INDENT: usize = 2;
-
-/// Like [`html_to_plain_text`] for one bibliography entry, but keeps the trailing space the style
-/// ends the entry with (citeproc-js: `"...1321. "`). Whitespace before the entry and line breaks
-/// after it are dropped.
-///
-/// The writer puts that space in one of two places:
-/// - directly before the entry's closing `</div>` (an entry with no display divs): it is the
-///   trailing whitespace of the stripped text.
-/// - after the last display div (`...</div>\n   </div>`): the closing `</div>` then sits one space
-///   deeper than [`ENTRY_CLOSE_INDENT`], and each space beyond that indent is the entry's own.
-fn html_entry_to_plain_text(html: &str) -> String {
-    let text = decode_html_entities(&strip_html_tags(html, true));
+/// One bibliography entry as plain text: the entry's HTML stripped and trimmed, then the spaces
+/// the style ends the entry with (citeproc-js: `"...1321. "`). citeproc-rs reports those spaces
+/// in `trailing`, read from the same render tree as the HTML, so nothing is guessed from the
+/// HTML's whitespace.
+fn entry_plain_text(entry: &citeproc::ZincDocBibEntryOut) -> String {
+    let text = decode_html_entities(&strip_html_tags(&entry.html, true));
     let body = text.trim();
     if body.is_empty() {
         return String::new();
     }
-    let tail = &text[text.trim_end().len()..];
-    let mut out = body.to_owned();
-    match tail.find('\n') {
-        None => out.push_str(tail),
-        Some(first_nl) => {
-            out.push_str(&tail[..first_nl]);
-            let last_line = &tail[tail.rfind('\n').map_or(0, |i| i + 1)..];
-            let extra = last_line.len().saturating_sub(ENTRY_CLOSE_INDENT);
-            out.extend(std::iter::repeat(' ').take(extra));
-        }
-    }
-    out
+    format!("{body}{}", entry.trailing)
 }
 
 /// Strips HTML tags. A `</div>` adds a space before the next text (Vancouver `1.` + text); with
@@ -2643,39 +2628,45 @@ mod tests {
     }
 
     #[test]
-    fn html_entry_to_plain_text_keeps_the_trailing_space_and_nothing_else() {
-        // citeproc-js HTML for the "transplantation" style (`tests/data/zinc-whitespace` in the
-        // citeproc-rs fork): the entry's trailing space is the extra space before the last `</div>`.
-        let with_space = "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S</span>. Expanding outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>";
-        let text = html_entry_to_plain_text(with_space);
+    fn entry_plain_text_ends_with_the_entrys_trailing_and_nothing_else() {
+        let entry = |html: &str, trailing: &str| citeproc::ZincDocBibEntryOut {
+            ids: vec!["x".to_owned()],
+            html: html.to_owned(),
+            trailing: trailing.to_owned(),
+        };
+        // citeproc-rs HTML for the "transplantation" style (`tests/data/zinc-whitespace` in the
+        // citeproc-rs fork), whose last display div is followed by the entry's trailing space.
+        let with_space = entry("<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S</span>. Expanding outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>", " ");
+        let text = entry_plain_text(&with_space);
         assert!(text.starts_with("1. Cho S. Expanding"), "{text:?}");
         assert!(text.ends_with("2018; 18: 1321. "), "{text:?}");
         assert!(!text.ends_with("  "), "{text:?}");
         // The plain-text helper still trims the whole string.
-        assert!(html_to_plain_text(with_space).ends_with("1321."));
+        assert!(html_to_plain_text(&with_space.html).ends_with("1321."));
 
-        // An entry that ends with a URL has no space to keep.
-        let no_space = "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Rivera M. Overview. https://example.org/stats</div>\n  </div>";
-        assert!(html_entry_to_plain_text(no_space).ends_with("stats"));
+        // An entry that ends with a URL has no space to keep, whatever the HTML's indentation.
+        let no_space = entry("<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Rivera M. Overview. https://example.org/stats</div>\n  </div>", "");
+        assert!(entry_plain_text(&no_space).ends_with("stats"));
 
-        // No display divs: the space sits before the closing `</div>`. Line breaks around it go.
+        // No display divs: line breaks around the entry go, `trailing` is the only trailing space.
         assert_eq!(
-            html_entry_to_plain_text("  <div class=\"csl-entry\">Smith J. Title. 2020; 1: 5. </div>\n"),
+            entry_plain_text(&entry("  <div class=\"csl-entry\">Smith J. Title. 2020; 1: 5. </div>\n", " ")),
             "Smith J. Title. 2020; 1: 5. "
         );
         assert_eq!(
-            html_entry_to_plain_text("  <div class=\"csl-entry\">Smith J. Title.</div>\n"),
+            entry_plain_text(&entry("  <div class=\"csl-entry\">Smith J. Title.</div>\n", "")),
             "Smith J. Title."
         );
 
         // A margin div still gets its space before the text, and nothing is added at the end.
         assert_eq!(
-            html_entry_to_plain_text(
-                "<div class=\"csl-entry\"><div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Smith</div></div>"
-            ),
+            entry_plain_text(&entry(
+                "<div class=\"csl-entry\"><div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Smith</div></div>",
+                ""
+            )),
             "1. Smith"
         );
-        assert_eq!(html_entry_to_plain_text("<div class=\"csl-entry\"> </div>"), "");
+        assert_eq!(entry_plain_text(&entry("<div class=\"csl-entry\"> </div>", "")), "");
     }
 
     #[test]

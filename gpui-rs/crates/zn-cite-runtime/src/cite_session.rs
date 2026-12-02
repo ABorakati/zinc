@@ -160,6 +160,11 @@ pub struct ClusterChange {
 pub struct BibliographyEntry {
     pub ids: Vec<String>,
     pub html: String,
+    /// The spaces the engine's plain-text output ends this entry with ("...1321. " for a style
+    /// whose last suffix is ". "). HTML cannot tell them from layout whitespace, so a word
+    /// processor takes the entry's ending from here and never from the HTML's indentation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trailing: String,
 }
 
 /// The bibliography entry by entry, with the style's layout settings as citeproc-js reports them

@@ -15,7 +15,7 @@ declare module "citeproc" {
 	}
 	class Engine {
 		constructor(sys: Sys, style: string, lang?: string, forceLang?: boolean);
-		opt: { xclass?: string; [k: string]: unknown };
+		opt: { xclass?: string; development_extensions: { parse_names: boolean; wrap_url_and_doi: boolean; [k: string]: unknown }; [k: string]: unknown };
 		setOutputFormat(format: "html" | "text" | "rtf" | string): void;
 		updateItems(ids: string[]): void;
 		updateUncitedItems(ids: string[]): void;

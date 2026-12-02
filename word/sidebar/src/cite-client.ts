@@ -140,7 +140,8 @@ interface DocAnswer {
 	removed?: string[];
 	citations?: string[];
 	bibliography?: string;
-	bibliographyDetail?: { entries: { ids: string[]; html: string }[]; params: Record<string, unknown> } | null;
+	/** `trailing`: the spaces the engine's own plain-text output ends the entry with (the HTML cannot tell them from layout whitespace) */
+	bibliographyDetail?: { entries: { ids: string[]; html: string; trailing?: string }[]; params: Record<string, unknown> } | null;
 	engine?: string;
 }
 
@@ -192,7 +193,7 @@ export function bibliographyStyleFormat(params: Record<string, unknown>): Biblio
 
 /** Entries as the engine gave them -> what the add-in writes, with the bibliography editor's edits applied. */
 export function buildBibliography(
-	rawEntries: { ids: string[]; html: string }[],
+	rawEntries: { ids: string[]; html: string; trailing?: string }[],
 	params: Record<string, unknown>,
 	edits: BibliographyEdits = {},
 ): BibliographyOut {
@@ -200,8 +201,8 @@ export function buildBibliography(
 	const runs: Run[] = [];
 	const plain: string[] = [];
 	const all: BibEntry[] = [];
-	for (const { ids, html } of rawEntries) {
-		const defaultRuns = htmlToRuns(html);
+	for (const { ids, html, trailing } of rawEntries) {
+		const defaultRuns = htmlToRuns(html, trailing);
 		const strIds = ids.map(String);
 		// like Zotero: a custom text only applies to an entry of a single item
 		const customRuns = strIds.length === 1 ? edits.custom?.get(strIds[0]!) : undefined;

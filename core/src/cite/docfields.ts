@@ -359,9 +359,6 @@ export interface Run {
 	sc?: 1;
 }
 
-/** Spaces citeproc-js indents the closing "</div>" of a bibliography entry by (see htmlToRuns). */
-const ENTRY_CLOSE_INDENT = 2;
-
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "–", mdash: "—" };
 export function decodeEntities(s: string): string {
 	return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
@@ -373,8 +370,13 @@ export function decodeEntities(s: string): string {
 	});
 }
 
-/** citeproc-js HTML output -> formatted runs. Paragraph-level divs become "\r" separators between entries (callers pass one entry at a time). */
-export function htmlToRuns(html: string): Run[] {
+/**
+ * citeproc-js / citeproc-rs HTML output -> formatted runs. Paragraph-level divs become "\r" separators between entries (callers pass one entry at a time).
+ * `trailing` (bibliography entries only): the spaces the style ends the entry with, as the engine's own plain-text output
+ * has them ("...1321. " for the "transplantation" style). The HTML cannot tell them from layout whitespace, so the entry's end
+ * is set to exactly these. Omit it for a citation, which has no entry end.
+ */
+export function htmlToRuns(html: string, trailing?: string): Run[] {
 	const runs: Run[] = [];
 	const stack: { tag: string; i?: 1; b?: 1; sup?: 1; sub?: 1; sc?: 1; margin?: boolean }[] = [];
 	const state = (): Omit<Run, "t"> => {
@@ -398,20 +400,11 @@ export function htmlToRuns(html: string): Run[] {
 	const tokens = html.match(/<\/?[a-zA-Z][^>]*>|[^<]+|</g) ?? [];
 	const isDiv = (tok: string | undefined) => !!tok && /^<\/?div[\s>]/i.test(tok);
 	const blank = (tok: string | undefined) => !!tok && tok[0] !== "<" && !tok.trim();
-	let lastContent = tokens.length - 1;
-	while (lastContent >= 0 && blank(tokens[lastContent])) lastContent--;
 	for (let n = 0; n < tokens.length; n++) {
 		const tok = tokens[n]!;
 		if (tok[0] !== "<" || tok.length === 1) {
 			// Layout whitespace around the entry's divs (indentation, the newline after the last div) is not content.
-			// Except one thing it carries: a style's trailing space, which citeproc-js writes after the last display div, so
-			// the entry's closing "</div>" stands one space deeper than the usual two ("...1321.</div>\n   </div>" for
-			// "1321. "; Zotero's Word entry ends with that space, an entry ending in a URL has none).
-			if (blank(tok) && tokens.length > 1 && (n === 0 || isDiv(tokens[n - 1])) && (n === tokens.length - 1 || isDiv(tokens[n + 1]))) {
-				const m = n + 1 === lastContent && /^<\/div/i.test(tokens[lastContent]!) ? /[\r\n]( *)$/.exec(tok) : null;
-				if (m) push(" ".repeat(Math.max(0, m[1]!.length - ENTRY_CLOSE_INDENT)));
-				continue;
-			}
+			if (blank(tok) && tokens.length > 1 && (n === 0 || isDiv(tokens[n - 1])) && (n === tokens.length - 1 || isDiv(tokens[n + 1]))) continue;
 			// other source newlines/indentation between tags are not content; <br> is
 			push(decodeEntities(tok.replace(/\s*[\r\n]+\s*/g, " ")));
 			continue;
@@ -444,7 +437,35 @@ export function htmlToRuns(html: string): Run[] {
 		else if (name === "div" && /csl-left-margin/.test(tok)) f.margin = true;
 		stack.push(f);
 	}
+	if (trailing !== undefined) setTrailingSpace(runs, trailing);
 	return runs;
+}
+
+/** Makes the spaces at the end of `runs` exactly `trailing` (the engine's own plain-text ending of the entry). */
+function setTrailingSpace(runs: Run[], trailing: string): void {
+	const plain = runs.map((r) => r.t).join("");
+	const have = plain.length - plain.replace(/ +$/, "").length;
+	if (have === trailing.length) return;
+	for (let drop = have; drop > 0;) {
+		const last = runs[runs.length - 1]!;
+		const kept = last.t.replace(/ +$/, "");
+		drop -= last.t.length - kept.length;
+		if (kept) last.t = kept;
+		else runs.pop();
+	}
+	if (!trailing) return;
+	const last = runs[runs.length - 1];
+	if (last && !last.i && !last.b && !last.sup && !last.sub && !last.sc) last.t += trailing;
+	else runs.push({ t: trailing });
+}
+
+/** The spaces a bibliography entry in citeproc-js's plain-text output ends with (before the line break that ends the entry). */
+export function trailingSpaces(entryText: string): string {
+	let end = entryText.length;
+	if (entryText.endsWith("\n")) end -= entryText.endsWith("\r\n") ? 2 : 1;
+	let start = end;
+	while (start > 0 && entryText[start - 1] === " ") start--;
+	return entryText.slice(start, end);
 }
 
 export const runsToPlain = (runs: Run[]): string => runs.map((r) => r.t).join("");

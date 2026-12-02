@@ -6,6 +6,7 @@
 import CSL from "citeproc";
 import { type ResolvedStyle, effectiveLocale, resolveStyle } from "../../../core/src/cite/docformat";
 import type { CiteTransport } from "./cite-client";
+import { trailingSpaces } from "./fields";
 
 export interface LocalCiteOptions {
 	/** style id -> CSL XML (the styles this pretend app "has") */
@@ -92,17 +93,30 @@ export function createLocalCite(opts: LocalCiteOptions): CiteTransport {
 		if (s.uncited.length) s.engine.updateUncitedItems(s.uncited.filter((id) => s.items[id]));
 	}
 
+	/** The spaces each entry ends with, from the engine's own plain-text output (the HTML cannot tell them from layout whitespace). */
+	function entryTrailing(engine: InstanceType<typeof CSL.Engine>, entries: string[]): string[] {
+		if (engine.opt.mode === "text") return entries.map(trailingSpaces);
+		engine.setOutputFormat("text");
+		try {
+			const bib = engine.makeBibliography();
+			return bib ? bib[1].map(trailingSpaces) : [];
+		} finally {
+			engine.setOutputFormat("html");
+		}
+	}
+
 	function bibliography(s: Session) {
 		const cited = s.order.some((c) => c.items.some((i) => s.items[String(i.id)]));
 		if (!cited && !s.uncited.length) return { text: "", detail: { entries: [], params: {} } };
 		const bib = s.engine.makeBibliography();
 		if (!bib) return { text: "", detail: null };
 		const [params, entries] = bib as [Record<string, any>, string[]];
+		const trailing = entryTrailing(s.engine, entries);
 		const ids: unknown[][] = Array.isArray(params.entry_ids) ? params.entry_ids : [];
 		return {
 			text: ((params.bibstart ?? "") + entries.join("") + (params.bibend ?? "")).trim(),
 			detail: {
-				entries: entries.map((html, i) => ({ ids: (ids[i] ?? []).map(String), html: String(html) })),
+				entries: entries.map((html, i) => ({ ids: (ids[i] ?? []).map(String), html: String(html), trailing: trailing[i] ?? "" })),
 				params: {
 					hangingindent: !!params.hangingindent,
 					"second-field-align": params["second-field-align"] || false,
@@ -167,6 +181,8 @@ export function createLocalCite(opts: LocalCiteOptions): CiteTransport {
 						st.lang,
 						false,
 					);
+				// Zotero.Style.getCiteProc: names are split by itemToCsl (parseParticles), so citeproc-js must not parse them again
+				if (!old?.engine) engine.opt.development_extensions.parse_names = false;
 				const s: Session = {
 					engine,
 					styleRef: String(body.style),

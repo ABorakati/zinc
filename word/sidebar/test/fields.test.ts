@@ -156,34 +156,36 @@ describe("formatted text", () => {
 		);
 		expect(runsToPlain(runs)).toBe("1.\tText.");
 	});
-	// citeproc-js writes a style's trailing space after the last display div (the closing "</div>" one space deeper), as in
-	// the "transplantation" style: "...1321. " ends Zotero's Word entry, an entry ending in a URL has no trailing space
+	// A style's trailing space ("...1321. " in the "transplantation" style, which ends Zotero's Word entry; an entry ending
+	// in a URL has none) comes from the engine's plain-text output as an explicit `trailing`, never from the HTML's layout.
 	const TRANSPLANT_ARTICLE =
 		'  <div class="csl-entry">\n    <div class="csl-left-margin">1. </div><div class="csl-right-inline"><span style="baseline">Cho S</span>. Outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>\n';
 	const TRANSPLANT_WEBPAGE =
 		'  <div class="csl-entry">\n    <div class="csl-left-margin">2. </div><div class="csl-right-inline">Rivera M. Statistics [Internet]. Available from: https://example.org/stats/overview</div>\n  </div>\n';
-	test("an entry keeps the trailing space of its style and gets no other whitespace", () => {
-		expect(runsToPlain(htmlToRuns(TRANSPLANT_ARTICLE))).toBe(
+	test("an entry ends with the trailing space it is given and gets no other whitespace", () => {
+		expect(runsToPlain(htmlToRuns(TRANSPLANT_ARTICLE, " "))).toBe(
 			"1. \tCho S. Outcomes. American Journal of Transplantation 2018; 18: 1321. ",
 		);
-		expect(runsToPlain(htmlToRuns(TRANSPLANT_WEBPAGE))).toBe(
+		expect(runsToPlain(htmlToRuns(TRANSPLANT_WEBPAGE, ""))).toBe(
 			"2. \tRivera M. Statistics [Internet]. Available from: https://example.org/stats/overview",
 		);
 		// the same entries as the app's engine trims them
-		expect(runsToPlain(htmlToRuns(TRANSPLANT_ARTICLE.trim()))).toEndWith("1321. ");
-		expect(runsToPlain(htmlToRuns(TRANSPLANT_WEBPAGE.trim()))).toEndWith("overview");
+		expect(runsToPlain(htmlToRuns(TRANSPLANT_ARTICLE.trim(), " "))).toEndWith("1321. ");
+		expect(runsToPlain(htmlToRuns(TRANSPLANT_WEBPAGE.trim(), ""))).toEndWith("overview");
 		// the space is plain text, whatever the entry's last piece looks like
-		const runs = htmlToRuns(TRANSPLANT_ARTICLE.trim());
+		const runs = htmlToRuns(TRANSPLANT_ARTICLE.trim(), " ");
 		expect(runs[runs.length - 1]).toEqual({ t: "2018; 18: 1321. " });
+		// without it the closing div's indentation is not read: no trailing space
+		expect(runsToPlain(htmlToRuns(TRANSPLANT_ARTICLE))).toEndWith("1321.");
 		// no display divs: the space stays where the style put it, the line ends around it go
-		expect(runsToPlain(htmlToRuns('  <div class="csl-entry">Smith J. Title. 2020; 1: 5. </div>\n'))).toBe("Smith J. Title. 2020; 1: 5. ");
-		expect(runsToPlain(htmlToRuns('  <div class="csl-entry">Smith J. Title.</div>\n'))).toBe("Smith J. Title.");
+		expect(runsToPlain(htmlToRuns('  <div class="csl-entry">Smith J. Title. 2020; 1: 5. </div>\n', " "))).toBe("Smith J. Title. 2020; 1: 5. ");
+		expect(runsToPlain(htmlToRuns('  <div class="csl-entry">Smith J. Title.</div>\n', ""))).toBe("Smith J. Title.");
 	});
 	test("a bibliography keeps each entry's trailing space", () => {
 		const bib = buildBibliography(
 			[
-				{ ids: ["a"], html: TRANSPLANT_ARTICLE },
-				{ ids: ["b"], html: TRANSPLANT_WEBPAGE },
+				{ ids: ["a"], html: TRANSPLANT_ARTICLE, trailing: " " },
+				{ ids: ["b"], html: TRANSPLANT_WEBPAGE, trailing: "" },
 			],
 			{ "second-field-align": "flush" },
 		);
