@@ -25,6 +25,7 @@ Use **Cargo** and **Bun** only (never Node, npm, or npx). Typecheck TypeScript p
 cargo test --offline --manifest-path gpui-rs/Cargo.toml --workspace
 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
 cargo check --offline --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target wasm32-unknown-unknown
+./gpui-rs/scripts/dev-cranelift.ps1 build -p zn-gpui-app  # Opt-in nightly Cranelift dev build (isolated target dir; not for release, wasm, or timings)
 
 # Build browser & MV3 extension WASM bundles
 ./gpui-rs/scripts/build-wasm-app.ps1 -Release -Target web

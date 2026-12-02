@@ -45,6 +45,34 @@ For final CI release builds with full fat LTO and single CGU (`[profile.dist]`):
 cd gpui-rs && cargo build --profile dist -p zn-gpui-app --bin zinc-gpui
 ```
 
+### Faster debug builds with Cranelift (opt-in, nightly)
+
+For faster edit-compile loops on the `gpui-rs` desktop workspace, use the opt-in Cranelift codegen backend via the helper script (requires a `nightly` toolchain; installs `rustc-codegen-cranelift-preview` automatically if missing):
+
+```powershell
+# Build the desktop app (dev profile) with Cranelift
+./gpui-rs/scripts/dev-cranelift.ps1 build -p zn-gpui-app
+
+# Run unit tests for a workspace crate
+./gpui-rs/scripts/dev-cranelift.ps1 test --lib -p zn-cite-runtime
+```
+
+The script passes `--config .cargo/cranelift.toml` and `--offline` to `cargo +nightly`, writes outputs to its own target dir (`ZN_CRANELIFT_TARGET_DIR`, `<CARGO_TARGET_DIR>-clif` if `CARGO_TARGET_DIR` is set, else `gpui-rs/target-clif`) and refuses to share the normal target dir, and disables machine-local `rustc-wrapper` (such as `kache`, which can deadlock on nightly `v8`; set `ZN_CRANELIFT_KEEP_WRAPPER=1` to keep it). Only `gpui-rs` workspace crates compile with Cranelift; third-party crates, `core/native` dependencies, and `zn-cite-runtime` stay on LLVM.
+
+In PowerShell, quote `'--'` when forwarding flags to the binary or test runner (for example, `./gpui-rs/scripts/dev-cranelift.ps1 run -p zn-gpui-app '--' --demo`).
+
+**When not to use it:**
+
+- **Release or installer builds** (`--release`, `--profile dist`, `package-*.ps1`/`.sh`): always use stable LLVM.
+- **WebAssembly (`zn-gpui-web`, `wasm32-unknown-unknown`)**: Cranelift does not target wasm32; keep using stable Cargo.
+- **Benchmarks and timings (`zn-bench`, profiling)**: Cranelift emits unoptimized machine code; runtime performance is not representative of release or LLVM builds.
+
+**Known limits:**
+
+- Requires the `nightly` toolchain (`rustc-codegen-cranelift-preview` component); never add `codegen-backend` to any `Cargo.toml` (stable Cargo rejects it).
+- On `x86_64-pc-windows-msvc`, Cranelift does not emit SEH unwind tables: panics crossing Cranelift frames abort the process (`0xE06D7363` / `0xC0000409`) instead of unwinding, so `std::panic::catch_unwind`, failing tests, and `#[should_panic]` tests abort instead of recovering. For that reason, `zn-cite-runtime` (whose QuickJS/V8 worker crash recovery and tests rely on `catch_unwind`) is pinned to LLVM in `.cargo/cranelift.toml`.
+- Debug info (`debug = 0` in `[profile.dev]`) and SIMD/inline-asm support are narrower than LLVM; any crate that hits a Cranelift limitation can be pinned back to LLVM in `.cargo/cranelift.toml`.
+
 ## Running from source
 
 Zinc writes to its SQLite library database. Always point source runs at a **copy** of your library, or use the built-in `--demo` flag:

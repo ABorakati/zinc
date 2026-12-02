@@ -1,0 +1,31 @@
+# Opt-in Cranelift codegen backend for faster debug builds on nightly Rust.
+#
+# Use via the helper script (handles component install, --offline, and its own target dir:
+# ZN_CRANELIFT_TARGET_DIR, <CARGO_TARGET_DIR>-clif if CARGO_TARGET_DIR is set, else gpui-rs/target-clif):
+#   ./gpui-rs/scripts/dev-cranelift.ps1 build -p zn-gpui-app
+#   ./gpui-rs/scripts/dev-cranelift.ps1 test --lib -p zn-cite-runtime
+#
+# Or directly (always use a separate --target-dir, never your normal target dir):
+#   cargo +nightly --config .cargo/cranelift.toml --offline build \
+#     --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target-clif -p zn-gpui-app
+#
+# Never put `codegen-backend` in any Cargo.toml: stable Cargo rejects it.
+# Only workspace crates use Cranelift; third-party and external path dependencies stay on LLVM
+# (preserving `opt-level = 2` from gpui-rs/Cargo.toml) because some crates use SIMD intrinsics
+# or inline assembly unsupported by Cranelift.
+
+[unstable]
+codegen-backend = true
+
+[profile.dev]
+codegen-backend = "cranelift"
+
+[profile.dev.package."*"]
+codegen-backend = "llvm"
+
+# zn-cite-runtime relies on std::panic::catch_unwind for JS worker crash recovery (and tests it
+# in quickjs_worker::tests::panicking_job_fails_alone_and_worker_keeps_working). On
+# x86_64-pc-windows-msvc, Cranelift does not emit SEH unwind tables, so panics crossing Cranelift
+# frames abort the process (0xE06D7363 / 0xC0000409) instead of unwinding.
+[profile.dev.package.zn-cite-runtime]
+codegen-backend = "llvm"
