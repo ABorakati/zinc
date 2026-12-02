@@ -466,17 +466,18 @@ pub fn fetch_or_load_repo_index(
 ) -> std::result::Result<Vec<RepoStyleEntry>, String> {
     Ok(BUILTIN_CATALOG
         .iter()
-        .map(|spec| RepoStyleEntry {
-            id: spec.id.to_owned(),
-            title: spec.title.to_owned(),
-            format: spec.category.to_owned(),
-            fields: spec
-                .keywords
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
-            updated: None,
-            installed: true,
+        .map(|spec| {
+            let xml = bundled_style_xml(spec.file);
+            RepoStyleEntry {
+                id: spec.id.to_owned(),
+                title: xml.and_then(extract_style_title).unwrap_or_else(|| spec.id.to_owned()),
+                format: xml
+                    .and_then(extract_style_category_explicit)
+                    .unwrap_or_else(|| spec.category.to_owned()),
+                fields: spec.keywords.split_whitespace().map(str::to_owned).collect(),
+                updated: None,
+                installed: true,
+            }
         })
         .collect())
 }
