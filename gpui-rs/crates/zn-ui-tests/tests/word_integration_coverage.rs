@@ -745,7 +745,7 @@ fn the_word_sidebar_requests_get_entries_with_ids_uncited_items_and_style_facts(
 
 /// Serves the document API on a throwaway library until killed, for running the Word sidebar's
 /// tests against the real app instead of their in-page stand-in:
-///   cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test word_integration_coverage -- --ignored serve_for_word_sidebar_tests --nocapture
+///   cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture
 ///   (then, in word/sidebar) ZN_CITE_API=<printed url> [ZN_CITE_ENGINE=citeproc-rs] bun test
 #[test]
 #[ignore = "serves until killed; run by hand"]

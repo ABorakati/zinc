@@ -38,6 +38,9 @@ fn open_demo_reader(cx: &mut TestAppContext) -> Rig {
         cx.read(|cx| reader.read(cx).is_ready_for_test()),
         "the demo PDF should finish loading"
     );
+    // These tests are about the page view. The UI tests share one program, and the reader
+    // remembers Reading View per attachment, so another test's Reading View must not carry over.
+    reader.update(cx, |v, cx| v.set_reading_view(false, cx));
     Rig {
         reader,
         _harness: harness,

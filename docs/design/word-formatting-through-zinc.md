@@ -81,7 +81,7 @@ The default is one constant (`DEFAULT_CITE_ENGINE` in `cite-client.ts`).
 
 - **`word/sidebar`:** `bun check && bun test`. The suite formats through the in-page stand-in. With `ZN_CITE_API=<url>` it formats through a real Zinc, and `ZN_CITE_ENGINE=citeproc-rs` picks the engine for that run. Two servers can provide the URL:
   - the real `ServicesManager` on a throwaway library (citeproc-js on QuickJS):
-    `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test word_integration_coverage -- --ignored serve_for_word_sidebar_tests --nocapture`
+    `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture`
   - `zinc-cite-api --port 0` from `zn-bench` (citeproc-js on V8, as in the app; use it for timings).
 - **`word/officejs`:** `bun test` covers `cite.document`'s shapes against its fake app.
 - **`gpui-rs` `zn-ui-tests`, `word_integration_coverage`:** covers the requests the sidebar sends, for both engines: CSL-JSON items, html output, uncited items, entry ids, the `style` action, and an unknown style answering 404.

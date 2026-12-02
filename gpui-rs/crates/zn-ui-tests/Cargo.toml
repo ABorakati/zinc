@@ -2,6 +2,9 @@
 name = "zn-ui-tests"
 version.workspace = true
 edition.workspace = true
+# One test program for the UI tests (tests/ui.rs) plus the fuzz suite: each test program links
+# the whole app, so one per file made the suite take over an hour.
+autotests = false
 license.workspace = true
 
 [dependencies]
@@ -36,3 +39,11 @@ zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 zn-ui-richtext = { path = "../zn-ui-richtext" }
 zn-richtext.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+
+[[test]]
+name = "ui"
+path = "tests/ui.rs"
+
+[[test]]
+name = "fuzz_rust"
+path = "tests/fuzz_rust.rs"
