@@ -82,6 +82,7 @@ pub enum RetrieveStatus {
 #[serde(rename_all = "lowercase")]
 pub enum RetrieveVia {
     Doi,
+    Isbn,
     Arxiv,
     Title,
 }
@@ -1582,17 +1583,54 @@ pub fn doi_candidates(text: &str) -> Vec<String> {
                 j += 1;
             }
             if digits >= 4 && j < b.len() && b[j] == b'/' {
-                let mut end = j + 1;
-                while end < b.len() {
-                    let ch = text[end..].chars().next().unwrap();
-                    if ch.is_whitespace() || matches!(ch, '"' | '<' | '>') {
+                let mut cur = j + 1;
+                let mut raw_cand = text[i..cur].to_owned();
+                let mut breaks = 0usize;
+                loop {
+                    let seg_start = cur;
+                    while cur < b.len() {
+                        let ch = text[cur..].chars().next().unwrap();
+                        if ch.is_whitespace() || matches!(ch, '"' | '<' | '>') {
+                            break;
+                        }
+                        cur += ch.len_utf8();
+                    }
+                    raw_cand.push_str(&text[seg_start..cur]);
+                    if breaks >= 2 || cur >= b.len() {
                         break;
                     }
-                    end += ch.len_utf8();
+                    let next_pos = if b[cur] == b'\r' && cur + 1 < b.len() && b[cur + 1] == b'\n' {
+                        Some(cur + 2)
+                    } else if b[cur] == b'\n' || b[cur] == b'\r' {
+                        Some(cur + 1)
+                    } else {
+                        None
+                    };
+                    let Some(mut after_nl) = next_pos else {
+                        break;
+                    };
+                    while after_nl < b.len() && matches!(b[after_nl], b' ' | b'\t') {
+                        after_nl += 1;
+                    }
+                    let Some(next_ch) = text[after_nl..].chars().next() else {
+                        break;
+                    };
+                    if next_ch.is_whitespace() || matches!(next_ch, '"' | '<' | '>') {
+                        break;
+                    }
+                    let join = raw_cand.ends_with('/')
+                        || raw_cand.ends_with('-')
+                        || (raw_cand.ends_with('.') && next_ch.is_ascii_digit());
+                    if join {
+                        breaks += 1;
+                        cur = after_nl;
+                        continue;
+                    }
+                    break;
                 }
-                if end > j + 1 {
-                    let raw_cand = &text[i..end];
-                    if let Some(doi) = normalize_doi(raw_cand)
+                if raw_cand.len() > (j + 1 - i) {
+                    let trimmed_cand = raw_cand.trim_end_matches(|c| matches!(c, '\'' | '?' | '!'));
+                    if let Some(doi) = normalize_doi(trimmed_cand)
                         && !out.contains(&doi)
                         && !labelled.contains(&doi)
                     {
@@ -1609,7 +1647,7 @@ pub fn doi_candidates(text: &str) -> Vec<String> {
                             out.push(doi);
                         }
                     }
-                    i = end;
+                    i = cur;
                     continue;
                 }
             }
@@ -1620,6 +1658,235 @@ pub fn doi_candidates(text: &str) -> Vec<String> {
     labelled.extend(out);
     labelled.truncate(4);
     labelled
+}
+
+fn is_isbn_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2212}')
+}
+
+fn scan_isbn_at(s: &str, allow_isbn10: bool) -> Option<(String, usize)> {
+    let mut digits = String::with_capacity(13);
+    let mut last_digit_end = 0usize;
+    let mut ten_snapshot: Option<(String, usize)> = None;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        let ch_end = idx + ch.len_utf8();
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            last_digit_end = ch_end;
+        } else if matches!(ch, 'X' | 'x') && digits.len() == 9 && allow_isbn10 {
+            digits.push(ch);
+            last_digit_end = ch_end;
+            let next_alnum = chars.peek().is_some_and(|&(_, nc)| nc.is_ascii_alphanumeric());
+            if !next_alnum {
+                return normalize_isbn(&digits).map(|norm| (norm, last_digit_end));
+            }
+            return None;
+        } else if (is_isbn_dash(ch) || matches!(ch, ' ' | '\t')) && !digits.is_empty() {
+            if digits.len() == 10 && !(digits.starts_with("978") || digits.starts_with("979")) {
+                break;
+            }
+            continue;
+        } else {
+            break;
+        }
+
+        if digits.len() == 10 && allow_isbn10 {
+            let next_alnum = chars.peek().is_some_and(|&(_, nc)| nc.is_ascii_alphanumeric());
+            if !(digits.starts_with("978") || digits.starts_with("979")) {
+                if next_alnum {
+                    return None;
+                }
+                return normalize_isbn(&digits).map(|norm| (norm, last_digit_end));
+            }
+            if !next_alnum {
+                if let Some(norm) = normalize_isbn(&digits) {
+                    ten_snapshot = Some((norm, last_digit_end));
+                }
+            }
+        } else if digits.len() == 13 {
+            let next_alnum = chars.peek().is_some_and(|&(_, nc)| nc.is_ascii_alphanumeric());
+            if !next_alnum {
+                if let Some(norm) = normalize_isbn(&digits) {
+                    return Some((norm, last_digit_end));
+                }
+            }
+            return None;
+        }
+    }
+
+    if digits.len() == 13 {
+        if let Some(norm) = normalize_isbn(&digits) {
+            return Some((norm, last_digit_end));
+        }
+    }
+    if allow_isbn10 && digits.len() == 10 {
+        if let Some(norm) = normalize_isbn(&digits) {
+            return Some((norm, last_digit_end));
+        }
+    }
+    ten_snapshot
+}
+
+/// Extract valid ISBN-13 (and normalized ISBN-10) candidates from PDF text.
+/// Labelled ISBN matches come before unlabelled ISBN-13 / hyphenated ISBN-10 matches.
+pub fn isbn_candidates(text: &str) -> Vec<String> {
+    let mut labelled = Vec::new();
+    let mut unlabelled = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let b = text.as_bytes();
+
+    // 1. Labelled: isbn(?:-?1[03])?s*:?s*<isbn>
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("isbn") {
+        let idx = from + rel;
+        let prev_ok = idx == 0
+            || text[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok {
+            let mut rest = &text[idx + 4..];
+            let rest_lower = &lower[idx + 4..];
+            if let Some(first) = rest.chars().next()
+                && is_isbn_dash(first)
+            {
+                let dlen = first.len_utf8();
+                if rest_lower[dlen..].starts_with("10") || rest_lower[dlen..].starts_with("13") {
+                    rest = &rest[dlen + 2..];
+                }
+            } else if rest_lower.starts_with("10") || rest_lower.starts_with("13") {
+                rest = &rest[2..];
+            }
+            rest = rest.trim_start_matches(|c: char| matches!(c, ' ' | '\t'));
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                rest = after_colon.trim_start_matches(|c: char| matches!(c, ' ' | '\t'));
+            }
+            if let Some((isbn, _)) = scan_isbn_at(rest, true)
+                && !labelled.contains(&isbn)
+            {
+                labelled.push(isbn);
+            }
+        }
+        from = idx + 4;
+    }
+
+    // 2. Unlabelled ISBN-13 starting with 978/979, or 3-hyphen ISBN-10 (e.g. 0-306-40615-2).
+    let mut i = 0usize;
+    while i < b.len() {
+        let prev_ok = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && !is_isbn_dash(c));
+        if prev_ok && b[i].is_ascii_digit() {
+            if i + 3 <= b.len() && (&b[i..i + 3] == b"978" || &b[i..i + 3] == b"979") {
+                if let Some((isbn, consumed)) = scan_isbn_at(&text[i..], false) {
+                    if !labelled.contains(&isbn) && !unlabelled.contains(&isbn) {
+                        unlabelled.push(isbn);
+                    }
+                    i += consumed;
+                    continue;
+                }
+            } else if let Some((isbn, consumed)) = scan_isbn_at(&text[i..], true) {
+                let raw = &text[i..i + consumed];
+                let dash_count = raw.chars().filter(|&c| is_isbn_dash(c)).count();
+                let has_space = raw.chars().any(|c| matches!(c, ' ' | '\t'));
+                if dash_count == 3 && !has_space {
+                    if !labelled.contains(&isbn) && !unlabelled.contains(&isbn) {
+                        unlabelled.push(isbn);
+                    }
+                    i += consumed;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+
+    labelled.extend(unlabelled);
+    labelled.truncate(4);
+    labelled
+}
+
+const OLD_ARXIV_ARCHIVES: &[&str] = &[
+    "astro-ph", "cond-mat", "gr-qc", "hep-ex", "hep-lat", "hep-ph", "hep-th", "math-ph", "nlin",
+    "nucl-ex", "nucl-th", "physics", "quant-ph", "math", "cs", "q-bio", "q-fin", "stat", "eess",
+    "econ", "chao-dyn", "alg-geom", "dg-ga", "funct-an", "q-alg", "solv-int", "patt-sol",
+    "adap-org", "comp-gas", "chem-ph", "supr-con", "mtrl-th", "acc-phys", "ao-sci", "atom-ph",
+    "bayes-an", "cmp-lg", "plasm-ph",
+];
+
+fn find_bare_old_arxiv_id(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find('/') {
+        let slash = from + rel;
+        from = slash + 1;
+        if slash + 8 > b.len() || !b[slash + 1..slash + 8].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if slash + 8 < b.len() && b[slash + 8].is_ascii_digit() {
+            continue;
+        }
+        let mut start = slash;
+        if start >= 3
+            && b[start - 3] == b'.'
+            && b[start - 2].is_ascii_alphabetic()
+            && b[start - 1].is_ascii_alphabetic()
+        {
+            start -= 3;
+        }
+        let base_end = start;
+        while start > 0 && (b[start - 1].is_ascii_alphabetic() || b[start - 1] == b'-') {
+            start -= 1;
+        }
+        if start == base_end {
+            continue;
+        }
+        let prev_ok = start == 0
+            || text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '/' && c != '-');
+        if !prev_ok {
+            continue;
+        }
+        let archive = text[start..base_end].to_ascii_lowercase();
+        if OLD_ARXIV_ARCHIVES.contains(&archive.as_str()) {
+            return Some(text[start..slash + 8].to_owned());
+        }
+    }
+    None
+}
+
+/// Extract candidate identifiers from PDF text in priority order: DOI first, then ISBN, then arXiv ID.
+pub fn extract_pdf_identifiers(text: &str) -> Vec<ParsedId> {
+    let mut out = Vec::new();
+    for doi in doi_candidates(text) {
+        out.push(ParsedId {
+            kind: IdKind::Doi,
+            id: doi.clone(),
+            raw: doi,
+        });
+    }
+    for isbn in isbn_candidates(text) {
+        out.push(ParsedId {
+            kind: IdKind::Isbn,
+            id: isbn.clone(),
+            raw: isbn,
+        });
+    }
+    if let Some(arx) = find_arxiv_id(text).or_else(|| find_bare_old_arxiv_id(text)) {
+        out.push(ParsedId {
+            kind: IdKind::Arxiv,
+            id: arx.clone(),
+            raw: arx,
+        });
+    }
+    out
 }
 
 fn is_noise_title_line(l: &str) -> bool {
@@ -1800,32 +2067,21 @@ pub fn retrieve_one(
         .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
         .collect();
 
-    let mut candidates: Vec<(ParsedId, RetrieveVia)> = doi_candidates(&head)
+    let candidates: Vec<(ParsedId, RetrieveVia)> = extract_pdf_identifiers(&head)
         .into_iter()
-        .map(|doi| {
-            (
-                ParsedId {
-                    kind: IdKind::Doi,
-                    id: doi.clone(),
-                    raw: doi,
-                },
-                RetrieveVia::Doi,
-            )
+        .filter_map(|pid| {
+            let via = match pid.kind {
+                IdKind::Doi => RetrieveVia::Doi,
+                IdKind::Isbn => RetrieveVia::Isbn,
+                IdKind::Arxiv => RetrieveVia::Arxiv,
+                _ => return None,
+            };
+            Some((pid, via))
         })
         .collect();
-    if let Some(arx) = find_arxiv_id(&head) {
-        candidates.push((
-            ParsedId {
-                kind: IdKind::Arxiv,
-                id: arx.clone(),
-                raw: arx,
-            },
-            RetrieveVia::Arxiv,
-        ));
-    }
 
     let guess = title_guess(&head);
-    let mut last_error = "no DOI, arXiv ID or matching title found in the PDF".to_owned();
+    let mut last_error = "no DOI, ISBN, arXiv ID or matching title found in the PDF".to_owned();
 
     let try_id = |known_ref: &mut KnownIdentifiers,
                   p: &ParsedId,
@@ -2385,7 +2641,192 @@ mod tests {
             let _ = decode_entities(s);
             let _ = xml_all(s, "Author");
             let _ = doi_candidates(s);
+            let _ = isbn_candidates(s);
+            let _ = extract_pdf_identifiers(s);
             let _ = title_guess(s);
         }
+    }
+
+    #[test]
+    fn extract_pdf_identifiers_doi_trailing_punctuation_and_line_breaks() {
+        // Trailing period, comma, semicolon, unbalanced brackets, and balanced parens preserved.
+        assert_eq!(
+            doi_candidates("Published at https://doi.org/10.1038/s41586-021-03819-2."),
+            vec!["10.1038/s41586-021-03819-2"]
+        );
+        assert_eq!(
+            doi_candidates("See (doi: 10.1038/s41586-021-03819-2), and [10.1016/S0140-6736(21)00001-X];"),
+            vec![
+                "10.1038/s41586-021-03819-2",
+                "10.1016/s0140-6736(21)00001-x",
+            ]
+        );
+        assert_eq!(
+            doi_candidates("DOI: 10.1000/xyz123?!"),
+            vec!["10.1000/xyz123"]
+        );
+
+        // DOI split over a line break after slash, hyphen, or dot + digit.
+        assert_eq!(
+            doi_candidates("doi: 10.1038/\ns41586-021-03819-2."),
+            vec!["10.1038/s41586-021-03819-2"]
+        );
+        assert_eq!(
+            doi_candidates("https://doi.org/10.1038/s41586-\n021-03819-2"),
+            vec!["10.1038/s41586-021-03819-2"]
+        );
+        assert_eq!(
+            doi_candidates("DOI 10.1038/s41586-\r\n  021-03819-2,"),
+            vec!["10.1038/s41586-021-03819-2"]
+        );
+        assert_eq!(
+            doi_candidates("10.1002/uog.\n20123"),
+            vec!["10.1002/uog.20123"]
+        );
+
+        // A sentence-ending period before the next heading line must NOT be joined.
+        assert_eq!(
+            doi_candidates("Published as 10.1136/bmj-2023-078378.\nIntroduction"),
+            vec!["10.1136/bmj-2023-078378"]
+        );
+    }
+
+    #[test]
+    fn extract_pdf_identifiers_isbn10_and_isbn13_with_hyphens() {
+        assert_eq!(
+            isbn_candidates("Copyright 2018. ISBN-13: 978-0-13-468599-1 (paperback)"),
+            vec!["9780134685991"]
+        );
+        assert_eq!(
+            isbn_candidates("Library of Congress. ISBN-10: 0-306-40615-2, 2005."),
+            vec!["9780306406157"]
+        );
+        assert_eq!(
+            isbn_candidates("ISBN 1-234-56789-X"),
+            vec!["9781234567897"]
+        );
+        // Unicode en-dash hyphens and unlabelled hyphenated ISBNs.
+        assert_eq!(
+            isbn_candidates("978\u{2013}0\u{2013}13\u{2013}468599\u{2013}1"),
+            vec!["9780134685991"]
+        );
+        assert_eq!(
+            isbn_candidates("First edition 0-306-40615-2 printed in USA."),
+            vec!["9780306406157"]
+        );
+        // Invalid checksum or over-long digit run rejected.
+        assert!(isbn_candidates("ISBN 978-0-13-468599-9 and 97801346859914").is_empty());
+    }
+
+    #[test]
+    fn extract_pdf_identifiers_arxiv_old_and_new() {
+        let new_id = extract_pdf_identifiers("Preprint arXiv:2301.12345v2 [cs.LG] 15 Jan 2023");
+        assert_eq!(new_id.len(), 1);
+        assert_eq!(new_id[0].kind, IdKind::Arxiv);
+        assert_eq!(new_id[0].id, "2301.12345");
+
+        let space_new = extract_pdf_identifiers("arXiv 1706.03762 [cs.CL]");
+        assert_eq!(space_new.len(), 1);
+        assert_eq!(space_new[0].kind, IdKind::Arxiv);
+        assert_eq!(space_new[0].id, "1706.03762");
+
+        let old_labelled = extract_pdf_identifiers("arXiv:hep-th/9901001v1 4 Jan 1999");
+        assert_eq!(old_labelled.len(), 1);
+        assert_eq!(old_labelled[0].kind, IdKind::Arxiv);
+        assert_eq!(old_labelled[0].id, "hep-th/9901001");
+
+        let old_sub = extract_pdf_identifiers("See https://arxiv.org/abs/math.GT/0309135");
+        assert_eq!(old_sub.len(), 1);
+        assert_eq!(old_sub[0].kind, IdKind::Arxiv);
+        assert_eq!(old_sub[0].id, "math.GT/0309135");
+
+        let old_bare = extract_pdf_identifiers("Preprint hep-ex/9809001, September 1998.");
+        assert_eq!(old_bare.len(), 1);
+        assert_eq!(old_bare[0].kind, IdKind::Arxiv);
+        assert_eq!(old_bare[0].id, "hep-ex/9809001");
+    }
+
+    #[test]
+    fn extract_pdf_identifiers_priority_and_none() {
+        // Priority: DOI first, then ISBN, then arXiv ID.
+        let mixed = extract_pdf_identifiers(
+            "arXiv:1706.03762v7\nISBN 978-0-13-468599-1\nDOI: 10.1136/bmj-2023-078378.",
+        );
+        let pairs: Vec<(IdKind, &str)> = mixed.iter().map(|p| (p.kind, p.id.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (IdKind::Doi, "10.1136/bmj-2023-078378"),
+                (IdKind::Isbn, "9780134685991"),
+                (IdKind::Arxiv, "1706.03762"),
+            ]
+        );
+
+        // PDF text with no identifiers returns empty.
+        assert!(
+            extract_pdf_identifiers(
+                "Annual Report 2025\nDepartment of Surgery\nPage 1 of 12\nPhone: 555-019-2834"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn retrieve_metadata_isbn_creates_book_parent() {
+        let db = setup();
+        let http = MockHttp::new();
+        let fs = MemFs::new();
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+        let key = add_file_with(
+            &db,
+            &fs,
+            &AddFileRequest {
+                name: Some("effective-java.pdf".into()),
+                content_type: Some("application/pdf".into()),
+                data_base64: Some("JVBERi0xLjQK".into()),
+                collection_key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+            None,
+            &env,
+        )
+        .unwrap()
+        .data["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut hook = |d: &dyn SqlBackend, k: &str| -> CoreResult<()> {
+            d.execute(
+                "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'test', '2024')",
+                &[
+                    SqlValue::Text(k.to_owned()),
+                    SqlValue::Text("Effective Java\nISBN-13: 978-0-13-468599-1".to_owned()),
+                ],
+            )?;
+            Ok(())
+        };
+
+        let r = retrieve_metadata(
+            &db,
+            &http,
+            Some(&fs),
+            &[key],
+            &RetrieveOptions {
+                rename: false,
+                ..Default::default()
+            },
+            &env,
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(r.results[0].status, RetrieveStatus::Retrieved);
+        assert_eq!(r.results[0].via, Some(RetrieveVia::Isbn));
+        assert_eq!(r.items[0].data["itemType"], "book");
+        assert_eq!(r.items[0].data["title"], "Effective Java");
+        assert_eq!(r.items[0].collections, vec!["COLLAAA1"]);
     }
 }

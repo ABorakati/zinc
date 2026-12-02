@@ -379,6 +379,17 @@ pub struct ToastMessage {
     pub kind: ToastKind,
 }
 
+/// Progress snapshot for an off-UI-thread PDF metadata retrieval batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdfMetadataProgress {
+    pub active: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub found: usize,
+    pub failed: usize,
+    pub current_title: String,
+}
+
 /// Column sizing action requested from the Classic table header context menu
 /// and applied by `ItemsPaneView` using the window's text system and pane width.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +441,7 @@ pub enum MenuAction {
     OpenPluginManager,
     OpenZoteroSignIn,
     FindFullText(String),
+    RetrieveMetadataForPdf(Vec<String>),
     PinCitekey(String),
     /// Change the creator type (Author, Editor, ...) of the creator at `index` on an item.
     SetCreatorType { item_key: String, index: usize, creator_type: String },

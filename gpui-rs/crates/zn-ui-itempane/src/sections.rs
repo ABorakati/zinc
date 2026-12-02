@@ -1909,29 +1909,23 @@ pub fn render_attachments_section(
                     })),
                 );
 
-            let has_pdf_child = atts.iter().any(|a| {
-                a.content_type
-                    .as_deref()
-                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("pdf"))
-            });
-            if is_standalone_att || has_pdf_child {
+            let is_retrievable_pdf = is_standalone_att
+                && view
+                    .state
+                    .read(cx)
+                    .is_retrievable_pdf_attachment(&parent_key);
+            if is_retrievable_pdf {
                 let pk_meta = parent_key.clone();
                 toolbar = toolbar.child(
                     render_small_action_btn(
                         "ip-att-toolbar-meta",
-                        "sparkles",
-                        "Retrieve Metadata",
+                        "wand-sparkles",
+                        "Retrieve Metadata for PDF",
                         theme,
                     )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
-                            s.find_full_text_for_item(&pk_meta, cx);
-                            s.toast(
-                                "Metadata lookup",
-                                Some("Checked DOI / Crossref metadata for PDF attachment".into()),
-                                ToastKind::Info,
-                                cx,
-                            );
+                            s.retrieve_metadata_for_pdfs(vec![pk_meta.clone()], cx);
                         });
                     })),
                 );

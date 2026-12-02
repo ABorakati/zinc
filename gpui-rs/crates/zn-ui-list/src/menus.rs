@@ -360,6 +360,26 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
     let starred = is_starred(item);
     let mut out = Vec::new();
 
+    if !in_trash && item.item_type == "attachment" && st.is_retrievable_pdf_attachment(&item.key) {
+        let pdf_keys: Vec<String> = keys
+            .iter()
+            .filter(|k| st.is_retrievable_pdf_attachment(k))
+            .cloned()
+            .collect();
+        if !pdf_keys.is_empty() {
+            out.push(action_item(
+                "Retrieve Metadata for PDF",
+                Some("wand-sparkles"),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::RetrieveMetadataForPdf(pdf_keys),
+            ));
+            out.push(PopupMenuItem::Separator);
+        }
+    }
+
     if let Some(ref pa) = item.primary_attachment {
         out.push(action_item(
             open_label(&pa.content_type),

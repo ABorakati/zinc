@@ -30,3 +30,4 @@ mod webview_open_reentrancy;
 mod word_integration_coverage;
 mod reader_sidebar_merged;
 mod reader_outline_jump;
+mod retrieve_pdf_metadata;

@@ -8,7 +8,7 @@ pub mod types;
 
 pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
 pub use backend::{
-    AppState, ExternalOpenHook, CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
+    AppState, ExternalOpenHook, MetadataHttpHook, CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
     evaluate_saved_search, item_matches_condition, item_matches_saved_search,
 };
 #[cfg(not(target_arch = "wasm32"))]

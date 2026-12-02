@@ -3702,7 +3702,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -10737,6 +10737,7 @@ dependencies = [
  "zn-base",
  "zn-bbt",
  "zn-cite-runtime",
+ "zn-connector",
  "zn-db",
  "zn-notes",
  "zn-ops",

@@ -84,11 +84,12 @@ pub fn render_header(
     let reader_att = primary_attachment(&detail.children).cloned();
     let has_pdf = has_pdf_attachment(&detail.children);
 
-    let (editing_title, openurl_resolver) = {
+    let (editing_title, openurl_resolver, is_retrievable_pdf) = {
         let st = view.state.read(cx);
         (
             st.editing_field.as_deref() == Some("header:title"),
             st.openurl_resolver.clone(),
+            item_type == "attachment" && st.is_retrievable_pdf_attachment(&item_key),
         )
     };
     let locate_open = view.locate_menu_open;
@@ -583,7 +584,20 @@ pub fn render_header(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
                     cx.stop_propagation();
-                    let menu_items = vec![
+                    let mut menu_items = Vec::new();
+                    if is_retrievable_pdf {
+                        menu_items.push(PopupMenuItem::Action {
+                            label: "Retrieve Metadata for PDF".into(),
+                            icon: Some("wand-sparkles".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::RetrieveMetadataForPdf(vec![more_key.clone()]),
+                        });
+                        menu_items.push(PopupMenuItem::Separator);
+                    }
+                    menu_items.extend(vec![
                         PopupMenuItem::Action {
                             label: "Copy Bibliography".into(),
                             icon: Some("list".into()),
@@ -635,13 +649,13 @@ pub fn render_header(
                             disabled: false,
                             action: MenuAction::MoveItemsToTrash(vec![more_key.clone()]),
                         },
-                    ];
+                    ]);
                     let pos = point(
-                        (ev.position.x - px(188.)).max(px(8.)),
+                        (ev.position.x - px(212.)).max(px(8.)),
                         ev.position.y + px(12.),
                     );
                     this.state.update(cx, |s, cx| {
-                        s.open_popup_menu(pos, 212.0, menu_items, cx);
+                        s.open_popup_menu(pos, 236.0, menu_items, cx);
                     });
                 }),
             )

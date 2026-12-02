@@ -19,3 +19,4 @@ zn-search.workspace = true
 zn-ops.workspace = true
 zn-notes.workspace = true
 zn-bbt.workspace = true
+zn-connector.workspace = true

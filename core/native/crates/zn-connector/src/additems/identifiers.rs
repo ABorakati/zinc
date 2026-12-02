@@ -136,13 +136,20 @@ fn match_arxiv_old_core(s: &str) -> Option<(&str, usize)> {
 pub fn find_arxiv_id(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
 
-    // 1. arxiv\s*:\s*(\d{4}\.\d{4,5})(?:v\d+)?
+    // 1. arxiv(?:\s*:\s*|\s+)(\d{4}\.\d{4,5})(?:v\d+)?
     let mut from = 0usize;
     while let Some(rel) = lower[from..].find("arxiv") {
         let idx = from + rel;
-        let after = skip_ws_slice(&text[idx + 5..]);
-        if let Some(after_colon) = after.strip_prefix(':') {
-            let num_part = skip_ws_slice(after_colon);
+        let raw_after = &text[idx + 5..];
+        let after = skip_ws_slice(raw_after);
+        let num_part = if let Some(after_colon) = after.strip_prefix(':') {
+            Some(skip_ws_slice(after_colon))
+        } else if after.len() < raw_after.len() {
+            Some(after)
+        } else {
+            None
+        };
+        if let Some(num_part) = num_part {
             if let Some(core) = match_arxiv_new_core(num_part) {
                 return Some(core.to_owned());
             }
@@ -164,7 +171,7 @@ pub fn find_arxiv_id(text: &str) -> Option<String> {
         from = idx + 10;
     }
 
-    // 3. (?:arxiv\s*:\s*|arxiv\.org\/(?:abs|pdf)\/)([a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v\d+)?
+    // 3. (?:arxiv(?:\s*:\s*|\s+)|arxiv\.org\/(?:abs|pdf)\/)([a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v\d+)?
     from = 0;
     while let Some(rel) = lower[from..].find("arxiv") {
         let idx = from + rel;
@@ -172,8 +179,15 @@ pub fn find_arxiv_id(text: &str) -> Option<String> {
         let after_url = if tail_lower.starts_with(".org/abs/") || tail_lower.starts_with(".org/pdf/") {
             Some(&text[idx + 14..])
         } else {
-            let after_ws = skip_ws_slice(&text[idx + 5..]);
-            after_ws.strip_prefix(':').map(skip_ws_slice)
+            let raw_after = &text[idx + 5..];
+            let after_ws = skip_ws_slice(raw_after);
+            if let Some(after_colon) = after_ws.strip_prefix(':') {
+                Some(skip_ws_slice(after_colon))
+            } else if after_ws.len() < raw_after.len() {
+                Some(after_ws)
+            } else {
+                None
+            }
         };
         if let Some(cand) = after_url {
             if let Some((core, _)) = match_arxiv_old_core(cand) {

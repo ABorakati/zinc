@@ -74,6 +74,8 @@ pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
 };
 use cite_jobs::{format_copy_payload, is_cite_section, runtime_engine};
+mod pdf_metadata;
+pub use pdf_metadata::MetadataHttpHook;
 
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
@@ -231,6 +233,7 @@ pub struct AppState {
     pub sync_status: SyncState,
     pub sync_conflicts: Vec<SyncConflict>,
     pub fulltext_progress: FullTextJobProgress,
+    pub pdf_metadata_progress: PdfMetadataProgress,
     pub oauth_callback_url: Option<String>,
     pub oauth_last_payload: Option<OAuthCallbackPayload>,
     oauth_listener: Option<OAuthCallbackHandle>,
@@ -251,6 +254,9 @@ pub struct AppState {
     /// Replaces the operating system's "open with default app" step (tests only).
     #[doc(hidden)]
     pub external_open_hook: Option<ExternalOpenHook>,
+    /// Replaces outbound HTTP requests for metadata retrieval (tests only).
+    #[doc(hidden)]
+    pub metadata_http_hook: Option<MetadataHttpHook>,
     #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
@@ -657,6 +663,7 @@ impl AppState {
             sync_status: SyncState::Idle,
             sync_conflicts,
             fulltext_progress,
+            pdf_metadata_progress: PdfMetadataProgress::default(),
             oauth_callback_url: None,
             oauth_last_payload: None,
             oauth_listener: None,
@@ -682,6 +689,7 @@ impl AppState {
             bg_hydrate_cancel: None,
             bg_hydrate_batches: 0,
             external_open_hook: None,
+            metadata_http_hook: None,
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -857,6 +865,39 @@ impl AppState {
             self.toasts.remove(0);
         }
         cx.notify();
+    }
+
+    pub(crate) fn upsert_toast(
+        &mut self,
+        id: Option<u64>,
+        title: impl Into<String>,
+        desc: Option<String>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let title = title.into();
+        if let Some(existing_id) = id {
+            if let Some(t) = self.toasts.iter_mut().find(|t| t.id == existing_id) {
+                t.title = title;
+                t.description = desc;
+                t.kind = kind;
+                cx.notify();
+                return existing_id;
+            }
+        }
+        let new_id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(ToastMessage {
+            id: new_id,
+            title,
+            description: desc,
+            kind,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        cx.notify();
+        new_id
     }
 
     pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -3733,6 +3774,9 @@ impl AppState {
             }
             MenuAction::FindFullText(k) => {
                 self.find_full_text_for_item(&k, cx);
+            }
+            MenuAction::RetrieveMetadataForPdf(keys) => {
+                self.retrieve_metadata_for_pdfs(keys, cx);
             }
             MenuAction::PinCitekey(k) => {
                 self.pin_citekey(&k, cx);

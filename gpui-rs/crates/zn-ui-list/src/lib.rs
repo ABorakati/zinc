@@ -6,6 +6,7 @@ mod menus;
 mod scrollbar;
 mod table;
 
+pub use crate::menus::item_context_menu;
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
