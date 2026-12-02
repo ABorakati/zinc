@@ -1,6 +1,6 @@
 // A Host that talks to the C# test harness (word/harness) over a loopback TCP socket: the same JSON requests the
 // WebView2 sidebar sends, served by the add-in's Bridge against a private invisible Word.
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Host } from "../src/host";
@@ -12,13 +12,6 @@ export const SIDEBAR_DIR = join(WORD_DIST, "addin", "sidebar");
 
 type Sock = { write(data: string): number; end(): void };
 
-function freePort(): number {
-	const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-	const p = s.port;
-	s.stop(true);
-	return p;
-}
-
 export class HarnessHost implements Host {
 	private proc!: ReturnType<typeof Bun.spawn>;
 	private sock!: Sock;
@@ -29,11 +22,12 @@ export class HarnessHost implements Host {
 
 	static async start(args: { db: string; settings: string; cache: string }): Promise<HarnessHost> {
 		const h = new HarnessHost();
-		const port = freePort();
 		// a launcher that exists (so the add-in looks no further, e.g. at the installed Zinc) but cannot be run
 		const noLauncher = join(tmpdir(), "zn-tests-never-start-zinc.txt");
 		writeFileSync(noLauncher, "Word add-in tests must not start Zinc.\n");
-		h.proc = Bun.spawn([HARNESS_EXE, "--db", args.db, "--settings", args.settings, "--cache", args.cache, "--port", String(port)], {
+		// the harness picks a free port itself and writes it here, so suites running side by side never collide
+		const portFile = join(mkdtempSync(join(tmpdir(), "zn-harness-")), "port.txt");
+		h.proc = Bun.spawn([HARNESS_EXE, "--db", args.db, "--settings", args.settings, "--cache", args.cache, "--port", "0", "--port-file", portFile], {
 			env: {
 				...process.env,
 				ZN_SIDEBAR_DIR: SIDEBAR_DIR,
@@ -47,6 +41,15 @@ export class HarnessHost implements Host {
 			stdout: "inherit",
 			stderr: "inherit",
 		});
+		let port = 0;
+		for (let i = 0; i < 150 && !port; i++) {
+			if (existsSync(portFile)) port = Number.parseInt(readFileSync(portFile, "utf8").trim(), 10) || 0;
+			if (!port) await Bun.sleep(100);
+		}
+		if (!port) {
+			h.proc.kill();
+			throw new Error("the harness did not report its port (rebuild it: pwsh word/build.ps1 -Harness)");
+		}
 		let lastErr: unknown;
 		for (let i = 0; i < 100; i++) {
 			try {
@@ -113,10 +116,10 @@ export class HarnessHost implements Host {
 	async stop(): Promise<void> {
 		try {
 			await Promise.race([this.call("h.quit"), new Promise((r) => setTimeout(r, 20000))]);
-		} catch {}
+		} catch { }
 		try {
 			this.sock.end();
-		} catch {}
+		} catch { }
 		const code = await Promise.race([this.proc.exited, new Promise<number>((r) => setTimeout(() => r(-1), 8000))]);
 		if (code === -1) this.proc.kill();
 	}

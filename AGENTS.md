@@ -41,6 +41,7 @@ cd website && ASTRO_TELEMETRY_DISABLED=1 bun --bun astro build
 # Word add-in & Office.js tests
 cd word/sidebar && bun check && bun test
 cd word/officejs && bun test
+cd word/sidebar && bun test/run-word-e2e.ts   # every real-Word suite, one hidden Word each (~4 min); see the file header
 ```
 
 ## Non-Negotiable Invariants

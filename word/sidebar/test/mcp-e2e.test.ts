@@ -25,7 +25,10 @@ function wordRunning(): boolean {
 	const r = Bun.spawnSync(["tasklist", "/FI", "IMAGENAME eq WINWORD.EXE", "/NH"]);
 	return /WINWORD\.EXE/i.test(new TextDecoder().decode(r.stdout));
 }
-const PART2 = process.env.ZN_WORD_E2E === "1" && !!CITE_API && !wordRunning();
+// ZN_HARNESS_ALLOW_OTHER_WORD=1 (set by test/run-word-e2e.ts): other Words are harness Words or the user's, and the harness
+// starts its own private one and closes only that
+const PART2 =
+	process.env.ZN_WORD_E2E === "1" && !!CITE_API && (process.env.ZN_HARNESS_ALLOW_OTHER_WORD === "1" || !wordRunning());
 if (process.env.ZN_WORD_E2E === "1" && !PART2) {
 	const reason = !CITE_API
 		? "ZN_CITE_API is not set (start zinc-cite-api; see the header of this file)"
