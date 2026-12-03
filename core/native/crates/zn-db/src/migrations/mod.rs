@@ -14,7 +14,7 @@ pub const BBT_SCHEMA_SQL: &str = include_str!("../../../../../src/bbt/schema.sql
 pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../../../src/searches/schema.sql");
 pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../../../../src/duplicates/schema.sql");
 
-pub const SCHEMA_HEAD: u32 = 7;
+pub const SCHEMA_HEAD: u32 = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_KEEP_BACKUPS: usize = 3;
 
@@ -511,6 +511,88 @@ fn up_7_quick_all(db: &dyn SqlBackend) -> CoreResult<()> {
     Ok(())
 }
 
+// ---- Migration 8: tag-trigram ------------------------------------------------
+
+// The unique tag map resolves exact strings to FTS rowids without scanning FTS.
+const TAG_TRIGRAM_INSERT: &str = "
+    INSERT INTO tag_trigram_ids(tag)
+      SELECT new.tag WHERE NOT EXISTS (SELECT 1 FROM tag_trigram_ids WHERE tag = new.tag);
+    INSERT INTO tag_trigram(rowid, tag)
+      SELECT id, tag FROM tag_trigram_ids
+      WHERE tag = new.tag AND NOT EXISTS (
+        SELECT 1 FROM tag_trigram WHERE rowid = tag_trigram_ids.id
+      );";
+
+// item_tags_tag lets each existence check stop at the first remaining use.
+const TAG_TRIGRAM_DELETE: &str = "
+    DELETE FROM tag_trigram
+      WHERE rowid = (SELECT id FROM tag_trigram_ids WHERE tag = old.tag)
+        AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag = old.tag);
+    DELETE FROM tag_trigram_ids
+      WHERE tag = old.tag AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag = old.tag);";
+
+/// Rebuilds the tag index and its rowid map inside the caller's transaction.
+pub fn rebuild_tag_trigram(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute("DELETE FROM tag_trigram", &[])?;
+    db.execute("DELETE FROM tag_trigram_ids", &[])?;
+    db.execute(
+        "INSERT INTO tag_trigram_ids(tag) SELECT DISTINCT tag FROM item_tags",
+        &[],
+    )?;
+    db.execute(
+        "INSERT INTO tag_trigram(rowid, tag) SELECT id, tag FROM tag_trigram_ids",
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Whether this library has the `tag_trigram` trigram table (migration 8).
+pub fn has_tag_trigram(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tag_trigram'",
+        &[],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn up_8_tag_trigram(db: &dyn SqlBackend) -> CoreResult<()> {
+    let triggers = [
+        (
+            "tag_trigram_item_tags_ai",
+            format!("AFTER INSERT ON item_tags BEGIN {TAG_TRIGRAM_INSERT} END"),
+        ),
+        (
+            "tag_trigram_item_tags_ad",
+            format!("AFTER DELETE ON item_tags BEGIN {TAG_TRIGRAM_DELETE} END"),
+        ),
+        (
+            "tag_trigram_item_tags_au",
+            format!(
+                "AFTER UPDATE OF tag ON item_tags WHEN old.tag <> new.tag
+                 BEGIN {TAG_TRIGRAM_DELETE} {TAG_TRIGRAM_INSERT} END"
+            ),
+        ),
+    ];
+    for (name, _) in &triggers {
+        db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+    }
+    db.execute("DROP TABLE IF EXISTS tag_trigram", &[])?;
+    db.execute("DROP TABLE IF EXISTS tag_trigram_ids", &[])?;
+    db.execute(
+        "CREATE VIRTUAL TABLE tag_trigram USING fts5(tag, tokenize = 'trigram')",
+        &[],
+    )?;
+    db.execute(
+        "CREATE TABLE tag_trigram_ids(id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE)",
+        &[],
+    )?;
+    rebuild_tag_trigram(db)?;
+    for (name, def) in &triggers {
+        db.execute_batch(&format!("CREATE TRIGGER {name} {def}"))?;
+    }
+    Ok(())
+}
+
 fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
     match id {
         1 => up_1_baseline(db),
@@ -520,7 +602,10 @@ fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
         5 => up_5_change_log(db),
         6 => up_6_year_added_index(db),
         7 => up_7_quick_all(db),
-        _ => Err(CoreError::InvalidInput(format!("unknown migration id {id}"))),
+        8 => up_8_tag_trigram(db),
+        _ => Err(CoreError::InvalidInput(format!(
+            "unknown migration id {id}"
+        ))),
     }
 }
 
@@ -533,6 +618,7 @@ fn migration_name(id: u32) -> &'static str {
         5 => "change-log",
         6 => "year-added-index",
         7 => "quick-search-all-fields",
+        8 => "tag-trigram",
         _ => "unknown",
     }
 }
@@ -778,7 +864,7 @@ mod tests {
         let r1 = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
         assert_eq!(r1.from, 0);
         assert_eq!(r1.to, SCHEMA_HEAD);
-        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
 
         // Idempotent second run
@@ -884,5 +970,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(matches(&db, "broken row"), 0);
+    }
+
+    fn indexed_tags(db: &dyn SqlBackend) -> Vec<String> {
+        db.query_rows("SELECT tag FROM tag_trigram ORDER BY tag", &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get_str("tag").unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn tag_trigram_backfills_distinct_tags_and_matches_like() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        for id in 1..=7 {
+            run_migration(id, &db).unwrap();
+        }
+        for key in ["AAAA1111", "BBBB2222", "CCCC3333"] {
+            insert_top_item(&db, key, "Article", "{}");
+        }
+        db.execute_batch(
+            "INSERT INTO meta(name, value) VALUES('schema_version', '7');
+             INSERT INTO item_tags(item_key, tag) VALUES
+                ('AAAA1111', 'Zoology'), ('BBBB2222', 'Zoology'),
+                ('BBBB2222', 'zoology'), ('CCCC3333', 'Botany');",
+        )
+        .unwrap();
+        assert!(!has_tag_trigram(&db).unwrap());
+        let result = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert_eq!(result.applied, vec![8]);
+        assert!(has_tag_trigram(&db).unwrap());
+        assert_eq!(indexed_tags(&db), ["Botany", "Zoology", "zoology"]);
+
+        let keys = |sql, pattern: &str| -> Vec<String> {
+            db.query_rows(sql, &[SqlValue::Text(pattern.to_owned())])
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get_str("key").unwrap().to_owned())
+                .collect()
+        };
+        let via_like = keys(
+            "SELECT key FROM items WHERE key IN
+                (SELECT item_key FROM item_tags WHERE tag LIKE ?) ORDER BY key",
+            "%OLO%",
+        );
+        assert_eq!(via_like, ["AAAA1111", "BBBB2222"]);
+        let via_trigram = keys(
+            "SELECT key FROM items WHERE key IN
+                (SELECT item_key FROM item_tags WHERE tag IN
+                    (SELECT tag FROM tag_trigram WHERE tag_trigram MATCH ?)) ORDER BY key",
+            "\"OLO\"",
+        );
+        assert_eq!(via_trigram, via_like);
+    }
+
+    #[test]
+    fn tag_trigram_stays_exact_across_tag_changes_and_rebuild() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        for key in ["AAAA1111", "BBBB2222"] {
+            insert_top_item(&db, key, "Article", "{}");
+        }
+        db.execute_batch(
+            "INSERT INTO item_tags(item_key, tag) VALUES
+                ('AAAA1111', 'Shared'), ('BBBB2222', 'Shared'), ('AAAA1111', 'Renamed');",
+        )
+        .unwrap();
+        assert_eq!(indexed_tags(&db), ["Renamed", "Shared"]);
+
+        db.execute_batch("DELETE FROM item_tags WHERE item_key = 'AAAA1111' AND tag = 'Shared'")
+            .unwrap();
+        assert_eq!(indexed_tags(&db), ["Renamed", "Shared"]);
+
+        db.execute_batch("UPDATE item_tags SET tag = 'Shared' WHERE tag = 'Renamed'")
+            .unwrap();
+        db.execute_batch("UPDATE item_tags SET tag = tag WHERE tag = 'Shared'")
+            .unwrap();
+        assert_eq!(indexed_tags(&db), ["Shared"]);
+
+        db.execute_batch("UPDATE item_tags SET tag = 'Solo' WHERE item_key = 'AAAA1111'")
+            .unwrap();
+        assert_eq!(indexed_tags(&db), ["Shared", "Solo"]);
+
+        db.execute_batch("DELETE FROM tag_trigram; INSERT INTO tag_trigram(tag) VALUES('Orphan');")
+            .unwrap();
+        rebuild_tag_trigram(&db).unwrap();
+        assert_eq!(indexed_tags(&db), ["Shared", "Solo"]);
+
+        db.execute_batch("DELETE FROM item_tags WHERE tag = 'Shared'")
+            .unwrap();
+        assert_eq!(indexed_tags(&db), ["Solo"]);
     }
 }

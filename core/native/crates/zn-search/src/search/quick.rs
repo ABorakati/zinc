@@ -6,11 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use zn_base::error::CoreResult;
-use crate::search::query::{fts5_escape_trigram, parse_query, sanitize_query};
-use crate::searches::eval::{compile_any_field_contains, like_esc};
+use crate::search::query::fts5_escape_trigram;
+use crate::searches::eval::like_esc;
 use crate::searches::store::ensure_search_schema;
 use crate::searches::types::QuickSearchMode;
+use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
 
 const ESC: &str = "ESCAPE '\\'";
@@ -49,51 +49,32 @@ fn split_js_ws(q: &str) -> impl Iterator<Item = &str> {
 /// `WHERE` fragment (over items alias `i`) for the toolbar search box (`compile.ts::quickSearchClause`).
 ///
 /// Every word must match. `fields`: any field, citation key or tag. `everything`: also child notes and extracted full text.
-/// `quick_all`: use the `quick_all` trigram index (all text fields + creator names, migration 7) for
-/// terms >= 3 chars instead of the `json_each(i.data)` scan. `quick_all` holds no citation keys or
-/// tags, so those stay on `bbt_keys` / `item_tags` LIKE in both paths.
+/// The index flags select the trigram candidate sets for metadata and tags, respectively.
 pub fn quick_search_clause(
     q: &str,
     mode: QuickSearchMode,
     quick_all: bool,
+    tag_trigram: bool,
 ) -> CoreResult<QuickSearchClause> {
+    if mode != QuickSearchMode::TitleCreatorYear {
+        let (sql, params, _) = zn_db::db::items::quick_search_extended(
+            q,
+            mode == QuickSearchMode::Everything,
+            quick_all,
+            tag_trigram,
+        );
+        return Ok(QuickSearchClause { sql, params });
+    }
+
     let mut params = Vec::new();
     let mut parts = Vec::new();
 
     for term in split_js_ws(q).take(MAX_QUICK_TERMS) {
-        if mode == QuickSearchMode::TitleCreatorYear {
-            let like = format!("%{}%", like_esc(term));
-            parts.push(format!(
-                "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC})"
-            ));
-            params.push(SqlValue::Text(like.clone()));
-            params.push(SqlValue::Text(like.clone()));
-            params.push(SqlValue::Text(like));
-            continue;
-        }
-
-        // A NUL would end the FTS5 string early; it never appears in indexed text.
-        let clean = term.replace('\0', "");
-        let mut part = if quick_all && clean.chars().count() >= 3 {
-            params.push(SqlValue::Text(format!("\"{}\"", clean.replace('"', "\"\""))));
-            let like = SqlValue::Text(format!("%{}%", like_esc(term)));
-            params.push(like.clone());
-            params.push(like);
-            format!(
-                "(i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}) OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? {ESC}))"
-            )
-        } else {
-            compile_any_field_contains(term, &mut params)?
-        };
-        if mode == QuickSearchMode::Everything && !parse_query(&clean).is_empty() {
-            let mut m = sanitize_query(&clean);
-            if m.ends_with('"') {
-                m.push('*');
-            }
-            part = format!("({part} OR i.rowid IN (SELECT rowid FROM search WHERE search MATCH ?))");
-            params.push(SqlValue::Text(m));
-        }
-        parts.push(format!("COALESCE({part}, 0)"));
+        let like = SqlValue::Text(format!("%{}%", like_esc(term)));
+        parts.push(format!(
+            "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC})"
+        ));
+        params.extend([like.clone(), like.clone(), like]);
     }
 
     Ok(QuickSearchClause {
@@ -117,7 +98,8 @@ pub fn quick_search_sql(
     if mode != QuickSearchMode::TitleCreatorYear {
         ensure_search_schema(db)?;
         let quick_all = zn_db::migrations::has_quick_all(db)?;
-        return quick_search_clause(q, mode, quick_all);
+        let tag_trigram = zn_db::migrations::has_tag_trigram(db)?;
+        return quick_search_clause(q, mode, quick_all, tag_trigram);
     }
 
     let trigram = has_quick_index(db)?;
@@ -152,9 +134,9 @@ pub fn quick_search_sql(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_db::db::rusqlite_backend::RusqliteBackend;
     use crate::search::fts::rebuild_search_index;
     use serde_json::{Value, json};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     const WORDS: &[&str] = &[
         "pancreatic",
@@ -242,6 +224,10 @@ mod tests {
 
     fn via_quick(db: &dyn SqlBackend, q: &str, mode: QuickSearchMode) -> Vec<String> {
         let clause = quick_search_sql(db, q, mode).unwrap();
+        clause_keys(db, &clause)
+    }
+
+    fn clause_keys(db: &dyn SqlBackend, clause: &QuickSearchClause) -> Vec<String> {
         let sql = format!(
             "SELECT i.key FROM items i WHERE i.parent_key IS NULL AND i.item_type <> 'annotation' AND i.deleted = 0 AND i.library_id = 1 AND ({}) ORDER BY i.key",
             clause.sql
@@ -451,6 +437,29 @@ mod tests {
     }
 
     #[test]
+    fn quick_all_preserves_like_when_an_earlier_value_contains_nul() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed_item(&db, "ITEM0001", "Initial heading", 2020, "Smith");
+        db.execute(
+            "UPDATE items SET data = ? WHERE key = 'ITEM0001'",
+            &[SqlValue::Text(
+                r#"{"title":"abc\u0000def","abstractNote":"latertext"}"#.into(),
+            )],
+        )
+        .unwrap();
+        for (q, expected) in [
+            ("latertext", &["ITEM0001"][..]),
+            ("abcdef", &[][..]),
+            ("def", &[][..]),
+        ] {
+            let like = quick_search_clause(q, QuickSearchMode::Fields, false, false).unwrap();
+            let indexed = via_quick(&db, q, QuickSearchMode::Fields);
+            assert_eq!(indexed, clause_keys(&db, &like), "q={q}");
+            assert_eq!(indexed.as_slice(), expected, "q={q}");
+        }
+    }
+
+    #[test]
     fn citation_key_terms_still_match_in_fields_mode() {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         seed(&db, 30);
@@ -556,7 +565,7 @@ mod tests {
             vec!["AAAAAAA1"]
         );
 
-        let empty = quick_search_clause("   ", QuickSearchMode::Fields, true).unwrap();
+        let empty = quick_search_clause("   ", QuickSearchMode::Fields, true, true).unwrap();
         assert_eq!(empty.sql, "1");
         assert!(empty.params.is_empty());
         let _: Value = serde_json::to_value(&empty).unwrap();

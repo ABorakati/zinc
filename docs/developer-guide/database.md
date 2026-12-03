@@ -61,6 +61,8 @@ An explicit `APPDATA` in the environment wins on every OS, so tests and isolated
 | `libraries` | Migration 4. One row per library: My Library is id 1; groups have `type = 'group'`, a `group_id`, `editable`/`files_editable` flags, per-library sync versions and `removed`. `items`, `collections` and `sync_outbox` carry `library_id` (default 1). Keys stay globally unique; a pull that finds a key already used by another library skips that object and counts a collision. A trigger makes child rows inherit the parent's library, and `assertWritable` in `core/src/libraries.ts` refuses writes to read-only libraries (403) |
 | `quick_search` | FTS5 trigram index (migration 3) over title, creators, year and citation key of top-level items, for the toolbar search box. `rowid` = `items.rowid`. Triggers on `items` and `bbt_keys` keep it current; terms under 3 characters fall back to `LIKE`. `rebuildSearchIndex` rebuilds it |
 | `quick_all` | FTS5 trigram index (migration 7) over every text field value and creator name of a top-level item, for the toolbar search box's `fields` and `everything` modes, which otherwise scan `items.data` with `LIKE '%term%'` and `json_each`. `rowid` = `items.rowid`. Triggers on `items` keep it current; a term under 3 characters, or a library without the table, falls back to the `LIKE` scan. `rebuildSearchIndex` rebuilds it |
+| `tag_trigram_ids` | Exact (BINARY) map from each distinct tag string to an `id` (migration 8). One row per distinct tag in `item_tags`. |
+| `tag_trigram` | FTS5 trigram index (migration 8) over distinct tags; `rowid` = `tag_trigram_ids.id`. Triggers on `item_tags` add a tag on its first use and remove it with its last row. The Rust core rebuilds both tables with its search index rebuild. |
 
 Further schema files are applied by the baseline migration: `core/src/sync/schema.sql` (sync state and outbox), `core/src/websync/schema.sql` (zotero.org sync) and `core/src/bbt/schema.sql` (Better BibTeX). `core/src/searches/schema.sql` (saved searches) and the duplicates tables are applied lazily by their modules.
 
@@ -74,7 +76,7 @@ Exactly one sync route runs per library; `sync_state` records which (`zotero-loc
 
 ## Migrations
 
-The code is `core/src/migrations/`: `index.ts` (the runner), `list.ts` (the ordered list), `types.ts`, `baseline.ts` (migration 1) and one file per later migration (`venues.ts` is migration 2, `quick-search.ts` is migration 3, `change-log.ts` is migration 5, `year-added-index.ts` is migration 6 and `quick-search-all.ts` is migration 7). `meta.schema_version` holds the id of the last migration applied. `SCHEMA_HEAD` is the id of the last migration in the list.
+The code is `core/src/migrations/`: `index.ts` (the runner), `list.ts` (the ordered list), `types.ts`, `baseline.ts` (migration 1) and one file per later migration (`venues.ts` is migration 2, `quick-search.ts` is migration 3, `change-log.ts` is migration 5, `year-added-index.ts` is migration 6 and `quick-search-all.ts` is migration 7). Migration 8 (`tag-trigram`) exists only in the Rust core. `meta.schema_version` holds the id of the last migration applied. `SCHEMA_HEAD` is the id of the last migration in the list.
 
 What `migrate(db, path)` does:
 

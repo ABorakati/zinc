@@ -7,11 +7,11 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use zn_base::error::CoreResult;
 use crate::search::query::{
     MatchedIn, SNIPPET_SQL, parse_query, sanitize_query, strip_html, term_to_fts,
 };
 use crate::search::quick::rebuild_quick_index;
+use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
 
 const NON_INDEXED: &str = "('attachment', 'note', 'annotation')";
@@ -177,6 +177,9 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
         }
         if zn_db::migrations::has_quick_all(db)? {
             zn_db::migrations::rebuild_quick_all(db)?;
+        }
+        if zn_db::migrations::has_tag_trigram(db)? {
+            zn_db::migrations::rebuild_tag_trigram(db)?;
         }
         db.execute("DELETE FROM search", &[])?;
         let sql = format!(
@@ -413,9 +416,9 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_db::db::rusqlite_backend::RusqliteBackend;
-    use zn_base::util::venue::venue_of_value;
     use serde_json::json;
+    use zn_base::util::venue::venue_of_value;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     fn creator_name(c: &Value) -> &str {
         for k in ["lastName", "name", "firstName"] {
@@ -1061,4 +1064,3 @@ mod tests {
         assert_eq!(res.hits.len(), 50);
     }
 }
-
