@@ -4,9 +4,10 @@ name: Desktop packages
 #   - web-parts (Linux): the parts that are the same on every OS, built once: Zotero's document worker, the web reader page
 #     (reader-host/dist, from zotero/reader at a pinned commit) and the note editor page (note-host/dist).
 #   - appimage (Linux x64) and dmg (macOS, Apple Silicon): the native app (Bun executable, zn_pdf + PDFium) packaged with those parts.
-# Artifacts "zinc-appimage" and "zinc-dmg" are kept for a few days. A published release, or a run by hand with release_tag, also
-# attaches Zinc-<version>-x86_64.AppImage and Zinc-<version>-arm64.dmg to the release (gh workflow run desktop-packages.yml -f release_tag=v0.1.10).
-# macOS minutes cost several times Linux ones on a private repository, so this runs on releases and by hand, not on every push.
+# Artifacts "zinc-appimage" and "zinc-dmg" are kept for a few days. A run by hand with release_tag also attaches
+# Zinc-<version>-x86_64.AppImage and Zinc-<version>-arm64.dmg to the release (gh workflow run desktop-packages.yml -f release_tag=v0.1.10).
+# This is the earlier Bun app. From 0.3.0 releases ship the Rust app (gpui-rs.yml), whose packages have the same file names, so this
+# workflow runs only by hand: on a published release both would upload with --clobber and the last one would win.
 # Auto-update: the builds embed the update public key and the default feed from the repository VARIABLES ZN_UPDATE_PUBKEY and
 # ZN_UPDATE_URL (Settings > Secrets and variables > Actions > Variables; a public key is not a secret). Without them a build never updates.
 # The dmg job also makes Zinc-<version>-arm64.app.zip, the archive the macOS updater downloads; each package gets a .version file with
@@ -21,8 +22,6 @@ name: Desktop packages
 #     crashes there at its first frame. With a hardware Vulkan driver it should run, but that is untested. linux_build=aot builds it anyway
 #     (no start check: these runners have only lavapipe).
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:

@@ -203,7 +203,7 @@ This is the Windows installer. The Linux and macOS packages follow [the section 
 
 The AppImage (`gpui-ui/scripts/appimage.ts`) and the macOS app (`gpui-ui/scripts/dmg.ts`, which also writes `Zinc-<release>-arm64.app.zip` for updates) update themselves from their own signed feeds, `latest-linux-x64.json` and `latest-darwin-arm64.json`, next to the Windows `latest.json`. Publish all three with one `release.ts` run (`--installer`, `--appimage`, `--mac-app`, with `--extension-zip` for the connector feed too); the feed format and the self-replacement are in `gpui-ui/UPDATES.md`. The disk image itself is only for first installs (`--attach`). How each package is built is in [Building](building.md#linux-and-macos).
 
-`.github/workflows/desktop-packages.yml` builds both and attaches them to a release. It runs when a release is published, and by hand. Jobs:
+From 0.3.0 the Linux and macOS packages of a release are the Rust app's, built and attached by `.github/workflows/gpui-rs.yml` when a release is published. `.github/workflows/desktop-packages.yml` builds the earlier Bun app described here and runs only by hand, because its packages have the same file names. Jobs:
 
 | Job | Runner | What it does |
 | --- | --- | --- |
@@ -225,7 +225,7 @@ gh workflow run desktop-packages.yml -f mac_build=bytecode -f linux_build=aot   
 
 With an empty `release_tag` a manual run only builds and keeps the artifacts. Pinning a new `zotero/reader` commit means changing `ZOTERO_READER_COMMIT` in the workflow; the reader cache key includes it. The document worker is built from the commit in `DOCWORKER_COMMIT` in `scripts/build-docworker.sh`, and the workflows' cache key is a hash of that script. Every action in the workflows is pinned to a full commit with its version in a comment (`scripts/workflows.test.ts` checks this); to update one, look up the new commit of its release tag and change both.
 
-The workflow does not run on every push, only on releases and by hand: the macOS job can wait a long time for a runner. The Rust app's macOS tests run in `gpui-rs.yml` on every push.
+The workflow does not run on every push, only by hand: the macOS job can wait a long time for a runner. The Rust app's macOS tests run in `gpui-rs.yml` on every push.
 
 The disk image is signed ad hoc and not notarised, and the AppImage is not signed.
 
