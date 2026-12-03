@@ -1029,7 +1029,7 @@ dependencies = [
 [[package]]
 name = "citeproc"
 version = "0.0.1"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "cfg-if 0.1.10",
  "citeproc-db",
@@ -1051,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "citeproc-db"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "cfg-if 0.1.10",
  "citeproc-io",
@@ -1068,7 +1068,7 @@ dependencies = [
 [[package]]
 name = "citeproc-io"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "cervine",
  "citeproc-parse",
@@ -1094,17 +1094,17 @@ dependencies = [
 [[package]]
 name = "citeproc-locales"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 
 [[package]]
 name = "citeproc-parse"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 
 [[package]]
 name = "citeproc-proc"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "bitflags 1.3.2",
  "cfg-if 0.1.10",
@@ -1133,7 +1133,7 @@ dependencies = [
 [[package]]
 name = "citeproc-unicode"
 version = "0.1.0"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "icu_casemap",
  "icu_collator",
@@ -1704,7 +1704,7 @@ dependencies = [
 [[package]]
 name = "csl"
 version = "0.0.1"
-source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#696c51f276aab98676e8bc76a8b33269d3860310"
+source = "git+https://github.com/ABorakati/citeproc-rs?branch=main#5c49a6b8b2205e2832e3cb724c4f9bc14dade515"
 dependencies = [
  "chrono",
  "fnv",
@@ -3702,7 +3702,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
