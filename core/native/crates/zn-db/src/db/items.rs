@@ -371,7 +371,7 @@ struct FilterSql {
     where_sql: String,
     from: String,
     params: Vec<SqlValue>,
-    driver: bool,
+    can_use_sort_index: bool,
     unfiltered: bool,
     expensive: bool,
 }
@@ -423,8 +423,12 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     if let Some(ref mode) = opts.qmode {
         validate_qmode(mode)?;
     }
+    let include_trash = opts
+        .extra_filter
+        .as_ref()
+        .is_some_and(|ef| ef.include_trash);
     if let Some(ref ef) = opts.extra_filter {
-        if ef.include_trash {
+        if include_trash {
             where_parts[2] = "1".into();
         }
         where_parts.push(ef.sql.clone());
@@ -480,7 +484,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         where_sql,
         from,
         params: all_params,
-        driver: has_driver,
+        can_use_sort_index: !has_driver && library == USER_LIBRARY && !opts.trash && !include_trash,
         unfiltered,
         expensive,
     })
@@ -929,62 +933,59 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
         }
     }
 
-    let from = if f.driver || !f.unfiltered || index_name.is_none() {
-        f.from.clone()
-    } else {
-        format!("items i INDEXED BY {}", index_name.unwrap())
-    };
-
-    let total: i64;
-    let rows: Vec<SqlRow>;
-    if f.expensive {
-        let sql = format!(
-            "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added, count(*) OVER () AS total
-             FROM {from} WHERE {}
-             ORDER BY {order_by} LIMIT ? OFFSET ?",
-            f.where_sql
-        );
-        let mut params = f.params.clone();
-        params.push(SqlValue::Integer(limit));
-        params.push(SqlValue::Integer(offset));
-        rows = db.query_rows(&sql, &params)?;
-        if let Some(first) = rows.first() {
-            total = first.get_i64("total").unwrap_or(0);
-        } else if offset > 0 {
-            let count_sql = format!("SELECT count(*) AS n FROM {from} WHERE {}", f.where_sql);
-            total = db
-                .query_rows(&count_sql, &f.params)?
-                .first()
-                .and_then(|r| r.get_i64("n"))
-                .unwrap_or(0);
-        } else {
-            total = 0;
+    // A standalone page can stop at LIMIT when SQLite can walk the sort index.
+    let ordered_from = match index_name {
+        Some(name)
+            if f.unfiltered || (f.expensive && f.can_use_sort_index && has_index(db, name)?) =>
+        {
+            Some(format!("items i INDEXED BY {name}"))
         }
-    } else {
-        let count_from =
-            if f.unfiltered && !f.driver && from == "items i" && has_index(db, "items_top_added")? {
-                "items i INDEXED BY items_top_added"
-            } else {
-                from.as_str()
-            };
-        let count_sql = format!("SELECT count(*) AS n FROM {count_from} WHERE {}", f.where_sql);
-        total = db
-            .query_rows(&count_sql, &f.params)?
-            .first()
-            .and_then(|r| r.get_i64("n"))
-            .unwrap_or(0);
-
+        _ => None,
+    };
+    let mut params = f.params.clone();
+    params.push(SqlValue::Integer(limit));
+    params.push(SqlValue::Integer(offset));
+    let page = |src: &str| {
         let sql = format!(
             "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added
-             FROM {from} WHERE {}
-             ORDER BY {order_by} LIMIT ? OFFSET ?",
+         FROM {src} WHERE {}
+         ORDER BY {order_by} LIMIT ? OFFSET ?",
             f.where_sql
         );
-        let mut params = f.params.clone();
-        params.push(SqlValue::Integer(limit));
-        params.push(SqlValue::Integer(offset));
-        rows = db.query_rows(&sql, &params)?;
-    }
+        db.query_rows(&sql, &params)
+    };
+    let mut from = ordered_from.as_deref().unwrap_or(f.from.as_str());
+    let rows = match page(from) {
+        Ok(rows) => rows,
+        // INDEXED BY fails ("no query solution") when the filter folds to a constant, e.g. a saved
+        // search whose conditions are all blank; the plain table answers the same query.
+        Err(_) if ordered_from.is_some() => {
+            from = f.from.as_str();
+            page(from)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // A short page proves the exact count unless the offset skipped to or past the end.
+    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
+        offset + rows.len() as i64
+    } else {
+        let count_from = if f.expensive {
+            f.from.as_str()
+        } else if f.unfiltered && from == "items i" && has_index(db, "items_top_added")? {
+            "items i INDEXED BY items_top_added"
+        } else {
+            from
+        };
+        let count_sql = format!(
+            "SELECT count(*) AS n FROM {count_from} WHERE {}",
+            f.where_sql
+        );
+        db.query_rows(&count_sql, &f.params)?
+            .first()
+            .and_then(|r| r.get_i64("n"))
+            .unwrap_or(0)
+    };
 
     let mut items = summarize(db, &rows)?;
     let mut inc = HashSet::new();
@@ -2520,11 +2521,54 @@ mod tests {
         let alpha_groups: Vec<&ItemGroup> = pub_groups
             .groups
             .iter()
-            .filter(|g| g.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("alpha journal")))
+            .filter(|g| {
+                g.value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("alpha journal"))
+            })
             .collect();
         assert_eq!(alpha_groups.len(), 1);
         assert_eq!(alpha_groups[0].count, 2);
         assert_eq!(pub_groups.groups.last().unwrap().value, None);
+    }
+
+    #[test]
+    fn narrow_extended_search_reports_exact_total_even_past_end() {
+        let db = build_fixture();
+        let mut opts = ListOptions {
+            q: Some("neural".into()),
+            qmode: Some("everything".into()),
+            ..Default::default()
+        };
+        let page = list_items(&db, &opts).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].key, "AAAAAAA1");
+
+        opts.offset = Some(5);
+        let page = list_items(&db, &opts).unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn extra_filter_includes_trash_in_page_and_total() {
+        let db = build_fixture();
+        let opts = ListOptions {
+            sort: Some("title".into()),
+            dir: Some("asc".into()),
+            limit: Some(1),
+            extra_filter: Some(ExtraFilter {
+                sql: "i.title LIKE ?".into(),
+                params: vec![SqlValue::Text("%zebra%".into())],
+                include_trash: true,
+            }),
+            ..Default::default()
+        };
+        let page = list_items(&db, &opts).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].key, "CCCCCCC3");
     }
 
     #[test]

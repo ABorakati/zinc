@@ -69,6 +69,27 @@ const viaApi = (q: string): string[] =>
 		.items.map((i) => i.key)
 		.sort();
 
+test("extended quick search keeps exact totals across pages", () => {
+	for (const [key, title] of [
+		["ITEM0000", "The third study"],
+		["ITEM0001", "The first study"],
+		["ITEM0002", "The second study"],
+	]) {
+		insertItem(db, { key, title, itemType: "book" });
+	}
+	const opts = { q: "the", qmode: "fields", sort: "title", dir: "asc", limit: 2 } as const;
+	const first = listItems(db, opts);
+	expect(first.total).toBe(3);
+	expect(first.items.map((item) => item.key)).toEqual(["ITEM0001", "ITEM0002"]);
+	const last = listItems(db, { ...opts, offset: 2 });
+	expect(last.total).toBe(3);
+	expect(last.items.map((item) => item.key)).toEqual(["ITEM0000"]);
+	expect(listItems(db, { ...opts, offset: 4 })).toEqual({ total: 3, items: [] });
+	const narrow = listItems(db, { ...opts, q: "second" });
+	expect(narrow.total).toBe(1);
+	expect(narrow.items.map((item) => item.key)).toEqual(["ITEM0002"]);
+});
+
 describe("trigram quick search", () => {
 	test("migration 3 created the index and its triggers", () => {
 		expect(db.query("SELECT 1 FROM sqlite_master WHERE name = 'quick_search'").get()).toBeTruthy();

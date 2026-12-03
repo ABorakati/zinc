@@ -5226,6 +5226,43 @@ mod tests {
     use super::*;
     use zn_db::db::items::ItemTag;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn broad_quick_search_keeps_all_keys_across_pages() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "WITH RECURSIVE ids(n) AS (
+                 VALUES (0) UNION ALL SELECT n + 1 FROM ids WHERE n < 1002
+             )
+             INSERT INTO items (key, item_type, title, data, date_added, date_modified)
+             SELECT printf('ITEM%04d', n), 'book', printf('The study %04d', n),
+                    json_object('itemType', 'book', 'title', printf('The study %04d', n)),
+                    '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'
+             FROM ids",
+            &[],
+        )
+        .unwrap();
+        let mut opts = ListOptions {
+            q: Some("the".into()),
+            qmode: Some("fields".into()),
+            sort: Some("title".into()),
+            dir: Some("desc".into()),
+            limit: Some(2),
+            ..Default::default()
+        };
+
+        let page = list_items(&db, &opts).unwrap();
+        let page_keys: Vec<_> = page.items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(page.total, 1003);
+        assert_eq!(page_keys, ["ITEM1002", "ITEM1001"]);
+
+        let (items, total) = list_all_items(&db, &mut opts).unwrap();
+        let keys: Vec<_> = items.into_iter().map(|item| item.key).collect();
+        let expected: Vec<_> = (0..1003).rev().map(|n| format!("ITEM{n:04}")).collect();
+        assert_eq!(total, 1003);
+        assert_eq!(keys, expected);
+    }
+
     fn sample_items() -> Vec<ItemSummary> {
         let mut f1 = Map::new();
         f1.insert("DOI".into(), json!("10.1038/s41586-024-00001-x"));

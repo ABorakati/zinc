@@ -417,6 +417,7 @@ function buildFilter(db: Database, opts: ListOptions) {
 		`i.library_id = ${library}`,
 	];
 	const params: (string | number)[] = [];
+	let liveOnly = !opts.trash;
 	// A collection or tag filter drives the join (CROSS JOIN fixes the loop order), so the
 	// planner never walks all items probing per row.
 	let driver = "";
@@ -445,7 +446,10 @@ function buildFilter(db: Database, opts: ListOptions) {
 		const def = opts.searchDef ?? getSavedSearch(db, opts.search!);
 		if (!def) throw new HttpError(404, "saved search not found");
 		const c = compileSearch(db, def);
-		if (c.includeTrash) where[2] = "1";
+		if (c.includeTrash) {
+			where[2] = "1";
+			liveOnly = false;
+		}
 		where.push(c.sql);
 		params.push(...c.params);
 	}
@@ -475,7 +479,8 @@ function buildFilter(db: Database, opts: ListOptions) {
 	const unfiltered = where.length === 4 && !opts.trash && !driver && library === USER_LIBRARY;
 	const from = driver ? `${driver} f CROSS JOIN items i ON i.key = f.k` : "items i";
 	const expensive = !!(opts.search || opts.searchDef || (opts.q && opts.qmode && opts.qmode !== "titleCreatorYear"));
-	return { whereSql, from, params: [...driverParams, ...params], driver, unfiltered, expensive };
+	const canUseSortIndex = !driver && library === USER_LIBRARY && liveOnly;
+	return { whereSql, from, params: [...driverParams, ...params], unfiltered, expensive, canUseSortIndex };
 }
 
 const MAX_SORT_LEVELS = 4;
@@ -582,7 +587,6 @@ export function itemIndex(db: Database, key: string, opts: ListOptions = {}): nu
 export function listItems(db: Database, opts: ListOptions = {}): ItemList {
 	const { orderBy, extraTerms } = listOrder(db, opts);
 	const f = buildFilter(db, opts);
-	const { whereSql, driver } = f;
 	const fieldNames = (opts.fields ?? []).map((f) => {
 		const c = canonicalField(f);
 		if (!c) throw new HttpError(400, `invalid field: ${f}`);
@@ -607,36 +611,41 @@ export function listItems(db: Database, opts: ListOptions = {}): ItemList {
 			indexName = "items_top_year_added";
 		}
 	}
-	const { unfiltered, params } = f;
-	const from = driver || !unfiltered || !indexName ? f.from : `items i INDEXED BY ${indexName}`;
-	let total: number;
-	let rows: SummaryRow[];
-	if (f.expensive) {
-		// Expensive predicates: evaluate the filter once and get the total from a window count.
-		const r = db
-			.query(
-				`SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added, count(*) OVER () AS total
-				 FROM ${from} WHERE ${whereSql}
-				 ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-			)
-			.all(...params, limit, offset) as (SummaryRow & { total: number })[];
-		rows = r;
-		total = r.length
-			? r[0].total
-			: offset > 0
-				? (db.query(`SELECT count(*) AS n FROM ${from} WHERE ${whereSql}`).get(...params) as { n: number }).n
-				: 0;
-	} else {
-		const countFrom =
-			unfiltered && !driver && from === "items i" && hasIndex(db, "items_top_added") ? "items i INDEXED BY items_top_added" : from;
-		total = (db.query(`SELECT count(*) AS n FROM ${countFrom} WHERE ${whereSql}`).get(...params) as { n: number }).n;
-		rows = db
+	const { whereSql, unfiltered, params, expensive, canUseSortIndex } = f;
+	// A standalone page can stop at LIMIT when SQLite can walk the sort index.
+	let from =
+		indexName && (unfiltered || (expensive && canUseSortIndex && hasIndex(db, indexName)))
+			? `items i INDEXED BY ${indexName}`
+			: f.from;
+	const page = (src: string) =>
+		db
 			.query(
 				`SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added
-				 FROM ${from} WHERE ${whereSql}
-				 ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+			 FROM ${src} WHERE ${whereSql}
+			 ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
 			)
 			.all(...params, limit, offset) as SummaryRow[];
+	let rows: SummaryRow[];
+	try {
+		rows = page(from);
+	} catch (e) {
+		// INDEXED BY fails ("no query solution") when the filter folds to a constant, e.g. a saved
+		// search whose conditions are all blank; the plain table answers the same query.
+		if (from === f.from) throw e;
+		from = f.from;
+		rows = page(from);
+	}
+	let total: number;
+	// A short page proves the exact count unless the offset skipped to or past the end.
+	if (expensive && rows.length < limit && (offset === 0 || rows.length > 0)) {
+		total = offset + rows.length;
+	} else {
+		let countFrom = expensive ? f.from : from;
+		if (unfiltered && countFrom === "items i" && hasIndex(db, "items_top_added")) {
+			countFrom = "items i INDEXED BY items_top_added";
+		}
+		const count = db.query(`SELECT count(*) AS n FROM ${countFrom} WHERE ${whereSql}`).get(...params) as { n: number };
+		total = count.n;
 	}
 	const items = summarize(db, rows);
 	const inc = new Set(opts.include ?? []);
