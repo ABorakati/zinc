@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-03
+
 ### Added
 
 - **citeproc-rs, a faster citation formatter that is now the default:** Settings > Citations names the three formatters in plain words: citeproc-rs ("Recommended", the default), citeproc-js ("Zotero's formatter", slower) and Hayagriva ("Quick preview", basic). citeproc-rs is a rewrite in Rust of citeproc-js, the formatter Zotero uses. In real Word, 84 of 84 checked citations and reference-list entries came out exactly as Zotero's own formatter makes them, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature), with both citeproc-rs and citeproc-js (`word/sidebar/test/word-e2e-identical.test.ts`). Across all 2,867 official styles, 97.8% of test citations match Zotero's formatter (see Changed below), and the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy; switch to citeproc-js for exactly what Zotero prints. Word fields stay Zotero's, so a document still goes back and forth with Zotero's own Word plug-in.
@@ -44,6 +46,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Dependent styles and organisation names:** a dependent style whose parent style is not installed no longer replaces the bundled style of that name, and authors stored as a single organisation name stay whole.
 - **WebAssembly narrow layout and HiDPI hit-testing:** auto-collapses the dual-pane layout below 760 px, widens the Settings navigation column so `"Diagnostics & Maintenance"` fits cleanly, and fixes a `1.25×` HiDPI canvas pointer-offset bug after viewport resizes.
 - **Word sidebar and website asset bundling:** stubbed `core/src/native.ts` for browser bundles so `word/sidebar/build.ts` and `website/scripts/sync-assets.ts` bundle cleanly without pulling `node:url` into browser code.
+
+## [0.2.8.1] - 2026-11-26
+
+Smoother, more reliable dragging of the item list's scrollbar.
+
+### Fixed
+
+- **Dragging the scrollbar follows you anywhere in the window:** while you hold the scrollbar thumb, moving the pointer sideways off the narrow strip keeps scrolling, and releasing the button is never missed.
+- **Rows appear while you drag:** the list loads the rows you are passing as you drag (about every 45 ms, skipping pages you have already passed) and loads the page you land on when you let go, so no blank placeholder rows are left behind.
+- **Position label in Cards and Classic views:** both views, grouped or not, show a small label for where the list is while you drag. It follows the thumb and stays until you let go.
+
+## [0.2.8] - 2026-11-25
+
+Opens large libraries faster, scrolls the item list more smoothly, and shows menus at once. It also fixes several keys and fields in the library.
+
+### Changed
+
+- **Faster default item list:** sorting by year and then date added, the default order, and counting all items now use indexes instead of sorting every time, and an item's fields and authors are read in one pass. The first start after updating adds the index to the library (database migration 6).
+- **Smoother list scrolling and scrollbar drags:** the list checks selection and focus per row more cheaply, rows on screen load before the rest, scroll position updates are throttled, less is drawn outside the view, and Classic view rows use the system's hover style. When you let go of the scrollbar, the page you land on loads at once instead of after a short wait, and mouse moves over the scrollbar are handled at most every 16 ms.
+- **Menus open at once, and close when you click away:** the right-click menu on an item opens immediately with the details already loaded and fills in the rest. The collection and locate submenus are built when you open them. Menus and popovers close the moment you press the mouse outside them, and that click no longer reaches what is behind them.
+- **Author actions in one menu:** in the item pane, one ellipsis button at the end of each author row opens Switch, Move Up, Move Down, Add Creator and Remove Creator. The five buttons used to cover the first-name field.
+
+### Fixed
+
+- **End and Page Down in the item list:** End now reaches a row that is not loaded yet, and Page Down moves one screenful instead of one row.
+- **Arrow keys after clicking a sidebar row:** Up and Down move the sidebar selection, instead of the item selection in the list.
+- **Choose collection for several items:** clicking the field opens its list of collections. It stayed empty before.
+- **Rename and New subcollection:** the name you type is kept. The menu used to take the keys back from the name field.
 
 ## [0.2.7.1] - 2026-11-23
 
@@ -491,7 +521,10 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.2.7.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.2.9
+[0.2.8.1]: https://github.com/ABorakati/zinc/compare/v0.2.8...v0.2.8.1
+[0.2.8]: https://github.com/ABorakati/zinc/compare/v0.2.7.1...v0.2.8
 [0.2.7.1]: https://github.com/ABorakati/zinc/compare/v0.2.7...v0.2.7.1
 [0.2.7]: https://github.com/ABorakati/zinc/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/ABorakati/zinc/compare/v0.2.5...v0.2.6
