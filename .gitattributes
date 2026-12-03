@@ -1,7 +1,16 @@
 # GitHub Linguist overrides: what the repository language bar counts.
-# Our own source (TypeScript/TSX in core, gpui-ui, word/sidebar, connector-host; Rust in gpui-ui/native/pdf; C# in word/addin;
-# PowerShell, Inno Setup) is deliberately left alone so it is counted. Only third-party, generated and fixture files are marked.
+# Our own shipped source (Rust in gpui-rs and core/native, TypeScript in word/sidebar, word/officejs and plugin tooling, C# in
+# word/addin, PowerShell, Inno Setup) is deliberately left alone so it is counted. Third-party, generated and fixture files
+# are marked, and so is the earlier TypeScript build of Zinc (below), which the released app does not run.
 # GPUIX (the native UI toolkit) is an npm / git dependency, not source in this repo, so it never shows in the bar.
+
+# The earlier TypeScript build, kept as a reference and for its tests (README, "Repository layout").
+# Not shipped: the desktop app is gpui-rs + core/native. Left out of the language bar, still in the repo.
+gpui-ui/**                      linguist-detectable=false
+core/src/**                     linguist-detectable=false
+core/test/**                    linguist-detectable=false
+core/scripts/**                 linguist-detectable=false
+connector-host/**/*.ts          linguist-detectable=false
 
 # Third-party trees (normally git-ignored build inputs, listed so a stray commit of them cannot skew the bar)
 vendor/**                       linguist-vendored

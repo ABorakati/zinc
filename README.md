@@ -389,8 +389,8 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 | --- | --- |
 | `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly app: `crates/` (UI, reader, settings, webview, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-gpui-app`, `zn-gpui-web`, `zn-ui-tests`, `zn-bench`), `assets/` (fonts, icons), and `scripts/` (standalone bundling, packaging, WASM builds) |
 | `core/native/` | Shared pure-Rust core crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`) linked directly into `gpui-rs` |
-| `core/` | Reference TypeScript core, migrations, vendor scripts (`fetch-zotero-vendor.ts`), MCP stdio script, and fuzz/integration tests |
-| `gpui-ui/` | Legacy Bun/SolidJS/GPUIX frontend and historical benchmark/packaging scripts |
+| `core/` | The earlier TypeScript core (reference code, migrations, vendor scripts such as `fetch-zotero-vendor.ts`, the MCP stdio script) and its fuzz and integration tests. The released app does not run it |
+| `gpui-ui/` | The earlier Bun/SolidJS/GPUIX interface and its historical benchmark and packaging scripts. The released app does not run it |
 | `word/` | The Word add-in (`addin/`, C#), its sidebar (`sidebar/`, TypeScript) and a test harness |
 | `connector-host/` | Installation scripts and legacy Bun wrapper for the browser connector native-messaging host (the pure-Rust host lives in `core/native/crates/zn-connector-host`) |
 | `reader-host/` | The page for Zotero's web reader, used by snapshot and EPUB tabs |
@@ -400,6 +400,8 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 | `docs/` | User-guide and developer-guide pages (`user-guide/`, `developer-guide/`) and the pictures in this README (`screenshots/`) |
 | `.github/workflows/` | CI, release packaging, website deployment and nightly fuzz runs |
 | `CONTRIBUTING.md` | How to run the CI checks locally |
+
+Zinc started in TypeScript and moved to Rust in stages. `core/` (outside `core/native/`), `gpui-ui/` and the TypeScript in `connector-host/` are that earlier build. They stay in the repository as a reference and for their tests, and [`.gitattributes`](.gitattributes) leaves them out of GitHub's language count.
 
 ## Acknowledgements
 
