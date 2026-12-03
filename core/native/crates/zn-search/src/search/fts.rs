@@ -175,6 +175,9 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
         if has_quick {
             rebuild_quick_index(db)?;
         }
+        if zn_db::migrations::has_quick_all(db)? {
+            zn_db::migrations::rebuild_quick_all(db)?;
+        }
         db.execute("DELETE FROM search", &[])?;
         let sql = format!(
             "SELECT rowid, key, title, publication, data FROM items WHERE parent_key IS NULL AND item_type NOT IN {NON_INDEXED}"

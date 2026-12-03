@@ -246,6 +246,14 @@ fn has_quick_index(db: &dyn SqlBackend) -> CoreResult<bool> {
     Ok(!rows.is_empty())
 }
 
+fn has_quick_all(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_all'",
+        &[],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 fn has_index(db: &dyn SqlBackend, name: &str) -> CoreResult<bool> {
     let rows = db.query_rows(
         "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
@@ -304,31 +312,46 @@ fn sanitize_fts_term(raw: &str) -> Option<String> {
     Some(format!("\"{joined}\"*"))
 }
 
-fn quick_search_extended(q: &str, everything: bool) -> (String, Vec<SqlValue>) {
+fn quick_search_extended(
+    db: &dyn SqlBackend,
+    q: &str,
+    everything: bool,
+) -> CoreResult<(String, Vec<SqlValue>)> {
     let mut params = Vec::new();
     let mut parts = Vec::new();
+    let quick_all = has_quick_all(db)?;
     for term in q.split_whitespace().take(16) {
+        // A NUL would end the FTS5 string early; it never appears in indexed text.
+        let clean = term.replace('\0', "");
+        let short = clean.chars().count() < 3;
         let like = format!("%{}%", like_escape(term));
-        let pre_any = json_prefilter(term, &mut params);
-        params.push(SqlValue::Text(like.clone()));
-        let fields = format!(
-            "EXISTS (SELECT 1 FROM json_each(i.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND j.value LIKE ? ESCAPE '\\')"
-        );
-
-        let pre_cre = json_prefilter(term, &mut params);
-        for _ in 0..4 {
+        let mut part = if quick_all && !short {
+            params.push(SqlValue::Text(format!("\"{}\"", clean.replace('"', "\"\""))));
             params.push(SqlValue::Text(like.clone()));
-        }
-        let creators = format!(
-            "({pre_cre}EXISTS (SELECT 1 FROM json_each(i.data, '$.creators') j WHERE json_extract(j.value, '$.lastName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.firstName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.name') LIKE ? ESCAPE '\\' OR trim(COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')) LIKE ? ESCAPE '\\'))"
-        );
+            params.push(SqlValue::Text(like.clone()));
+            "(i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? ESCAPE '\\') OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? ESCAPE '\\'))".to_owned()
+        } else {
+            let pre_any = json_prefilter(term, &mut params);
+            params.push(SqlValue::Text(like.clone()));
+            let fields = format!(
+                "EXISTS (SELECT 1 FROM json_each(i.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND j.value LIKE ? ESCAPE '\\')"
+            );
 
-        params.push(SqlValue::Text(like));
-        let tags = "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? ESCAPE '\\')";
+            let pre_cre = json_prefilter(term, &mut params);
+            for _ in 0..4 {
+                params.push(SqlValue::Text(like.clone()));
+            }
+            let creators = format!(
+                "({pre_cre}EXISTS (SELECT 1 FROM json_each(i.data, '$.creators') j WHERE json_extract(j.value, '$.lastName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.firstName') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.name') LIKE ? ESCAPE '\\' OR trim(COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')) LIKE ? ESCAPE '\\'))"
+            );
 
-        let mut part = format!("({pre_any}({fields} OR {creators} OR {tags}))");
+            params.push(SqlValue::Text(like));
+            let tags = "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? ESCAPE '\\')";
+
+            format!("({pre_any}({fields} OR {creators} OR {tags}))")
+        };
         if everything {
-            if let Some(m) = sanitize_fts_term(term) {
+            if let Some(m) = sanitize_fts_term(&clean) {
                 params.push(SqlValue::Text(m));
                 part = format!("({part} OR i.rowid IN (SELECT rowid FROM search WHERE search MATCH ?))");
             }
@@ -336,9 +359,9 @@ fn quick_search_extended(q: &str, everything: bool) -> (String, Vec<SqlValue>) {
         parts.push(format!("COALESCE({part}, 0)"));
     }
     if parts.is_empty() {
-        ("1".to_owned(), params)
+        Ok(("1".to_owned(), params))
     } else {
-        (parts.join(" AND "), params)
+        Ok((parts.join(" AND "), params))
     }
 }
 
@@ -415,7 +438,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     if let Some(q) = q_nonempty {
         if extended_qmode {
             let everything = opts.qmode.as_deref() == Some("everything");
-            let (sql, qparams) = quick_search_extended(q, everything);
+            let (sql, qparams) = quick_search_extended(db, q, everything)?;
             where_parts.push(sql);
             params.extend(qparams);
         } else {
@@ -2502,5 +2525,98 @@ mod tests {
         assert_eq!(alpha_groups.len(), 1);
         assert_eq!(alpha_groups[0].count, 2);
         assert_eq!(pub_groups.groups.last().unwrap().value, None);
+    }
+
+    #[test]
+    fn everything_and_fields_modes_use_the_trigram_index() {
+        let db = open_mem();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Chest cohort study",
+                "abstractNote": "Radiology screening in adults",
+                "creators": [{ "creatorType": "author", "lastName": "Nara" }],
+                "tags": [{ "tag": "screening" }]
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("QALLAAA1".into()),
+                now_iso: None,
+            },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Zebra genetics",
+                "abstractNote": "Population genomics"
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("QALLBBB2".into()),
+                now_iso: None,
+            },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "book",
+                "title": "Watershed survey",
+                "abstractNote": "Hydrology of basins"
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("QALLCCC3".into()),
+                now_iso: None,
+            },
+        )
+        .unwrap();
+
+        let keys_for = |q: &str, qmode: &str| -> Vec<String> {
+            list_items(
+                &db,
+                &ListOptions {
+                    q: Some(q.into()),
+                    qmode: Some(qmode.into()),
+                    limit: Some(50),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.key)
+            .collect()
+        };
+
+        // 3+ characters: the quick_all trigram table answers the fields and everything modes.
+        assert_eq!(keys_for("radiology", "fields"), vec!["QALLAAA1".to_owned()]);
+        assert_eq!(
+            keys_for("radiology", "everything"),
+            vec!["QALLAAA1".to_owned()]
+        );
+        // 2 characters stay on the JSON fallback.
+        assert_eq!(keys_for("ch", "fields"), vec!["QALLAAA1".to_owned()]);
+        // Citation keys live in bbt_keys, not in the quick_all blob.
+        db.execute(
+            "INSERT INTO bbt_keys(item_key, key) VALUES('QALLBBB2', 'smith2020alpha')",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(keys_for("smith2020", "fields"), vec!["QALLBBB2".to_owned()]);
+
+        db.execute("DROP TRIGGER IF EXISTS quick_all_items_ai", &[])
+            .unwrap();
+        db.execute("DROP TRIGGER IF EXISTS quick_all_items_au", &[])
+            .unwrap();
+        db.execute("DROP TRIGGER IF EXISTS quick_all_items_ad", &[])
+            .unwrap();
+        db.execute("DROP TABLE IF EXISTS quick_all", &[]).unwrap();
+        assert_eq!(keys_for("radiology", "fields"), vec!["QALLAAA1".to_owned()]);
+        // Without the trigram table the bbt branch is gone too, as in titleCreatorYear.
+        assert!(keys_for("smith2020", "fields").is_empty());
     }
 }

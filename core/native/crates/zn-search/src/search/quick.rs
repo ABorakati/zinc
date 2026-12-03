@@ -48,8 +48,15 @@ fn split_js_ws(q: &str) -> impl Iterator<Item = &str> {
 
 /// `WHERE` fragment (over items alias `i`) for the toolbar search box (`compile.ts::quickSearchClause`).
 ///
-/// Every word must match. `fields`: any field or tag. `everything`: also child notes and extracted full text.
-pub fn quick_search_clause(q: &str, mode: QuickSearchMode) -> CoreResult<QuickSearchClause> {
+/// Every word must match. `fields`: any field, citation key or tag. `everything`: also child notes and extracted full text.
+/// `quick_all`: use the `quick_all` trigram index (all text fields + creator names, migration 7) for
+/// terms >= 3 chars instead of the `json_each(i.data)` scan. `quick_all` holds no citation keys or
+/// tags, so those stay on `bbt_keys` / `item_tags` LIKE in both paths.
+pub fn quick_search_clause(
+    q: &str,
+    mode: QuickSearchMode,
+    quick_all: bool,
+) -> CoreResult<QuickSearchClause> {
     let mut params = Vec::new();
     let mut parts = Vec::new();
 
@@ -65,9 +72,21 @@ pub fn quick_search_clause(q: &str, mode: QuickSearchMode) -> CoreResult<QuickSe
             continue;
         }
 
-        let mut part = compile_any_field_contains(term, &mut params)?;
-        if mode == QuickSearchMode::Everything && !parse_query(term).is_empty() {
-            let mut m = sanitize_query(term);
+        // A NUL would end the FTS5 string early; it never appears in indexed text.
+        let clean = term.replace('\0', "");
+        let mut part = if quick_all && clean.chars().count() >= 3 {
+            params.push(SqlValue::Text(format!("\"{}\"", clean.replace('"', "\"\""))));
+            let like = SqlValue::Text(format!("%{}%", like_esc(term)));
+            params.push(like.clone());
+            params.push(like);
+            format!(
+                "(i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}) OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? {ESC}))"
+            )
+        } else {
+            compile_any_field_contains(term, &mut params)?
+        };
+        if mode == QuickSearchMode::Everything && !parse_query(&clean).is_empty() {
+            let mut m = sanitize_query(&clean);
             if m.ends_with('"') {
                 m.push('*');
             }
@@ -97,7 +116,8 @@ pub fn quick_search_sql(
 ) -> CoreResult<QuickSearchClause> {
     if mode != QuickSearchMode::TitleCreatorYear {
         ensure_search_schema(db)?;
-        return quick_search_clause(q, mode);
+        let quick_all = zn_db::migrations::has_quick_all(db)?;
+        return quick_search_clause(q, mode, quick_all);
     }
 
     let trigram = has_quick_index(db)?;
@@ -377,11 +397,110 @@ mod tests {
         ] {
             db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[]).unwrap();
         }
+        for name in [
+            "quick_all_items_ai",
+            "quick_all_items_au",
+            "quick_all_items_ad",
+        ] {
+            db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[]).unwrap();
+        }
         db.execute("DROP TABLE quick_search", &[]).unwrap();
+        db.execute("DROP TABLE quick_all", &[]).unwrap();
         assert!(!has_quick_index(&db).unwrap());
-        let got = via_quick(&db, "pancreatic", QuickSearchMode::TitleCreatorYear);
-        assert!(!got.is_empty());
-        assert_eq!(got, via_like(&db, "pancreatic"));
+        assert!(!zn_db::migrations::has_quick_all(&db).unwrap());
+        for mode in [
+            QuickSearchMode::TitleCreatorYear,
+            QuickSearchMode::Everything,
+        ] {
+            let got = via_quick(&db, "pancreatic", mode);
+            assert!(!got.is_empty(), "mode={mode:?}");
+            assert_eq!(got, via_like(&db, "pancreatic"), "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn quick_all_matches_like_for_fields_and_everything() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed(&db, 300);
+
+        for q in [
+            "pancre",
+            "resec",
+            "cohort",
+            "kidney",
+            "Machine learning",
+            "study 1",
+            "Author1",
+            "author17",
+            "199",
+            "1999",
+            "key12",
+        ] {
+            assert_eq!(
+                via_quick(&db, q, QuickSearchMode::Fields),
+                via_like(&db, q),
+                "fields q={q}"
+            );
+            let everything = via_quick(&db, q, QuickSearchMode::Everything);
+            let like = via_like(&db, q);
+            assert!(
+                like.iter().all(|k| everything.contains(k)),
+                "everything q={q}: {like:?} not subset of {everything:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn citation_key_terms_still_match_in_fields_mode() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed(&db, 30);
+        db.execute(
+            "INSERT INTO bbt_keys(item_key, key) VALUES('ITEM0001', 'smith2020alpha')",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            via_quick(&db, "smith2020", QuickSearchMode::Fields),
+            via_like(&db, "smith2020")
+        );
+        assert!(via_quick(&db, "smith2020", QuickSearchMode::Fields)
+            .iter()
+            .any(|k| k == "ITEM0001"));
+
+        db.execute("DELETE FROM bbt_keys WHERE item_key = 'ITEM0001'", &[])
+            .unwrap();
+        assert_eq!(
+            via_quick(&db, "smith2020", QuickSearchMode::Fields),
+            via_like(&db, "smith2020")
+        );
+        assert!(via_quick(&db, "smith2020", QuickSearchMode::Fields).is_empty());
+    }
+
+    #[test]
+    fn short_terms_still_use_the_json_fallback() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed(&db, 300);
+
+        for q in ["x", "x1", "au"] {
+            assert_eq!(
+                via_quick(&db, q, QuickSearchMode::Fields),
+                via_like(&db, q),
+                "q={q}"
+            );
+        }
+    }
+
+    #[test]
+    fn nul_in_a_term_does_not_break_the_trigram_phrase() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed(&db, 300);
+
+        // A NUL would end the FTS5 string early ("unterminated string"); it never appears in indexed text.
+        assert_eq!(
+            via_quick(&db, "pancre\0", QuickSearchMode::Fields),
+            via_quick(&db, "pancre", QuickSearchMode::Fields)
+        );
+        assert!(!via_quick(&db, "pancre\0", QuickSearchMode::Fields).is_empty());
     }
 
     #[test]
@@ -437,10 +556,9 @@ mod tests {
             vec!["AAAAAAA1"]
         );
 
-        let empty = quick_search_clause("   ", QuickSearchMode::Fields).unwrap();
+        let empty = quick_search_clause("   ", QuickSearchMode::Fields, true).unwrap();
         assert_eq!(empty.sql, "1");
         assert!(empty.params.is_empty());
         let _: Value = serde_json::to_value(&empty).unwrap();
     }
 }
-

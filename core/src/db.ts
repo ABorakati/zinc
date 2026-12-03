@@ -451,7 +451,7 @@ function buildFilter(db: Database, opts: ListOptions) {
 	}
 	if (opts.q && opts.qmode && opts.qmode !== "titleCreatorYear") {
 		ensureSearchSchema(db);
-		const c = quickSearchClause(opts.q, opts.qmode as QuickSearchMode);
+		const c = quickSearchClause(db, opts.q, opts.qmode as QuickSearchMode);
 		where.push(c.sql);
 		params.push(...c.params);
 	} else if (opts.q) {

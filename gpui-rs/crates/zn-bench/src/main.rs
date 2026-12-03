@@ -748,6 +748,29 @@ fn bench_db_and_queries(
         });
     }
 
+    for qmode in ["fields", "everything"] {
+        for query in ["liver", "transplant", "neural"] {
+            let q_opts = ListOptions {
+                q: Some(query.to_owned()),
+                qmode: Some(qmode.to_owned()),
+                limit: Some(200),
+                offset: Some(0),
+                ..Default::default()
+            };
+            let (stats, total) = measure_iterations(iters, || {
+                let res = list_items(db, &q_opts)
+                    .map_err(|e| anyhow!("quick search '{query}' ({qmode}) failed: {e}"))?;
+                Ok(res.total)
+            })?;
+            metrics.push(BenchmarkMetric {
+                category: "Search".into(),
+                name: format!("quick search \"{query}\" ({qmode})"),
+                timing: stats,
+                details: format!("{total} matches ({qmode})"),
+            });
+        }
+    }
+
     for query in ["liver", "transplant", "neural"] {
         let fts_opts = SearchOpts {
             limit: Some(50),

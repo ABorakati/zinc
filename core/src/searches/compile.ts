@@ -4,6 +4,7 @@
 
 import type { Database } from "bun:sqlite";
 import { HttpError } from "../db";
+import { hasQuickAll } from "../migrations/quick-search-all";
 import { canonicalField } from "../schema-data";
 import raw from "../schema-data/schema.json" with { type: "json" };
 import { parseQuery, sanitizeQuery } from "../search";
@@ -454,9 +455,15 @@ export function assertQuickMode(mode: string): QuickSearchMode {
  * WHERE fragment (alias `i`) for the toolbar search box. Every word must match.
  * fields: any field or tag. everything: also child notes and extracted full text (word match).
  */
-export function quickSearchClause(q: string, mode: QuickSearchMode): { sql: string; params: (string | number)[] } {
-	const ctx: Ctx = { db: null as unknown as Database, opts: DEFAULT_OPTIONS, now: new Date(), ps: [] };
+export function quickSearchClause(
+	db: Database,
+	q: string,
+	mode: QuickSearchMode,
+): { sql: string; params: (string | number)[] } {
+	const ctx: Ctx = { db, opts: DEFAULT_OPTIONS, now: new Date(), ps: [] };
 	const parts: string[] = [];
+	// Terms under 3 characters cannot use a trigram index; a library opened without migration 7 has none.
+	const trigram = mode !== "titleCreatorYear" && hasQuickAll(db);
 	for (const term of q.split(/\s+/).filter(Boolean).slice(0, 16)) {
 		if (mode === "titleCreatorYear") {
 			const like = `%${likeEsc(term)}%`;
@@ -465,9 +472,19 @@ export function quickSearchClause(q: string, mode: QuickSearchMode): { sql: stri
 			);
 			continue;
 		}
-		let part = anyFieldPred(ctx, "i", "contains", term);
-		if (mode === "everything" && parseQuery(term).length) {
-			const m = sanitizeQuery(term).replace(/"(\*?)$/, '"*'); // prefix-match the last word
+		// A NUL would end the FTS5 string early ("unterminated string"); it never appears in indexed text.
+		const clean = term.replaceAll("\u0000", "");
+		let part: string;
+		if (trigram && [...clean].length >= 3) {
+			// Substring match from the trigram index. Tags and BBT keys stay on LIKE: a substring that spans two
+			// values never matches the concatenated blob, so the index cannot answer for them.
+			const like = `%${likeEsc(term)}%`;
+			part = `(i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ${p(ctx, `"${clean.replaceAll('"', '""')}"`)}) OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ${p(ctx, like)} ESCAPE '\\') OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ${p(ctx, like)} ESCAPE '\\'))`;
+		} else {
+			part = anyFieldPred(ctx, "i", "contains", term);
+		}
+		if (mode === "everything" && parseQuery(clean).length) {
+			const m = sanitizeQuery(clean).replace(/"(\*?)$/, '"*'); // prefix-match the last word
 			part = `(${part} OR i.rowid IN (SELECT rowid FROM search WHERE search MATCH ${p(ctx, m)}))`;
 		}
 		parts.push(`COALESCE(${part}, 0)`);

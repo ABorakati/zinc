@@ -306,7 +306,7 @@ describe("saved-search compiler", () => {
 				if (!(e instanceof HttpError)) throw e;
 				return;
 			}
-			const c = quickSearchClause(q, m);
+			const c = quickSearchClause(db, q, m);
 			expect(c.sql.includes(MARK)).toBe(false);
 			expect((c.sql.match(/\?/g) ?? []).length).toBe(c.params.length);
 			db.query(`SELECT count(*) AS n FROM items i WHERE ${c.sql || "1"}`).get(...c.params);

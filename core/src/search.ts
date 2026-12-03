@@ -4,6 +4,7 @@ import type { Database } from "bun:sqlite";
 import type { SearchHit, SearchResult, ZoteroItemData } from "./api-types";
 import { codePointChar } from "./entity";
 import { rebuildQuickIndex } from "./migrations/quick-search";
+import { hasQuickAll, rebuildQuickAll } from "./migrations/quick-search-all";
 
 const NON_INDEXED = "('attachment', 'note', 'annotation')";
 
@@ -71,6 +72,7 @@ export function rebuildSearchIndex(db: Database): void {
 	db.transaction(() => {
 		// The trigram index (migration 3) is kept by triggers; rebuilding it here is the recovery path.
 		if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_search'").get()) rebuildQuickIndex(db);
+		if (hasQuickAll(db)) rebuildQuickAll(db);
 		db.run("DELETE FROM search");
 		const rows = db.query(
 			`SELECT rowid, key, title, publication, data FROM items

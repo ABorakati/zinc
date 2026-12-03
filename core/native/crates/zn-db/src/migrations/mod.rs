@@ -14,7 +14,7 @@ pub const BBT_SCHEMA_SQL: &str = include_str!("../../../../../src/bbt/schema.sql
 pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../../../src/searches/schema.sql");
 pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../../../../src/duplicates/schema.sql");
 
-pub const SCHEMA_HEAD: u32 = 6;
+pub const SCHEMA_HEAD: u32 = 7;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_KEEP_BACKUPS: usize = 3;
 
@@ -446,6 +446,71 @@ fn up_6_year_added_index(db: &dyn SqlBackend) -> CoreResult<()> {
     Ok(())
 }
 
+// ---- Migration 7: quick-search-all-fields ----------------------------------
+
+const QUICK_ALL_BLOB: &str = "CASE WHEN json_valid(i.data) THEN coalesce((SELECT group_concat(j.value, ' ') FROM json_each(i.data) j WHERE j.type = 'text' AND j.key NOT IN ('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')), '') || ' ' || coalesce((SELECT group_concat(coalesce(json_extract(c.value, '$.firstName'), '') || ' ' || coalesce(json_extract(c.value, '$.lastName'), '') || ' ' || coalesce(json_extract(c.value, '$.name'), ''), ' ') FROM json_each(i.data, '$.creators') c), '') ELSE coalesce(i.title, '') END";
+
+fn quick_all_refresh_item(rowid_expr: &str) -> String {
+    format!(
+        "DELETE FROM quick_all WHERE rowid = {rowid_expr}; INSERT INTO quick_all(rowid, b) SELECT i.rowid, {QUICK_ALL_BLOB} FROM items i WHERE i.rowid = {rowid_expr} AND i.parent_key IS NULL;"
+    )
+}
+
+pub fn rebuild_quick_all(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute("DELETE FROM quick_all", &[])?;
+    db.execute(
+        &format!("INSERT INTO quick_all(rowid, b) SELECT i.rowid, {QUICK_ALL_BLOB} FROM items i WHERE i.parent_key IS NULL"),
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Whether this library has the `quick_all` trigram table (migration 7).
+pub fn has_quick_all(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_all'",
+        &[],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn up_7_quick_all(db: &dyn SqlBackend) -> CoreResult<()> {
+    let triggers = [
+        (
+            "quick_all_items_ai",
+            format!(
+                "AFTER INSERT ON items BEGIN {} END",
+                quick_all_refresh_item("new.rowid")
+            ),
+        ),
+        (
+            "quick_all_items_au",
+            format!(
+                "AFTER UPDATE OF data, parent_key ON items BEGIN {} END",
+                quick_all_refresh_item("new.rowid")
+            ),
+        ),
+        (
+            "quick_all_items_ad",
+            "AFTER DELETE ON items BEGIN DELETE FROM quick_all WHERE rowid = old.rowid; END"
+                .to_owned(),
+        ),
+    ];
+    for (name, _) in &triggers {
+        db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+    }
+    db.execute("DROP TABLE IF EXISTS quick_all", &[])?;
+    db.execute(
+        "CREATE VIRTUAL TABLE quick_all USING fts5(b, tokenize = 'trigram')",
+        &[],
+    )?;
+    rebuild_quick_all(db)?;
+    for (name, def) in &triggers {
+        db.execute_batch(&format!("CREATE TRIGGER {name} {def}"))?;
+    }
+    Ok(())
+}
+
 fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
     match id {
         1 => up_1_baseline(db),
@@ -454,6 +519,7 @@ fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
         4 => up_4_libraries(db),
         5 => up_5_change_log(db),
         6 => up_6_year_added_index(db),
+        7 => up_7_quick_all(db),
         _ => Err(CoreError::InvalidInput(format!("unknown migration id {id}"))),
     }
 }
@@ -466,6 +532,7 @@ fn migration_name(id: u32) -> &'static str {
         4 => "group-libraries",
         5 => "change-log",
         6 => "year-added-index",
+        7 => "quick-search-all-fields",
         _ => "unknown",
     }
 }
@@ -711,7 +778,7 @@ mod tests {
         let r1 = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
         assert_eq!(r1.from, 0);
         assert_eq!(r1.to, SCHEMA_HEAD);
-        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
 
         // Idempotent second run
@@ -737,5 +804,85 @@ mod tests {
         .unwrap();
         let err = migrate(&db, ":memory:", MigrateOptions::default()).unwrap_err();
         assert!(err.to_string().contains("newer version of Zinc"));
+    }
+
+    fn matches(db: &dyn SqlBackend, term: &str) -> i64 {
+        db.query_rows(
+            "SELECT count(*) AS n FROM quick_all WHERE quick_all MATCH ?",
+            &[SqlValue::Text(format!("\"{term}\""))],
+        )
+        .unwrap()[0]
+            .get_i64("n")
+            .unwrap()
+    }
+
+    fn insert_top_item(db: &dyn SqlBackend, key: &str, title: &str, data: &str) {
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, data, date_added, date_modified, deleted) \
+             VALUES(?, 'journalArticle', NULL, ?, NULL, NULL, ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 0)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(data.to_owned()),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn quick_all_indexes_all_fields_and_triggers_keep_it_current() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert!(has_quick_all(&db).unwrap());
+
+        insert_top_item(
+            &db,
+            "AAAA1111",
+            "Deep learning",
+            r#"{"key":"AAAA1111","itemType":"journalArticle","title":"Deep learning","abstractNote":"chest imaging","publisher":"Bench","creators":[{"creatorType":"author","firstName":"Ann","lastName":"Smith"}]}"#,
+        );
+        assert_eq!(matches(&db, "chest imaging"), 1);
+        assert_eq!(matches(&db, "ann smith"), 1);
+        assert_eq!(matches(&db, "bench"), 1);
+
+        // Update: the trigger drops the old values and indexes the new ones.
+        db.execute(
+            "UPDATE items SET data = ? WHERE key = ?",
+            &[
+                SqlValue::Text(
+                    r#"{"key":"AAAA1111","itemType":"journalArticle","title":"Deep learning","abstractNote":"renal imaging","publisher":"Bench","creators":[{"creatorType":"author","firstName":"Bob","lastName":"Jones"}]}"#
+                        .to_owned(),
+                ),
+                SqlValue::Text("AAAA1111".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "chest"), 0);
+        assert_eq!(matches(&db, "renal"), 1);
+        assert_eq!(matches(&db, "bob jones"), 1);
+
+        // Child items stay out of the index.
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted) \
+             VALUES('BBBB2222', 'note', 'AAAA1111', 'Note', ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 0)",
+            &[SqlValue::Text(
+                r#"{"key":"BBBB2222","itemType":"note","parentItem":"AAAA1111","note":"uniquechild body"}"#
+                    .to_owned(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "uniquechild"), 0);
+
+        // Rows whose data is not JSON fall back to the title.
+        insert_top_item(&db, "CCCC3333", "Broken row", "not json");
+        assert_eq!(matches(&db, "broken row"), 1);
+
+        // Delete: the trigger removes the row from the index.
+        db.execute(
+            "DELETE FROM items WHERE key = ?",
+            &[SqlValue::Text("CCCC3333".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "broken row"), 0);
     }
 }
