@@ -74,6 +74,12 @@ pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
 };
 use cite_jobs::{format_copy_payload, is_cite_section};
+mod add_identifier;
+#[cfg(not(target_arch = "wasm32"))]
+mod drop_files;
+mod fulltext_attach;
+#[cfg(not(target_arch = "wasm32"))]
+pub use fulltext_attach::FullTextPdfFinder;
 mod pdf_metadata;
 pub use pdf_metadata::MetadataHttpHook;
 
@@ -236,6 +242,7 @@ pub struct AppState {
     pub sync_conflicts: Vec<SyncConflict>,
     pub fulltext_progress: FullTextJobProgress,
     pub pdf_metadata_progress: PdfMetadataProgress,
+    add_identifier_progress: Option<(usize, usize)>,
     pub oauth_callback_url: Option<String>,
     pub oauth_last_payload: Option<OAuthCallbackPayload>,
     oauth_listener: Option<OAuthCallbackHandle>,
@@ -259,6 +266,10 @@ pub struct AppState {
     /// Replaces outbound HTTP requests for metadata retrieval (tests only).
     #[doc(hidden)]
     pub metadata_http_hook: Option<MetadataHttpHook>,
+    /// Replaces the PDF URL lookup while keeping the real download (tests only).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
     #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
@@ -668,6 +679,7 @@ impl AppState {
             sync_conflicts,
             fulltext_progress,
             pdf_metadata_progress: PdfMetadataProgress::default(),
+            add_identifier_progress: None,
             oauth_callback_url: None,
             oauth_last_payload: None,
             oauth_listener: None,
@@ -694,6 +706,8 @@ impl AppState {
             bg_hydrate_batches: 0,
             external_open_hook: None,
             metadata_http_hook: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fulltext_pdf_finder: None,
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3790,7 +3804,13 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::FindFullText(k) => {
-                self.find_full_text_for_item(&k, cx);
+                if self.selected_keys.len() > 1 && self.is_selected(&k) {
+                    if self.guard_writable(cx) {
+                        self.find_and_attach_pdfs(self.selected_keys.clone(), true, cx);
+                    }
+                } else {
+                    self.find_full_text_for_item(&k, cx);
+                }
             }
             MenuAction::RetrieveMetadataForPdf(keys) => {
                 self.retrieve_metadata_for_pdfs(keys, cx);
@@ -3993,39 +4013,6 @@ impl AppState {
             bibliography,
             true,
         )
-    }
-
-    pub fn add_by_identifier_live(&mut self, identifier: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        let trimmed = identifier.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        match zn_wasm_runtime::resolve_identifier_online(&trimmed) {
-            Ok(Value::Object(mut map)) => {
-                map.entry("itemType".to_owned())
-                    .or_insert_with(|| Value::String("journalArticle".into()));
-                let title = map
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&trimmed)
-                    .to_owned();
-                let _ = create_item(
-                    &*self.db,
-                    &map,
-                    Some(self.library_id),
-                    CreateItemOptions::default(),
-                );
-                self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.toast("Added item by identifier", Some(title), ToastKind::Success, cx);
-            }
-            _ => {
-                self.create_new_item("journalArticle", &trimmed, cx);
-            }
-        }
     }
 
     pub fn import_file(&mut self, path: &str, format: &str, cx: &mut Context<Self>) {
@@ -4261,24 +4248,8 @@ impl AppState {
     }
 
     pub fn find_full_text_for_item(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Ok(Some(det)) = get_item_detail(&*self.db, key) else {
-            return;
-        };
-        let doi = det.data.get("DOI").and_then(Value::as_str);
-        let title = det.data.get("title").and_then(Value::as_str).unwrap_or("");
-        let url = det.data.get("url").and_then(Value::as_str);
-        match zn_services::find_open_access_pdf(doi, title, url) {
-            Ok(m) => {
-                self.toast(
-                    format!("Found PDF ({})", m.source),
-                    m.pdf_url,
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.toast("No open-access PDF found", Some(e.to_string()), ToastKind::Info, cx);
-            }
+        if self.guard_writable(cx) {
+            self.find_and_attach_pdf(key.to_owned(), cx);
         }
     }
 

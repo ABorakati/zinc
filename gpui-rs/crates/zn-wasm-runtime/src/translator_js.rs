@@ -8,13 +8,13 @@
 //!   `ZW`, `ZT`, `Zotero.done`, `Zotero.debug`, `Zotero.loadTranslator`, `DOMParser`, etc.)
 //! - Pure-Rust fast `extract_embedded_metadata_fallback` for `citation_*` / `DC.*` / `og:*`
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-#[cfg(not(target_arch = "wasm32"))]
-use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,17 +22,17 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context as _;
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 #[cfg(not(target_arch = "wasm32"))]
-use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime, context::EvalOptions};
+use rquickjs::{context::EvalOptions, CatchResultExt, Context, Ctx, Function, Runtime};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::js_bytecode;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::translator_metadata::parse_context_object_kev;
@@ -40,7 +40,7 @@ use crate::translator_metadata::{
     apply_url_identifiers, extract_coins_metadata, extract_json_ld_metadata, merge_item_metadata,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::translators::{TranslatorCatalog, extract_leading_json_object};
+use crate::translators::{extract_leading_json_object, TranslatorCatalog};
 
 /// QuickJS-NG heap limit per translator run (64 MiB).
 pub const TRANSLATOR_QJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -876,6 +876,32 @@ fn host_http_request_session(
         })
         .to_string(),
     }
+}
+
+/// Fetch a public web page and translate it using the same guarded HTTP session.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn translate_public_page(catalog: &TranslatorCatalog, url: &str) -> Result<JsTranslatorResult> {
+    let session = Arc::new(Mutex::new(HttpSessionState::default()));
+    take_request_slot(&session, DEFAULT_MAX_HTTP_REQUESTS)?;
+    let page = perform_guarded_http_session(
+        "GET",
+        url,
+        None,
+        &HashMap::new(),
+        true,
+        DEFAULT_MAX_HTTP_REQUESTS,
+        &session,
+    )?;
+    anyhow::ensure!((200..300).contains(&page.status), "HTTP {}", page.status);
+    catalog.detect_and_translate_page_with_options(
+        &page.url,
+        &page.body,
+        TranslatorRunOptions {
+            allow_network: true,
+            http_session: Some(session),
+            ..TranslatorRunOptions::default()
+        },
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2918,10 +2944,10 @@ fn extract_canonical_link(html: &str) -> Option<String> {
         };
         let attrs = parse_html_attributes(&html[start..start + end_rel]);
         pos = start + end_rel + 1;
-        if attrs
-            .get("rel")
-            .is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("canonical")))
-        {
+        if attrs.get("rel").is_some_and(|r| {
+            r.split_whitespace()
+                .any(|w| w.eq_ignore_ascii_case("canonical"))
+        }) {
             if let Some(href) = attrs.get("href").filter(|s| !s.trim().is_empty()) {
                 return Some(decode_html_entities(href).trim().to_owned());
             }
@@ -7129,7 +7155,9 @@ mod net_guard_tests {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
-                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break;
+                    };
                     if n == 0 {
                         break;
                     }
@@ -7171,8 +7199,10 @@ mod net_guard_tests {
     }
 
     fn has_header(req: &str, name: &str) -> bool {
-        req.lines()
-            .any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name)))
+        req.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        })
     }
 
     #[test]

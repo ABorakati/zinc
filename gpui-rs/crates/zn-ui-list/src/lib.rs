@@ -10,6 +10,8 @@ pub use crate::menus::item_context_menu;
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::ExternalPaths;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
@@ -285,6 +287,19 @@ impl ItemsPaneView {
             return;
         }
 
+        // Keep clipboard imports on the item list itself, not on any nested editor.
+        if self.focus_handle.is_focused(window) && ctrl && !mods.alt && !mods.shift && key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                let handled = self
+                    .state
+                    .update(cx, |st, cx| st.paste_identifiers(&text, cx));
+                if handled {
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
         if ctrl || mods.alt {
             return;
         }
@@ -367,7 +382,11 @@ impl ItemsPaneView {
             };
 
             let mut colored: Vec<_> = st.tag_colors.values().cloned().collect();
-            colored.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+            colored.sort_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
 
             let Some(tag_entry) = colored
                 .iter()
@@ -740,27 +759,58 @@ impl ItemsPaneView {
             root = root.child(banner);
         }
 
-        root.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .bg(theme.card)
-                .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
-                .overflow_hidden()
-                .key_context("ItemsPane")
-                .track_focus(&self.focus_handle)
-                .on_key_down(cx.listener(Self::on_key_down))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.focus_handle.focus(window, cx);
-                    }),
+        let list_area = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(theme.card)
+            .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
+            .overflow_hidden()
+            .key_context("ItemsPane")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .child(body);
+
+        // Files dragged in from the desktop go into the selected collection, or the library
+        // root for any other view. The overlay shows the highlight above the list rows.
+        #[cfg(not(target_arch = "wasm32"))]
+        let list_area = {
+            let drop_bg = zn_ui_theme::with_alpha(theme.primary, 0.10);
+            let drop_border = theme.primary;
+            list_area
+                .relative()
+                .on_drop::<ExternalPaths>(cx.listener(
+                    |this, paths: &ExternalPaths, _window, cx| {
+                        let files = paths.paths().to_vec();
+                        this.state.update(cx, |st, cx| {
+                            let collection = match &st.view {
+                                LibraryView::Collection(key) => Some(key.clone()),
+                                _ => None,
+                            };
+                            st.add_dropped_files(files, collection, cx);
+                        });
+                    },
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
+                        .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+                            style.bg(drop_bg).border_2().border_color(drop_border)
+                        }),
                 )
-                .child(body),
-        )
+        };
+
+        root.child(list_area)
     }
 }
 

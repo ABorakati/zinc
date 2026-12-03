@@ -6,6 +6,8 @@ use gpui::{
     ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Window, div, px,
     relative, rgb,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::ExternalPaths;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, Collection, CollectionGroupKey, CollectionHeaderRow,
     CollectionItemRow, CollectionListRow, CollectionSortKey, CollectionStyleStore,
@@ -1272,7 +1274,7 @@ impl SidebarView {
             name: col.name.clone(),
         };
 
-        div()
+        let row_el = div()
             .id(("col-drop-row", idx))
             .flex()
             .min_h(px(28.))
@@ -1458,7 +1460,28 @@ impl SidebarView {
                 }),
             )
             .child(chevron_slot)
-            .child(body)
+            .child(body);
+
+        // Files dragged in from the desktop go into this collection.
+        #[cfg(not(target_arch = "wasm32"))]
+        let row_el = {
+            let key_for_file_drop = col.key.clone();
+            row_el
+                .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+                    style.bg(drop_bg).border_color(drop_border)
+                })
+                .on_drop::<ExternalPaths>(cx.listener(
+                    move |this, paths: &ExternalPaths, _window, cx| {
+                        let files = paths.paths().to_vec();
+                        let key = key_for_file_drop.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.add_dropped_files(files, Some(key), cx);
+                        });
+                    },
+                ))
+        };
+
+        row_el
     }
 
     fn render_group_libraries_section(

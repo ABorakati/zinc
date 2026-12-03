@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use gpui::{
-    Action, App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Render, SharedString, Window, actions, div, prelude::*, px, rgba,
+    actions, div, prelude::*, px, rgba, Action, App, ClickEvent, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString, Window,
 };
 use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::ItemPaneView;
@@ -15,9 +15,9 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, DragSectionPayload, ItemSection, MenuAction,
     SectionDestination, ShortcutRegistry, SyncState, ToastKind,
 };
-use zn_ui_theme::{ThemeTokens, format_number, hot_call, icon, mix_hsla, with_alpha};
+use zn_ui_theme::{format_number, hot_call, icon, mix_hsla, with_alpha, ThemeTokens};
 use zn_ui_webview::{
-    ImageViewerView, WebTabKind, WebTabView, is_image_tab_content_type, is_web_tab_content_type,
+    is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
 };
 
 use crate::layout_editor::{
@@ -76,7 +76,9 @@ pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding
     let mut out = Vec::new();
     for id in ACTION_COMMANDS {
         for keys in registry.gpui_keystrokes(id) {
-            let Some(action) = action_for_command(id) else { continue };
+            let Some(action) = action_for_command(id) else {
+                continue;
+            };
             if let Ok(binding) = KeyBinding::load(&keys, action, None, false, None, cx) {
                 out.push(binding);
             }
@@ -1275,40 +1277,40 @@ impl ZincApp {
                             tab_slot,
                             weak_drag,
                         )
-                            .child(icon(
-                                "grip-vertical",
-                                12.,
-                                if is_active {
-                                    theme.primary_deep
+                        .child(icon(
+                            "grip-vertical",
+                            12.,
+                            if is_active {
+                                theme.primary_deep
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .child(icon(
+                            tab_slot.icon(),
+                            12.,
+                            if is_active {
+                                theme.primary_deep
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active {
+                                    theme.foreground
                                 } else {
                                     theme.muted_foreground
-                                },
-                            ))
-                            .child(icon(
-                                tab_slot.icon(),
-                                12.,
-                                if is_active {
-                                    theme.primary_deep
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_active {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .whitespace_nowrap()
-                                    .child(tab_slot.label()),
-                            ),
+                                })
+                                .whitespace_nowrap()
+                                .child(tab_slot.label()),
+                        ),
                     );
                 }
             }
@@ -1532,98 +1534,98 @@ impl ZincApp {
 
                 let active_label = stack.active.label();
 
-                let top_band = can_top.then(|| {
-                    div().flex().flex_none().h(px(46.)).w_full().child(
-                        self.render_drop_zone_band(
-                            SharedString::from(format!("drop-top-{col_idx}-{stack_idx}")),
-                            format!("Place above {active_label}"),
-                            top_target,
-                            theme,
-                            cx,
-                        ),
-                    )
-                });
+                    let top_band = can_top.then(|| {
+                        div().flex().flex_none().h(px(46.)).w_full().child(
+                            self.render_drop_zone_band(
+                                SharedString::from(format!("drop-top-{col_idx}-{stack_idx}")),
+                                format!("Place above {active_label}"),
+                                top_target,
+                                theme,
+                                cx,
+                            ),
+                        )
+                    });
 
-                let bottom_band = can_bottom.then(|| {
-                    div().flex().flex_none().h(px(46.)).w_full().child(
-                        self.render_drop_zone_band(
-                            SharedString::from(format!("drop-bottom-{col_idx}-{stack_idx}")),
-                            format!("Place below {active_label}"),
-                            bottom_target,
-                            theme,
-                            cx,
-                        ),
-                    )
-                });
+                    let bottom_band = can_bottom.then(|| {
+                        div().flex().flex_none().h(px(46.)).w_full().child(
+                            self.render_drop_zone_band(
+                                SharedString::from(format!("drop-bottom-{col_idx}-{stack_idx}")),
+                                format!("Place below {active_label}"),
+                                bottom_target,
+                                theme,
+                                cx,
+                            ),
+                        )
+                    });
 
-                let left_band = can_left.then(|| {
-                    div().flex().flex_none().w(px(86.)).h_full().child(
-                        self.render_drop_zone_band(
-                            SharedString::from(format!("drop-left-{col_idx}-{stack_idx}")),
-                            "Move left".to_owned(),
-                            left_target,
-                            theme,
-                            cx,
-                        ),
-                    )
-                });
+                    let left_band = can_left.then(|| {
+                        div().flex().flex_none().w(px(86.)).h_full().child(
+                            self.render_drop_zone_band(
+                                SharedString::from(format!("drop-left-{col_idx}-{stack_idx}")),
+                                "Move left".to_owned(),
+                                left_target,
+                                theme,
+                                cx,
+                            ),
+                        )
+                    });
 
-                let center_band = can_center.then(|| {
-                    div()
+                    let center_band = can_center.then(|| {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_drop_zone_band(
+                                SharedString::from(format!("drop-center-{col_idx}-{stack_idx}")),
+                                format!("Stack with {active_label} as a tab"),
+                                center_target,
+                                theme,
+                                cx,
+                            ))
+                    });
+
+                    let right_band = can_right.then(|| {
+                        div().flex().flex_none().w(px(86.)).h_full().child(
+                            self.render_drop_zone_band(
+                                SharedString::from(format!("drop-right-{col_idx}-{stack_idx}")),
+                                "Move right".to_owned(),
+                                right_target,
+                                theme,
+                                cx,
+                            ),
+                        )
+                    });
+
+                    let middle_row = div()
                         .flex()
+                        .flex_row()
                         .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_drop_zone_band(
-                            SharedString::from(format!("drop-center-{col_idx}-{stack_idx}")),
-                            format!("Stack with {active_label} as a tab"),
-                            center_target,
-                            theme,
-                            cx,
-                        ))
-                });
-
-                let right_band = can_right.then(|| {
-                    div().flex().flex_none().w(px(86.)).h_full().child(
-                        self.render_drop_zone_band(
-                            SharedString::from(format!("drop-right-{col_idx}-{stack_idx}")),
-                            "Move right".to_owned(),
-                            right_target,
-                            theme,
-                            cx,
-                        ),
-                    )
-                });
-
-                let middle_row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .gap(px(4.))
-                    .when_some(left_band, |row, el| row.child(el))
-                    .when_some(center_band, |row, el| row.child(el))
-                    .when(!can_center, |row| row.child(div().flex_1().min_w_0()))
-                    .when_some(right_band, |row, el| row.child(el));
-
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
+                        .min_h_0()
+                        .w_full()
                         .gap(px(4.))
-                        .p(px(4.))
-                        .bg(with_alpha(theme.canvas, 0.42))
-                        .when_some(top_band, |ov, el| ov.child(el))
-                        .child(middle_row)
-                        .when_some(bottom_band, |ov, el| ov.child(el)),
-                )
-            })
-        } else {
-            None
-        };
+                        .when_some(left_band, |row, el| row.child(el))
+                        .when_some(center_band, |row, el| row.child(el))
+                        .when(!can_center, |row| row.child(div().flex_1().min_w_0()))
+                        .when_some(right_band, |row, el| row.child(el));
+
+                    Some(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .p(px(4.))
+                            .bg(with_alpha(theme.canvas, 0.42))
+                            .when_some(top_band, |ov, el| ov.child(el))
+                            .child(middle_row)
+                            .when_some(bottom_band, |ov, el| ov.child(el)),
+                    )
+                })
+            } else {
+                None
+            };
 
         let is_framed = edit_mode || show_normal_tabs;
         div()
@@ -1808,9 +1810,7 @@ impl ZincApp {
                             .rounded(px(4.))
                             .px(px(6.))
                             .cursor_pointer()
-                            .when(edit_mode, |d| {
-                                d.bg(with_alpha(theme.primary, 0.14))
-                            })
+                            .when(edit_mode, |d| d.bg(with_alpha(theme.primary, 0.14)))
                             .when(!edit_mode, |d| d.hover(move |s| s.bg(hover_bg)))
                             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.toggle_layout_edit(cx);
@@ -2158,6 +2158,38 @@ impl ZincApp {
             library_row = library_row.child(col_div);
         }
 
+        // Files dragged in from the desktop land anywhere in the library view. The selected
+        // collection receives them, or the library root for any other view. Drop targets
+        // inside (sidebar rows, the item list) take the files first. The ring is a light
+        // highlight so it does not stack up with theirs.
+        #[cfg(not(target_arch = "wasm32"))]
+        let library_row = {
+            let ring = theme.primary_line;
+            library_row
+                .relative()
+                .on_drop::<gpui::ExternalPaths>(cx.listener(
+                    |this, paths: &gpui::ExternalPaths, _window, cx| {
+                        let files = paths.paths().to_vec();
+                        this.state.update(cx, |st, cx| {
+                            let collection = match &st.view {
+                                zn_ui_state::LibraryView::Collection(key) => Some(key.clone()),
+                                _ => None,
+                            };
+                            st.add_dropped_files(files, collection, cx);
+                        });
+                    },
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(12.))
+                        .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
+                            style.border_2().border_color(ring)
+                        }),
+                )
+        };
+
         let edit_bar = if is_library && edit_mode {
             Some(self.render_layout_edit_bar(left_open, right_open, itempane_w, &theme, cx))
         } else {
@@ -2405,8 +2437,12 @@ fn compute_responsive_library_panes_with_override(
     if viewport_w < NARROW_COLLAPSE_W {
         let max_side_w = (viewport_w * NARROW_SIDE_RATIO).min(NARROW_MAX_SIDE_W);
         let (eff_left, eff_right, eff_sw, eff_iw) = match narrow_override {
-            Some(PaneSlot::Sidebar) => (true, false, sidebar_w.min(max_side_w).max(0.0), inspector_w),
-            Some(PaneSlot::Inspector) => (false, true, sidebar_w, inspector_w.min(max_side_w).max(0.0)),
+            Some(PaneSlot::Sidebar) => {
+                (true, false, sidebar_w.min(max_side_w).max(0.0), inspector_w)
+            }
+            Some(PaneSlot::Inspector) => {
+                (false, true, sidebar_w, inspector_w.min(max_side_w).max(0.0))
+            }
             _ => (false, false, sidebar_w, inspector_w),
         };
         let center_min_w = if eff_left {

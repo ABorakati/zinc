@@ -117,7 +117,9 @@ struct SearchConditionRow {
 
 pub struct OverlayHostView {
     state: Entity<AppState>,
+    identifier_resolving: bool,
     dialog_input: Entity<ZnTextInput>,
+    identifier_input: Entity<ZnTextInput>,
     secondary_input: Entity<ZnTextInput>,
     tertiary_input: Entity<ZnTextInput>,
     last_dialog_tag: Option<String>,
@@ -147,6 +149,12 @@ pub struct OverlayHostView {
 impl OverlayHostView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let dialog_input = cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
+        let identifier_input = cx.new(|cx| {
+            ZnTextInput::new("", cx)
+                .with_bordered()
+                .with_multiline()
+                .with_font_size(13.)
+        });
         let secondary_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let tertiary_input =
@@ -194,8 +202,9 @@ impl OverlayHostView {
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::AddByIdentifier) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("10.1038/…, ISBN, PMID, or arXiv:2301.00001", cx);
+                        this.identifier_resolving = false;
+                        this.identifier_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("DOI, ISBN, PMID, PMCID, arXiv ID, or web address", cx);
                             inp.set_text("", cx);
                         });
                         this.needs_input_focus = true;
@@ -337,12 +346,37 @@ impl OverlayHostView {
                     }
                 }
             }
+            if this.identifier_resolving {
+                let still_open = matches!(
+                    this.state.read(cx).open_dialog,
+                    Some(ActiveDialog::AddByIdentifier)
+                );
+                if !still_open {
+                    this.identifier_resolving = false;
+                } else if this.state.read(cx).add_identifier_progress().is_none() {
+                    this.identifier_resolving = false;
+                    this.state.update(cx, |st, cx| {
+                        st.open_dialog = None;
+                        cx.notify();
+                    });
+                }
+            }
             cx.notify();
         })
         .detach();
 
         cx.subscribe(
             &dialog_input,
+            |this, _input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Changed(_) => cx.notify(),
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &identifier_input,
             |this, _input, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
                 TextInputEvent::Cancel => this.close_dialog(cx),
@@ -374,10 +408,12 @@ impl OverlayHostView {
         Self {
             state,
             dialog_input,
+            identifier_input,
             secondary_input,
             tertiary_input,
             last_dialog_tag: None,
             needs_input_focus: false,
+            identifier_resolving: false,
             new_item_type: "journalArticle".into(),
             import_format: "auto".into(),
             pending_import_format: None,
@@ -554,7 +590,11 @@ impl OverlayHostView {
 
     fn submit_active_dialog(&mut self, cx: &mut Context<Self>) {
         let dialog = self.state.read(cx).open_dialog.clone();
-        let text = self.dialog_input.read(cx).text().trim().to_owned();
+        let text = if matches!(dialog, Some(ActiveDialog::AddByIdentifier)) {
+            self.identifier_input.read(cx).text().trim().to_owned()
+        } else {
+            self.dialog_input.read(cx).text().trim().to_owned()
+        };
 
         match dialog {
             Some(ActiveDialog::NewCollection { parent_key, .. }) => {
@@ -584,13 +624,36 @@ impl OverlayHostView {
                 });
             }
             Some(ActiveDialog::AddByIdentifier) => {
-                if text.is_empty() {
+                if text.is_empty() || self.identifier_resolving {
                     return;
                 }
+                if !AppState::has_addable_identifiers(&text) {
+                    self.state.update(cx, |st, cx| {
+                        st.toast(
+                            "Nothing to add",
+                            Some(
+                                "Enter a DOI, ISBN, PMID, PMCID, arXiv ID, or a web page address."
+                                    .into(),
+                            ),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                self.identifier_resolving = true;
                 self.state.update(cx, |st, cx| {
-                    st.open_dialog = None;
                     st.add_by_identifier_live(&text, cx);
                 });
+                if self.state.read(cx).add_identifier_progress().is_none() {
+                    self.identifier_resolving = false;
+                    self.state.update(cx, |st, cx| {
+                        st.open_dialog = None;
+                        cx.notify();
+                    });
+                } else {
+                    cx.notify();
+                }
             }
             Some(ActiveDialog::ImportFile) => {
                 if text.is_empty() {
@@ -824,7 +887,14 @@ impl OverlayHostView {
     fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if self.needs_input_focus {
             self.needs_input_focus = false;
-            let fh = self.dialog_input.read(cx).focus_handle(cx);
+            let fh = if matches!(
+                self.state.read(cx).open_dialog,
+                Some(ActiveDialog::AddByIdentifier)
+            ) {
+                self.identifier_input.read(cx).focus_handle(cx)
+            } else {
+                self.dialog_input.read(cx).focus_handle(cx)
+            };
             window.focus(&fh, cx);
         }
 
@@ -1962,8 +2032,35 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let draft = self.dialog_input.read(cx).text().trim().to_owned();
-        let (status_badge_label, status_detail, is_detected) = detect_identifier_status(&draft);
+        let draft = self.identifier_input.read(cx).text().trim().to_owned();
+        let progress = self.state.read(cx).add_identifier_progress();
+        let addable = AppState::has_addable_identifiers(&draft);
+        let (status_badge_label, status_detail, is_detected): (String, String, bool) =
+            if let Some((done, total)) = progress {
+                (
+                    "Adding items…".into(),
+                    format!("Finished {done} of {total}. This window closes when everything is added."),
+                    true,
+                )
+            } else if draft.is_empty() {
+                (
+                    "Ready".into(),
+                    "Type or paste identifiers or web page addresses. Shift+Enter starts a new line.".into(),
+                    false,
+                )
+            } else if addable {
+                (
+                    "Ready to add".into(),
+                    "Press Enter to look up and add everything you entered.".into(),
+                    true,
+                )
+            } else {
+                (
+                    "Nothing to add yet".into(),
+                    "Enter a DOI, ISBN, PMID, PMCID, arXiv ID, or a web page address.".into(),
+                    false,
+                )
+            };
 
         div()
             .flex()
@@ -1972,10 +2069,10 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Add Item by Identifier", theme))
             .child(dialog_description(
-                "Supports DOI, ISBN, PMID, arXiv ID — resolves via Crossref/OpenAlex/arXiv",
+                "Supports DOI, ISBN, PMID, PMCID, arXiv ID, and web page addresses. Put one on each line, then press Enter.",
                 theme,
             ))
-            .child(self.dialog_input.clone())
+            .child(self.identifier_input.clone())
             .child(
                 div()
                     .flex()
@@ -2055,7 +2152,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-id-confirm",
-                            "Look Up & Add",
+                            if progress.is_some() { "Adding…" } else { "Add" },
                             Some("wand-sparkles"),
                             ButtonVariant::Primary,
                             30.,
@@ -7305,69 +7402,6 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
             plugin_id, title, ..
         } => format!("plugin-dialog:{plugin_id}:{title}"),
     }
-}
-
-fn detect_identifier_status(raw: &str) -> (&'static str, &'static str, bool) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (
-            "Ready for lookup",
-            "Enter a DOI, ISBN, PMID, or arXiv ID to fetch structured metadata.",
-            false,
-        );
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped: String = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let is_isbn = (stripped.len() == 10 || stripped.len() == 13)
-        && stripped
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == 'X' || c == 'x');
-    if lower.starts_with("10.") || lower.contains("doi.org/") || lower.starts_with("doi:") {
-        (
-            "Detected DOI",
-            "Will resolve full metadata via Crossref and OpenAlex.",
-            true,
-        )
-    } else if lower.starts_with("arxiv:") || is_bare_arxiv_id(trimmed) {
-        (
-            "Detected arXiv ID",
-            "Will resolve preprint metadata via the arXiv API.",
-            true,
-        )
-    } else if is_isbn {
-        (
-            "Detected ISBN",
-            "Will resolve book metadata via Open Library / Crossref.",
-            true,
-        )
-    } else if lower.starts_with("pmid:")
-        || ((6..=9).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_digit()))
-    {
-        (
-            "Detected PMID",
-            "Will resolve biomedical metadata via PubMed / Crossref.",
-            true,
-        )
-    } else {
-        (
-            "Custom identifier",
-            "Will attempt resolution via Crossref, OpenAlex, and arXiv.",
-            true,
-        )
-    }
-}
-
-fn is_bare_arxiv_id(s: &str) -> bool {
-    let Some((left, right)) = s.split_once('.') else {
-        return false;
-    };
-    left.len() == 4
-        && left.chars().all(|c| c.is_ascii_digit())
-        && (4..=5).contains(&right.len())
-        && right.chars().all(|c| c.is_ascii_digit())
 }
 
 #[allow(dead_code)]

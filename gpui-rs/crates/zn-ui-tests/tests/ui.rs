@@ -4,12 +4,15 @@
 //!   cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui table_columns::
 //! `fuzz_rust` stays its own program (see Cargo.toml).
 
+mod add_identifier;
 mod attachment_previews;
 mod attachments_and_loading;
 mod cite_preview;
 mod connectors_and_wasm;
 mod creator_editing;
+mod drop_files;
 mod end_to_end_workflows;
+mod fulltext_attach;
 mod grouped_list_full_library;
 mod item_pane_header;
 mod item_pane_sections;
@@ -21,13 +24,13 @@ mod panel_borders;
 mod panel_corners;
 mod pdf_citation_jump;
 mod reader_navigation_history;
+mod reader_outline_jump;
+mod reader_sidebar_merged;
 mod reading_view_interactions;
+mod retrieve_pdf_metadata;
 mod scenarios;
 mod shortcut_editing;
 mod table_columns;
 mod ui_harness;
 mod webview_open_reentrancy;
 mod word_integration_coverage;
-mod reader_sidebar_merged;
-mod reader_outline_jump;
-mod retrieve_pdf_metadata;
