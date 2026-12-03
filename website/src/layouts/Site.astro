@@ -8,9 +8,9 @@ import Masthead from "../components/Masthead.astro";
 import "../styles/site.css";
 
 interface Props { title?: string; description?: string; page?: "home" | "features" | "demo" | "compare" | "download" }
-const { title, description = "A free reference manager for Windows, Linux and macOS that opens your Zotero library in under a second, saves from your browser and cites in Word.", page } = Astro.props;
+const { title, description = "Same library, new engine. A free, open-source reference manager for your Zotero library that opens in under a second, cites in Word and saves from your browser, on Windows, Linux and macOS.", page } = Astro.props;
 const base = import.meta.env.BASE_URL;
-const fullTitle = title ? `${title} · Zinc` : "Zinc: your Zotero library, open in under a second";
+const fullTitle = title ? `${title} · Zinc` : "Zinc: a faster way into your Zotero library";
 ---
 <!doctype html>
 <html lang="en">
@@ -46,7 +46,7 @@ const fullTitle = title ? `${title} · Zinc` : "Zinc: your Zotero library, open 
 		<div class="wrap colophon-grid">
 			<div class="colophon-about">
 				<a class="brand" href={base}><img src={`${base}icon.svg`} alt="" width="24" height="24" /><span class="brand-name">Zinc</span></a>
-				<p>A Zotero-compatible reference manager for Windows, Linux and macOS. Not affiliated with the Zotero project; Zotero is a trademark of the Corporation for Digital Scholarship.</p>
+				<p>A free, open-source reference manager that works with your Zotero library, for Windows, Linux and macOS. Not affiliated with the Zotero project; Zotero is a trademark of the Corporation for Digital Scholarship.</p>
 				<p class="credits">Proudly coded with vibes and Claude. Thanks to <a href="https://www.zotero.org">Zotero</a>, <a href="https://www.rust-lang.org">Rust</a>, <a href="https://www.gpui.rs">GPUI</a>, <a href="https://github.com/LaurenzV/hayro">hayro</a>, <a href="https://github.com/cormacrelf/citeproc-rs">citeproc-rs</a> and <a href="https://github.com/typst/hayagriva">Hayagriva</a>, and to Mendeley and Papers for the inspiration.</p>
 			</div>
 			<div>

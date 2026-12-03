@@ -32,7 +32,7 @@ const groups = [
 		}
 		return { title: s.title, id, lead: leadOf(s.body), items, more: MORE[id] ? `${base}${MORE[id]}` : "" };
 	}),
-	{ title: "Word add-in", id: "word-add-in", lead: "**Zinc does not need to be running.** The add-in reads your library itself, so you can search, cite and build the bibliography with the app closed.", items: [paragraphs(section("## The Word add-in"))[0], "**Matches Zotero's formatting.** In real Word, all 84 citations and reference-list entries we checked, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature), came out exactly as Zotero's own formatter makes them. A few rarely used style features can still differ with the default formatter, citeproc-rs; Settings can switch to Zotero's own formatter.", "**Quicker updates.** On a 200-citation document, opening and refreshing it in APA took 4.8 s, down from 10.6 s. Changing the style and back took 19.9 s, down from 40.5 s. These are single measurements on one Windows computer with Word hidden, and most of the time is Word's own."], more: `${base}user-guide/word/` },
+	{ title: "Word add-in", id: "word-add-in", lead: "**Zinc does not need to be running.** The add-in reads your library itself, so you can search, cite and build the bibliography with the app closed.", items: [paragraphs(section("## The Word add-in"))[0], "**Matches Zotero's formatting.** In real Word, all 84 citations and reference-list entries we checked, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature), came out exactly as Zotero's own formatter makes them. Across all 2,867 official citation styles, 97.8% of 5,728 test citations and reference lists match character for character, and the rest are known mistakes in Zotero's formatter that Zinc does not copy. If a citation ever looks different from Zotero's, choose Zotero's formatter in Settings > Citations.", "**Quicker updates.** On a 200-citation document, opening and refreshing it in APA took 4.8 s, down from 10.6 s before our speed-up work. Changing the style and back took 19.9 s, down from 40.5 s. These are single measurements on one Windows computer with Word hidden, and most of the time is Word's own."], more: `${base}user-guide/word/` },
 	{
 		title: "Browser connector", id: "browser-connector", more: `${base}user-guide/adding-items/#the-browser-connector`,
 		lead: "**Save from Chrome and Edge, and browse your library in a tab, with Zinc closed.** The Zinc Connector saves through a small helper program that opens your library itself. Zinc syncs what you saved the next time it runs.",
@@ -49,12 +49,12 @@ const groups = [
 	{ title: "AI assistants", id: "mcp-for-agents", lead: "", items: [paragraphs(section("### Built-in MCP for AI agents"))[0]], more: `${base}user-guide/mcp/` },
 ].map((g) => ({ ...g, shot: SHOTS[g.id], icon: ICONS[g.id] ?? "circle" }));
 ---
-<Site page="features" title="Features" description="Everything Zinc does: library, PDF reader, notes, sync, translators, Better BibTeX, the Word add-in, the browser connector and MCP.">
+<Site page="features" title="Features" description="From saving a paper to citing it in Word: the library, PDF reader, notes, sync, translators, Better BibTeX, the Word add-in, the browser connector and AI assistants.">
 	<section class="hero">
 		<div class="wrap">
 			<div class="head">
-				<h1 class="display" style="margin-bottom: 1rem">What Zinc can do</h1>
-				<p>Everything in Zinc, grouped by what you are doing. For what Zotero does that Zinc does not, see the <a href={`${base}compare/#features`}>comparison</a>.</p>
+				<h1 class="display" style="margin-bottom: 1rem">From saving a paper to citing it in Word</h1>
+				<p>Zinc's features, grouped by what you are doing. For what Zotero does that Zinc does not, see the <a href={`${base}compare/#features`}>comparison</a>.</p>
 			</div>
 			<nav class="feature-index" aria-label="Jump to a feature">
 				{groups.map((g) => <a href={`#${g.id}`}><Icon name={g.icon} size={16} />{g.title}</a>)}

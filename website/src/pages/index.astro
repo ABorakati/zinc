@@ -6,37 +6,52 @@ import Stack from "../components/Stack.astro";
 import ClosedSlide from "../components/ClosedSlide.astro";
 import HeroShow from "../components/HeroShow.astro";
 import Site from "../layouts/Site.astro";
-import { bullets, inline, paragraphs, section } from "../lib/readme";
+import { bullets, inline, section } from "../lib/readme";
 
 const base = import.meta.env.BASE_URL;
 
-// "Works with the app closed": each README bullet starts with its title in bold; the Word add-in's own README section adds the sidebar.
-const closed = bullets(section("### Works with the app closed")).map((b) => {
-	const m = /^\*\*(.+?)\*\*\s*(.*)$/.exec(b);
-	return { title: m ? m[1].replace(/\.$/, "") : "", body: m ? m[2] : b };
-});
-const word = paragraphs(section("## The Word add-in"))[0];
-/** a bullet of that list by the start of its bold title (not by position: bullets get added) */
-const closedBy = (title: RegExp) => closed.find((c) => title.test(c.title))?.body ?? "";
+// The three "works with the app closed" items. The wording is written for this page from the README's facts
+// ("### Works with the app closed", "## The Word add-in", "### Built-in MCP for AI agents"); only the "why the name" list is read from the README.
 const items = [
-	{ id: "word" as const, icon: "panel-right", title: "Cite in Word, from a sidebar", lead: true, body: [word, closedBy(/^Cite in Word/)], tags: ["Word on Windows", "Updates as you write", "Any citation style", "Zinc can stay closed"] },
-	{ id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge", body: [closedBy(/^Save references/), closedBy(/^Browse your library/)].filter(Boolean), tags: ["Saves the PDF too", "Pick the collection", "Your library in a tab", "Zinc can stay closed"] },
-	{ id: "agent" as const, icon: "bot", title: "Ask an AI assistant", body: [closedBy(/^Ask an (AI assistant|agent)/), paragraphs(section("### Built-in MCP for AI agents"))[0]], tags: ["Claude and other assistants", "Nothing to install", "Stays on your computer"] },
+	{
+		id: "word" as const, icon: "panel-right", title: "Cite in Word, from a sidebar", lead: true,
+		body: [
+			"Search your library in a sidebar, click a paper, and the citation goes into your document. The bibliography updates in the style you chose, and a document can move back and forth between Zinc and Zotero's own Word plugin.",
+			"The add-in reads your library file itself, so Zinc does not have to be running. It opens only when you click **Open in Zinc** on a citation, to show you the paper.",
+		],
+		tags: ["Word on Windows", "Updates as you write", "Any citation style", "Zinc can stay closed"],
+	},
+	{
+		id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge",
+		body: [
+			"Click the Zinc button on a journal page. The paper, its PDF and its details go into your library, even when Zinc is closed. A popup under the button lets you pick the collection, undo the save or open the paper. Zinc syncs what you saved the next time you start it.",
+			"Right-click the same button to open your whole library in a browser tab. You can search it, edit items and read PDFs there.",
+		],
+		tags: ["Saves the PDF too", "Pick the collection", "Your library in a tab", "Zinc can stay closed"],
+	},
+	{
+		id: "agent" as const, icon: "bot", title: "Ask an AI assistant",
+		body: [
+			"Connect an assistant such as Claude and ask it to find papers, read your notes, highlights and PDFs, sort items into collections, add tags, or format a reference list in any style.",
+			"Zinc has a built-in MCP server (the connection AI assistants use to reach your tools), so there is nothing extra to install. It accepts connections only from your own computer, and the assistant can read your library with Zinc closed.",
+		],
+		tags: ["Claude and other assistants", "Nothing to install", "Stays on your computer"],
+	},
 ];
-const still = paragraphs(section("### Still your Zotero library"));
 const why = bullets(section("## Why Zinc"));
 ---
 <Site page="home">
 	<section class="hero">
 		<div class="wrap hero-grid">
 			<div>
-				<h1 class="display">Your Zotero library, <span class="accent">open in under a&nbsp;second.</span></h1>
-				<p class="lede">Zinc is a free app for the Zotero library you already have, and it stays in sync with Zotero. Find any paper as you type, save from your browser, and cite in Word without starting the app.</p>
+				<h1 class="display">A faster way <span class="accent">into your Zotero&nbsp;library.</span></h1>
+				<p class="lede"><strong>Same library. Same citations.* New engine.</strong> Zinc is a free, open-source, Zotero-compatible reference manager. It opens the library you already have in under a second, stays in sync with Zotero, and keeps your Word citations as Zotero's own fields. Save from your browser and cite in Word with the app closed.</p>
+				<p class="fine" style="margin-top: 0.75rem">*97.8% of 5,728 test citations and reference lists, across all 2,867 official citation styles, come out exactly as Zotero's formatter makes them. The other 2.2% are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
 					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try it in your browser</a>
 				</div>
-				<p class="fine"><span class="mono">0.2.8.1</span> · Windows, Linux and macOS · installs without administrator rights</p>
+				<p class="fine"><span class="mono">0.2.8.1</span> · Free and open source (AGPL-3.0) · Windows, Linux and macOS · installs without administrator rights</p>
 			</div>
 			<HeroShow />
 		</div>
@@ -45,18 +60,32 @@ const why = bullets(section("## Why Zinc"));
 	<section class="room-tight" style="padding-bottom: clamp(4rem, 8vw, 6.5rem)">
 		<div class="wrap volume" style="align-items: center">
 			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">See the difference</h2>
-				<p>The same library of 12,400 papers, opened in Zotero 10 and in Zinc and replayed at real speed. Zinc has your library on screen in 0.65 s, where Zotero 10 takes 16 s. A search for a common word comes back in a tenth of a second instead of two, and Zinc uses a third of the memory.</p>
+				<h2 class="h2" style="margin-bottom: 1.1rem">A 12,400-paper library, ready in 0.65 seconds</h2>
+				<p>We opened the same library in Zotero 10 and in Zinc and replayed both at real speed. Zinc had the library ready in 0.65 s, where Zotero 10 took 16.3 s. A search for a common word came back in a tenth of a second instead of two, and Zinc used a third of the memory.</p>
 			</div>
 			<Race />
 		</div>
 	</section>
 
 	<section class="room room-alt">
+		<div class="wrap">
+			<div class="head">
+				<h2 class="h2">Citations that come out the way Zotero makes them</h2>
+				<p>We compared Zinc's formatter with Zotero's on 5,728 test citations and reference lists across all 2,867 official citation styles. 97.8% came out character for character as Zotero's own formatter makes them, down to dashes, spaces and punctuation. The rest are known mistakes in Zotero's formatter, such as superscript French ordinals in some styles, that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
+			</div>
+			<ul class="points">
+				<li><strong>Word documents keep working.</strong> Zinc writes the same fields as Zotero's Word plugin, so a document goes back and forth between the two.</li>
+				<li><strong>Checked in real Word.</strong> All 84 citations and reference-list entries we checked, in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature, matched Zotero's formatter exactly.</li>
+				<li><strong>The faster formatter is the default.</strong> It is a rewrite in Rust of the formatter Zotero uses. Formatting a 200-citation APA document took it 0.2 s, against 1.6 s for Zotero's formatter (most of the time in Word is Word itself). If a citation ever looks different from Zotero's, choose Zotero's formatter in Settings &gt; Citations.</li>
+			</ul>
+		</div>
+	</section>
+
+	<section class="room">
 		<div class="wrap closed">
 			<div class="closed-head">
 				<h2 class="h2">Works with the app closed</h2>
-				<p>You can cite a paper in Word, save one from your browser, or ask an AI assistant about your library without opening Zinc. Each of them reads your library file directly.</p>
+				<p>Cite a paper in Word, save one from your browser, or ask an AI assistant about your library without opening Zinc. Each reads your library file directly. Word and saving with Zinc closed need Windows for now.</p>
 			</div>
 			<div class="closed-show" data-closed-show>
 				<div class="closed-stage" aria-hidden="true">
@@ -92,11 +121,11 @@ const why = bullets(section("## Why Zinc"));
 		</script>
 	</section>
 
-	<section class="room">
+	<section class="room room-alt">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">Everything you need, in one download</h2>
-				<p>Your library, a PDF reader, notes, sync with Zotero, citation keys, a Word add-in and access for AI assistants. <a href={`${base}features/`}>See all the features</a>.</p>
+				<h2 class="h2">Organise, read and annotate in one app</h2>
+				<p>Library, PDF reader, notes and sync with zotero.org share one window. Citation keys with automatic .bib export and your own attachment folder are built in, so you need neither Better BibTeX nor ZotMoov. <a href={`${base}features/`}>See all the features</a>.</p>
 			</div>
 			<article class="volume">
 				<div>
@@ -135,17 +164,17 @@ const why = bullets(section("## Why Zinc"));
 		</div>
 	</section>
 
-	<section class="room room-alt">
+	<section class="room">
 		<div class="wrap">
 			<div class="head">
-				<h2 class="h2">Built with</h2>
-				<p>For the curious: what Zinc is made of, and which part does what. The full map is in the <a href={`${base}developer-guide/architecture/`}>architecture guide</a>.</p>
+				<h2 class="h2">What Zinc is built on</h2>
+				<p>You do not need any of this to use Zinc. For the curious, here is what it runs on and which part does what. The full map is in the <a href={`${base}developer-guide/architecture/`}>architecture guide</a>.</p>
 			</div>
 			<Stack />
 		</div>
 	</section>
 
-	<section class="room">
+	<section class="room room-alt">
 		<div class="wrap">
 			<div class="head">
 				<h2 class="h2">Why the name?</h2>
@@ -157,13 +186,16 @@ const why = bullets(section("## Why Zinc"));
 		</div>
 	</section>
 
-	<section class="room room-alt">
+	<section class="room">
 		<div class="wrap">
-			<h2 class="h2" style="margin-bottom: 1.1rem">Still your Zotero library</h2>
-			<div class="prose" style="margin-bottom: 2rem">{still.map((p) => <p set:html={inline(p, base)} />)}</div>
+			<h2 class="h2" style="margin-bottom: 1.1rem">Use Zinc next to Zotero, or instead of it</h2>
+			<div class="prose" style="margin-bottom: 2rem">
+				<p>Zinc copies your Zotero data folder without changing it, then stays in step with a local Zotero or with your zotero.org account. You can switch between the two apps or use both. It saves from journal sites with Zotero's own translators and works with the official Zotero Connector.</p>
+				<p>Zinc cannot replace Zotero for everyone yet. Zotero plugins have to be rewritten before they run in Zinc, there is no LibreOffice or Google Docs support, and on Linux and macOS the Word add-in and saving with the app closed are still missing. The <a href={`${base}compare/#features`}>feature comparison</a> lists every difference.</p>
+			</div>
 			<div class="actions">
 				<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
-				<a class="btn btn-outline btn-lg" href={`${base}user-guide/first-run/`}><Icon name="book-open" />How first run works</a>
+				<a class="btn btn-outline btn-lg" href={`${base}user-guide/first-run/`}><Icon name="book-open" />See how your library comes across</a>
 			</div>
 		</div>
 	</section>

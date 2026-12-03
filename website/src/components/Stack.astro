@@ -10,26 +10,26 @@ const layers: { title: string; parts: Part[] }[] = [
 	{
 		title: "The app",
 		parts: [
-			{ name: "Rust", role: "The desktop app, library core, citation engine, PDF reader and browser build compile from one Rust codebase. The desktop app needs no Node or Bun.", logo: L("siRust") },
-			{ name: "GPUI", role: "Zed's GPU-accelerated Rust UI framework (gpui on desktop, gpui_web + gpui_wgpu in the browser). No browser engine in the main window.", logo: L("siZedindustries") },
-			{ name: "WebAssembly", role: "Runs the same desktop app in a browser tab (WebGPU / WebGL2) and isolates third-party plugins in a Wasmtime sandbox.", logo: L("siWebassembly") },
+			{ name: "Rust", role: "The desktop app, the library, the citation formatter, the PDF reader and the browser version are all written in Rust, from one codebase. The desktop app runs as one program, with no JavaScript runtime to install.", logo: L("siRust") },
+			{ name: "GPUI", role: "Zed's open-source toolkit for drawing windows on the graphics card. Zinc's main window uses it instead of a built-in web browser, and the same interface runs in a browser tab.", logo: L("siZedindustries") },
+			{ name: "WebAssembly", role: "A format browsers can run directly. It lets the same app run in a browser tab, and it keeps plugins in a sandbox, so a plugin can only do what you allowed.", logo: L("siWebassembly") },
 		],
 	},
 	{
 		title: "Your library and papers",
 		parts: [
-			{ name: "SQLite", role: "The library is one Zotero-format SQLite file on disk, or SQLite WebAssembly with IndexedDB / OPFS in the browser.", logo: L("siSqlite") },
-			{ name: "hayro", role: "Pure-Rust PDF rendering, text extraction and the reflowed Reading View.", icon: "file-text" },
-			{ name: "citeproc-rs", role: "Formats citations and reference lists in any CSL style, written in Rust and used by default, on the desktop and in the browser. It matched Zotero's own result on all 84 citations and reference lists checked in Word. Zotero's own citeproc-js is a choice in Settings, and Hayagriva is a quick preview.", icon: "quote" },
-			{ name: "Zotero's translators", role: "Zotero's own translators for web saving, import and export, plus native Rust importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
+			{ name: "SQLite", role: "Your library is one Zotero-format file on disk. In the browser it is kept in the browser's own storage.", logo: L("siSqlite") },
+			{ name: "hayro", role: "Draws PDF pages, pulls out their text and reflows articles for the reading view.", icon: "file-text" },
+			{ name: "citeproc-rs", role: "Zinc's citation formatter, a rewrite in Rust of the one Zotero uses. It is the default on the desktop and in the browser, and it matched Zotero's result on all 84 citations and reference lists checked in Word. Zotero's own formatter is one choice away in Settings, and Hayagriva is a quick preview.", icon: "quote" },
+			{ name: "Zotero's translators", role: "The scripts Zotero uses to save from websites and to import and export. Zinc runs them as they are, and has its own faster importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
 		],
 	},
 	{
 		title: "Connections",
 		parts: [
-			{ name: "MCP", role: "Built-in MCP servers in the Rust core and the Word add-in let AI agents search and edit your library and documents.", logo: L("siModelcontextprotocol") },
-			{ name: ".NET", role: "The Word add-in: C# on .NET Framework 4.8 with a WebView2 sidebar, plus Office.js support.", logo: L("siDotnet") },
-			{ name: "Chrome and Edge", role: "The browser connector saves through native messaging with the app closed and opens the same Rust app in a browser tab.", logo: L("siGooglechrome") },
+			{ name: "MCP", role: "A standard connection that lets AI assistants search and edit your library. Zinc has one for the library and one for the Word document you have open.", logo: L("siModelcontextprotocol") },
+			{ name: ".NET", role: "The Word add-in runs on Microsoft's .NET Framework 4.8 and shows its sidebar in Word through WebView2. A second version uses Office.js.", logo: L("siDotnet") },
+			{ name: "Chrome and Edge", role: "The browser connector saves through a small helper program, so it works with Zinc closed, and it opens your library in a browser tab.", logo: L("siGooglechrome") },
 		],
 	},
 ];
