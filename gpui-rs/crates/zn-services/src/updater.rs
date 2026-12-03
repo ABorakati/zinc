@@ -403,6 +403,42 @@ pub fn current_platform() -> Option<&'static str> {
     }
 }
 
+/// The build stamp of this packaged copy of Zinc (`0.3.0+6aaf8f4d-20261203`), from the `version.txt` the
+/// packaging scripts write: next to the executable (Windows, Linux tar.gz), in `../Resources` (macOS app),
+/// or in `../share/zinc` (AppImage). `None` for a development build, which is never offered updates.
+/// Read once per process. Always `None` in the browser build, which has no executable folder.
+pub fn installed_version() -> Option<&'static str> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok()?;
+                installed_version_near(exe.parent()?)
+            })
+            .as_deref()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn installed_version_near(exe_dir: &Path) -> Option<String> {
+    [
+        exe_dir.join("version.txt"),
+        exe_dir.join("../Resources/version.txt"),
+        exe_dir.join("../share/zinc/version.txt"),
+    ]
+    .iter()
+    .find_map(|path| {
+        let text = fs::read_to_string(path).ok()?;
+        let stamp = text.trim_start_matches('\u{feff}').trim();
+        parse_version(stamp).map(|_| stamp.to_owned())
+    })
+}
+
 /// Platform targeted by a manifest (`"win-x64"` when `"platform"` is absent).
 pub fn manifest_platform(manifest: &UpdateManifest) -> &str {
     manifest.platform.as_deref().unwrap_or("win-x64")
@@ -1417,6 +1453,33 @@ mod tests {
     use super::*;
     use crate::http_client::encode_base64;
     use std::thread;
+
+    #[test]
+    fn installed_version_reads_each_package_layout() {
+        let root = std::env::temp_dir().join(format!("zn-installed-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let case = |name: &str, file: &str, text: &str, exe: &str| {
+            let base = root.join(name);
+            let path = base.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::create_dir_all(base.join(exe)).unwrap();
+            fs::write(&path, text).unwrap();
+            installed_version_near(&base.join(exe))
+        };
+        // Windows and the Linux tar.gz: next to the executable; a BOM and a newline are ignored.
+        let win = case("win", "version.txt", "\u{feff}0.3.0+6aaf8f4d-20261203\r\n", "");
+        assert_eq!(win.as_deref(), Some("0.3.0+6aaf8f4d-20261203"));
+        // macOS: Zinc.app/Contents/MacOS/zinc-gpui reads Contents/Resources/version.txt.
+        let mac = case("mac", "Contents/Resources/version.txt", "0.3.0+6aaf8f4d-20261203\n", "Contents/MacOS");
+        assert_eq!(mac.as_deref(), Some("0.3.0+6aaf8f4d-20261203"));
+        // AppImage: usr/bin/zinc-gpui reads usr/share/zinc/version.txt.
+        let appimage = case("appimage", "usr/share/zinc/version.txt", "0.3.0+6aaf8f4d-20261203\n", "usr/bin");
+        assert_eq!(appimage.as_deref(), Some("0.3.0+6aaf8f4d-20261203"));
+        // A development build has no version.txt; a file that is not a version counts as none.
+        assert_eq!(installed_version_near(&root.join("missing")), None);
+        assert_eq!(case("junk", "version.txt", "not a version", ""), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn sample_manifest(url: &str, payload: &[u8]) -> UpdateManifest {
         let sig = encode_base64(&[0x42u8; 64]);

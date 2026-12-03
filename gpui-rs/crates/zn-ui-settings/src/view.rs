@@ -165,6 +165,14 @@ enum UpdateUiState {
     Error(String),
 }
 
+/// "Zinc 0.3.0" for a packaged copy (from its version.txt), "Zinc (development build)" otherwise.
+fn zinc_version_label() -> String {
+    match zn_services::updater::installed_version() {
+        Some(stamp) => format!("Zinc {}", zn_services::updater::display_version(stamp)),
+        None => "Zinc (development build)".to_owned(),
+    }
+}
+
 fn friendly_update_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("network")
@@ -1175,6 +1183,20 @@ impl SettingsView {
         ) {
             return;
         }
+        let Some(current) = zn_services::updater::installed_version() else {
+            // A development build has no version.txt, so it cannot tell whether a release is newer.
+            self.update_state = UpdateUiState::NoFeed;
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    zinc_version_label(),
+                    Some("A development build does not update itself.".into()),
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        };
         let channel_key = self.extra.update_channel.as_str().to_owned();
         let channel_label = self.extra.update_channel.label();
         self.update_state = UpdateUiState::Checking;
@@ -1182,7 +1204,7 @@ impl SettingsView {
 
         let bg = cx
             .background_executor()
-            .spawn(async move { zn_services::updater::check_for_update("0.1.0", &channel_key) });
+            .spawn(async move { zn_services::updater::check_for_update(current, &channel_key) });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let outcome = bg.await;
@@ -1192,7 +1214,7 @@ impl SettingsView {
                         view.update_state = UpdateUiState::UpToDate;
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                "You're up to date (Zinc 0.1.0)",
+                                format!("You're up to date ({})", zinc_version_label()),
                                 Some(format!(
                                     "You already have the newest version on the {channel_label} channel."
                                 )),
@@ -1217,7 +1239,7 @@ impl SettingsView {
                         view.update_state = UpdateUiState::NoFeed;
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                "You're up to date (Zinc 0.1.0)",
+                                zinc_version_label(),
                                 Some("Automatic updates aren't turned on for this copy of Zinc.".into()),
                                 ToastKind::Info,
                                 cx,
@@ -2880,14 +2902,15 @@ impl SettingsView {
                     UpdateUiState::Downloaded { version, .. } => {
                         format!("Zinc {version} downloaded and ready to install.")
                     }
-                    _ => "You're up to date (Zinc 0.1.0).".to_owned(),
+                    UpdateUiState::NoFeed => "Automatic updates are off for this copy.".to_owned(),
+                    _ => "You're up to date.".to_owned(),
                 };
                 let ctrl = div()
                     .flex()
                     .flex_col()
                     .items_end()
                     .gap(px(4.))
-                    .child(status_badge("Zinc 0.1.0", BadgeTone::Primary, theme))
+                    .child(status_badge(zinc_version_label(), BadgeTone::Primary, theme))
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
@@ -3138,12 +3161,12 @@ impl SettingsView {
                             "Downloading…",
                         ),
                         UpdateUiState::UpToDate => (
-                            "You're up to date (Zinc 0.1.0)".to_owned(),
+                            format!("You're up to date ({})", zinc_version_label()),
                             BadgeTone::Success,
                             "Check for Updates",
                         ),
                         UpdateUiState::NoFeed => (
-                            "You're up to date (Zinc 0.1.0)".to_owned(),
+                            zinc_version_label(),
                             BadgeTone::Muted,
                             "Check for Updates",
                         ),

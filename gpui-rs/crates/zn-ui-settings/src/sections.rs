@@ -625,7 +625,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         group: Some("Release"),
         label: "Current version",
         description: Some("The version of Zinc installed on this computer."),
-        keywords: &["version", "0.1.0", "zinc", "about"],
+        keywords: &["version", "update", "zinc", "about"],
     },
     SettingMeta {
         id: "updates.channel",

@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-03
+
+### Fixed
+
+- **Updates and the version shown in Settings:** Settings > Updates always said "Zinc 0.1.0", and the update check compared releases against 0.1.0. It now shows the installed version, so an installed release is no longer offered itself again as an update. A copy built from source says "development build" and does not update itself.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
@@ -522,7 +528,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/ABorakati/zinc/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.3.0
 [0.2.8.1]: https://github.com/ABorakati/zinc/compare/v0.2.8...v0.2.8.1
 [0.2.8]: https://github.com/ABorakati/zinc/compare/v0.2.7.1...v0.2.8
