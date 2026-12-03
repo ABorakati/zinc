@@ -1,20 +1,20 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, Context, CursorStyle, Div, FontWeight, HighlightStyle, Hsla, MouseButton,
-    MouseDownEvent, Render, SharedString, StyledText, Window, div, point, prelude::*, px,
+    div, point, prelude::*, px, AnyView, App, Context, CursorStyle, Div, FontWeight,
+    HighlightStyle, Hsla, MouseButton, MouseDownEvent, Render, SharedString, StyledText, Window,
 };
 use zn_ui_state::{ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
-use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
-use zn_ui_theme::{ThemeTokens, icon, item_type_icon, item_type_label, with_alpha};
+use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
+use zn_ui_theme::{icon, item_type_icon, item_type_label, with_alpha, ThemeTokens};
 
-use crate::ItemPaneView;
 use crate::util::{
-    MAX_HEADER_AUTHORS, build_crossref_url, build_doi_url, build_google_scholar_url,
-    build_item_url, build_openurl, build_pubmed_url, build_semantic_scholar_url, container_venue,
-    data_str, has_pdf_attachment, header_authors, open_external_url, primary_attachment,
-    reader_button_label, venue_rest_parts,
+    build_crossref_url, build_doi_url, build_google_scholar_url, build_item_url, build_openurl,
+    build_pubmed_url, build_semantic_scholar_url, container_venue, data_str, has_pdf_attachment,
+    header_authors, open_external_url, primary_attachment, reader_button_label, venue_rest_parts,
+    MAX_HEADER_AUTHORS,
 };
+use crate::ItemPaneView;
 
 struct SimpleTooltip(SharedString);
 
@@ -597,7 +597,7 @@ pub fn render_header(
                         });
                         menu_items.push(PopupMenuItem::Separator);
                     }
-                    menu_items.extend(vec![
+                    menu_items.extend([
                         PopupMenuItem::Action {
                             label: "Copy Bibliography".into(),
                             icon: Some("list".into()),
@@ -625,6 +625,20 @@ pub fn render_header(
                             disabled: false,
                             action: MenuAction::FindFullText(more_key.clone()),
                         },
+                    ]);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if this.state.read(cx).can_find_pdf_via_library(&more_key) {
+                        menu_items.push(PopupMenuItem::Action {
+                            label: "Find PDF via library sign-in".into(),
+                            icon: Some("shield".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::FindPdfViaLibrary(more_key.clone()),
+                        });
+                    }
+                    menu_items.extend([
                         PopupMenuItem::Separator,
                         PopupMenuItem::Action {
                             label: if is_starred {

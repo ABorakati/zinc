@@ -441,6 +441,8 @@ pub enum MenuAction {
     OpenPluginManager,
     OpenZoteroSignIn,
     FindFullText(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    FindPdfViaLibrary(String),
     RetrieveMetadataForPdf(Vec<String>),
     PinCitekey(String),
     /// Change the creator type (Author, Editor, ...) of the creator at `index` on an item.

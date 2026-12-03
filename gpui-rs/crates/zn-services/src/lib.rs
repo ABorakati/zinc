@@ -17,6 +17,7 @@ pub mod fulltext_finder;
 pub mod http_client;
 pub mod integrations;
 pub mod oauth_and_mendeley;
+pub mod proxies;
 pub mod sync_service;
 pub mod updater;
 
@@ -85,6 +86,8 @@ pub enum ServiceEvent {
         titles: Vec<String>,
         raw_items: Vec<Value>,
     },
+    /// The browser connector reported a library proxy on a successful save.
+    ProxyDetected { scheme: String, host: String },
     /// An external client (Word, Obsidian, browser) asked GPUI to reveal/open an item.
     Reveal(RevealRequest),
 }
@@ -101,6 +104,7 @@ impl From<ConnectorEvent> for ServiceEvent {
                 titles,
                 raw_items,
             },
+            ConnectorEvent::ProxyDetected { scheme, host } => Self::ProxyDetected { scheme, host },
             ConnectorEvent::Reveal(req) => Self::Reveal(req),
         }
     }
@@ -667,6 +671,8 @@ mod tests {
 
         // 3. POST /connector/saveItems + GET /api/items
         let save_payload = json!({
+            "uri": "https://www-nature-com.ezproxy.example.edu/articles/zinc",
+            "proxy": { "scheme": "%h.ezproxy.example.edu/%p" },
             "items": [{
                 "itemType": "journalArticle",
                 "title": "GPUI Native Reference Management",
@@ -703,10 +709,15 @@ mod tests {
             .expect("POST /api/ui/reveal");
 
         let events = mgr.drain_events();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert!(matches!(events[0], ServiceEvent::ItemsSaved { .. }));
         assert!(matches!(
             &events[1],
+            ServiceEvent::ProxyDetected { scheme, host }
+                if scheme == "%h.ezproxy.example.edu/%p" && host == "www.nature.com"
+        ));
+        assert!(matches!(
+            &events[2],
             ServiceEvent::Reveal(RevealRequest { item_key, open_attachment })
                 if item_key == &saved_key && open_attachment.as_deref() == Some("primary")
         ));

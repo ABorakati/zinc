@@ -444,6 +444,18 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
             false,
             MenuAction::FindFullText(item.key.clone()),
         ));
+        #[cfg(not(target_arch = "wasm32"))]
+        if !in_trash && st.can_find_pdf_via_library(&item.key) {
+            out.push(action_item(
+                "Find PDF via library sign-in",
+                Some("shield"),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::FindPdfViaLibrary(item.key.clone()),
+            ));
+        }
         out.push(action_item(
             "Pin Better BibTeX Citekey",
             Some("pin"),

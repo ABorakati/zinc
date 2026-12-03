@@ -16,6 +16,8 @@ use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHan
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
+use crate::capture::{Capture, CaptureEvent, FIND_PDF_LINK, download_script, same_origin};
+
 const MIN_ZOOM: f64 = 0.5;
 const MAX_ZOOM: f64 = 2.5;
 const ZOOM_STEP: f64 = 0.1;
@@ -91,6 +93,8 @@ pub struct NativeWebViewHost {
     hook_ready: bool,
     /// The address changed while the native view was being built; load the new one afterwards.
     retarget_after_create: bool,
+    /// Set only for the library sign-in tab: saves the PDF the publisher offers.
+    capture: Option<Arc<Capture>>,
 }
 
 /// Stand-in for the native view creation step, used only by tests. Receives the tab id and the
@@ -117,6 +121,7 @@ pub struct CreateRequest {
     parent: Option<ParentWindow>,
     meta: Arc<Mutex<WebViewMeta>>,
     hook: Option<CreateHook>,
+    capture: Option<Arc<Capture>>,
 }
 
 /// Result of [`CreateRequest::run`], applied back to the host with `finish_create`.
@@ -140,6 +145,7 @@ impl CreateRequest {
                     &self.url,
                     bounds,
                     &self.meta,
+                    self.capture.as_ref(),
                 )
                 .map(Some),
                 None => Err(GENERIC_VIEW_ERROR.to_owned()),
@@ -232,6 +238,7 @@ impl NativeWebViewHost {
             create_hook: None,
             hook_ready: false,
             retarget_after_create: false,
+            capture: None,
         }
     }
 
@@ -380,6 +387,7 @@ impl NativeWebViewHost {
                 parent,
                 meta: Arc::clone(&self.meta),
                 hook: self.create_hook.clone(),
+                capture: self.capture.clone(),
             });
             return false;
         }
@@ -414,6 +422,51 @@ impl NativeWebViewHost {
             }
         } else {
             self.visible = false;
+        }
+    }
+
+    /// Make this the library sign-in view: it saves the publisher's PDF through its own
+    /// downloads (see `capture`). Call before the native view is built; other tabs keep the
+    /// browser's default download behaviour.
+    pub fn enable_institutional_capture(&mut self) {
+        if self.capture.is_none() {
+            let root = zn_ui_theme::platform::app_data_dir().join("webview-downloads");
+            self.capture = Some(Arc::new(Capture::new(&root, &self.tab_id)));
+        }
+    }
+
+    /// What the sign-in view reported since the last call.
+    pub fn take_capture_events(&self) -> Vec<CaptureEvent> {
+        self.capture.as_ref().map(|c| c.take()).unwrap_or_default()
+    }
+
+    /// Ask the page for its PDF link; the answer arrives as `CaptureEvent::Link`. Returns
+    /// `false` when there is no native view yet.
+    pub fn find_pdf_link(&self) -> bool {
+        let (Some(wv), Some(capture)) = (self.webview.as_ref(), self.capture.as_ref()) else {
+            return false;
+        };
+        let capture = Arc::clone(capture);
+        // The answer names the page it came from, so a late one can be told from a current one.
+        let page = self.current_url();
+        wv.evaluate_script_with_callback(FIND_PDF_LINK, move |raw| {
+            capture.page_checked(page.clone(), &raw)
+        })
+        .is_ok()
+    }
+
+    /// Fetch `url`: as a download when it is on the page's own site (the page's sign-in cookies
+    /// apply), otherwise by navigating there.
+    pub fn open_pdf_target(&self, url: &str) {
+        let Some(wv) = self.webview.as_ref() else { return };
+        let on_page_site = self.current_url().is_some_and(|page| same_origin(&page, url));
+        let result = if on_page_site {
+            wv.evaluate_script(&download_script(url))
+        } else {
+            wv.load_url(url)
+        };
+        if let Err(err) = result {
+            log::debug!("zn-ui-webview: opening PDF failed for {}: {err}", self.tab_id);
         }
     }
 
@@ -468,6 +521,7 @@ fn build_native_webview(
     url: &str,
     bounds: LogicalBounds,
     meta: &Arc<Mutex<WebViewMeta>>,
+    capture: Option<&Arc<Capture>>,
 ) -> Result<(WebView, WebContext), String> {
     {
         let profile_dir = webview_profile_dir();
@@ -481,9 +535,10 @@ fn build_native_webview(
         let mut web_context = WebContext::new(Some(profile_dir));
         let load_meta = Arc::clone(meta);
         let title_meta = Arc::clone(meta);
+        let load_capture = capture.cloned();
 
         let built = catch_unwind(AssertUnwindSafe(|| {
-            WebViewBuilder::new_with_web_context(&mut web_context)
+            let builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_id(tab_id)
                 .with_url(url)
                 .with_bounds(bounds.to_wry_rect())
@@ -508,6 +563,11 @@ fn build_native_webview(
                             }
                         }
                     }
+                    if matches!(event, PageLoadEvent::Finished) {
+                        if let Some(capture) = &load_capture {
+                            capture.push(CaptureEvent::PageLoaded);
+                        }
+                    }
                 })
                 .with_document_title_changed_handler(move |doc_title| {
                     if let Ok(mut meta) = title_meta.lock() {
@@ -524,8 +584,23 @@ fn build_native_webview(
                     } else {
                         NewWindowResponse::Deny
                     }
-                })
-                .build_as_child(parent)
+                });
+            // Only the sign-in view saves downloads; the others keep the browser's defaults.
+            let builder = match capture {
+                Some(capture) => {
+                    let started = Arc::clone(capture);
+                    let finished = Arc::clone(capture);
+                    builder
+                        .with_download_started_handler(move |url, path| {
+                            started.start_download(&url, path)
+                        })
+                        .with_download_completed_handler(move |url, path, ok| {
+                            finished.finish_download(&url, path.as_deref(), ok)
+                        })
+                }
+                None => builder,
+            };
+            builder.build_as_child(parent)
         }));
 
         match built {

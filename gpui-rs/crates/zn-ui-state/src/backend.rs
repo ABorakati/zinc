@@ -82,6 +82,7 @@ mod fulltext_attach;
 pub use fulltext_attach::FullTextPdfFinder;
 mod pdf_metadata;
 pub use pdf_metadata::MetadataHttpHook;
+mod proxies;
 
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
@@ -127,6 +128,8 @@ pub struct AppState {
     // Tabs & layout
     pub active_tab: ActiveTab,
     pub reader_tabs: Vec<ReaderTabInfo>,
+    #[cfg(not(target_arch = "wasm32"))]
+    institutional_pdf: fulltext_attach::InstitutionalPdfState,
     pub settings_open: bool,
     pub left_open: bool,
     pub right_open: bool,
@@ -270,6 +273,7 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
+    proxy_config: zn_services::proxies::ProxyConfig,
     #[cfg(not(target_arch = "wasm32"))]
     bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
@@ -583,6 +587,8 @@ impl AppState {
             services,
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            institutional_pdf: Default::default(),
             settings_open: false,
             left_open: prefs.left_open,
             right_open: prefs.right_open,
@@ -708,6 +714,14 @@ impl AppState {
             metadata_http_hook: None,
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_pdf_finder: None,
+            proxy_config: if cfg!(test) {
+                Default::default()
+            } else {
+                platform_config_dir("zotero-next-gpui")
+                    .as_deref()
+                    .map(zn_services::proxies::ProxyConfig::load)
+                    .unwrap_or_default()
+            },
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2994,6 +3008,8 @@ impl AppState {
     }
 
     pub fn close_reader_tab(&mut self, att_key: &str, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.institutional_pdf.remove_tab(att_key);
         self.reader_tabs.retain(|t| t.id != att_key);
         if self.active_tab == ActiveTab::Reader(att_key.to_owned()) {
             self.active_tab = ActiveTab::Library;
@@ -3255,6 +3271,9 @@ impl AppState {
         let events = self.services.drain_events();
         for ev in events {
             match ev {
+                ServiceEvent::ProxyDetected { scheme, host } => {
+                    self.add_detected_proxy(scheme, host, cx);
+                }
                 ServiceEvent::ItemsSaved { keys, titles, raw_items } => {
                     // For in-memory demo mode, mirror saved items directly into the open DB
                     if self.is_demo && !raw_items.is_empty() {
@@ -3812,6 +3831,8 @@ impl AppState {
                     self.find_full_text_for_item(&k, cx);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            MenuAction::FindPdfViaLibrary(key) => self.find_pdf_via_library(&key, cx),
             MenuAction::RetrieveMetadataForPdf(keys) => {
                 self.retrieve_metadata_for_pdfs(keys, cx);
             }

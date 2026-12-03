@@ -15,6 +15,8 @@ use gpui::{
     WeakEntity, Window, div, px, rgb,
 };
 use zn_cite_runtime::{CiteRuntimeEngine, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, AppState, CardDensity, Chord, CiteEngine, CommandDef, GroupBy,
     InstalledPluginInfo, MenuAction, QuickSearchMode, ServiceStatus, SyncState, ToastKind,
@@ -433,6 +435,8 @@ struct SettingsSnapshot {
     sync_status: SyncState,
     plugins: Vec<InstalledPluginInfo>,
     service_status: ServiceStatus,
+    #[cfg(not(target_arch = "wasm32"))]
+    proxy_config: ProxyConfig,
 }
 
 impl SettingsSnapshot {
@@ -485,6 +489,8 @@ impl SettingsSnapshot {
             sync_status: s.sync_status.clone(),
             plugins: s.plugins.plugins.clone(),
             service_status: s.service_status.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            proxy_config: s.proxy_config().clone(),
         }
     }
 }
@@ -494,6 +500,7 @@ pub struct SettingsView {
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
+    proxy_input: Entity<ZnTextInput>,
     csl_search_input: Entity<ZnTextInput>,
     csl_install_input: Entity<ZnTextInput>,
     shortcuts_filter_input: Entity<ZnTextInput>,
@@ -627,6 +634,27 @@ impl SettingsView {
             }
         });
 
+        let proxy_input = cx.new(|cx| {
+            ZnTextInput::new("%h.ezproxy.example.edu/%p", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let proxy_sub = cx.subscribe(&proxy_input, |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Submit(val) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    this.commit_proxy_rule(val.clone(), cx);
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (this, val);
+                }
+                TextInputEvent::Cancel => {
+                    this.proxy_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    cx.notify();
+                }
+            }
+        });
+
         let csl_search_sub =
             cx.subscribe(&csl_search_input, |this, _, event: &TextInputEvent, cx| {
                 match event {
@@ -681,6 +709,7 @@ impl SettingsView {
             csl_search_input,
             csl_install_input,
             shortcuts_filter_input,
+            proxy_input,
             csl_list_scroll: ScrollHandle::new(),
             csl_picker_tab: CslPickerTab::Installed,
             csl_category: "all",
@@ -702,6 +731,7 @@ impl SettingsView {
                 search_sub,
                 accent_sub,
                 openurl_sub,
+                proxy_sub,
                 csl_search_sub,
                 csl_install_sub,
                 shortcuts_filter_sub,
@@ -914,6 +944,57 @@ impl SettingsView {
                     cx,
                 );
             });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn commit_proxy_rule(&mut self, raw: String, cx: &mut Context<Self>) {
+        let scheme = raw.trim().to_owned();
+        if scheme.is_empty() {
+            return;
+        }
+        if !ProxyRule::is_valid_scheme(&scheme) {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "That proxy address does not look right",
+                    Some("Use %h for the site and %p for the page, for example %h.ezproxy.example.edu/%p.".into()),
+                    ToastKind::Error,
+                    cx,
+                );
+            });
+            return;
+        }
+        let mut cfg = self.state.read(cx).proxy_config().clone();
+        if cfg
+            .proxies
+            .iter()
+            .any(|p| p.scheme == scheme)
+        {
+            self.state.update(cx, |s, cx| {
+                s.toast("That proxy is already in the list", None, ToastKind::Info, cx);
+            });
+            return;
+        }
+        cfg.proxies.push(ProxyRule {
+            scheme,
+            hosts: Vec::new(),
+            auto_associate: true,
+        });
+        self.proxy_input.update(cx, |inp, cx| inp.set_text("", cx));
+        self.state.update(cx, |s, cx| {
+            s.set_proxy_config(cfg, cx);
+            s.toast("Proxy added", None, ToastKind::Success, cx);
+        });
+        cx.notify();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_proxy_rule(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut cfg = self.state.read(cx).proxy_config().clone();
+        if idx < cfg.proxies.len() {
+            cfg.proxies.remove(idx);
+            self.state.update(cx, |s, cx| s.set_proxy_config(cfg, cx));
+            cx.notify();
         }
     }
 
@@ -2106,6 +2187,128 @@ impl SettingsView {
                     })
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "general.proxies_enabled" => {
+                let ctrl = toggle_switch("settings-proxies-enabled", snap.proxy_config.enabled, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            let mut cfg = s.proxy_config().clone();
+                            cfg.enabled = !cfg.enabled;
+                            s.set_proxy_config(cfg, cx);
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "general.proxies_auto_detect" => {
+                let ctrl = toggle_switch(
+                    "settings-proxies-auto-detect",
+                    snap.proxy_config.auto_detect,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        let mut cfg = s.proxy_config().clone();
+                        cfg.auto_detect = !cfg.auto_detect;
+                        s.set_proxy_config(cfg, cx);
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "general.proxies_list" => {
+                let mut col = div().flex().flex_col().gap(px(8.)).w_full();
+                if snap.proxy_config.proxies.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No proxies yet."),
+                    );
+                }
+                for (idx, rule) in snap.proxy_config.proxies.iter().enumerate() {
+                    let sites = if rule.hosts.is_empty() {
+                        "any site".to_owned()
+                    } else {
+                        rule.hosts.join(", ")
+                    };
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13. * theme.scale))
+                                            .text_color(theme.foreground)
+                                            .child(rule.scheme.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("Used for: {sites}")),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("settings-proxy-remove-{idx}")),
+                                    "Remove",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.remove_proxy_rule(idx, cx);
+                                })),
+                            ),
+                    );
+                }
+                let draft = self.proxy_input.read(cx).text().to_owned();
+                let to_commit = draft.clone();
+                col = col
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(380.)).child(self.proxy_input.clone()))
+                            .child(
+                                button(
+                                    "settings-proxy-add",
+                                    "Add",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.commit_proxy_rule(to_commit.clone(), cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Type your library's address pattern, for example \
+                                 %h.ezproxy.example.edu/%p. %h is the site and %p is the page.",
+                            ),
+                    );
+                setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme)
             }
 
             // ======================== SIDEBARS ========================

@@ -308,6 +308,33 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Add tags from keywords and subject headings found in fetched metadata or imported files."),
         keywords: &["import", "tags", "keywords", "subjects", "metadata"],
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.proxies_enabled",
+        section: SectionId::General,
+        group: Some("Proxies"),
+        label: "Use library proxies",
+        description: Some("Open paywalled articles and PDFs through your library's sign-in page."),
+        keywords: &["proxy", "proxies", "ezproxy", "library", "sign in", "paywall", "institution", "pdf"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.proxies_auto_detect",
+        section: SectionId::General,
+        group: Some("Proxies"),
+        label: "Detect proxies automatically from the browser connector",
+        description: Some("Learn your library's proxy address when you save an item through it."),
+        keywords: &["proxy", "proxies", "detect", "automatic", "browser connector", "ezproxy"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.proxies_list",
+        section: SectionId::General,
+        group: Some("Proxies"),
+        label: "Proxy addresses",
+        description: Some("Each address says how your library rewrites a site's web address."),
+        keywords: &["proxy", "proxies", "scheme", "ezproxy", "add", "remove", "hosts", "%h", "%p"],
+    },
     // ---- Sidebars
     SettingMeta {
         id: "sidebars.library",

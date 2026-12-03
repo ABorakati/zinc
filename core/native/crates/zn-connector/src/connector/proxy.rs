@@ -1,4 +1,4 @@
-//! Proxied URL -> the publisher's own URL, as Zotero stores it (`core/src/connector/proxy.ts`).
+//! Zotero proxy templates and conversion between proxied and publisher URLs.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,15 +20,19 @@ pub fn proxy_from(raw: Option<&Value>) -> Option<ProxyInfo> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let scheme = match to_proper_scheme {
-        Some(s) => s,
-        None => obj
-            .get("scheme")
+    let scheme = to_proper_scheme
+        .or_else(|| {
+            obj.get("scheme")
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or(""),
-    };
-    if scheme.is_empty() || !has_scheme_param(scheme) {
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            obj.get("toProxyScheme")
+                .and_then(Value::as_str)
+                .map(str::trim)
+        })?;
+    if compile(scheme).params.is_empty() {
         return None;
     }
     let hosts = obj
@@ -47,30 +51,25 @@ pub fn proxy_from(raw: Option<&Value>) -> Option<ProxyInfo> {
     })
 }
 
-fn has_scheme_param(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'%' && matches!(bytes[i + 1], b'h' | b'p' | b'u') {
-            return true;
-        }
-    }
-    false
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamKind {
     P,
     H,
     U,
+    D,
+    F,
 }
 
 impl ParamKind {
-    fn token(self) -> &'static str {
-        match self {
-            Self::P => "%p",
-            Self::H => "%h",
-            Self::U => "%u",
-        }
+    fn from_byte(byte: u8) -> Option<Self> {
+        Some(match byte {
+            b'p' => Self::P,
+            b'h' => Self::H,
+            b'u' => Self::U,
+            b'd' => Self::D,
+            b'f' => Self::F,
+            _ => return None,
+        })
     }
 }
 
@@ -81,84 +80,77 @@ enum Segment {
     Param(ParamKind),
 }
 
-struct CompiledScheme {
+/// A Zotero URL template. The same tokens drive matching and expansion.
+pub struct ProxyScheme {
     segments: Vec<Segment>,
     params: Vec<ParamKind>,
 }
 
-fn compile(scheme0: &str) -> CompiledScheme {
-    let mut scheme = scheme0.to_owned();
-    let mut found: Vec<(ParamKind, usize)> = Vec::new();
-    for kind in [ParamKind::P, ParamKind::H, ParamKind::U] {
-        let param = kind.token();
-        let mut search_from = 0;
-        while let Some(rel) = scheme[search_from..].find(param) {
-            let index = search_from + rel;
-            if index > 0 && scheme.as_bytes()[index - 1] == b'%' {
-                // Escaped `%%p`: drop the extra `%` and continue after the literal `%p`.
-                scheme.replace_range(index - 1..index, "");
-                search_from = (index + 1).min(scheme.len());
-            } else {
-                found.push((kind, index));
-                break;
-            }
-        }
-    }
-    found.sort_by_key(|&(_, idx)| idx);
-
+fn compile(scheme: &str) -> ProxyScheme {
     let mut segments = Vec::new();
-    let mut pos = 0;
-    if !scheme.contains("://") {
+    let mut params = Vec::new();
+    let has_protocol = scheme
+        .split_once("://")
+        .is_some_and(|(prefix, _)| !prefix.contains(['/', '?', '#']));
+    if !has_protocol {
         segments.push(Segment::HttpSchemePrefix);
     }
-    for (kind, idx) in &found {
-        if *idx > pos {
-            segments.push(Segment::Literal(scheme[pos..*idx].to_owned()));
-        }
-        segments.push(Segment::Param(*kind));
-        pos = *idx + 2;
-    }
-    if pos < scheme.len() {
-        segments.push(Segment::Literal(scheme[pos..].to_owned()));
-    }
 
-    let params = found.into_iter().map(|(k, _)| k).collect();
-    CompiledScheme { segments, params }
+    let bytes = scheme.as_bytes();
+    let mut literal = String::new();
+    let mut start = 0;
+    let mut cursor = 0;
+    while let Some(relative) = scheme[cursor..].find('%') {
+        let index = cursor + relative;
+        cursor = index + 1;
+        if bytes.get(cursor) == Some(&b'%')
+            && bytes.get(cursor + 1).copied().and_then(ParamKind::from_byte).is_some()
+        {
+            // In Zotero templates `%%p` is the literal `%p`.
+            literal.push_str(&scheme[start..index]);
+            start = cursor;
+            cursor += 2;
+            continue;
+        }
+        if let Some(kind) = bytes.get(cursor).copied().and_then(ParamKind::from_byte)
+            && !params.contains(&kind)
+        {
+            literal.push_str(&scheme[start..index]);
+            if !literal.is_empty() {
+                segments.push(Segment::Literal(std::mem::take(&mut literal)));
+            }
+            params.push(kind);
+            segments.push(Segment::Param(kind));
+            cursor += 1;
+            start = cursor;
+            }
+        }
+    literal.push_str(&scheme[start..]);
+    if !literal.is_empty() {
+        segments.push(Segment::Literal(literal));
+    }
+    ProxyScheme { segments, params }
 }
 
 fn is_host_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
 }
 
-/// Returns end offsets in `s[start..]` matching `[a-zA-Z0-9]+[.-][a-zA-Z0-9.-]+`, longest first.
-fn host_match_ends(s: &str, start: usize) -> Vec<usize> {
-    let bytes = s.as_bytes();
-    let mut max_end = start;
-    while max_end < bytes.len() && is_host_char(bytes[max_end]) {
-        max_end += 1;
-    }
-    let mut ends = Vec::new();
-    // Need at least 1 alnum + 1 sep + 1 host_char => len >= 3
-    for end in (start + 3..=max_end).rev() {
-        let slice = &bytes[start..end];
-        // Verify slice matches [a-zA-Z0-9]+[.-][a-zA-Z0-9.-]+
-        let mut p = 0;
-        while p < slice.len() && slice[p].is_ascii_alphanumeric() {
-            p += 1;
-        }
-        if p > 0 && p + 1 < slice.len() && (slice[p] == b'.' || slice[p] == b'-') {
-            ends.push(end);
-        }
-    }
-    ends
+/// Try the longest hostname first, without copying candidate substrings.
+fn host_match_ends(s: &str, start: usize) -> impl Iterator<Item = usize> {
+    let len = s.as_bytes()[start..]
+        .iter()
+        .take_while(|&&b| is_host_char(b))
+        .count();
+    (start + 1..=start + len).rev()
 }
 
-fn match_segments(
+fn match_segments<'a>(
     segments: &[Segment],
     seg_idx: usize,
-    s: &str,
+    s: &'a str,
     pos: usize,
-    captures: &mut Vec<String>,
+    captures: &mut Vec<&'a str>,
 ) -> bool {
     if seg_idx == segments.len() {
         return pos == s.len();
@@ -183,7 +175,7 @@ fn match_segments(
         }
         Segment::Param(ParamKind::H) => {
             for end in host_match_ends(s, pos) {
-                captures.push(s[pos..end].to_owned());
+                captures.push(&s[pos..end]);
                 if match_segments(segments, seg_idx + 1, s, end, captures) {
                     return true;
                 }
@@ -191,73 +183,218 @@ fn match_segments(
             }
             false
         }
-        Segment::Param(ParamKind::P | ParamKind::U) => {
-            // Lazy `(.*?)` (does not cross `\n` / `\r`, matching JS `.`)
-            let mut end = pos;
-            loop {
-                captures.push(s[pos..end].to_owned());
-                if match_segments(segments, seg_idx + 1, s, end, captures) {
+        Segment::Param(_) => {
+            let rest = &s[pos..];
+            if rest.contains(['\n', '\r']) {
+                return false;
+            }
+            if seg_idx + 1 == segments.len() {
+                captures.push(rest);
+                return true;
+            }
+            let ends = rest.char_indices().map(|(end, _)| end).chain([rest.len()]);
+            for end in ends {
+                captures.push(&rest[..end]);
+                if match_segments(segments, seg_idx + 1, s, pos + end, captures) {
                     return true;
                 }
                 captures.pop();
-                if end >= s.len() {
-                    break;
-                }
-                let ch = s[end..].chars().next().unwrap();
-                if ch == '\n' || ch == '\r' {
-                    break;
-                }
-                end += ch.len_utf8();
             }
             false
         }
     }
 }
 
+impl ProxyScheme {
+    /// Parse a template with a fixed HTTP(S) proxy server and a publisher URL or page token.
+    pub fn parse(scheme: &str) -> Option<Self> {
+        if scheme.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let compiled = compile(scheme);
+        let params = &compiled.params;
+        if !params.contains(&ParamKind::U)
+            && !params.contains(&ParamKind::P)
+            && !params.contains(&ParamKind::D)
+        {
+            return None;
+        }
+        compiled.proxy_host()?;
+        Some(compiled)
+    }
+
+    fn expand(&self, protocol: &str, mut write: impl FnMut(ParamKind, &mut String)) -> String {
+        let mut out = String::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Literal(lit) => out.push_str(lit),
+                Segment::HttpSchemePrefix => {
+                    out.push_str(protocol);
+                    out.push_str("://");
+                }
+                Segment::Param(kind) => write(*kind, &mut out),
+            }
+        }
+        out
+    }
+
+    /// The proxy server's hostname, without the substituted publisher subdomain.
+    pub fn proxy_host(&self) -> Option<String> {
+        let expanded = self.expand("https", |kind, out| {
+            out.push(if kind == ParamKind::H { '%' } else { '@' });
+        });
+        let (protocol, rest) = expanded.split_once("://")?;
+        if !matches!(protocol, "http" | "https") {
+            return None;
+        }
+        let authority = rest.split(['/', '?', '#']).next()?;
+        if authority.is_empty()
+            || !authority
+                .bytes()
+                .all(|b| is_host_char(b) || matches!(b, b':' | b'%'))
+        {
+            return None;
+        }
+        let authority = if let Some((_, suffix)) = authority.split_once('%') {
+            // EZproxy puts the publisher hostname before the proxy's own domain.
+            suffix.strip_prefix('.')?
+        } else {
+            authority
+        };
+        let host = ParsedUrl::parse(&format!("https://{authority}/"))
+            .ok()?
+            .hostname;
+        host.split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+            .then_some(host)
+    }
+
+    fn host_is_in_authority(&self) -> bool {
+        for segment in &self.segments {
+            match segment {
+                Segment::Literal(lit) => {
+                    let rest = lit
+                        .strip_prefix("http://")
+                        .or_else(|| lit.strip_prefix("https://"))
+                        .unwrap_or(lit);
+                    if rest.contains(['/', '?', '#']) {
+                        return false;
+                    }
+                }
+                Segment::Param(ParamKind::H) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Apply a proxy template to a parsed publisher URL.
+    pub fn to_proxy(
+        &self,
+        publisher: &ParsedUrl,
+        original_url: &str,
+        encode_url: impl Fn(&str) -> String,
+    ) -> String {
+        let path = publisher.path.strip_prefix('/').unwrap_or(&publisher.path);
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let hyphenate = publisher.scheme == "https" && self.host_is_in_authority();
+        self.expand(&publisher.scheme, |kind, out| match kind {
+            ParamKind::H if hyphenate => out.push_str(&publisher.hostname.replace('.', "-")),
+            ParamKind::H => out.push_str(&publisher.hostname),
+            ParamKind::D => out.push_str(dir),
+            ParamKind::U => out.push_str(&encode_url(original_url.trim())),
+            ParamKind::P | ParamKind::F => {
+                out.push_str(if kind == ParamKind::P { path } else { file });
+                if let Some(query) = &publisher.query {
+                    out.push('?');
+                    out.push_str(query);
+                }
+            }
+        })
+    }
+
+    /// Remove a proxy template. Known hosts disambiguate real hyphens from encoded dots.
+    pub fn from_proxy(&self, url: &str, hosts: &[String]) -> Option<String> {
+        let parsed = ParsedUrl::parse(url).ok()?;
+        if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.userinfo.is_some() {
+            return None;
+        }
+        let mut captures = Vec::with_capacity(self.params.len());
+        let normalized;
+        if !match_segments(&self.segments, 0, url, 0, &mut captures) {
+            normalized = parsed.href();
+            if normalized == url
+                || !match_segments(&self.segments, 0, &normalized, 0, &mut captures)
+            {
+                return None;
+            }
+        }
+        let get = |kind| {
+            self.params
+                .iter()
+                .position(|p| *p == kind)
+                .map(|i| captures[i])
+        };
+        if let Some(full_url) = get(ParamKind::U) {
+            return decode_url(full_url);
+        }
+        let host = match get(ParamKind::H) {
+            Some(host) if !host.contains('.') && host.contains('-') => {
+                let known = hosts.iter().find(|h| {
+                    h.bytes()
+                        .map(|b| {
+                            if b == b'.' {
+                                b'-'
+                            } else {
+                                b.to_ascii_lowercase()
+                            }
+                        })
+                        .eq(host.bytes().map(|b| b.to_ascii_lowercase()))
+                });
+                known.map_or_else(|| host.replace('-', "."), |h| h.to_ascii_lowercase())
+            }
+            Some(host) => host.to_ascii_lowercase(),
+            None => hosts.first()?.clone(),
+        };
+        let mut proper = format!("{}://{host}/", parsed.scheme);
+        if let Some(path) = get(ParamKind::P) {
+            proper.push_str(path);
+        } else {
+            if let Some(dir) = get(ParamKind::D).filter(|d| !d.is_empty()) {
+                proper.push_str(dir.trim_start_matches('/'));
+                proper.push('/');
+            }
+            proper.push_str(get(ParamKind::F).unwrap_or(""));
+        }
+        Some(proper)
+    }
+}
+
+fn decode_url(input: &str) -> Option<String> {
+    // EZproxy uses percent encoding, not form encoding: a literal '+' stays a '+'.
+    let mut bytes = input.bytes();
+    let mut output = Vec::with_capacity(input.len());
+    while let Some(b) = bytes.next() {
+        let decoded = if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            ((hi << 4) | lo) as u8
+        } else {
+            b
+        };
+        output.push(decoded);
+    }
+    let output = String::from_utf8(output).ok()?;
+    let parsed = ParsedUrl::parse(&output).ok()?;
+    (matches!(parsed.scheme.as_str(), "http" | "https") && parsed.userinfo.is_none())
+        .then_some(output)
+}
+
 /// `url` with the proxy taken off (unchanged when it isn't a URL of this proxy).
 pub fn to_proper(proxy: Option<&ProxyInfo>, url: &str) -> String {
-    let Some(proxy) = proxy else {
-        return url.to_owned();
-    };
-    if url.is_empty() {
-        return String::new();
-    }
-    let Ok(parsed) = ParsedUrl::parse(url) else {
-        return url.to_owned();
-    };
-    let href = if parsed.scheme == "http" || parsed.scheme == "https" {
-        parsed.href()
-    } else {
-        url.to_owned()
-    };
-
-    let compiled = compile(&proxy.scheme);
-    let mut captures = Vec::new();
-    if !match_segments(&compiled.segments, 0, &href, 0, &mut captures) {
-        return url.to_owned();
-    }
-
-    let protocol = if href.starts_with("https") {
-        "https://"
-    } else {
-        "http://"
-    };
-    let mut proper = if let Some(host_idx) = compiled.params.iter().position(|p| *p == ParamKind::H) {
-        format!("{protocol}{}/", captures[host_idx])
-    } else if let Some(first_host) = proxy.hosts.first().filter(|h| !h.is_empty()) {
-        format!("{protocol}{first_host}/")
-    } else {
-        return url.to_owned();
-    };
-
-    // EZproxy "HttpsHyphens": on https the publisher's dots are written as dashes (www-nature-com.ezproxy...)
-    if protocol == "https://" || !proper.contains('.') {
-        proper = proper.replace('-', ".");
-    }
-    if let Some(path_idx) = compiled.params.iter().position(|p| *p == ParamKind::P) {
-        proper.push_str(&captures[path_idx]);
-    }
-    proper
+    proxy
+        .and_then(|proxy| compile(&proxy.scheme).from_proxy(url, &proxy.hosts))
+        .unwrap_or_else(|| url.to_owned())
 }
 
 #[cfg(test)]

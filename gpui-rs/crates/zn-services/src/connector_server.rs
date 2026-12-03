@@ -19,9 +19,9 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, json};
-use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +31,8 @@ use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::types::{ApiRequest, ApiResponse};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::netguard::ParsedUrl;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
     CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, csl_locale_xml, generate_bbt_citekey,
     resolve_style_xml, search_styles,
@@ -39,6 +41,8 @@ use zn_cite_runtime::{
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::items::save_translated_item;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_connector::connector::proxy::{ProxyScheme, proxy_from};
 use zn_connector::connector::session::SessionManager;
 use zn_connector::connector::state::{
     ConnectorState, RevealOpen, SelectionKind, UiSelection, is_valid_key_token,
@@ -520,6 +524,8 @@ pub enum ConnectorEvent {
         titles: Vec<String>,
         raw_items: Vec<Value>,
     },
+    /// A successful browser save reported a library proxy and its publisher host.
+    ProxyDetected { scheme: String, host: String },
     /// An external tool requested revealing/opening an item via `POST /api/ui/reveal`.
     Reveal(RevealRequest),
 }
@@ -873,7 +879,10 @@ fn dispatch_http_request(
 
     let mut headers = BTreeMap::new();
     for h in req.headers() {
-        headers.insert(h.field.to_string().to_ascii_lowercase(), h.value.to_string());
+            headers.insert(
+                h.field.to_string().to_ascii_lowercase(),
+                h.value.to_string(),
+            );
     }
 
     let mut body_bytes = Vec::new();
@@ -910,7 +919,8 @@ fn dispatch_http_request(
     };
     attach_cors_headers(&api_req, &mut api_res);
 
-    let mut resp = Response::from_data(api_res.body).with_status_code(StatusCode(api_res.status));
+        let mut resp =
+            Response::from_data(api_res.body).with_status_code(StatusCode(api_res.status));
     for (k, v) in api_res.headers {
         if let Ok(hdr) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             resp = resp.with_header(hdr);
@@ -944,10 +954,7 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
         || trimmed.starts_with("https://[::1]")
     {
         // Guard against origins like `http://localhost.evil.com`: host must end at EOL or `:port`.
-        let host_rest = trimmed
-            .split_once("://")
-            .map(|(_, r)| r)
-            .unwrap_or("");
+            let host_rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
         let valid_loopback = host_rest == "localhost"
             || host_rest.starts_with("localhost:")
             || host_rest == "127.0.0.1"
@@ -1339,8 +1346,7 @@ fn handle_cite_styles(req: &ApiRequest) -> ApiResponse {
     };
 
     let mut res = json_resp(200, &styles);
-    res.headers
-        .insert("x-total".to_owned(), total.to_string());
+        res.headers.insert("x-total".to_owned(), total.to_string());
     res.headers
         .insert("x-styles-index".to_owned(), "bundled".to_owned());
     res
@@ -1368,10 +1374,15 @@ fn handle_cite_format(
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
     let body: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
-        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+            Err(e) => {
+                return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") }));
+            }
     };
     let Some(obj) = body.as_object() else {
-        return json_resp(400, &json!({ "error": "request body must be a JSON object" }));
+            return json_resp(
+                400,
+                &json!({ "error": "request body must be a JSON object" }),
+            );
     };
 
     let style = obj
@@ -1389,7 +1400,9 @@ fn handle_cite_format(
     {
         Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
         Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
-        Some("citeproc-js") | Some("citeproc_js") | Some("citeproc") => CiteRuntimeEngine::CiteprocJs,
+            Some("citeproc-js") | Some("citeproc_js") | Some("citeproc") => {
+                CiteRuntimeEngine::CiteprocJs
+            }
         // no engine named (or one we do not know): the app's choice
         _ => cite_runtime.document_engine(),
     };
@@ -1619,7 +1632,10 @@ fn handle_save_items(
             }
             Err(e) => {
                 log::warn!("zn-services: failed saving connector item: {e}");
-                return json_resp(500, &json!({ "error": format!("failed to save item: {e}") }));
+                    return json_resp(
+                        500,
+                        &json!({ "error": format!("failed to save item: {e}") }),
+                    );
             }
         }
     }
@@ -1627,6 +1643,11 @@ fn handle_save_items(
     if !saved_keys.is_empty() {
         ui_selection.bump_rev();
     }
+        let proxy_event = if saved_keys.is_empty() {
+            None
+        } else {
+            detected_proxy(&parsed, &items_slice)
+        };
 
     if let Ok(mut queue) = events.lock() {
         queue.push(ConnectorEvent::ItemsSaved {
@@ -1634,6 +1655,7 @@ fn handle_save_items(
             titles: saved_titles,
             raw_items: items_slice,
         });
+            queue.extend(proxy_event);
     }
 
     json_resp(
@@ -1643,6 +1665,43 @@ fn handle_save_items(
             "count": saved_keys.len()
         }),
     )
+    }
+
+    fn detected_proxy(payload: &Value, items: &[Value]) -> Option<ConnectorEvent> {
+        let proxy = proxy_from(payload.get("proxy"))?;
+        let scheme = ProxyScheme::parse(&proxy.scheme)?;
+        let proxy_host = scheme.proxy_host()?;
+        let publisher_host = |url: &str| {
+            let proper = scheme.from_proxy(url, &proxy.hosts);
+            let parsed = ParsedUrl::parse(proper.as_deref().unwrap_or(url)).ok()?;
+            if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.userinfo.is_some() {
+                return None;
+            }
+            let host = parsed.hostname;
+            (host != proxy_host
+                && !host
+                    .strip_suffix(proxy_host.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+            .then_some(host)
+        };
+        let sources = payload
+            .get("uri")
+            .into_iter()
+            .chain(items.iter().filter_map(|item| item.get("url")));
+        let host = sources
+            .filter_map(Value::as_str)
+            .find_map(publisher_host)
+            .or_else(|| {
+                proxy
+                    .hosts
+                    .iter()
+                    .find(|host| !host.trim().is_empty())
+                    .cloned()
+            })?;
+        Some(ConnectorEvent::ProxyDetected {
+            scheme: proxy.scheme,
+            host,
+        })
 }
 
 fn parse_csv_query(req: &ApiRequest, key: &str) -> Vec<String> {
@@ -1669,10 +1728,7 @@ fn build_list_options_from_query(req: &ApiRequest) -> ListOptions {
         .get("offset")
         .and_then(|s| s.parse::<i64>().ok())
         .map(|n| n.max(0));
-    let library = req
-        .query
-        .get("library")
-        .and_then(|s| s.parse::<i64>().ok());
+        let library = req.query.get("library").and_then(|s| s.parse::<i64>().ok());
 
     ListOptions {
         library,
@@ -1689,12 +1745,18 @@ fn build_list_options_from_query(req: &ApiRequest) -> ListOptions {
         then: req.query.get("then").filter(|s| !s.is_empty()).cloned(),
         limit,
         offset,
-        unfiled: req.query.get("unfiled").is_some_and(|v| v == "1" || v == "true"),
+            unfiled: req
+                .query
+                .get("unfiled")
+                .is_some_and(|v| v == "1" || v == "true"),
         publications: req
             .query
             .get("publications")
             .is_some_and(|v| v == "1" || v == "true"),
-        trash: req.query.get("trash").is_some_and(|v| v == "1" || v == "true"),
+            trash: req
+                .query
+                .get("trash")
+                .is_some_and(|v| v == "1" || v == "true"),
         fields: parse_csv_query(req, "fields"),
         include: parse_csv_query(req, "include"),
         extra_filter: None,
@@ -1752,10 +1814,7 @@ fn handle_items_index(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
                 .items
                 .into_iter()
                 .filter(|it| {
-                    !matches!(
-                        it.item_type.as_str(),
-                        "attachment" | "note" | "annotation"
-                    )
+                        !matches!(it.item_type.as_str(), "attachment" | "note" | "annotation")
                 })
                 .map(|it| {
                     let doi = it
@@ -1791,12 +1850,19 @@ fn handle_items_index(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
 fn query_single_text(db: &dyn SqlBackend, sql: &str) -> Option<String> {
     db.query_rows(sql, &[])
         .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.get_str("value")).map(str::to_owned))
+            .and_then(|rows| {
+                rows.first()
+                    .and_then(|r| r.get_str("value"))
+                    .map(str::to_owned)
+            })
         .filter(|s| !s.trim().is_empty())
 }
 
 fn detect_user_id_from_db(db: &dyn SqlBackend) -> Option<String> {
-    if let Some(linked) = query_single_text(db, "SELECT value FROM sync_state WHERE name = 'web_user_id'") {
+        if let Some(linked) = query_single_text(
+            db,
+            "SELECT value FROM sync_state WHERE name = 'web_user_id'",
+        ) {
         let trimmed = linked.trim();
         if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             return Some(trimmed.to_owned());
@@ -1830,13 +1896,23 @@ fn detect_user_id_from_db(db: &dyn SqlBackend) -> Option<String> {
         .map(|(uid, _)| uid)
 }
 
-fn handle_get_library(db: &dyn SqlBackend, db_path: Option<&str>, req: &ApiRequest) -> ApiResponse {
-    let include_count = match req.query.get("count").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    fn handle_get_library(
+        db: &dyn SqlBackend,
+        db_path: Option<&str>,
+        req: &ApiRequest,
+    ) -> ApiResponse {
+        let include_count = match req
+            .query
+            .get("count")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
         Some("0" | "false" | "no") => false,
         _ => true,
     };
     let effective_path = db_path.filter(|p| !p.trim().is_empty() && *p != ":memory:");
-    let library_key = query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
+        let library_key =
+            query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
     let user_id = detect_user_id_from_db(db);
 
     let mut payload = Map::new();
@@ -1923,7 +1999,11 @@ fn parse_zotero_uri(uri: &str) -> Option<(String, String)> {
     Some((scope.to_owned(), key.to_owned()))
 }
 
-fn identity_aliases(uri: &str, library_key: Option<&str>, user_id: Option<&str>) -> Vec<String> {
+    fn identity_aliases(
+        uri: &str,
+        library_key: Option<&str>,
+        user_id: Option<&str>,
+    ) -> Vec<String> {
     let Some((scope, key)) = parse_zotero_uri(uri) else {
         return Vec::new();
     };
@@ -1965,13 +2045,16 @@ fn handle_items_by_uri(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
     let body: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
-        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+            Err(e) => {
+                return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") }));
+            }
     };
     let Some(uris) = body.get("uris").and_then(Value::as_array) else {
         return json_resp(200, &json!({}));
     };
 
-    let library_key = query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
+        let library_key =
+            query_single_text(db, "SELECT value FROM meta WHERE name = 'library_key'");
     let explicit_uid = body
         .get("userId")
         .and_then(Value::as_str)
@@ -2023,7 +2106,9 @@ fn handle_searches_run(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
     let body: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
-        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+            Err(e) => {
+                return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") }));
+            }
     };
     let Some(obj) = body.as_object() else {
         return json_resp(400, &json!({ "error": "body must be an object" }));
@@ -2118,7 +2203,11 @@ fn handle_files_settings(db_path: Option<&str>) -> ApiResponse {
 
 fn handle_websync_status(db: &dyn SqlBackend) -> ApiResponse {
     let user_id = detect_user_id_from_db(db);
-    let key_set = query_single_text(db, "SELECT value FROM sync_state WHERE name = 'web_api_key'").is_some();
+        let key_set = query_single_text(
+            db,
+            "SELECT value FROM sync_state WHERE name = 'web_api_key'",
+        )
+        .is_some();
     let account = match user_id.as_deref().and_then(|u| u.parse::<i64>().ok()) {
         Some(uid) => json!({ "keySet": key_set, "userId": uid }),
         None => json!({ "keySet": key_set }),
@@ -2210,7 +2299,10 @@ fn is_valid_locale_tag(lang: &str) -> bool {
 
 fn xml_resp(status: u16, xml: String) -> ApiResponse {
     let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_owned(), "application/xml; charset=utf-8".to_owned());
+        headers.insert(
+            "content-type".to_owned(),
+            "application/xml; charset=utf-8".to_owned(),
+        );
     ApiResponse {
         status,
         headers,
@@ -2220,7 +2312,10 @@ fn xml_resp(status: u16, xml: String) -> ApiResponse {
 
 fn handle_cite_style_xml(style_id: &str, req: &ApiRequest) -> ApiResponse {
     if !is_valid_style_id(style_id) {
-        return json_resp(400, &json!({ "error": format!("invalid style id: {style_id}") }));
+            return json_resp(
+                400,
+                &json!({ "error": format!("invalid style id: {style_id}") }),
+            );
     }
     // The same XML the citation engines use (user folders first, then the bundled official
     // styles), so a formatter in the add-in matches Zinc's own output.
@@ -2324,7 +2419,10 @@ fn format_display_author_initials(display: &str) -> String {
     format!("{family} {initials}").trim().to_owned()
 }
 
-fn oa_work_to_reference_detail(w: &Value, fallback_doi: Option<&str>) -> Option<Map<String, Value>> {
+    fn oa_work_to_reference_detail(
+        w: &Value,
+        fallback_doi: Option<&str>,
+    ) -> Option<Map<String, Value>> {
     let obj = w.as_object()?;
     let doi = obj
         .get("doi")
@@ -2411,7 +2509,11 @@ fn oa_work_to_reference_detail(w: &Value, fallback_doi: Option<&str>) -> Option<
     if let Some(r) = obj.get("referenced_works_count").and_then(Value::as_i64) {
         out.insert("referenceCount".to_owned(), json!(r));
     }
-    if let Some(ty) = obj.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(ty) = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
         out.insert("type".to_owned(), Value::String(ty.to_owned()));
     }
     Some(out)
@@ -2486,7 +2588,10 @@ fn crossref_work_to_reference_detail(msg: &Value, doi: &str) -> Option<Map<Strin
     let mut out = Map::new();
     out.insert("index".to_owned(), json!(0));
     out.insert("doi".to_owned(), Value::String(doi.to_owned()));
-    out.insert("url".to_owned(), Value::String(format!("https://doi.org/{doi}")));
+        out.insert(
+            "url".to_owned(),
+            Value::String(format!("https://doi.org/{doi}")),
+        );
     if let Some(t) = title {
         out.insert("title".to_owned(), Value::String(t));
     }
@@ -2508,7 +2613,11 @@ fn crossref_work_to_reference_detail(msg: &Value, doi: &str) -> Option<Map<Strin
     if let Some(r) = obj.get("references-count").and_then(Value::as_i64) {
         out.insert("referenceCount".to_owned(), json!(r));
     }
-    if let Some(ty) = obj.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(ty) = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
         out.insert("type".to_owned(), Value::String(ty.to_owned()));
     }
     Some(out)
@@ -2631,7 +2740,10 @@ fn handle_references_lookup_with_offline(
 
     let Some(mut found) = detail else {
         return if let Some(err) = network_error {
-            json_resp(503, &json!({ "error": format!("upstream lookup failed: {err}") }))
+                json_resp(
+                    503,
+                    &json!({ "error": format!("upstream lookup failed: {err}") }),
+                )
         } else {
             json_resp(404, &json!({ "error": "reference not found" }))
         };
@@ -2710,7 +2822,9 @@ fn handle_post_ui_selection(
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
     let body: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
-        Err(e) => return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") })),
+            Err(e) => {
+                return json_resp(400, &json!({ "error": format!("invalid JSON body: {e}") }));
+            }
     };
     match ui_selection.apply_http_selection(&body) {
         Ok(snap) => json_resp(
@@ -2899,7 +3013,10 @@ fn handle_ui_reveal(
 
 fn json_resp<T: Serialize>(status: u16, value: &T) -> ApiResponse {
     let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_owned(), "application/json; charset=utf-8".to_owned());
+        headers.insert(
+            "content-type".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        );
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     ApiResponse {
         status,
@@ -3037,7 +3154,12 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
     let mime = mime_type_for_path(&canon);
     let bytes = match std::fs::read(&canon) {
         Ok(b) => b,
-        Err(e) => return json_resp(500, &json!({ "error": format!("failed to read snapshot: {e}") })),
+            Err(e) => {
+                return json_resp(
+                    500,
+                    &json!({ "error": format!("failed to read snapshot: {e}") }),
+                );
+            }
     };
 
     if mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") {
@@ -3149,7 +3271,10 @@ fn handle_reader_asset(req: &ApiRequest) -> ApiResponse {
     };
 
     if !canon_target.starts_with(&canon_base) {
-        return json_resp(403, &json!({ "error": "asset path escapes base directory" }));
+            return json_resp(
+                403,
+                &json!({ "error": "asset path escapes base directory" }),
+            );
     }
 
     let meta = match std::fs::metadata(&canon_target) {
@@ -3163,7 +3288,10 @@ fn handle_reader_asset(req: &ApiRequest) -> ApiResponse {
     let mime = mime_type_for_path(&canon_target);
     match std::fs::read(&canon_target) {
         Ok(bytes) => binary_resp(200, mime, bytes),
-        Err(e) => json_resp(500, &json!({ "error": format!("failed to read asset: {e}") })),
+            Err(e) => json_resp(
+                500,
+                &json!({ "error": format!("failed to read asset: {e}") }),
+            ),
     }
 }
 
@@ -3188,7 +3316,12 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
 
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) => return json_resp(500, &json!({ "error": format!("failed to read EPUB: {e}") })),
+            Err(e) => {
+                return json_resp(
+                    500,
+                    &json!({ "error": format!("failed to read EPUB: {e}") }),
+                );
+            }
     };
 
     let limits = zn_sync::websync::zip::ZipLimits {
@@ -3243,7 +3376,8 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
         .unwrap_or("Book")
         .to_owned();
 
-    let html = render_epub_quiet_paper_html(&by_name, &lower_index, &epub_path_str, &fallback_title);
+        let html =
+            render_epub_quiet_paper_html(&by_name, &lower_index, &epub_path_str, &fallback_title);
     binary_resp(200, "text/html; charset=utf-8", html.into_bytes())
 }
 
@@ -3359,7 +3493,9 @@ fn render_epub_quiet_paper_html(
 
             let mut manifest: HashMap<String, String> = HashMap::new();
             for attrs in find_xml_tag_attrs(&opf_xml, "item") {
-                if let (Some(id), Some(href)) = (get_attr(&attrs, "id"), get_attr(&attrs, "href")) {
+                    if let (Some(id), Some(href)) =
+                        (get_attr(&attrs, "id"), get_attr(&attrs, "href"))
+                    {
                     if let Some(resolved) = resolve_zip_relative(opf_dir, &href) {
                         manifest.insert(id, resolved);
                     }
@@ -3706,7 +3842,10 @@ fn is_external_or_special_url(raw: &str) -> bool {
 }
 
 /// Rewrites relative `src="..."` and `href="..."` attribute values inside HTML using `rewrite_fn`.
-fn rewrite_html_relative_urls(html: &str, rewrite_fn: impl Fn(&str) -> Option<String>) -> String {
+    fn rewrite_html_relative_urls(
+        html: &str,
+        rewrite_fn: impl Fn(&str) -> Option<String>,
+    ) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
     let mut i = 0;
@@ -3882,10 +4021,8 @@ mod reader_tests {
 
     #[test]
     fn serves_temp_html_snapshot_and_sibling_assets_and_blocks_traversal() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zn-reader-snapshot-test-{}",
-            std::process::id()
-        ));
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("zn-reader-snapshot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -4179,7 +4316,9 @@ mod reader_tests {
             .read_to_string()
             .expect("list body");
         let list_json: Value = serde_json::from_str(&list_body).expect("list json");
-        let tools = list_json["result"]["tools"].as_array().expect("tools array");
+            let tools = list_json["result"]["tools"]
+                .as_array()
+                .expect("tools array");
         assert!(
             !tools.iter().any(|t| t["name"] == "mcp-tools__count_tagged"),
             "plugin tool should disappear after clearing bridge"

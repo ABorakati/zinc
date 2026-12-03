@@ -1909,6 +1909,22 @@ pub fn render_attachments_section(
                     })),
                 );
 
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.state.read(cx).can_find_pdf_via_library(&parent_key) {
+                let key = parent_key.clone();
+                toolbar = toolbar.child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-library-pdf",
+                        "shield",
+                        "Find PDF via library sign-in",
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| s.find_pdf_via_library(&key, cx));
+                    })),
+                );
+            }
+
             let is_retrievable_pdf = is_standalone_att
                 && view
                     .state

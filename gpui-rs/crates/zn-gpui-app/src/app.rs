@@ -371,29 +371,41 @@ impl ZincApp {
             _ => None,
         };
 
-        // Sync embedded WebTabViews (HTML snapshots & EPUBs) for open web tabs.
+        // Sync embedded views for saved pages, e-books and library sign-in.
         let mut open_web_ids: HashSet<String> = HashSet::new();
         for tab in &tabs {
-            if is_web_tab_content_type(&tab.content_type, tab.file_path.as_deref()) {
-                open_web_ids.insert(tab.id.clone());
-                if !self.web_views.contains_key(&tab.id) {
-                    let kind = if is_epub_attachment(&tab.content_type, tab.file_path.as_deref()) {
-                        WebTabKind::Epub {
-                            title: tab.title.clone(),
-                            file_path: tab.file_path.clone().unwrap_or_default(),
-                        }
-                    } else {
-                        WebTabKind::Snapshot {
-                            title: tab.title.clone(),
-                            file_path: tab.file_path.clone(),
-                            url: None,
-                        }
-                    };
-                    let id = tab.id.clone();
-                    let st = state.clone();
-                    let wv = cx.new(|cx| WebTabView::new(id, kind, connector_port, st, cx));
-                    self.web_views.insert(tab.id.clone(), wv);
-                }
+            #[cfg(not(target_arch = "wasm32"))]
+            let sign_in_url = state.read(cx).institutional_sign_in_url(&tab.id);
+            #[cfg(target_arch = "wasm32")]
+            let sign_in_url: Option<&str> = None;
+            if sign_in_url.is_none()
+                && !is_web_tab_content_type(&tab.content_type, tab.file_path.as_deref())
+            {
+                continue;
+            }
+            open_web_ids.insert(tab.id.clone());
+            if !self.web_views.contains_key(&tab.id) {
+                let kind = if let Some(url) = sign_in_url {
+                    WebTabKind::InstitutionalSignIn {
+                        title: tab.title.clone(),
+                        url: url.to_owned(),
+                    }
+                } else if is_epub_attachment(&tab.content_type, tab.file_path.as_deref()) {
+                    WebTabKind::Epub {
+                        title: tab.title.clone(),
+                        file_path: tab.file_path.clone().unwrap_or_default(),
+                    }
+                } else {
+                    WebTabKind::Snapshot {
+                        title: tab.title.clone(),
+                        file_path: tab.file_path.clone(),
+                        url: None,
+                    }
+                };
+                let id = tab.id.clone();
+                let st = state.clone();
+                let wv = cx.new(|cx| WebTabView::new(id, kind, connector_port, st, cx));
+                self.web_views.insert(tab.id.clone(), wv);
             }
         }
         self.web_views.retain(|k, _| open_web_ids.contains(k));

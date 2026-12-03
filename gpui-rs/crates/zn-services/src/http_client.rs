@@ -69,8 +69,9 @@ impl UreqHttpBackend {
 #[cfg(not(target_arch = "wasm32"))]
 impl HttpBackend for UreqHttpBackend {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
-        let method = Method::from_bytes(req.method.as_bytes())
-            .map_err(|e| CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method)))?;
+        let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
+            CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
+        })?;
 
         let mut builder = HttpCrateRequest::builder().method(method).uri(req.url.as_str());
         let mut has_ua = false;

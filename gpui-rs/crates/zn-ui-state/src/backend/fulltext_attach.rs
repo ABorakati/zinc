@@ -1,4 +1,4 @@
-//! Find and store open-access PDFs as children of library items.
+//! Find and store open-access or library-access PDFs as children of library items.
 
 use gpui::Context;
 
@@ -34,21 +34,29 @@ impl AppState {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::FullTextPdfFinder;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use native::InstitutionalPdfState;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
     use gpui::{AsyncApp, Context, WeakEntity};
     use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlRow, SqlValue};
     use zn_connector::connector::attachments::{StoreOpts, store_web_attachment_with};
+    use zn_connector::references::ids::normalize_doi;
     use zn_db::db::items::get_item_detail;
     use zn_db::db::libraries::get_library;
     use zn_db::files::storage::{FilesConfig, NativeFs, storage_view_with};
+    use zn_services::fulltext_finder::{
+        InstitutionalPdf, find_institutional_pdf, institutional_landing_url, institutional_pdf_url,
+        resolve_doi_landing,
+    };
+    use zn_services::proxies::ProxyConfig;
     use zn_services::{FullTextMatch, UreqHttpBackend, find_open_access_pdf_with};
 
-    use crate::types::ToastKind;
+    use crate::types::{ActiveTab, ReaderTabInfo, ToastKind};
 
     use super::AppState;
 
@@ -59,7 +67,40 @@ mod native {
 
     const PDF_MIME: &str = "application/pdf";
     const ALREADY_ATTACHED: &str = "This item already has a PDF attachment";
+    const NEEDS_SIGN_IN: &str = "Library sign-in required";
+    const SIGN_IN_HINT: &str = "Choose “Find PDF via library sign-in” from the item menu.";
     type AttachError = (&'static str, ToastKind);
+
+    #[derive(Default)]
+    pub(in crate::backend) struct InstitutionalPdfState {
+        /// Keep discovered publisher pages for DOI-only items that need a sign-in.
+        publisher_pages: HashMap<String, String>,
+        tab_urls: HashMap<String, String>,
+        next_tab: u64,
+    }
+
+    impl InstitutionalPdfState {
+        pub(in crate::backend) fn remove_tab(&mut self, id: &str) {
+            self.tab_urls.remove(id);
+        }
+
+        fn parent_for_tab<'a>(&self, tabs: &'a [ReaderTabInfo], id: &str) -> Option<&'a str> {
+            if !self.tab_urls.contains_key(id) {
+                return None;
+            }
+            tabs.iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.item_key.as_str())
+        }
+    }
+
+    enum PdfLookup {
+        Found {
+            public_url: Option<String>,
+            bytes: Vec<u8>,
+        },
+        NeedsSignIn(Option<String>),
+    }
 
     // Read the actual parent's permissions and children. Repeat after the download because
     // another action can add a PDF, move the item, or remove access while we wait.
@@ -99,29 +140,72 @@ mod native {
         Ok((parent.get_i64("has_pdf") == Some(0)).then_some(parent))
     }
 
-    fn download_pdf(
+    fn lookup_pdf(
         http: &UreqHttpBackend,
         finder: Option<&FullTextPdfFinder>,
+        proxy: &ProxyConfig,
         item: &SqlRow,
-    ) -> Result<(String, Vec<u8>), AttachError> {
+    ) -> Result<PdfLookup, AttachError> {
         let doi = item.get_str("doi");
         let title = item.get_str("title").unwrap_or("");
         let url = item.get_str("url");
         let found = match finder {
             Some(find) => find(doi, title, url),
             None => find_open_access_pdf_with(http, doi, title, url),
+        };
+        let open_access = match &found {
+            Ok(m) => m
+                .pdf_url
+                .as_deref()
+                .filter(|url| is_http_url(url))
+                .ok_or(("No open-access PDF found", ToastKind::Info))
+                .and_then(|url| download_open_pdf(http, url)),
+            Err(_) => Err(("Could not look up an open-access PDF", ToastKind::Error)),
+        };
+        let issue = match open_access {
+            Ok(pdf) => return Ok(pdf),
+            Err(issue) => issue,
+        };
+        if !proxy.enabled || proxy.proxies.is_empty() {
+            return Err(issue);
         }
-        .map_err(|_| ("Could not look up an open-access PDF", ToastKind::Error))?;
-        let url = found
-            .pdf_url
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-            .ok_or(("No open-access PDF found", ToastKind::Info))?;
+        let mut landing = found.ok().and_then(|m| m.landing_url);
+        let mut proxied = institutional_landing_url(proxy, doi, url, landing.as_deref());
+        // A DOI-only item can have a publisher rule even when the DOI resolver has none.
+        if proxied.is_none()
+            && finder.is_none()
+            && let Some(page) = doi.and_then(resolve_doi_landing)
+        {
+            proxied = institutional_landing_url(proxy, doi, url, Some(&page));
+            landing = Some(page);
+        }
+        let Some(proxied) = proxied else {
+            return Err(issue);
+        };
+        match find_institutional_pdf(proxy, &proxied) {
+            Ok(InstitutionalPdf::Found { bytes }) => Ok(PdfLookup::Found {
+                public_url: None,
+                bytes,
+            }),
+            Ok(InstitutionalPdf::NeedsSignIn) => Ok(PdfLookup::NeedsSignIn(landing)),
+            Ok(InstitutionalPdf::NotFound) => Err(issue),
+            Err(_) => Err((
+                "Could not check for a PDF through your library",
+                ToastKind::Error,
+            )),
+        }
+    }
 
+    fn is_http_url(url: &str) -> bool {
+        url.starts_with("https://") || url.starts_with("http://")
+    }
+
+    fn download_open_pdf(http: &UreqHttpBackend, url: &str) -> Result<PdfLookup, AttachError> {
         // The web client enforces its 64 MiB response limit while reading the body.
         let response = http
             .send(HttpRequest {
                 method: "GET".to_owned(),
-                url: url.clone(),
+                url: url.to_owned(),
                 headers: BTreeMap::from([("Accept".to_owned(), PDF_MIME.to_owned())]),
                 body: None,
                 timeout_ms: None,
@@ -133,19 +217,141 @@ mod native {
         if !response.body.starts_with(b"%PDF-") {
             return Err(("The downloaded file is not a PDF", ToastKind::Error));
         }
-        Ok((url, response.body))
+        Ok(PdfLookup::Found {
+            public_url: Some(url.to_owned()),
+            bytes: response.body,
+        })
     }
 
     impl AppState {
+        fn proxied_item_page(&self, key: &str, item: &SqlRow) -> Option<String> {
+            institutional_landing_url(
+                self.proxy_config(),
+                item.get_str("doi"),
+                item.get_str("url"),
+                self.institutional_pdf
+                    .publisher_pages
+                    .get(key)
+                    .map(String::as_str),
+            )
+        }
+
+        pub fn can_find_pdf_via_library(&self, key: &str) -> bool {
+            let config = self.proxy_config();
+            config.enabled
+                && !config.proxies.is_empty()
+                && inspect_parent(&*self.db, key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|item| self.proxied_item_page(key, &item).is_some())
+        }
+
+        pub fn find_pdf_via_library(&mut self, key: &str, cx: &mut Context<Self>) {
+            let parent = match inspect_parent(&*self.db, key) {
+                Ok(Some(parent)) => parent,
+                Ok(None) => {
+                    self.toast(ALREADY_ATTACHED, None, ToastKind::Info, cx);
+                    return;
+                }
+                Err((issue, kind)) => {
+                    self.toast(issue, None, kind, cx);
+                    return;
+                }
+            };
+            let Some(url) = self.proxied_item_page(key, &parent) else {
+                self.toast("No library proxy for this item", None, ToastKind::Info, cx);
+                return;
+            };
+            if let Some(tab) = self.reader_tabs.iter().find(|tab| {
+                tab.item_key == key && self.institutional_pdf.tab_urls.contains_key(&tab.id)
+            }) {
+                self.active_tab = ActiveTab::Reader(tab.id.clone());
+                cx.notify();
+                return;
+            }
+            self.institutional_pdf.next_tab += 1;
+            let id = format!("library-pdf:{}", self.institutional_pdf.next_tab);
+            self.institutional_pdf.tab_urls.insert(id.clone(), url);
+            self.reader_tabs.push(ReaderTabInfo {
+                id: id.clone(),
+                item_key: key.to_owned(),
+                title: parent
+                    .get_str("title")
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or("Library sign-in")
+                    .to_owned(),
+                file_path: None,
+                content_type: String::new(),
+            });
+            self.active_tab = ActiveTab::Reader(id);
+            cx.notify();
+        }
+
+        pub fn institutional_sign_in_url(&self, tab_id: &str) -> Option<&str> {
+            self.institutional_pdf
+                .tab_urls
+                .get(tab_id)
+                .map(String::as_str)
+        }
+
+        pub fn institutional_pdf_url(&self, url: &str) -> Option<String> {
+            institutional_pdf_url(self.proxy_config(), url)
+        }
+
+        pub fn finish_institutional_pdf(
+            &mut self,
+            tab_id: &str,
+            _url: &str,
+            bytes: &[u8],
+            cx: &mut Context<Self>,
+        ) {
+            let Some(key) = self
+                .institutional_pdf
+                .parent_for_tab(&self.reader_tabs, tab_id)
+            else {
+                return;
+            };
+            let key = key.to_owned();
+            match self.store_fulltext_pdf(&key, None, bytes) {
+                Ok(true) => {
+                    self.reload_items_sync();
+                    self.load_selected_detail_sync();
+                    self.close_reader_tab(tab_id, cx);
+                    self.toast("PDF added", None, ToastKind::Success, cx);
+                }
+                Ok(false) => {
+                    self.close_reader_tab(tab_id, cx);
+                    self.toast(ALREADY_ATTACHED, None, ToastKind::Info, cx);
+                }
+                Err((issue, kind)) => self.toast(issue, None, kind, cx),
+            }
+        }
+
         fn store_fulltext_pdf(
             &mut self,
             parent_key: &str,
-            url: &str,
+            public_url: Option<&str>,
             bytes: &[u8],
         ) -> Result<bool, AttachError> {
-            if inspect_parent(&*self.db, parent_key)?.is_none() {
+            let Some(parent) = inspect_parent(&*self.db, parent_key)? else {
                 return Ok(false);
+            };
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(("The downloaded file is not a PDF", ToastKind::Error));
             }
+            // Do not record a proxy or signed download URL in a library that may sync.
+            let doi_url;
+            let url = match public_url.or_else(|| parent.get_str("url").filter(|u| is_http_url(u)))
+            {
+                Some(url) => url,
+                None => {
+                    doi_url = parent
+                        .get_str("doi")
+                        .and_then(normalize_doi)
+                        .map(|doi| format!("https://doi.org/{doi}"));
+                    doi_url.as_deref().unwrap_or_default()
+                }
+            };
 
             let db_file = Some(self.db_path.as_str());
             // Keep downloaded PDFs in the library's own storage, not in a linked folder.
@@ -170,6 +376,7 @@ mod native {
                 None,
             )
             .map_err(|_| ("Could not save the PDF in this library", ToastKind::Error))?;
+            self.institutional_pdf.publisher_pages.remove(parent_key);
             self.services.acknowledge_db_self_write();
             if let Some(children) = self.item_children.get_mut(parent_key)
                 && let Ok(Some(detail)) = get_item_detail(&*self.db, parent_key)
@@ -189,11 +396,13 @@ mod native {
                 cx.notify();
             }
             let finder = self.fulltext_pdf_finder.clone();
+            let proxy = Arc::new(self.proxy_config().clone());
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let http = UreqHttpBackend::web();
                 let total = keys.len();
                 let mut added = 0;
                 let mut first_issue = None;
+                let mut needs_sign_in = false;
                 for key in keys {
                     let Ok(parent) = this.update(cx, |st, _| inspect_parent(&*st.db, &key)) else {
                         return;
@@ -202,18 +411,30 @@ mod native {
                         Ok(Some(parent)) => {
                             let http = http.clone();
                             let finder = finder.clone();
+                            let proxy = Arc::clone(&proxy);
                             let downloaded = cx
                                 .background_executor()
-                                .spawn(async move { download_pdf(&http, finder.as_ref(), &parent) })
+                                .spawn(async move {
+                                    lookup_pdf(&http, finder.as_ref(), &proxy, &parent)
+                                })
                                 .await;
                             match downloaded {
-                                Ok((url, bytes)) => {
+                                Ok(PdfLookup::Found { public_url, bytes }) => {
                                     let Ok(saved) = this.update(cx, |st, _| {
-                                        st.store_fulltext_pdf(&key, &url, &bytes)
+                                        st.store_fulltext_pdf(&key, public_url.as_deref(), &bytes)
                                     }) else {
                                         return;
                                     };
                                     saved
+                                }
+                                Ok(PdfLookup::NeedsSignIn(landing)) => {
+                                    needs_sign_in = true;
+                                    if let Some(page) = landing {
+                                        let _ = this.update(cx, |st, _| {
+                                            st.institutional_pdf.publisher_pages.insert(key, page);
+                                        });
+                                    }
+                                    continue;
                                 }
                                 Err(err) => Err(err),
                             }
@@ -236,27 +457,76 @@ mod native {
                     if added > 0 {
                         st.reload_items_sync();
                         st.load_selected_detail_sync();
+                    }
+                    if added > 0 || needs_sign_in {
                         cx.notify();
                     }
                     if show_toast {
-                        let (issue, kind) =
-                            first_issue.unwrap_or(("No items selected", ToastKind::Info));
+                        let (issue, kind) = if needs_sign_in {
+                            (NEEDS_SIGN_IN, ToastKind::Info)
+                        } else {
+                            first_issue.unwrap_or(("No items selected", ToastKind::Info))
+                        };
                         if total > 1 {
                             st.toast(
                                 format!("Added PDFs to {added} of {total} items"),
-                                (added < total).then(|| issue.to_owned()),
+                                (added < total).then(|| {
+                                    if needs_sign_in {
+                                        format!("{NEEDS_SIGN_IN}. {SIGN_IN_HINT}")
+                                    } else {
+                                        issue.to_owned()
+                                    }
+                                }),
                                 if added > 0 { ToastKind::Success } else { kind },
                                 cx,
                             );
                         } else if added == 1 {
                             st.toast("PDF added", None, ToastKind::Success, cx);
                         } else {
-                            st.toast(issue, None, kind, cx);
+                            st.toast(
+                                issue,
+                                needs_sign_in.then(|| SIGN_IN_HINT.to_owned()),
+                                kind,
+                                cx,
+                            );
                         }
                     }
                 });
             })
             .detach();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn download_targets_only_its_open_sign_in_tab() {
+            let mut state = InstitutionalPdfState::default();
+            let tab = |id: &str, item_key: &str| ReaderTabInfo {
+                id: id.into(),
+                item_key: item_key.into(),
+                title: String::new(),
+                file_path: None,
+                content_type: String::new(),
+            };
+            let tabs = [
+                tab("reader", "OTHER"),
+                tab("sign-in-1", "ONE"),
+                tab("sign-in-2", "TWO"),
+            ];
+            for id in ["sign-in-1", "sign-in-2", "not-open"] {
+                state
+                    .tab_urls
+                    .insert(id.into(), "https://example.org/".into());
+            }
+            assert_eq!(state.parent_for_tab(&tabs, "sign-in-2"), Some("TWO"));
+            assert_eq!(state.parent_for_tab(&tabs, "sign-in-1"), Some("ONE"));
+            assert_eq!(state.parent_for_tab(&tabs, "reader"), None);
+            assert_eq!(state.parent_for_tab(&tabs, "not-open"), None);
+            state.remove_tab("sign-in-1");
+            assert_eq!(state.parent_for_tab(&tabs, "sign-in-1"), None);
         }
     }
 }

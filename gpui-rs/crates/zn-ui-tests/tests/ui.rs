@@ -13,6 +13,7 @@ mod creator_editing;
 mod drop_files;
 mod end_to_end_workflows;
 mod fulltext_attach;
+mod fulltext_proxy;
 mod grouped_list_full_library;
 mod item_pane_header;
 mod item_pane_sections;

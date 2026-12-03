@@ -2,6 +2,8 @@
 //! library sign-in.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod capture;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host;
 mod image_viewer;
 
@@ -27,6 +29,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_ui_state::AppState;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_state::ToastKind;
 use zn_ui_theme::bidi::{auto_bidi, safe_truncate_chars};
 use zn_ui_theme::platform::open_external_url;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,7 +38,15 @@ use zn_ui_theme::{icon_button, v_divider, with_alpha};
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, card_surface, icon};
 
 #[cfg(not(target_arch = "wasm32"))]
+use crate::capture::{CaptureEvent, CaptureJob, Flow, MAX_PDF_BYTES, read_pdf};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::host::NativeWebViewHost;
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
+
+/// How often the sign-in tab collects what its native view reported.
+#[cfg(not(target_arch = "wasm32"))]
+const CAPTURE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Returns `true` if an attachment should open in an embedded web tab (HTML snapshot or EPUB)
 /// rather than the native PDF reader.
@@ -217,6 +229,9 @@ pub struct WebTabView {
     state: Entity<AppState>,
     #[cfg(not(target_arch = "wasm32"))]
     host: Rc<RefCell<NativeWebViewHost>>,
+    /// Progress of saving the publisher's PDF (library sign-in tabs only).
+    #[cfg(not(target_arch = "wasm32"))]
+    capture_flow: Flow,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     active: bool,
     overlay_open: bool,
@@ -242,6 +257,11 @@ impl WebTabView {
             tab_id.clone(),
             target_url.clone(),
         )));
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(kind, WebTabKind::InstitutionalSignIn { .. }) {
+            host.borrow_mut().enable_institutional_capture();
+            Self::spawn_capture_poll(state.clone(), tab_id.clone(), cx);
+        }
 
         let state_subscription = cx.observe(&state, |this, state_entity, cx| {
             let st = state_entity.read(cx);
@@ -268,6 +288,8 @@ impl WebTabView {
             state,
             #[cfg(not(target_arch = "wasm32"))]
             host,
+            #[cfg(not(target_arch = "wasm32"))]
+            capture_flow: Flow::default(),
             active: true,
             overlay_open,
             _state_subscription: state_subscription,
@@ -325,6 +347,106 @@ impl WebTabView {
             let visible = self.desired_visible();
             self.host.borrow_mut().set_visible(visible);
         }
+    }
+
+    /// Collect what the sign-in tab's native view reported (callbacks cannot touch GPUI), fetch
+    /// the page's PDF when it offers one, and return the work to run outside this update.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_capture(&mut self, cx: &mut Context<Self>) -> Vec<CaptureJob> {
+        let mut jobs = Vec::new();
+        let events = self.host.borrow().take_capture_events();
+        for event in events {
+            match event {
+                CaptureEvent::PageLoaded => {
+                    let page = self.host.borrow().current_url();
+                    self.capture_flow.page_loaded(page.as_deref());
+                    self.host.borrow().find_pdf_link();
+                }
+                CaptureEvent::Link { page, link } => {
+                    // The tab moved on while the page was being asked: that answer is stale.
+                    if page != self.host.borrow().current_url() {
+                        continue;
+                    }
+                    let page = page.unwrap_or_default();
+                    let manual = std::mem::take(&mut self.capture_flow.manual);
+                    // The app checks the link and rewrites it for the library proxy.
+                    let target = link.and_then(|l| self.state.read(cx).institutional_pdf_url(&l));
+                    match target {
+                        Some(target) => {
+                            if self.capture_flow.should_request(&target, &page) {
+                                self.host.borrow().open_pdf_target(&target);
+                            }
+                        }
+                        None if manual => jobs.push(CaptureJob::Toast(
+                            "This page has no PDF link. Open the article, then try again.",
+                            ToastKind::Info,
+                        )),
+                        None => {}
+                    }
+                }
+                CaptureEvent::Downloaded { url, path } => {
+                    if self.capture_flow.saving {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        self.capture_flow.saving = true;
+                        jobs.push(CaptureJob::Save { url, path });
+                    }
+                }
+                CaptureEvent::DownloadFailed => jobs.push(CaptureJob::Toast(
+                    "The download didn't finish. Try again.",
+                    ToastKind::Error,
+                )),
+            }
+        }
+        jobs
+    }
+
+    /// Run the page's PDF check again (the toolbar's Try again button).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retry_capture(&mut self, cx: &mut Context<Self>) {
+        self.capture_flow.retry();
+        if !self.host.borrow().find_pdf_link() {
+            self.state.update(cx, |st, cx| {
+                st.toast("Wait for the page to open, then try again.", None, ToastKind::Info, cx)
+            });
+        }
+    }
+
+    /// Poll the sign-in tab's native view for a finished download or a PDF link, until the tab closes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_capture_poll(state: Entity<AppState>, tab_id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(CAPTURE_POLL).await;
+                let Ok(jobs) = this.update(cx, |view, cx| view.poll_capture(cx)) else {
+                    return;
+                };
+                for job in jobs {
+                    match job {
+                        CaptureJob::Toast(title, kind) => {
+                            let _ = state.update(cx, |st, cx| st.toast(title, None, kind, cx));
+                        }
+                        CaptureJob::Save { url, path } => {
+                            let read = cx
+                                .background_executor()
+                                .spawn(async move { read_pdf(&path, MAX_PDF_BYTES) })
+                                .await;
+                            // The app picks the item from the open tab and ignores the address;
+                            // it still gets one without a query that could hold a signed token.
+                            let url = url.split(['?', '#']).next().unwrap_or_default();
+                            let _ = state.update(cx, |st, cx| match &read {
+                                Ok(bytes) => st.finish_institutional_pdf(&tab_id, url, bytes, cx),
+                                Err(message) => st.toast(*message, None, ToastKind::Error, cx),
+                            });
+                            if this.update(cx, |view, _| view.capture_flow.saving = false).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn title_and_subtitle(&self) -> (String, String, &'static str) {
@@ -429,6 +551,7 @@ impl Render for WebTabView {
         let tab_id = self.tab_id.clone();
         let display_title = auto_bidi(&safe_truncate_chars(&title, 72));
         let display_subtitle = safe_truncate_chars(&subtitle, 42);
+        let is_sign_in = matches!(self.kind, WebTabKind::InstitutionalSignIn { .. });
         let has_browser_url = external_browser_url(
             &self.kind,
             self.host.borrow().current_url().as_deref(),
@@ -606,6 +729,19 @@ impl Render for WebTabView {
                         })),
                     )
                     .child(v_divider(16., &theme))
+                    .children(is_sign_in.then(|| {
+                        button(
+                            SharedString::from(format!("web-find-pdf-{tab_id}")),
+                            "Try again",
+                            Some("download"),
+                            ButtonVariant::Outline,
+                            26.,
+                            &theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_capture(cx);
+                        }))
+                    }))
                     .child(
                         button(
                             SharedString::from(format!("web-open-browser-{tab_id}")),

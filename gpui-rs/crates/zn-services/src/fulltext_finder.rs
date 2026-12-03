@@ -7,12 +7,14 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zn_base::traits::{HttpBackend, HttpRequest};
+use zn_base::util::netguard::{ParsedUrl, is_private_host};
 use zn_connector::fulltext::scrape::{SniffKind, extract_pdf_candidates, sniff_pdf_or_html};
 use zn_connector::references::ids::normalize_doi;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::UreqHttpBackend;
 use crate::http_client::percent_encode;
+use crate::proxies::ProxyConfig;
 
 /// Default email sent to Unpaywall / OpenAlex polite pools when none is customized.
 const POLITE_EMAIL: &str = "zinc@zotero-next.local";
@@ -214,7 +216,7 @@ pub fn find_open_access_pdf_with(
         .clone()
         .or_else(|| norm_doi.as_ref().map(|d| format!("https://doi.org/{d}")));
 
-    if let Some(ref page_url) = target_url {
+    if let Some(page_url) = &target_url {
         if let Some(m) = fetch_and_scrape_landing(http, page_url) {
             return Ok(m);
         }
@@ -415,5 +417,482 @@ fn fetch_and_scrape_landing(http: &dyn HttpBackend, url: &str) -> Option<FullTex
         Some(matched)
     } else {
         None
+    }
+}
+
+// ============================================================================
+// Institutional (library proxy) full text
+// ============================================================================
+
+/// Outcome of fetching a PDF through the library proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstitutionalPdf {
+    /// A PDF came back (HTTP 200, body starts with `%PDF-`).
+    Found { bytes: Vec<u8> },
+    /// The proxy or publisher asked for a sign-in (HTTP 401/407, a sign-in address, or a login page).
+    NeedsSignIn,
+    /// The page loaded but no PDF could be found or downloaded.
+    NotFound,
+}
+
+/// PDF links followed from one landing page.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PDF_LINKS_TRIED: usize = 3;
+
+/// Host labels of sign-in services (`login.ezproxy.edu`, `idp.example.edu`).
+#[cfg(not(target_arch = "wasm32"))]
+const LOGIN_HOST_LABELS: &[&str] = &[
+    "login", "signin", "sso", "idp", "shibboleth", "wayf", "adfs", "openathens", "cas", "authn",
+];
+
+/// Whole path segments of sign-in pages (`/cas/login`, `/idp/profile/SAML2/...`).
+#[cfg(not(target_arch = "wasm32"))]
+const LOGIN_PATH_WORDS: &[&str] = &[
+    "login", "logon", "signin", "sign-in", "sso", "saml", "saml2", "shibboleth", "idp", "wayf",
+    "authenticate", "authn", "openathens", "adfs", "cas",
+];
+
+/// Parses `raw` as an http(s) URL without credentials, or returns `None`. A private or loopback
+/// host is accepted only for an address of the configured proxy itself (an administrator's
+/// choice, or a test server); any other address, including one a page links to, must be public.
+fn safe_http_url(config: &ProxyConfig, raw: &str) -> Option<ParsedUrl> {
+    let raw = raw.trim();
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = ParsedUrl::parse(raw).ok()?;
+    let ok = matches!(parsed.scheme.as_str(), "http" | "https")
+        && parsed.userinfo.is_none()
+        && !parsed.hostname.is_empty()
+        && (!is_private_host(&parsed.hostname) || config.from_proxy(raw).is_some());
+    ok.then_some(parsed)
+}
+
+/// True when the query carries a signature, so changing the host would break the link.
+fn looks_signed(url: &ParsedUrl) -> bool {
+    url.query.as_deref().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            key.starts_with("x-amz-")
+                || key.starts_with("x-goog-")
+                || matches!(key.as_str(), "signature" | "sig" | "hmac" | "hdnea" | "expires")
+        })
+    })
+}
+
+fn is_doi_resolver(url: &str) -> bool {
+    ParsedUrl::parse(url).is_ok_and(|u| {
+        let host = u.hostname.to_ascii_lowercase();
+        host == "doi.org" || host.ends_with(".doi.org")
+    })
+}
+
+/// Landing-page address to open through the library proxy.
+///
+/// Tries the item URL, then a landing page found by the open-access lookup, then the DOI
+/// resolver (`https://doi.org/<doi>`), and returns the first one a proxy rule covers (an
+/// already proxied address is returned as is). `None` when proxying is off or nothing
+/// qualifies. A DOI-only item needs a discovered landing page or a rule covering `doi.org`.
+pub fn institutional_landing_url(
+    config: &ProxyConfig,
+    doi: Option<&str>,
+    url: Option<&str>,
+    discovered_landing: Option<&str>,
+) -> Option<String> {
+    if !config.enabled {
+        return None;
+    }
+    let url = url.map(str::trim).filter(|u| !u.is_empty());
+    let (item, item_doi) = match url {
+        Some(u) if is_doi_resolver(u) => (None, Some(u)),
+        other => (other, None),
+    };
+    let doi_url = doi.and_then(normalize_doi).map(|d| {
+        let path: Vec<String> = d.split('/').map(percent_encode).collect();
+        format!("https://doi.org/{}", path.join("/"))
+    });
+    let candidates = [item, discovered_landing, item_doi, doi_url.as_deref()];
+    for candidate in candidates.into_iter().flatten() {
+        if safe_http_url(config, candidate).is_none() {
+            continue;
+        }
+        if config.from_proxy(candidate).is_some() {
+            return Some(candidate.trim().to_owned());
+        }
+        if let Some(proxied) = config.to_proxy(candidate) {
+            if safe_http_url(config, &proxied).is_some() {
+                return Some(proxied);
+            }
+        }
+    }
+    None
+}
+
+/// Address to fetch for a PDF link: an already proxied link stays, a link a proxy rule covers
+/// is proxied, and any other valid http(s) link (including a signed CDN link, whose host must
+/// not change) is returned as is. `None` for anything that is not a safe http(s) address.
+pub fn institutional_pdf_url(config: &ProxyConfig, url: &str) -> Option<String> {
+    let parsed = safe_http_url(config, url)?;
+    if !looks_signed(&parsed) {
+        if let Some(proxied) = config.to_proxy(url) {
+            if safe_http_url(config, &proxied).is_some() {
+                return Some(proxied);
+            }
+        }
+    }
+    Some(url.trim().to_owned())
+}
+
+/// True when `url` is on a sign-in service: a login host label or a login path segment.
+#[cfg(not(target_arch = "wasm32"))]
+fn url_looks_like_login(url: &str) -> bool {
+    let Ok(parsed) = ParsedUrl::parse(url) else {
+        return false;
+    };
+    let host = parsed.hostname.to_ascii_lowercase();
+    host.split('.').any(|label| LOGIN_HOST_LABELS.contains(&label))
+        || parsed.path.split('/').any(|segment| {
+            let lower = segment.to_ascii_lowercase();
+            let base = lower.split('.').next().unwrap_or("");
+            LOGIN_PATH_WORDS.contains(&base) || base.starts_with("login")
+        })
+}
+
+/// One fetched page with the address it finally came from.
+#[cfg(not(target_arch = "wasm32"))]
+struct Page {
+    final_url: String,
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum Step {
+    Done(InstitutionalPdf),
+    /// A landing page with PDF links, best first.
+    Links(Vec<String>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn classify(page: Page) -> Step {
+    if page.status == 200 && page.body.starts_with(b"%PDF-") {
+        return Step::Done(InstitutionalPdf::Found { bytes: page.body });
+    }
+    if matches!(page.status, 401 | 407) || url_looks_like_login(&page.final_url) {
+        return Step::Done(InstitutionalPdf::NeedsSignIn);
+    }
+    let sniff = sniff_pdf_or_html(&page.body, page.content_type.as_deref());
+    if sniff.is_html && (200..300).contains(&page.status) {
+        // Links first: an article page may mention "Institutional Login" and still link its PDF.
+        let html = String::from_utf8_lossy(&page.body);
+        let links = extract_pdf_from_html(&html, &page.final_url).candidates;
+        if !links.is_empty() {
+            return Step::Links(links);
+        }
+    }
+    Step::Done(if sniff.kind == SniffKind::Login {
+        InstitutionalPdf::NeedsSignIn
+    } else {
+        InstitutionalPdf::NotFound
+    })
+}
+
+/// Redirects followed per PDF download.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_REDIRECT_HOPS: usize = 8;
+
+/// GET `url` with a client that does not follow redirects, following them here instead so each
+/// `Location` is checked before it is requested. A hop to a sign-in address ends the chain
+/// as a sign-in (even on a local proxy, which [`safe_http_url`] allows only for proxied
+/// addresses); a hop to an unsafe address (a private address a page redirected to) is not
+/// requested and the chain ends with an empty page.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch(http: &UreqHttpBackend, config: &ProxyConfig, url: &str) -> Result<Page> {
+    let mut current = url.to_owned();
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let resp = http
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                url: current.clone(),
+                headers: BTreeMap::from([(
+                    "Accept".to_owned(),
+                    "application/pdf,text/html;q=0.9,*/*;q=0.5".to_owned(),
+                )]),
+                body: None,
+                timeout_ms: Some(30_000),
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let header = |name: &str| {
+            resp.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        if (300..400).contains(&resp.status) {
+            if let Some(next) = header("location").and_then(|location| {
+                ParsedUrl::parse(&current)
+                    .and_then(|base| base.resolve(&location))
+                    .ok()
+                    .map(|u| u.href())
+            }) {
+                if url_looks_like_login(&next) {
+                    return Ok(Page {
+                        final_url: next,
+                        status: resp.status,
+                        content_type: None,
+                        body: Vec::new(),
+                    });
+                }
+                if safe_http_url(config, &next).is_none() {
+                    return Ok(Page {
+                        final_url: current,
+                        status: resp.status,
+                        content_type: None,
+                        body: Vec::new(),
+                    });
+                }
+                current = next;
+                continue;
+            }
+        }
+        return Ok(Page {
+            final_url: current,
+            status: resp.status,
+            content_type: header("content-type"),
+            body: resp.body,
+        });
+    }
+    anyhow::bail!("too many redirects")
+}
+
+/// Fetch a PDF through the library proxy (blocking; run it off the UI thread).
+///
+/// Starts at `proxied_url` (see [`institutional_landing_url`]) and decides from the final
+/// address and body: a 200 response starting with `%PDF-` is a PDF; HTTP 401/407, a sign-in
+/// address, or a login page needs a sign-in; a landing page with PDF links is followed (up to
+/// three links, via [`institutional_pdf_url`]). Every request goes through one client that does
+/// not follow redirects; each `Location` is checked first (see [`fetch`]). The client has no sign-in cookies, so a proxy that needs a session cookie reports
+/// `NeedsSignIn`. A connection failure is an `Err`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_institutional_pdf(
+    config: &ProxyConfig,
+    proxied_url: &str,
+) -> Result<InstitutionalPdf> {
+    let start = proxied_url.trim();
+    if safe_http_url(config, start).is_none() {
+        anyhow::bail!("not a valid web address: {start}");
+    }
+    let http = &UreqHttpBackend::new(0, std::time::Duration::from_secs(30));
+    let links = match classify(fetch(http, config, start)?) {
+        Step::Done(result) => return Ok(result),
+        Step::Links(links) => links,
+    };
+
+    let mut seen = vec![start.to_owned()];
+    let mut fetched_any = false;
+    let mut last_err = None;
+    for link in links {
+        if seen.len() > MAX_PDF_LINKS_TRIED {
+            break;
+        }
+        let Some(target) = institutional_pdf_url(config, &link) else {
+            continue;
+        };
+        if seen.contains(&target) {
+            continue;
+        }
+        seen.push(target.clone());
+        match fetch(http, config, &target) {
+            Ok(page) => {
+                fetched_any = true;
+                if let Step::Done(
+                    result @ (InstitutionalPdf::Found { .. } | InstitutionalPdf::NeedsSignIn),
+                ) = classify(page)
+                {
+                    return Ok(result);
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) if !fetched_any => Err(e),
+        _ => Ok(InstitutionalPdf::NotFound),
+    }
+}
+
+/// Publisher page a DOI link points to: the first `Location` of a no-redirect HEAD to the DOI
+/// resolver (blocking; run it off the UI thread; one request). `None` when the request fails,
+/// there is no redirect, or the target is not a public, non-sign-in, non-DOI-resolver address.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_doi_landing(doi: &str) -> Option<String> {
+    let doi = normalize_doi(doi)?;
+    let path: Vec<String> = doi.split('/').map(percent_encode).collect();
+    let doi_url = format!("https://doi.org/{}", path.join("/"));
+    let resp = UreqHttpBackend::new(0, std::time::Duration::from_secs(12))
+        .send(HttpRequest {
+            method: "HEAD".to_owned(),
+            url: doi_url.clone(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: Some(12_000),
+        })
+        .ok()?;
+    if !(300..400).contains(&resp.status) {
+        return None;
+    }
+    let location = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))?
+        .1
+        .as_str();
+    let next = ParsedUrl::parse(&doi_url).ok()?.resolve(location).ok()?;
+    let usable = matches!(next.scheme.as_str(), "http" | "https")
+        && next.userinfo.is_none()
+        && !next.hostname.is_empty()
+        && !is_private_host(&next.hostname);
+    let href = next.href();
+    (usable && !is_doi_resolver(&href) && !url_looks_like_login(&href)).then_some(href)
+}
+
+#[cfg(test)]
+mod institutional_tests {
+    use super::*;
+    use crate::proxies::ProxyRule;
+
+    fn config(hosts: &[&str]) -> ProxyConfig {
+        ProxyConfig {
+            enabled: true,
+            auto_detect: false,
+            proxies: vec![ProxyRule {
+                scheme: "http://127.0.0.1:8080/%h/%p".to_owned(),
+                hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+                auto_associate: true,
+            }],
+        }
+    }
+
+    fn page(final_url: &str, status: u16, content_type: &str, body: &str) -> Page {
+        Page {
+            final_url: final_url.to_owned(),
+            status,
+            content_type: Some(content_type.to_owned()),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn landing_url_orders_candidates_and_needs_a_covering_rule() {
+        let cfg = config(&["publisher.test"]);
+        let proxied = institutional_landing_url(&cfg, None, Some("https://publisher.test/a"), None)
+            .unwrap();
+        assert!(proxied.starts_with("http://127.0.0.1:8080/"), "{proxied}");
+        assert_eq!(
+            institutional_landing_url(&cfg, None, Some(&proxied), None).as_deref(),
+            Some(proxied.as_str())
+        );
+        // A DOI link no rule covers falls back to the discovered landing page.
+        let from_oa = institutional_landing_url(
+            &cfg,
+            Some("10.1000/x"),
+            Some("https://doi.org/10.1000/x"),
+            Some("https://publisher.test/paper"),
+        )
+        .unwrap();
+        assert!(cfg.from_proxy(&from_oa).is_some());
+        // DOI only, no `doi.org` rule: nothing to open. With the rule: the DOI resolver.
+        assert_eq!(institutional_landing_url(&cfg, Some("10.1000/x"), None, None), None);
+        let with_doi = config(&["doi.org"]);
+        assert!(institutional_landing_url(&with_doi, Some("10.1000/x"), None, None).is_some());
+        let mut off = config(&[]);
+        off.enabled = false;
+        assert_eq!(institutional_landing_url(&off, None, Some("https://publisher.test/a"), None), None);
+    }
+
+    #[test]
+    fn pdf_url_proxies_when_a_rule_matches_and_falls_back_to_the_link() {
+        let cfg = config(&["publisher.test"]);
+        let pdf = institutional_pdf_url(&cfg, "https://publisher.test/paper.pdf").unwrap();
+        assert!(pdf.starts_with("http://127.0.0.1:8080/"), "{pdf}");
+        assert_eq!(institutional_pdf_url(&cfg, &pdf).as_deref(), Some(pdf.as_str()));
+        for same in [
+            "https://other.test/a.pdf",
+            "https://publisher.test/a.pdf?X-Amz-Signature=abc&X-Amz-Expires=60",
+        ] {
+            assert_eq!(institutional_pdf_url(&cfg, same).as_deref(), Some(same));
+        }
+        for bad in [
+            "ftp://publisher.test/a.pdf",
+            "https://user:pw@publisher.test/a.pdf",
+            "http://127.0.0.1:9999/a.pdf",
+            "http://10.0.0.5/a.pdf",
+        ] {
+            assert_eq!(institutional_pdf_url(&cfg, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn sign_in_addresses_are_recognised_and_article_addresses_are_not() {
+        for url in [
+            "https://login.ezproxy.example.edu/login?url=x",
+            "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO",
+            "https://www.publisher.com/action/login.do",
+        ] {
+            assert!(url_looks_like_login(url), "{url}");
+        }
+        for url in [
+            "https://www.publisher.com/doi/10.1000/x",
+            "https://www.publisher.com/author/jones",
+            "https://www.publisher.com/doi/pdf/10.1000/blogin",
+        ] {
+            assert!(!url_looks_like_login(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_a_200_response_with_the_pdf_header_is_a_pdf() {
+        let u = "http://127.0.0.1:8080/publisher.test/p.pdf";
+        match classify(page(u, 200, "text/html", "%PDF-1.7 data")) {
+            Step::Done(InstitutionalPdf::Found { bytes }) => assert!(bytes.starts_with(b"%PDF-")),
+            _ => panic!("expected a PDF"),
+        }
+        for (status, body) in [(200, "<html>Not a PDF</html>"), (206, "%PDF-1.7"), (404, "%PDF-1.7")] {
+            assert!(!matches!(
+                classify(page(u, status, "application/pdf", body)),
+                Step::Done(InstitutionalPdf::Found { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn sign_in_pages_are_told_apart_from_articles_with_a_pdf_link() {
+        let u = "http://127.0.0.1:8080/publisher.test/gate";
+        let saml = r#"<html><head><title>Sign in</title></head><body><form>
+<input type="hidden" name="SAMLRequest" value="a"><input type="password" name="pw"></form></body></html>"#;
+        assert!(matches!(
+            classify(page(u, 200, "text/html", saml)),
+            Step::Done(InstitutionalPdf::NeedsSignIn)
+        ));
+        assert!(matches!(
+            classify(page(u, 401, "text/plain", "denied")),
+            Step::Done(InstitutionalPdf::NeedsSignIn)
+        ));
+        assert!(matches!(
+            classify(page("https://sso.example.edu/start", 200, "text/html", "<html>hi</html>")),
+            Step::Done(InstitutionalPdf::NeedsSignIn)
+        ));
+        let article = r#"<html><head><title>Sign in | Paper</title>
+<meta name="citation_pdf_url" content="https://publisher.test/paper.pdf"></head>
+<body><form><input type="password" name="pw"> Sign in</form></body></html>"#;
+        match classify(page(u, 200, "text/html", article)) {
+            Step::Links(links) => assert_eq!(links[0], "https://publisher.test/paper.pdf"),
+            _ => panic!("expected PDF links"),
+        }
+        assert!(matches!(
+            classify(page(u, 200, "text/html", "<html><body>Abstract only.</body></html>")),
+            Step::Done(InstitutionalPdf::NotFound)
+        ));
     }
 }
