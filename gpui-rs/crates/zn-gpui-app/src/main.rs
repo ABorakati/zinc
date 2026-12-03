@@ -1,3 +1,8 @@
+// Release builds on Windows are GUI programs, so no console window opens beside Zinc. Debug builds keep the
+// console for their logs. Command-line modes (`--mcp-stdio`, `--precompile-js`) still read and write through
+// the pipes their caller hands them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 

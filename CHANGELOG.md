@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.9] - 2026-12-03
+## [0.3.0] - 2026-12-03
 
 ### Added
 
@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **No console window on Windows:** the app opens only its own window. Before, a black console window with log messages opened behind it.
 - **Word citations shown as "..." after an insert:** in real Word, a citation that had just been inserted could stay unformatted until the next refresh, because the field scan skipped a field that Word had not yet re-read.
 - **Journal articles cited with a URL:** a journal, magazine or newspaper article that has page numbers is cited without its URL and access date, as Zotero does by default, so styles no longer print "[Internet] … Available from".
 - **Zotero fields edited in Word:** citations and bibliographies made by Zotero are recognised after Word adds its own `\* MERGEFORMAT` switch to a field that was edited or copied.
@@ -521,8 +522,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.2.9...HEAD
-[0.2.9]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.2.9
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.3.0
 [0.2.8.1]: https://github.com/ABorakati/zinc/compare/v0.2.8...v0.2.8.1
 [0.2.8]: https://github.com/ABorakati/zinc/compare/v0.2.7.1...v0.2.8
 [0.2.7.1]: https://github.com/ABorakati/zinc/compare/v0.2.7...v0.2.7.1

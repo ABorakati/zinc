@@ -182,7 +182,8 @@ Write-Host "[bundle-standalone] Staged $StagedTranslators translators"
 #     freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
 #     here on the packaging machine, never checked in. A failure means the binary is broken.
 Write-Host "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
-& (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir
+# Release builds are Windows GUI programs: PowerShell waits for one (and sets $LASTEXITCODE) only when its output is piped.
+& (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) {
     throw "'zinc-gpui.exe --precompile-js' failed (exit code $LASTEXITCODE); the built binary cannot precompile its JavaScript. Refusing to package."
 }
