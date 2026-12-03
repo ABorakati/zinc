@@ -84,8 +84,10 @@ function runJob(job: Job): string {
 	const allIds = job.items.map((it) => it.id);
 	const clusters = job.clusters ?? [];
 
+	// Citations are processed in document order with no items pre-registered, as citeproc-js's own test
+	// runner and Zotero's Word integration do. Registering every item first (updateItems) changes
+	// disambiguation: seven CSL test-suite cases then fail on citeproc-js.
 	if (job.mode === "citation") {
-		engine.updateItems(allIds);
 		return processClusters(engine, clusters).join("\n");
 	}
 
