@@ -183,14 +183,27 @@ jobs:
           curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
           echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
-      - name: Package Windows ZIP & Inno Setup installer
+      # The Windows installer carries the Word add-in (C# + a Bun-built sidebar that imports
+      # core/src/cite, so core's packages are installed too) and the browser connector host.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: matrix.os == 'windows-latest'
+        with:
+          bun-version: 1.4.5
+
+      - name: Install core packages (Word sidebar build)
+        if: matrix.os == 'windows-latest'
+        working-directory: core
+        run: bun install --frozen-lockfile
+
+      - name: Package Windows ZIP & Inno Setup installer (with Word add-in and connector)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
           TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
         run: |
           if ($env:TAG) { $env:ZN_RELEASE = $env:TAG.TrimStart('v') }
-          & gpui-rs/scripts/package-windows.ps1
+          & gpui-rs/scripts/package-windows.ps1 -IncludeWord -IncludeConnector
+          if (-not (Test-Path gpui-rs/dist/release/*-setup.exe)) { throw 'no installer was built' }
 
       - name: Package macOS DMG & updater app.zip
         if: matrix.os == 'macos-latest'
