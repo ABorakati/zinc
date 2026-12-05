@@ -203,8 +203,9 @@ impl ItemPaneView {
                 .with_bordered()
                 .with_font_size(12.0)
         });
-        let sub_collection =
-            cx.subscribe(&collection_search_input, Self::on_collection_input_event);
+        let sub_collection = cx.subscribe(&collection_search_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_collection_input_event(input.clone(), event, cx))
+        });
         let bulk_tag_input = cx.new(|cx| {
             ZnTextInput::new("Add tag to all selected…", cx)
                 .with_bordered()
@@ -216,27 +217,47 @@ impl ItemPaneView {
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
-        let sub_link = cx.subscribe(&link_input, Self::on_link_input_event);
+        let sub_link = cx.subscribe(&link_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_link_input_event(input.clone(), event, cx))
+        });
         let creator_first_input = cx.new(|cx| {
             ZnTextInput::new("First name", cx)
                 .with_transparent_bg()
                 .with_font_size(13.0)
         });
-        let sub_creator_first = cx.subscribe(&creator_first_input, Self::on_field_input_event);
+        let sub_creator_first = cx.subscribe(&creator_first_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_field_input_event(input.clone(), event, cx))
+        });
 
-        let sub_state = cx.observe(&state, Self::on_state_changed);
-        let sub_field = cx.subscribe(&field_input, Self::on_field_input_event);
-        let sub_tag = cx.subscribe(&tag_input, Self::on_tag_input_event);
-        let sub_note = cx.subscribe(&note_input, Self::on_note_input_event);
-        let sub_att_path = cx.subscribe(&attach_path_input, Self::on_attach_input_event);
-        let sub_att_title = cx.subscribe(&attach_title_input, Self::on_attach_input_event);
-        let sub_rel = cx.subscribe(&related_search_input, Self::on_related_input_event);
-        let sub_bulk_tag = cx.subscribe(&bulk_tag_input, Self::on_bulk_tag_input_event);
+        let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| this.on_state_changed(st.clone(), cx)));
+        let sub_field = cx.subscribe(&field_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_field_input_event(input.clone(), event, cx))
+        });
+        let sub_tag = cx.subscribe(&tag_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_tag_input_event(input.clone(), event, cx))
+        });
+        let sub_note = cx.subscribe(&note_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_note_input_event(input.clone(), event, cx))
+        });
+        let sub_att_path = cx.subscribe(&attach_path_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_attach_input_event(input.clone(), event, cx))
+        });
+        let sub_att_title = cx.subscribe(&attach_title_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_attach_input_event(input.clone(), event, cx))
+        });
+        let sub_rel = cx.subscribe(&related_search_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_related_input_event(input.clone(), event, cx))
+        });
+        let sub_bulk_tag = cx.subscribe(&bulk_tag_input, |this, input, event: &TextInputEvent, cx| {
+            hot_call(|| this.on_bulk_tag_input_event(input.clone(), event, cx))
+        });
 
         let initial_key = state.read(cx).primary_selected.clone();
         // Edits made within the save delay are written before Zinc quits.
         let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
-            this.flush_pending_note_edits(cx);
+            hot_call(|| {
+                this.flush_pending_note_edits(cx);
+            });
             async {}
         });
 

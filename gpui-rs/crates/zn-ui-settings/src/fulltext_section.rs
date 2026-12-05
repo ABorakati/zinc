@@ -86,7 +86,7 @@ fn subscribe(
     pages: bool,
     cx: &mut Context<SettingsView>,
 ) -> Subscription {
-    cx.subscribe(input, move |_, _, event: &TextInputEvent, cx| {
+    cx.subscribe(input, move |_, _, event: &TextInputEvent, cx| zn_ui_theme::hot_call(|| {
         let TextInputEvent::Submit(text) = event else {
             return;
         };
@@ -103,5 +103,5 @@ fn subscribe(
             };
             s.set_fulltext_index_limits(pages, characters, cx);
         });
-    })
+    }))
 }

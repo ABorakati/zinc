@@ -6,16 +6,16 @@
 //! from filtering the loaded page in memory.
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    div, px, AnyElement, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::backend::saved_search_full::{self, SavedSearchPreview};
 use zn_ui_state::{
     AppState, Collection, LibraryView, SavedSearchCondition, SavedSearchDef, SavedSearchOptions,
 };
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon,
-    item_type_icon, toggle_switch, with_alpha,
+    button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
+    ThemeTokens, WhenExt, ZnTextInput,
 };
 
 use crate::OverlayHostView;
@@ -146,17 +146,16 @@ fn make_row(
         }
         inp
     });
-    cx.subscribe(
-        &input,
-        |this, _inp, event: &TextInputEvent, cx| match event {
+    cx.subscribe(&input, |this, _inp, event: &TextInputEvent, cx| {
+        zn_ui_theme::hot_call(|| match event {
             TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
             TextInputEvent::Cancel => this.close_dialog(cx),
             TextInputEvent::Changed(_) => {
                 this.advanced_search.refresh_preview(&this.state, cx);
                 cx.notify();
             }
-        },
-    )
+        })
+    })
     .detach();
     Row {
         field: field.to_owned(),
@@ -819,9 +818,7 @@ pub fn render(
                                 .when(st.match_all, |d| {
                                     d.bg(theme.background).shadow(theme.sm_shadow())
                                 })
-                                .when(!st.match_all, |d| {
-                                    d.hover(move |s| s.bg(hover_bg))
-                                })
+                                .when(!st.match_all, |d| d.hover(move |s| s.bg(hover_bg)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.advanced_search.match_all = true;
                                     this.advanced_search.refresh_preview(&this.state, cx);
@@ -851,9 +848,7 @@ pub fn render(
                                 .when(!st.match_all, |d| {
                                     d.bg(theme.background).shadow(theme.sm_shadow())
                                 })
-                                .when(st.match_all, |d| {
-                                    d.hover(move |s| s.bg(hover_bg))
-                                })
+                                .when(st.match_all, |d| d.hover(move |s| s.bg(hover_bg)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.advanced_search.match_all = false;
                                     this.advanced_search.refresh_preview(&this.state, cx);

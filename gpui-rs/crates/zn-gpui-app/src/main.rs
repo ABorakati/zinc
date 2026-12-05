@@ -256,8 +256,10 @@ fn main() {
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
             cx.on_action(|_: &Quit, cx| {
-                telemetry::mark_clean_exit();
-                cx.quit();
+                zn_ui_theme::hot_call(|| {
+                    telemetry::mark_clean_exit();
+                    cx.quit();
+                });
             });
 
             let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
@@ -405,9 +407,11 @@ fn main() {
                 let state = app_state.clone();
                 window
                     .observe_window_appearance(move |window, cx| {
-                        let appearance = window.appearance();
-                        state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
-                        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                        zn_ui_theme::hot_call(|| {
+                            let appearance = window.appearance();
+                            state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                            sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                        });
                     })
                     .detach();
             });
@@ -487,7 +491,9 @@ fn main() {
                     };
                     cx.background_executor().timer(delay).await;
                     let _ = cx.update(|cx| {
-                        state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                        zn_ui_theme::hot_call(|| {
+                            state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                        });
                     });
                 }
             })

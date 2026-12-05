@@ -170,6 +170,9 @@ pub struct OverlayHostView {
     plugin_install: Option<PluginInstallPrompt>,
     /// The popup menu's scroll position (a long menu scrolls inside the window).
     menu_scroll: gpui::ScrollHandle,
+    /// The entries pinned below the scrolling part of a long menu, and the index of the first.
+    menu_footer: gpui::ScrollHandle,
+    menu_pinned_from: std::cell::Cell<usize>,
     /// Which menu the scroll position belongs to: a new menu starts at the top.
     menu_identity: std::cell::Cell<u64>,
     /// The highlighted entry the scroll position last made visible.
@@ -196,247 +199,257 @@ impl OverlayHostView {
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
 
         cx.observe(&state, |this, state_entity, cx| {
-            let (dialog, dup_first_master, zotero_user, webdav_url) = {
-                let st = state_entity.read(cx);
-                (
-                    st.open_dialog.clone(),
-                    st.duplicate_groups
-                        .first()
-                        .and_then(|g| g.keys.first().cloned()),
-                    st.service_status
-                        .zotero_username
-                        .clone()
-                        .unwrap_or_default(),
-                    st.service_status.webdav_url.clone().unwrap_or_default(),
-                )
-            };
-            let tag = dialog.as_ref().map(dialog_identity_tag);
-            if this.last_dialog_tag != tag {
-                this.last_dialog_tag = tag;
-                match dialog {
-                    Some(ActiveDialog::NewCollection { initial, .. }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Collection name", cx);
-                            inp.set_text(initial, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::RenameCollection { current, .. }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Collection name", cx);
-                            inp.set_text(current, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::NewItem { item_type }) => {
-                        this.new_item_type = item_type;
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Item title", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::AddByIdentifier) => {
-                        this.identifier_resolving = false;
-                        this.identifier_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("DOI, ISBN, PMID, PMCID, arXiv ID, or web address", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::ImportFile) => {
-                        let fmt = this
-                            .pending_import_format
-                            .take()
-                            .unwrap_or_else(|| "auto".into());
-                        let placeholder = import_placeholder_for_format(&fmt);
-                        this.import_format = fmt;
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder(placeholder, cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::ExportLibrary { .. }) => {
-                        this.export_format = "bibtex".into();
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            this.export_dialog = None;
-                        }
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Destination path (e.g. zinc-export.bib)", cx);
-                            inp.set_text("zinc-export.bib", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::SavedSearchBuilder) => {
-                        crate::advanced_search::open_new(&mut this.advanced_search, &state_entity, cx);
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Saved search name", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::EditSavedSearch { key }) => {
-                        let def = state_entity.read(cx).saved_search_def(&key).cloned();
-                        let name = crate::advanced_search::edit_name(def.as_ref());
-                        crate::advanced_search::open_edit(
-                            &mut this.advanced_search,
-                            &key,
-                            def,
-                            &state_entity,
-                            cx,
-                        );
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Saved search name", cx);
-                            inp.set_text(name, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::RenameSavedSearch { current, .. }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Saved search name", cx);
-                            inp.set_text(current, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::RenameTag { tag }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("New tag name", cx);
-                            inp.set_text(tag, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::MergeTag { .. }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Target tag name", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::CollectionStylePicker { tab, .. }) => {
-                        this.col_style_tab = if tab.is_empty() { "color".into() } else { tab };
-                        this.needs_input_focus = false;
-                    }
-                    Some(ActiveDialog::NewCollectionSection { .. }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Section name", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::RenameCollectionSection { name }) => {
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Section name", cx);
-                            inp.set_text(name, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::DuplicateMerge) => {
-                        this.selected_dup_group = 0;
-                        this.selected_dup_master = dup_first_master;
-                        this.needs_input_focus = false;
-                    }
-                    Some(ActiveDialog::PluginManager) => {
-                        this.confirm_uninstall_plugin = None;
-                        this.needs_input_focus = false;
-                    }
-                    Some(ActiveDialog::PluginDialog { .. }) => {
-                        this.plugin_dialog_tabs.clear();
-                        this.plugin_dialog_accordions.clear();
-                        this.plugin_dialog_selects.clear();
-                        this.plugin_dialog_toggles.clear();
-                        this.plugin_dialog_sliders.clear();
-                        this.needs_input_focus = false;
-                    }
-                    Some(ActiveDialog::ZoteroSignIn) => {
-                        this.zotero_oauth_started = false;
-                        this.dialog_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Zotero API key (from zotero.org/settings/keys)", cx);
-                            inp.set_text("", cx);
-                        });
-                        this.secondary_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("Zotero username or user ID", cx);
-                            inp.set_text(zotero_user, cx);
-                        });
-                        this.tertiary_input.update(cx, |inp, cx| {
-                            inp.set_placeholder("https://webdav.example.com/zotero/ (optional)", cx);
-                            inp.set_text(webdav_url, cx);
-                        });
-                        this.needs_input_focus = true;
-                    }
-                    Some(ActiveDialog::AddItems(add)) => {
-                        // Only "Create Parent Item" has a text box; the other questions are buttons.
-                        let wants_input =
-                            matches!(add.prompt, zn_ui_state::AddItemsPrompt::CreateParent(_));
-                        if wants_input {
+            zn_ui_theme::hot_call(|| {
+                let (dialog, dup_first_master, zotero_user, webdav_url) = {
+                    let st = state_entity.read(cx);
+                    (
+                        st.open_dialog.clone(),
+                        st.duplicate_groups
+                            .first()
+                            .and_then(|g| g.keys.first().cloned()),
+                        st.service_status
+                            .zotero_username
+                            .clone()
+                            .unwrap_or_default(),
+                        st.service_status.webdav_url.clone().unwrap_or_default(),
+                    )
+                };
+                let tag = dialog.as_ref().map(dialog_identity_tag);
+                if this.last_dialog_tag != tag {
+                    this.last_dialog_tag = tag;
+                    match dialog {
+                        Some(ActiveDialog::NewCollection { initial, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("DOI, ISBN, PMID, PMCID or arXiv ID", cx);
+                                inp.set_placeholder("Collection name", cx);
+                                inp.set_text(initial, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::RenameCollection { current, .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Collection name", cx);
+                                inp.set_text(current, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::NewItem { item_type }) => {
+                            this.new_item_type = item_type;
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Item title", cx);
                                 inp.set_text("", cx);
                             });
+                            this.needs_input_focus = true;
                         }
-                        this.needs_input_focus = wants_input;
-                    }
-                    _ => {
-                        this.needs_input_focus = false;
+                        Some(ActiveDialog::AddByIdentifier) => {
+                            this.identifier_resolving = false;
+                            this.identifier_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("DOI, ISBN, PMID, PMCID, arXiv ID, or web address", cx);
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::ImportFile) => {
+                            let fmt = this
+                                .pending_import_format
+                                .take()
+                                .unwrap_or_else(|| "auto".into());
+                            let placeholder = import_placeholder_for_format(&fmt);
+                            this.import_format = fmt;
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder(placeholder, cx);
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::ExportLibrary { .. }) => {
+                            this.export_format = "bibtex".into();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                this.export_dialog = None;
+                            }
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Destination path (e.g. zinc-export.bib)", cx);
+                                inp.set_text("zinc-export.bib", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::SavedSearchBuilder) => {
+                            crate::advanced_search::open_new(&mut this.advanced_search, &state_entity, cx);
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::EditSavedSearch { key }) => {
+                            let def = state_entity.read(cx).saved_search_def(&key).cloned();
+                            let name = crate::advanced_search::edit_name(def.as_ref());
+                            crate::advanced_search::open_edit(
+                                &mut this.advanced_search,
+                                &key,
+                                def,
+                                &state_entity,
+                                cx,
+                            );
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_text(name, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::RenameSavedSearch { current, .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_text(current, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::RenameTag { tag }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("New tag name", cx);
+                                inp.set_text(tag, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::MergeTag { .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Target tag name", cx);
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::CollectionStylePicker { tab, .. }) => {
+                            this.col_style_tab = if tab.is_empty() { "color".into() } else { tab };
+                            this.needs_input_focus = false;
+                        }
+                        Some(ActiveDialog::NewCollectionSection { .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Section name", cx);
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::RenameCollectionSection { name }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Section name", cx);
+                                inp.set_text(name, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::DuplicateMerge) => {
+                            this.selected_dup_group = 0;
+                            this.selected_dup_master = dup_first_master;
+                            this.needs_input_focus = false;
+                        }
+                        Some(ActiveDialog::PluginManager) => {
+                            this.confirm_uninstall_plugin = None;
+                            this.needs_input_focus = false;
+                        }
+                        Some(ActiveDialog::PluginDialog { .. }) => {
+                            this.plugin_dialog_tabs.clear();
+                            this.plugin_dialog_accordions.clear();
+                            this.plugin_dialog_selects.clear();
+                            this.plugin_dialog_toggles.clear();
+                            this.plugin_dialog_sliders.clear();
+                            this.needs_input_focus = false;
+                        }
+                        Some(ActiveDialog::ZoteroSignIn) => {
+                            this.zotero_oauth_started = false;
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Zotero API key (from zotero.org/settings/keys)", cx);
+                                inp.set_text("", cx);
+                            });
+                            this.secondary_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Zotero username or user ID", cx);
+                                inp.set_text(zotero_user, cx);
+                            });
+                            this.tertiary_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("https://webdav.example.com/zotero/ (optional)", cx);
+                                inp.set_text(webdav_url, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::AddItems(add)) => {
+                            // Only "Create Parent Item" has a text box; the other questions are buttons.
+                            let wants_input =
+                                matches!(add.prompt, zn_ui_state::AddItemsPrompt::CreateParent(_));
+                            if wants_input {
+                                this.dialog_input.update(cx, |inp, cx| {
+                                    inp.set_placeholder("DOI, ISBN, PMID, PMCID or arXiv ID", cx);
+                                    inp.set_text("", cx);
+                                });
+                            }
+                            this.needs_input_focus = wants_input;
+                        }
+                        _ => {
+                            this.needs_input_focus = false;
+                        }
                     }
                 }
-            }
-            if this.identifier_resolving {
-                let still_open = matches!(
-                    this.state.read(cx).open_dialog,
-                    Some(ActiveDialog::AddByIdentifier)
-                );
-                if !still_open {
-                    this.identifier_resolving = false;
-                } else if this.state.read(cx).add_identifier_progress().is_none() {
-                    this.identifier_resolving = false;
-                    this.state.update(cx, |st, cx| {
-                        st.open_dialog = None;
-                        cx.notify();
-                    });
+                if this.identifier_resolving {
+                    let still_open = matches!(
+                        this.state.read(cx).open_dialog,
+                        Some(ActiveDialog::AddByIdentifier)
+                    );
+                    if !still_open {
+                        this.identifier_resolving = false;
+                    } else if this.state.read(cx).add_identifier_progress().is_none() {
+                        this.identifier_resolving = false;
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            cx.notify();
+                        });
+                    }
                 }
-            }
-            cx.notify();
+                cx.notify();
+            });
         })
         .detach();
 
         cx.subscribe(
             &dialog_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();
 
         cx.subscribe(
             &identifier_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();
 
         cx.subscribe(
             &secondary_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();
 
         cx.subscribe(
             &tertiary_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();
@@ -477,6 +490,8 @@ impl OverlayHostView {
             #[cfg(not(target_arch = "wasm32"))]
             plugin_install: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_footer: gpui::ScrollHandle::new(),
+            menu_pinned_from: std::cell::Cell::new(usize::MAX),
             menu_identity: std::cell::Cell::new(0),
             menu_revealed: std::cell::Cell::new(None),
             menu_auto_dir: 0,
@@ -504,10 +519,12 @@ impl OverlayHostView {
         });
         cx.subscribe(
             &input,
-            |this, _inp, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                TextInputEvent::Cancel => this.close_dialog(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _inp, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();
@@ -1043,12 +1060,18 @@ impl OverlayHostView {
         )
     }
 
-    /// The popup menu entry `index` (as in `OpenMenu::items`): its place and the menu's, from the
-    /// last frame, so tests can check the entry sits inside the visible part of the menu.
+    /// The popup menu entry `index` (as in `OpenMenu::items`): its place and the visible part of
+    /// the menu it sits in (the scrolling part, or the pinned footer), from the last frame, so
+    /// tests can check the entry is on screen.
     pub fn menu_entry_bounds(
         &self,
         index: usize,
     ) -> Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)> {
+        let pinned_from = self.menu_pinned_from.get();
+        if index >= pinned_from {
+            let footer = &self.menu_footer;
+            return Some((footer.bounds_for_item(index - pinned_from)?, footer.bounds()));
+        }
         Some((self.menu_scroll.bounds_for_item(index)?, self.menu_scroll.bounds()))
     }
 
@@ -1083,9 +1106,11 @@ impl OverlayHostView {
                 .await;
             let keep = this
                 .update(cx, |view, cx| {
-                    view.menu_auto_gen == generation
-                        && view.state.read(cx).open_menu.is_some()
-                        && view.scroll_menu_by(f32::from(dir) * 7.0, cx)
+                    zn_ui_theme::hot_call(|| {
+                        view.menu_auto_gen == generation
+                            && view.state.read(cx).open_menu.is_some()
+                            && view.scroll_menu_by(f32::from(dir) * 7.0, cx)
+                    })
                 })
                 .unwrap_or(false);
             if !keep {
@@ -1140,13 +1165,30 @@ impl OverlayHostView {
             self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
 
+        // A menu that scrolls keeps its last group (the item menu's "More ›", the More submenu's
+        // "Customise menu…") pinned below the scrolling part, so it never has to be scrolled to.
+        let pin_from = place
+            .scrolls
+            .then(|| {
+                menu.items
+                    .iter()
+                    .rposition(|it| matches!(it, PopupMenuItem::Separator))
+            })
+            .flatten()
+            .filter(|&sep| sep > 0 && (1..=2).contains(&(menu.items.len() - sep - 1)))
+            .unwrap_or(menu.items.len());
+        self.menu_pinned_from.set(pin_from);
+        let footer_h: f32 = menu.items[pin_from..]
+            .iter()
+            .map(zn_ui_state::item_height)
+            .sum();
+
         // Keep the arrow-key highlight in view: the first and last entries scroll to the very
-        // ends, any other one by the least that shows it whole.
+        // ends, any other one by the least that shows it whole. A pinned entry is always shown.
         if self.menu_revealed.get() != menu.highlight {
             self.menu_revealed.set(menu.highlight);
-            if let Some(at) = menu.highlight {
-                let actions: Vec<usize> = menu
-                    .items
+            if let Some(at) = menu.highlight.filter(|&at| at < pin_from) {
+                let actions: Vec<usize> = menu.items[..pin_from]
                     .iter()
                     .enumerate()
                     .filter_map(|(i, it)| matches!(it, PopupMenuItem::Action { .. }).then_some(i))
@@ -1179,15 +1221,21 @@ impl OverlayHostView {
             _ => false,
         });
 
+        // The pinned footer's height with its bottom padding (the menu's own 4 px padding moves
+        // from the scrolling part to the footer), and the height the scrolling part gets.
+        let footer_box = if footer_h > 0.0 { footer_h + 4.0 } else { 0.0 };
+        let view_h = (place.height - 2.0 - footer_box).max(0.0);
         let mut scroller = div()
             .id("overlay-menu-scroll")
             .flex()
             .flex_col()
             .w_full()
-            .max_h(px((place.height - 2.0).max(0.0)))
+            .max_h(px(view_h))
             .overflow_y_scroll()
             .track_scroll(&self.menu_scroll)
-            .p(px(4.))
+            .pt(px(4.))
+            .px(px(4.))
+            .when(footer_h == 0.0, |d| d.pb(px(4.)))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 // The mouse took over from the keys (a menu that scrolls under a resting mouse
                 // does not count: the pointer must really move).
@@ -1198,27 +1246,35 @@ impl OverlayHostView {
                 }
             }));
 
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(menu.items.len());
         for (idx, item) in menu.items.iter().enumerate() {
             match item {
                 PopupMenuItem::Separator => {
-                    scroller = scroller.child(
+                    rows.push(
                         div()
                             .my(px(4.))
                             .h(px(1.))
                             .w_full()
                             .flex_none()
-                            .bg(theme.border),
+                            .bg(theme.border)
+                            .into_any_element(),
                     );
                 }
                 PopupMenuItem::Heading(text) => {
-                    scroller = scroller.child(
-                        div().flex().flex_none().px(px(8.)).py(px(4.)).child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child(text.clone()),
-                        ),
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(text.clone()),
+                            )
+                            .into_any_element(),
                     );
                 }
                 PopupMenuItem::Action {
@@ -1313,8 +1369,23 @@ impl OverlayHostView {
                         );
                     }
 
-                    scroller = scroller.child(row);
+                    rows.push(row.into_any_element());
                 }
+            }
+        }
+        let mut footer = div()
+            .id("overlay-menu-footer")
+            .track_scroll(&self.menu_footer)
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(4.))
+            .pb(px(4.));
+        for (idx, row) in rows.into_iter().enumerate() {
+            if idx < pin_from {
+                scroller = scroller.child(row);
+            } else {
+                footer = footer.child(row);
             }
         }
 
@@ -1334,24 +1405,36 @@ impl OverlayHostView {
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(scroller);
+            .child(scroller)
+            .when(pin_from < menu.items.len(), |d| d.child(footer));
 
-        // A scrollbar thumb, so a long menu visibly scrolls.
+        // A scrollbar, so a long menu visibly scrolls: a faint track and a solid thumb beside
+        // the scrolling part.
         if place.scrolls && max_scroll > 0.5 {
-            let track = (place.height - 2.0 - 16.0).max(20.0);
-            let view_h = place.height - 2.0;
+            let track = (view_h - 8.0).max(20.0);
             let thumb_h = (track * view_h / (view_h + max_scroll)).clamp(24.0, track);
             let progress = (-scroll_y / max_scroll).clamp(0.0, 1.0);
-            panel = panel.child(
-                div()
-                    .absolute()
-                    .right(px(2.))
-                    .top(px(8. + (track - thumb_h) * progress))
-                    .w(px(4.))
-                    .h(px(thumb_h))
-                    .rounded_full()
-                    .bg(with_alpha(theme.muted_foreground, 0.5)),
-            );
+            panel = panel
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(4.))
+                        .w(px(6.))
+                        .h(px(track))
+                        .rounded_full()
+                        .bg(with_alpha(theme.muted_foreground, 0.12)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(4. + (track - thumb_h) * progress))
+                        .w(px(6.))
+                        .h(px(thumb_h))
+                        .rounded_full()
+                        .bg(with_alpha(theme.muted_foreground, 0.7)),
+                );
         }
 
         // A fade and a chevron at each edge that has more entries beyond it: hover scrolls that
@@ -1400,7 +1483,7 @@ impl OverlayHostView {
             if up {
                 el.items_start().top(px(0.))
             } else {
-                el.items_end().bottom(px(0.))
+                el.items_end().bottom(px(footer_box))
             }
         };
         if can_up {

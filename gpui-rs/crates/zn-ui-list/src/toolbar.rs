@@ -4,7 +4,8 @@ use gpui::{
 };
 use zn_ui_state::{ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, SortLevel, ViewMode};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, v_divider, with_alpha,
+    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, spinner, v_divider,
+    with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -22,6 +23,7 @@ pub fn render_toolbar(
     let st = state.read(cx);
     let qmode = st.qmode;
     let has_query = !st.filter_query.is_empty();
+    let search_pending = st.search_pending;
     let view_mode = st.view_mode;
 
     let hover_wash = with_alpha(theme.foreground, 0.05);
@@ -83,6 +85,20 @@ pub fn render_toolbar(
                 .child(search_input.clone()),
         );
 
+    // Shown from the first keystroke until the results are in, so a short wait looks intended.
+    if search_pending {
+        search_box = search_box.child(
+            div()
+                .id("toolbar-search-busy")
+                .flex()
+                .flex_none()
+                .size(px(24.))
+                .items_center()
+                .justify_center()
+                .child(spinner(14., theme.muted_foreground)),
+        );
+    }
+
     if has_query {
         let state_clr = state.clone();
         let input_clr = search_input.clone();
@@ -100,7 +116,11 @@ pub fn render_toolbar(
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     input_clr.update(cx, |inp, cx| inp.set_text("", cx));
-                    state_clr.update(cx, |st, cx| st.set_filter_query(String::new(), cx));
+                    state_clr.update(cx, |st, cx| {
+                        if !st.filter_query.is_empty() {
+                            st.set_filter_query(String::new(), cx);
+                        }
+                    });
                 })
                 .child(icon("x", 13., theme.muted_foreground)),
         );

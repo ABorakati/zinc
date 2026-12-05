@@ -1,7 +1,16 @@
 //! Elastic ("rubber band") overscroll for scrolling views.
 //!
 //! Scrolling past the top or bottom of a list stretches the content a little, with growing
-//! resistance, and springs back smoothly once the wheel or touchpad input stops.
+//! resistance, and springs back once the wheel or touchpad input stops.
+//!
+//! Speed matters the way it does on macOS, iOS and in Chromium: each wheel step past the edge
+//! stretches with the rubber-band curve (UIScrollView's `(1 - 1/(x c/d + 1)) d`, c = 0.55), and
+//! when fast input stops its momentum carries on: the raw overflow coasts outward, slowing with
+//! an exponential decay (as iOS momentum and Chromium's `ElasticOverscrollController` do), still
+//! through the same curve, and the spring takes over at the speed the coast ended with. A quick
+//! flick therefore bounces further out before it returns; a slow push settles straight back. The
+//! pause before the return follows the pace of the input: a fast stream lets go after about
+//! 30 ms, slow wheel clicks after up to 80 ms.
 //!
 //! The effect is purely visual: the content is shifted by the stretch while the real scroll
 //! offset never changes, so scrollbar thumbs and scroll-position logic do not move.
@@ -16,8 +25,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, MouseDownEvent,
-    ParentElement, ScrollEvent, ScrollHandle, Styled, Window,
+    App, DispatchPhase, Div, HitboxBehavior, IntoElement, MouseDownEvent, ParentElement,
+    ScrollEvent, ScrollHandle, Styled, Window, canvas, div, px,
 };
 use web_time::Instant;
 
@@ -27,10 +36,29 @@ pub const MAX_STRETCH: f32 = 80.0;
 
 /// How much of the first pixels of wheel input shows as stretch (the slope at zero).
 const RESISTANCE: f32 = 0.55;
-/// How long the content stays stretched after the last wheel input before it springs back.
-const HOLD_SECS: f32 = 0.09;
-/// Natural frequency of the critically damped spring-back, per second. About 300 ms to settle.
-const SPRING_RATE: f32 = 22.0;
+/// How long a stretch from a single wheel step holds before it springs back.
+const FIRST_HOLD_SECS: f32 = 0.05;
+/// After several steps the hold is this many times the time between them, kept within
+/// [`MIN_HOLD_SECS`, `MAX_HOLD_SECS`]: input that stops is noticed quickly, without letting go
+/// between the clicks of a slow wheel.
+const HOLD_PER_GAP: f32 = 1.5;
+const MIN_HOLD_SECS: f32 = 0.03;
+const MAX_HOLD_SECS: f32 = 0.08;
+/// Steps closer together than this arrived in the same burst: they add to the stretch but say
+/// nothing about speed.
+const MIN_STEP_SECS: f32 = 1.0 / 240.0;
+/// Input still moving outward faster than this (raw wheel pixels per second) when it stops
+/// coasts on: the content carries on outward against the same resistance before it returns.
+const COAST_MIN_SPEED: f32 = 400.0;
+/// The fastest raw speed a coast starts with.
+const MAX_COAST_SPEED: f32 = 4000.0;
+/// Time constant of the coast's slowdown, seconds (iOS-style momentum decay).
+const COAST_DECAY_SECS: f32 = 0.06;
+/// The fastest outward or inward speed the spring-back starts with, in pixels per second.
+const MAX_RELEASE_SPEED: f32 = 2000.0;
+/// Natural frequency of the critically damped spring-back, per second. Starting at rest it
+/// settles from the full stretch in about 210 ms.
+const SPRING_RATE: f32 = 34.0;
 /// A stretch smaller than this many pixels counts as settled.
 const REST_BELOW: f32 = 0.5;
 /// A frame longer than this is stepped as this long, so a stall does not skip the animation.
@@ -51,24 +79,49 @@ pub fn overflow_for(stretch: f32) -> f32 {
     (MAX_STRETCH / RESISTANCE * s / (MAX_STRETCH - s)).copysign(stretch)
 }
 
-/// The stretch `elapsed` seconds into a critically damped spring-back from `from`, starting at
-/// rest. Moves monotonically towards zero and never crosses it.
-pub fn spring_back(from: f32, elapsed: f32) -> f32 {
+/// The stretch `elapsed` seconds into a critically damped spring-back from `from`, which starts
+/// moving at `speed` pixels per second (same sign as `from` is outward). It never crosses zero
+/// and never passes [`MAX_STRETCH`]; with an outward `speed` it first carries on outward, further
+/// the faster it was going, then returns.
+pub fn spring_back(from: f32, speed: f32, elapsed: f32) -> f32 {
     let t = elapsed.max(0.0);
-    from * (1.0 + SPRING_RATE * t) * (-SPRING_RATE * t).exp()
+    let x = (from + (speed + SPRING_RATE * from) * t) * (-SPRING_RATE * t).exp();
+    if x * from <= 0.0 {
+        return 0.0;
+    }
+    x.clamp(-MAX_STRETCH, MAX_STRETCH)
+}
+
+/// When a spring-back from `from` at `speed` is furthest out (zero when it starts moving back).
+fn spring_peak_secs(from: f32, speed: f32) -> f32 {
+    if speed * from <= 0.0 {
+        return 0.0;
+    }
+    speed / (SPRING_RATE * (speed + SPRING_RATE * from))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Rest,
-    /// Input is arriving (or arrived less than `HOLD_SECS` ago).
+    /// Input is arriving (or arrived less than the hold ago).
     Held {
+        /// Seconds since the last step.
         idle: f32,
         overflow: f32,
+        /// Average seconds between steps (0 until there were two).
+        gap: f32,
+        /// Average raw speed of the input, wheel pixels per second (positive is outward).
+        speed: f32,
     },
-    /// Input stopped: the stretch springs back from `from`.
+    /// Input stopped while moving fast: the raw overflow keeps going at `speed`, slowing down.
+    Coasting {
+        overflow: f32,
+        speed: f32,
+    },
+    /// The stretch springs back from `from`, starting at `speed`.
     Releasing {
         from: f32,
+        speed: f32,
         elapsed: f32,
     },
 }
@@ -91,8 +144,14 @@ impl Overscroll {
     pub fn stretch(&self) -> f32 {
         match self.phase {
             Phase::Rest => 0.0,
-            Phase::Held { overflow, .. } => stretch_for(overflow),
-            Phase::Releasing { from, elapsed } => spring_back(from, elapsed),
+            Phase::Held { overflow, .. } | Phase::Coasting { overflow, .. } => {
+                stretch_for(overflow)
+            }
+            Phase::Releasing {
+                from,
+                speed,
+                elapsed,
+            } => spring_back(from, speed, elapsed),
         }
     }
 
@@ -102,32 +161,53 @@ impl Overscroll {
     }
 
     /// Move the raw overflow by `delta` (same sign as the stretch pulls further, opposite sign
-    /// relaxes it). Starts a stretch from rest, and takes over a spring-back in progress. The
-    /// stretch ends at rest when `delta` brings it back to zero.
+    /// relaxes it). Starts a stretch from rest, and takes over a coast or spring-back in
+    /// progress. The stretch ends at rest when `delta` brings it back to zero. The time since
+    /// the previous step gives the input's speed, which decides whether it coasts on.
     pub fn push(&mut self, delta: f32) {
-        let current = match self.phase {
-            Phase::Rest => 0.0,
-            Phase::Held { overflow, .. } => overflow,
-            Phase::Releasing { .. } => overflow_for(self.stretch()),
+        let (current, mut gap, mut speed, idle) = match self.phase {
+            Phase::Rest => (0.0, 0.0, 0.0, 0.0),
+            Phase::Held {
+                idle,
+                overflow,
+                gap,
+                speed,
+            } => (overflow, gap, speed, idle),
+            Phase::Coasting { overflow, .. } => (overflow, 0.0, 0.0, 0.0),
+            Phase::Releasing { .. } => (overflow_for(self.stretch()), 0.0, 0.0, 0.0),
         };
         let next = current + delta;
         let crossed = current != 0.0 && next.signum() != current.signum();
-        self.phase = if next == 0.0 || crossed {
-            Phase::Rest
-        } else {
-            Phase::Held {
-                idle: 0.0,
-                overflow: next,
+        if next == 0.0 || crossed {
+            self.phase = Phase::Rest;
+            return;
+        }
+        if idle >= MIN_STEP_SECS {
+            // Outward is the stretch's own direction.
+            let now = delta.abs().copysign(delta * next) / idle;
+            if gap > 0.0 {
+                gap = 0.5 * (gap + idle);
+                speed = 0.5 * (speed + now);
+            } else {
+                gap = idle;
+                speed = now;
             }
+        }
+        self.phase = Phase::Held {
+            idle: 0.0,
+            overflow: next,
+            gap,
+            speed,
         };
     }
 
-    /// Start the spring-back now, from the stretch on screen (a click settles the stretch
-    /// without waiting for the input to time out). Returns whether anything changed.
+    /// Start the spring-back now, from the stretch on screen and at rest (a click settles the
+    /// stretch without waiting for the input to time out). Returns whether anything changed.
     pub fn release(&mut self) -> bool {
-        if let Phase::Held { overflow, .. } = self.phase {
+        if let Phase::Held { overflow, .. } | Phase::Coasting { overflow, .. } = self.phase {
             self.phase = Phase::Releasing {
                 from: stretch_for(overflow),
+                speed: 0.0,
                 elapsed: 0.0,
             };
             return true;
@@ -144,23 +224,72 @@ impl Overscroll {
     pub fn advance(&mut self, dt: f32) -> bool {
         match self.phase {
             Phase::Rest => {}
-            Phase::Held { idle, overflow } => {
+            Phase::Held {
+                idle,
+                overflow,
+                gap,
+                speed,
+            } => {
                 let idle = idle + dt;
-                if idle >= HOLD_SECS {
-                    self.phase = Phase::Releasing {
-                        from: stretch_for(overflow),
-                        elapsed: 0.0,
-                    };
+                let hold = if gap > 0.0 {
+                    (HOLD_PER_GAP * gap).clamp(MIN_HOLD_SECS, MAX_HOLD_SECS)
                 } else {
-                    self.phase = Phase::Held { idle, overflow };
-                }
+                    FIRST_HOLD_SECS
+                };
+                self.phase = if idle < hold {
+                    Phase::Held {
+                        idle,
+                        overflow,
+                        gap,
+                        speed,
+                    }
+                } else if speed > COAST_MIN_SPEED {
+                    Phase::Coasting {
+                        overflow,
+                        speed: speed.min(MAX_COAST_SPEED).copysign(overflow),
+                    }
+                } else {
+                    Phase::Releasing {
+                        from: stretch_for(overflow),
+                        speed: 0.0,
+                        elapsed: 0.0,
+                    }
+                };
             }
-            Phase::Releasing { from, elapsed } => {
+            Phase::Coasting { overflow, speed } => {
+                // Exact exponential decay: the distance covered in `dt` and the speed left.
+                let decay = (-dt / COAST_DECAY_SECS).exp();
+                let overflow = overflow + speed * COAST_DECAY_SECS * (1.0 - decay);
+                let speed = speed * decay;
+                self.phase = if speed.abs() > COAST_MIN_SPEED {
+                    Phase::Coasting { overflow, speed }
+                } else {
+                    // Hand over to the spring at the speed the stretch itself moves with.
+                    let x = overflow.abs();
+                    let slope = RESISTANCE / (1.0 + RESISTANCE * x / MAX_STRETCH).powi(2);
+                    Phase::Releasing {
+                        from: stretch_for(overflow),
+                        speed: (speed * slope).clamp(-MAX_RELEASE_SPEED, MAX_RELEASE_SPEED),
+                        elapsed: 0.0,
+                    }
+                };
+            }
+            Phase::Releasing {
+                from,
+                speed,
+                elapsed,
+            } => {
                 let elapsed = elapsed + dt;
-                self.phase = if spring_back(from, elapsed).abs() < REST_BELOW {
+                let settled = spring_back(from, speed, elapsed).abs() < REST_BELOW
+                    && elapsed >= spring_peak_secs(from, speed);
+                self.phase = if settled {
                     Phase::Rest
                 } else {
-                    Phase::Releasing { from, elapsed }
+                    Phase::Releasing {
+                        from,
+                        speed,
+                        elapsed,
+                    }
                 };
             }
         }
@@ -437,13 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn spring_back_never_overshoots_and_settles_in_a_third_of_a_second() {
+    fn spring_back_from_rest_never_overshoots_and_settles_in_a_quarter_second() {
         for from in [3.0_f32, 20.0, 80.0, -3.0, -80.0] {
             let mut prev = from;
             let mut t = 0.0;
             while t < 1.0 {
                 t += FRAME / 4.0;
-                let x = spring_back(from, t);
+                let x = spring_back(from, 0.0, t);
                 assert!(x.abs() <= prev.abs() + 1e-6, "monotonic at {t}");
                 assert!(
                     x == 0.0 || x.signum() == from.signum(),
@@ -451,12 +580,52 @@ mod tests {
                 );
                 prev = x;
             }
-            assert!(spring_back(from, 0.0) == from);
+            assert!(spring_back(from, 0.0, 0.0) == from);
             // Starts at rest: the first step barely moves.
-            assert!((from - spring_back(from, 0.004)).abs() < from.abs() * 0.01);
-            // Settled (under half a pixel) well within half a second.
-            assert!(spring_back(from, 0.5).abs() < REST_BELOW, "{from}");
+            assert!((from - spring_back(from, 0.0, 0.003)).abs() < from.abs() * 0.01);
+            // Settled (under half a pixel) within a quarter of a second.
+            assert!(spring_back(from, 0.0, 0.25).abs() < REST_BELOW, "{from}");
         }
+    }
+
+    #[test]
+    fn release_speed_carries_the_stretch_further_the_faster_it_was() {
+        let peak = |speed: f32| {
+            (1..=60)
+                .map(|i| spring_back(40.0, speed, i as f32 * FRAME / 4.0))
+                .fold(40.0_f32, f32::max)
+        };
+        let (none, slow, fast) = (peak(0.0), peak(300.0), peak(2000.0));
+        assert_eq!(none, 40.0, "at rest it only comes back");
+        assert!(slow > none && fast > slow + 5.0, "{none} {slow} {fast}");
+        assert!(fast < MAX_STRETCH);
+        // Moving back already: it never crosses zero, even fast.
+        for t in 1..=120 {
+            assert!(spring_back(40.0, -2000.0, t as f32 / 240.0) >= 0.0);
+            assert!(spring_back(-40.0, 2000.0, t as f32 / 240.0) <= 0.0);
+        }
+        // Even the fastest release settles within half a second.
+        assert!(spring_back(MAX_STRETCH, MAX_RELEASE_SPEED, 0.5).abs() < REST_BELOW);
+    }
+
+    /// Feed `steps` wheel steps of `delta` with `gap` seconds between them, then run frames until
+    /// the stretch is gone. Returns the stretch when the input stopped and after each frame.
+    fn stream_then_settle(delta: f32, steps: usize, gap: f32) -> (f32, Vec<f32>) {
+        let mut o = Overscroll::default();
+        for i in 0..steps {
+            if i > 0 {
+                o.advance(gap);
+            }
+            o.push(delta);
+        }
+        let held = o.stretch();
+        let mut seen = Vec::new();
+        while o.advance(FRAME) {
+            seen.push(o.stretch());
+            assert!(seen.len() < 120, "never settled");
+        }
+        assert_eq!(o.stretch(), 0.0);
+        (held, seen)
     }
 
     #[test]
@@ -477,23 +646,56 @@ mod tests {
         }
         assert!(o.stretch() >= held);
 
-        // Input stops: it springs back, only ever getting smaller, and reaches zero.
-        let mut prev = o.stretch();
-        let mut frames = 0;
-        while o.advance(FRAME) {
-            let now = o.stretch();
-            assert!(
-                now <= prev + 1e-4,
-                "grew while springing back: {prev} -> {now}"
-            );
-            assert!(now >= 0.0, "went below zero: {now}");
-            prev = now;
-            frames += 1;
-            assert!(frames < 120, "never settled");
+        // Input stops: after any outward carry it only gets smaller, and it reaches zero.
+        let (held, seen) = stream_then_settle(20.0, 6, FRAME);
+        let top = seen.iter().position(|s| *s < seen[0] - 1e-4).unwrap_or(0);
+        for w in seen[top..].windows(2) {
+            assert!(w[1] <= w[0] + 1e-4, "grew while springing back: {w:?}");
         }
-        assert_eq!(o.stretch(), 0.0);
-        assert!(!o.is_active());
-        assert!(frames >= 10, "snapped back in {frames} frames");
+        assert!(seen.iter().all(|s| *s >= 0.0 && *s < MAX_STRETCH));
+        assert!(seen.len() >= 6, "snapped back in {} frames", seen.len());
+        assert!(held > 0.0);
+    }
+
+    #[test]
+    fn fast_input_bounces_further_and_lets_go_sooner_than_slow_input() {
+        let (fast_held, fast) = stream_then_settle(20.0, 6, 1.0 / 120.0);
+        let (slow_held, slow) = stream_then_settle(20.0, 6, 0.07);
+        assert!(
+            (fast_held - slow_held).abs() < 1e-3,
+            "same input, same stretch"
+        );
+        let extra = |held: f32, seen: &[f32]| seen.iter().fold(held, |m, s| m.max(*s)) - held;
+        assert!(
+            extra(fast_held, &fast) > 1.0,
+            "a quick flick carries on outward"
+        );
+        assert!(
+            extra(slow_held, &slow) < 0.2,
+            "a slow push settles straight back"
+        );
+
+        // The pause before the return follows the pace of the input.
+        let mut quick = Overscroll::default();
+        let mut steady = Overscroll::default();
+        for _ in 0..4 {
+            quick.advance(1.0 / 120.0);
+            quick.push(20.0);
+            steady.advance(0.07);
+            steady.push(20.0);
+        }
+        let (q, s) = (quick.stretch(), steady.stretch());
+        // The first frame after the hold starts the spring-back; the next one moves it.
+        for o in [&mut quick, &mut steady] {
+            o.advance(0.04);
+            o.advance(FRAME);
+        }
+        assert_ne!(quick.stretch(), q, "a fast stream lets go within 40 ms");
+        assert_eq!(
+            steady.stretch(),
+            s,
+            "slow clicks are not let go between clicks"
+        );
     }
 
     #[test]
@@ -516,7 +718,10 @@ mod tests {
         let mid = o.stretch();
         assert!(mid > 0.0 && mid < stretch_for(200.0), "partway back: {mid}");
         o.push(5.0);
-        assert!(o.stretch() > mid, "more input pulls from the current stretch");
+        assert!(
+            o.stretch() > mid,
+            "more input pulls from the current stretch"
+        );
         assert!(o.stretch() < mid + 10.0, "no jump");
     }
 

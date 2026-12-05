@@ -223,7 +223,9 @@ impl ItemPaneView {
                     ed.set_read_only(read_only, cx);
                     ed
                 });
-                let sub = cx.subscribe_in(&editor, window, Self::on_native_event);
+                let sub = cx.subscribe_in(&editor, window, |this, editor, event: &RichTextEvent, window, cx| {
+                    zn_ui_theme::hot_call(|| this.on_native_event(editor, event, window, cx))
+                });
                 self.native.sel = editor.read(cx).selection_state();
                 self.native.subs.push(sub);
                 self.native.meta = Some(meta);
@@ -442,9 +444,11 @@ impl ItemPaneView {
         then: impl Fn(&mut Window, &mut gpui::App) + 'static,
     ) {
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
-            then(window, cx);
-            true
+            zn_ui_theme::hot_call(|| {
+                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                then(window, cx);
+                true
+            })
         });
     }
 

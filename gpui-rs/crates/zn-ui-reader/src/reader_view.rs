@@ -582,11 +582,11 @@ impl ReaderView {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.on_release(|view, cx| {
+        cx.on_release(|view, cx| hot_call(|| {
             view.persist_session();
             view.annotation_store
                 .flush(&view.state, &view.attachment_key, cx);
-        });
+        }));
 
         let saved_session = load_reader_session(&attachment_key);
         let (appearance, spread_mode, scroll_mode, zoom_mode, reading_view) = {
@@ -711,7 +711,7 @@ impl ReaderView {
                 .with_font_size(11.5)
         });
 
-        let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| match event {
+        let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
             TextInputEvent::Changed(q) => {
                 if this.sidebar_find_input.read(cx).text() != q.as_str() {
                     this.sidebar_find_input
@@ -727,11 +727,11 @@ impl ReaderView {
                 this.needs_find_focus = false;
                 cx.notify();
             }
-        });
+        }));
 
         let sub_sidebar_find = cx.subscribe(
             &sidebar_find_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(q) => {
                     if this.find_input.read(cx).text() != q.as_str() {
                         this.find_input
@@ -745,12 +745,12 @@ impl ReaderView {
                 TextInputEvent::Cancel => {
                     this.clear_find_query(cx);
                 }
-            },
+            }),
         );
 
         let sub_popup_comment = cx.subscribe(
             &popup_comment_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Submit(_) => {
                     if let Some(id) = this.selected_annotation_id.clone() {
                         this.save_popup_annotation_comment(id, cx);
@@ -761,11 +761,11 @@ impl ReaderView {
                     cx.notify();
                 }
                 TextInputEvent::Changed(_) => {}
-            },
+            }),
         );
 
         let sub_ref_filter =
-            cx.subscribe(&ref_filter_input, |this, _, event: &TextInputEvent, cx| match event {
+            cx.subscribe(&ref_filter_input, |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(q) => {
                     this.ref_filter_query = q.clone();
                     cx.notify();
@@ -776,10 +776,10 @@ impl ReaderView {
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) => {}
-            });
+            }));
 
         let sub_annot_tag =
-            cx.subscribe(&annot_tag_input, |this, _, event: &TextInputEvent, cx| match event {
+            cx.subscribe(&annot_tag_input, |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Submit(val) => {
                     if let Some(ann_id) = this.tagging_annotation_id.clone() {
                         this.add_annotation_tag(ann_id, val.clone(), cx);
@@ -791,11 +791,11 @@ impl ReaderView {
                     cx.notify();
                 }
                 TextInputEvent::Changed(_) => {}
-            });
+            }));
 
         let sub_sel_comment = cx.subscribe(
             &selection_comment_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Submit(_) => {
                     let idx = this.tool_color_idx;
                     this.commit_selection_annotation(idx, cx);
@@ -805,12 +805,12 @@ impl ReaderView {
                     cx.notify();
                 }
                 TextInputEvent::Changed(_) => {}
-            },
+            }),
         );
 
         let sub_ann_comment = cx.subscribe(
             &annot_comment_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Submit(_) => {
                     this.save_editing_annotation_comment(cx);
                 }
@@ -818,17 +818,17 @@ impl ReaderView {
                     this.cancel_editing_annotation(cx);
                 }
                 TextInputEvent::Changed(_) => {}
-            },
+            }),
         );
 
-        let sub_state = cx.observe(&state, |this, st, cx| {
+        let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| {
             let items = st.read(cx).items.clone();
             match_references_to_library(&mut this.doc_analysis.references, &items);
             match_cited_by_to_library(&mut this.doc_analysis.cited_by, &items);
             this.apply_pending_reader_jump(cx);
             this.apply_pending_sidebar_tab(cx);
             cx.notify();
-        });
+        }));
 
         let path_for_load = file_path.clone();
         let title_for_load = title.clone();

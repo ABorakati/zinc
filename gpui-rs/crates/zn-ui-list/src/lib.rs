@@ -129,22 +129,26 @@ impl ItemsPaneView {
         let state_for_input = state.clone();
         let sub_input = cx.subscribe(
             &search_input,
-            move |_this, input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(q) => {
-                    let q = q.clone();
-                    state_for_input.update(cx, |st, cx| {
-                        st.set_filter_query(q, cx);
-                    });
-                }
-                TextInputEvent::Cancel => {
-                    input.update(cx, |inp, cx| inp.set_text("", cx));
-                    state_for_input.update(cx, |st, cx| {
-                        if !st.filter_query.is_empty() {
-                            st.set_filter_query(String::new(), cx);
-                        }
-                    });
-                }
-                TextInputEvent::Submit(_) => {}
+            move |_this, input, event: &TextInputEvent, cx| {
+                hot_call(|| match event {
+                    TextInputEvent::Changed(q) => {
+                        let q = q.clone();
+                        state_for_input.update(cx, |st, cx| {
+                            st.type_filter_query(q, cx);
+                        });
+                    }
+                    TextInputEvent::Cancel => {
+                        input.update(cx, |inp, cx| inp.set_text("", cx));
+                        state_for_input.update(cx, |st, cx| {
+                            if !st.filter_query.is_empty() {
+                                st.set_filter_query(String::new(), cx);
+                            }
+                        });
+                    }
+                    TextInputEvent::Submit(_) => {
+                        state_for_input.update(cx, |st, cx| st.flush_filter_query(cx));
+                    }
+                })
             },
         );
 
@@ -152,32 +156,34 @@ impl ItemsPaneView {
         let mut last_is_ft = initial_is_ft;
 
         let sub_state = cx.observe(&state, move |_this, st_entity, cx| {
-            let (query, is_ft) = {
-                let st = st_entity.read(cx);
-                (
-                    st.filter_query.clone(),
-                    st.qmode == QuickSearchMode::Fulltext,
-                )
-            };
-            let placeholder_changed = is_ft != last_is_ft;
-            last_is_ft = is_ft;
+            hot_call(|| {
+                let (query, is_ft) = {
+                    let st = st_entity.read(cx);
+                    (
+                        st.filter_query.clone(),
+                        st.qmode == QuickSearchMode::Fulltext,
+                    )
+                };
+                let placeholder_changed = is_ft != last_is_ft;
+                last_is_ft = is_ft;
 
-            input_for_state.update(cx, |inp, cx| {
-                if placeholder_changed {
-                    inp.set_placeholder(
-                        if is_ft {
-                            "Search full text…"
-                        } else {
-                            "Search titles, authors, year…"
-                        },
-                        cx,
-                    );
-                }
-                if inp.text() != query {
-                    inp.set_text(query, cx);
-                }
-            });
-            cx.notify();
+                input_for_state.update(cx, |inp, cx| {
+                    if placeholder_changed {
+                        inp.set_placeholder(
+                            if is_ft {
+                                "Search full text…"
+                            } else {
+                                "Search titles, authors, year…"
+                            },
+                            cx,
+                        );
+                    }
+                    if inp.text() != query {
+                        inp.set_text(query, cx);
+                    }
+                });
+                cx.notify();
+            })
         });
 
         Self {
@@ -200,6 +206,11 @@ impl ItemsPaneView {
             elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
         }
+    }
+
+    /// What the quick search box shows right now. (Tests use it to see that typing is not delayed.)
+    pub fn search_text(&self, cx: &App) -> String {
+        self.search_input.read(cx).text().to_owned()
     }
 
     /// Put the keyboard in the quick search box (Ctrl+F or Ctrl+Shift+K).

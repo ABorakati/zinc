@@ -27,11 +27,11 @@ impl LocateSettingsView {
                 .with_font_size(12.5)
         });
         let watch_state = cx.observe(&state, |_, _, cx| cx.notify());
-        let watch_input = cx.subscribe(&url_input, |this, _input, event: &TextInputEvent, cx| {
+        let watch_input = cx.subscribe(&url_input, |this, _input, event: &TextInputEvent, cx| zn_ui_theme::hot_call(|| {
             if matches!(event, TextInputEvent::Submit(_)) {
                 this.add_from_address(cx);
             }
-        });
+        }));
         Self {
             state,
             url_input,

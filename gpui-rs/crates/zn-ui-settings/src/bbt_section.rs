@@ -124,7 +124,7 @@ fn watch(
     input: &Entity<ZnTextInput>,
     field: Field,
 ) -> Subscription {
-    cx.subscribe(input, move |this, _, event: &TextInputEvent, cx| match event {
+    cx.subscribe(input, move |this, _, event: &TextInputEvent, cx| zn_ui_theme::hot_call(|| match event {
         TextInputEvent::Changed(text) => {
             if field == Field::Formula {
                 this.bbt.formula_changed(text, cx);
@@ -136,7 +136,7 @@ fn watch(
             this.bbt.sync_inputs(cx);
             cx.notify();
         }
-    })
+    }))
 }
 
 fn seconds_text(n: f64) -> String {

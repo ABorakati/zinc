@@ -49,7 +49,7 @@ impl ZoteroLocalSection {
         let input = path_input.clone();
         let subscription = cx.subscribe(
             &path_input,
-            move |_this, _emitter, event: &TextInputEvent, cx| match event {
+            move |_this, _emitter, event: &TextInputEvent, cx| zn_ui_theme::hot_call(|| match event {
                 TextInputEvent::Submit(text) => {
                     let dir = text.trim().to_owned();
                     if !dir.is_empty() {
@@ -61,7 +61,7 @@ impl ZoteroLocalSection {
                     cx.notify();
                 }
                 TextInputEvent::Changed(_) => {}
-            },
+            }),
         );
         Self {
             state,

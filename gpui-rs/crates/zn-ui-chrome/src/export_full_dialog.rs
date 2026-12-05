@@ -262,10 +262,12 @@ impl ExportFullDialog {
         });
         cx.subscribe(
             &path_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit(_) => this.submit(cx),
-                TextInputEvent::Cancel => this.close(cx),
-                TextInputEvent::Changed(_) => cx.notify(),
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.submit(cx),
+                    TextInputEvent::Cancel => this.close(cx),
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
             },
         )
         .detach();

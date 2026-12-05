@@ -885,7 +885,7 @@ impl SettingsView {
 
             let folder_pattern_sub = cx.subscribe(
                 &folder_pattern_input,
-                |this, _, event: &TextInputEvent, cx| match event {
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                     TextInputEvent::Submit(text) => {
                         let value = text.clone();
                         this.state.update(cx, |s, cx| {
@@ -899,11 +899,11 @@ impl SettingsView {
                         });
                     }
                     _ => cx.notify(),
-                },
+                }),
             );
             let name_pattern_sub = cx.subscribe(
                 &name_pattern_input,
-                |this, _, event: &TextInputEvent, cx| match event {
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                     TextInputEvent::Submit(text) => {
                         let value = text.clone();
                         this.state.update(cx, |s, cx| {
@@ -917,12 +917,12 @@ impl SettingsView {
                         });
                     }
                     _ => cx.notify(),
-                },
+                }),
             );
             (folder_pattern_input, name_pattern_input, folder_pattern_sub, name_pattern_sub)
         };
 
-        let state_obs = cx.observe(&state, |_, state, cx| {
+        let state_obs = cx.observe(&state, |_, state, cx| hot_call(|| {
             // Keep the citation preview in step with the selected item (and its edits) while the
             // Citations section is showing. A no-op when the preview is already current.
             let (open, section) = {
@@ -936,12 +936,12 @@ impl SettingsView {
                 state.update(cx, |s, cx| s.ensure_cite_preview(cx));
             }
             cx.notify();
-        });
+        }));
 
         let search_sub =
             cx.subscribe(
                 &search_input,
-                |this, _, event: &TextInputEvent, cx| match event {
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                     TextInputEvent::Changed(text) => {
                         let q = text.clone();
                         this.state.update(cx, |s, cx| {
@@ -954,13 +954,13 @@ impl SettingsView {
                         this.clear_search(cx);
                     }
                     TextInputEvent::Submit(_) => {}
-                },
+                }),
             );
 
         let accent_sub =
             cx.subscribe(
                 &accent_input,
-                |this, _, event: &TextInputEvent, cx| match event {
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                     TextInputEvent::Changed(_) => cx.notify(),
                     TextInputEvent::Submit(val) => {
                         this.commit_custom_accent(val.clone(), cx);
@@ -971,13 +971,13 @@ impl SettingsView {
                             .update(cx, |inp, cx| inp.set_text(current, cx));
                         cx.notify();
                     }
-                },
+                }),
             );
 
         let openurl_sub =
             cx.subscribe(
                 &openurl_input,
-                |this, _, event: &TextInputEvent, cx| match event {
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                     TextInputEvent::Changed(_) => cx.notify(),
                     TextInputEvent::Submit(val) => {
                         this.commit_openurl(val.clone(), cx);
@@ -988,7 +988,7 @@ impl SettingsView {
                             .update(cx, |inp, cx| inp.set_text(current, cx));
                         cx.notify();
                     }
-                },
+                }),
             );
 
         let proxy_input = cx.new(|cx| {
@@ -998,24 +998,24 @@ impl SettingsView {
         });
         let proxy_sub = cx.subscribe(
             &proxy_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(_) => cx.notify(),
                 TextInputEvent::Submit(val) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     this.commit_proxy_rule(val.clone(), cx);
                     #[cfg(target_arch = "wasm32")]
-                    let _ = (this, val);
+                    let _ = (&this, val);
                 }
                 TextInputEvent::Cancel => {
                     this.proxy_input.update(cx, |inp, cx| inp.set_text("", cx));
                     cx.notify();
                 }
-            },
+            }),
         );
 
         let csl_search_sub = cx.subscribe(
             &csl_search_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(_) => {
                     this.csl_visible_limit = CSL_PAGE_SIZE;
                     cx.notify();
@@ -1027,12 +1027,12 @@ impl SettingsView {
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) => {}
-            },
+            }),
         );
 
         let csl_install_sub = cx.subscribe(
             &csl_install_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(_) => cx.notify(),
                 TextInputEvent::Submit(val) => {
                     this.install_local_csl(val.clone(), cx);
@@ -1042,12 +1042,12 @@ impl SettingsView {
                         .update(cx, |inp, cx| inp.set_text("", cx));
                     cx.notify();
                 }
-            },
+            }),
         );
 
         let shortcuts_filter_sub = cx.subscribe(
             &shortcuts_filter_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
                 TextInputEvent::Changed(_) => cx.notify(),
                 TextInputEvent::Cancel => {
                     this.shortcuts_filter_input
@@ -1055,7 +1055,7 @@ impl SettingsView {
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) => {}
-            },
+            }),
         );
 
         let csl_custom_styles = scan_all_user_csl_styles();
@@ -1870,11 +1870,11 @@ impl SettingsView {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor().timer(AUTO_UPDATE_FIRST_DELAY).await;
             loop {
-                let Ok(()) = this.update(cx, |view, cx| {
+                let Ok(()) = this.update(cx, |view, cx| hot_call(|| {
                     if view.extra.auto_update_check {
                         view.run_update_check(true, cx);
                     }
-                }) else {
+                })) else {
                     return;
                 };
                 cx.background_executor().timer(AUTO_UPDATE_INTERVAL).await;

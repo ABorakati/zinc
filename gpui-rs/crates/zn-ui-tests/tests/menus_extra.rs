@@ -1449,6 +1449,53 @@ fn arrow_keys_highlight_entries_and_scroll_them_into_view(cx: &mut TestAppContex
     assert_eq!(highlight(&r), Some(59), "Up from the first entry wraps to the last");
 }
 
+/// A menu too long for the window keeps its last group (here "Customise menu…") pinned below the
+/// scrolling part: it is on screen without scrolling, and stays there when the menu scrolls.
+#[gpui::test]
+fn a_long_menu_keeps_its_last_group_on_screen_and_shows_a_scrollbar(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "menus-extra-popup-footer");
+    let action = |label: String| PopupMenuItem::Action {
+        label,
+        icon: None,
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled: false,
+        action: zn_ui_state::MenuAction::Noop,
+    };
+    let mut rows: Vec<PopupMenuItem> = (0..60).map(|i| action(format!("Row {i}"))).collect();
+    rows.push(PopupMenuItem::Separator);
+    rows.push(action("Customise menu…".to_owned()));
+    let last = rows.len() - 1;
+    r.state.update(r.cx, |s, cx| {
+        s.open_popup_menu(point(px(20.), px(20.)), 260., rows, cx)
+    });
+    r.settle();
+    r.settle();
+    let overlay = r.cx.read(|cx| r.app.read(cx).test_overlay_host().clone());
+    let window_h = r.cx.update(|window, _| f32::from(window.viewport_size().height));
+    let on_screen = |r: &Rig, index: usize| {
+        let (row, view) = r
+            .cx
+            .read(|cx| overlay.read(cx).menu_entry_bounds(index))
+            .expect("the entry was laid out");
+        f32::from(row.top()) >= f32::from(view.top()) - 1.0
+            && f32::from(row.bottom()) <= f32::from(view.bottom()) + 1.0
+            && f32::from(row.bottom()) <= window_h
+    };
+    let (top, max) = r.cx.read(|cx| overlay.read(cx).menu_scroll_state());
+    assert!(top == 0.0 && max > 0.0, "the menu scrolls ({top}, {max})");
+    assert!(on_screen(&r, last), "the pinned entry shows before any scrolling");
+
+    r.press("end");
+    r.press("up");
+    r.press("up");
+    r.settle();
+    let (scrolled, _) = r.cx.read(|cx| overlay.read(cx).menu_scroll_state());
+    assert!(scrolled > 0.0, "the rows above scrolled");
+    assert!(on_screen(&r, last), "the pinned entry stays on screen while the rows scroll");
+}
+
 /// Enter opens the highlighted entry; Left goes back out of a submenu.
 #[gpui::test]
 fn enter_and_left_work_in_the_item_menu(cx: &mut TestAppContext) {

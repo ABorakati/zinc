@@ -34,7 +34,7 @@ impl AppState {
     pub fn wire_plugin_lifecycle(&mut self, cx: &mut Context<Self>) {
         self.plugin_lifecycle_subs
             .push(cx.on_app_quit(|st: &mut AppState, cx| {
-                st.plugin_app_shutdown(cx);
+                zn_ui_theme::hot_call(|| st.plugin_app_shutdown(cx));
                 async {}
             }));
         self.plugin_main_window_loaded(1, cx);
@@ -241,7 +241,9 @@ impl AppState {
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 loop {
-                    let Ok(delay) = this.update(cx, |st, _| st.plugin_event_pump_delay_ms()) else {
+                    let Ok(delay) = this.update(cx, |st, _| {
+                        zn_ui_theme::hot_call(|| st.plugin_event_pump_delay_ms())
+                    }) else {
                         break;
                     };
                     cx.background_executor()
@@ -249,8 +251,10 @@ impl AppState {
                         .await;
                     // The pump stops when the app quit already cleared the wiring.
                     let Ok(keep) = this.update(cx, |st, cx| {
-                        st.pump_plugin_events(st.plugin_clock_ms(), cx);
-                        st.plugin_lifecycle_wired()
+                        zn_ui_theme::hot_call(|| {
+                            st.pump_plugin_events(st.plugin_clock_ms(), cx);
+                            st.plugin_lifecycle_wired()
+                        })
                     }) else {
                         break;
                     };

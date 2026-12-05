@@ -76,6 +76,36 @@ pub fn tags_row_width(card_width: f32) -> f32 {
     (card_width - CARD_TAGS_CHROME_W).max(0.0)
 }
 
+// Card list geometry (px, before the UI scale) that a card and its child rows share, so the
+// children line up with the card they belong to.
+/// Padding the list row puts around a card, each side.
+const CARD_OUTER_PX: f32 = 10.0;
+/// Padding inside a card, each side.
+const CARD_PX: f32 = 10.0;
+/// Width of the card's left column (type icon and expand chevron).
+const CARD_ICON_COL_W: f32 = 22.0;
+/// Gap between the card's left column and its title column.
+const CARD_COL_GAP: f32 = 12.0;
+/// Width of the vertical guide line beside the child rows.
+const CARD_GUIDE_W: f32 = 2.0;
+/// Space below an expanded card's last line, before its first child row.
+const CARD_EXPANDED_PB: f32 = 5.0;
+/// Vertical padding of a child row, above and below its card.
+const CARD_CHILD_PAD_Y: f32 = 3.0;
+/// Extra padding below the last child so it ends where a card's own content ends (7 px more than
+/// `CARD_CHILD_PAD_Y`, as `CARD_CHILD_TAIL` in the scrollbar model counts).
+const CARD_CHILD_LAST_PB: f32 = 10.0;
+
+/// Distances from a card's left content edge to the child guide line's left edge and to the
+/// child cards' left edge. The guide sits centred under the expand chevron, and the child cards
+/// start at the parent's title column.
+pub(crate) fn child_row_offsets() -> (f32, f32) {
+    (
+        (CARD_ICON_COL_W - CARD_GUIDE_W) / 2.0,
+        CARD_ICON_COL_W + CARD_COL_GAP,
+    )
+}
+
 /// Estimated label advance of a tag pill as a fraction of its font size (sans, medium weight).
 const TAG_CHAR_W: f32 = 0.56;
 
@@ -394,10 +424,17 @@ pub(crate) fn render_cards_view(
             st.show_card_abstract,
             theme.scale,
         );
-        let (item_h, header_h, child_h) = crate::scrollbar::card_heights(item_h, theme.scale);
+        let (item_h, header_h, child_h, child_tail) =
+            crate::scrollbar::card_heights(item_h, theme.scale);
         let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
-        this.scrollbar.model =
-            crate::scrollbar::card_model(&this.card_rows, item_h, header_h, child_h, unloaded);
+        this.scrollbar.model = crate::scrollbar::card_model(
+            &this.card_rows,
+            item_h,
+            header_h,
+            child_h,
+            child_tail,
+            unloaded,
+        );
     }
 
     let list_state = this.card_list_state.clone();
@@ -680,7 +717,7 @@ fn render_card_row(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(22.))
+        .w(px(CARD_ICON_COL_W))
         .items_center()
         .pt(px(3.));
 
@@ -1380,12 +1417,20 @@ fn render_card_row(
         .group(card_group)
         .relative()
         .flex()
-        .flex_1()
+        .when(!expanded, |d| d.flex_1())
+        .when(expanded, |d| d.flex_none())
         .w_full()
         .items_start()
-        .gap(px(12.))
-        .px(px(10.))
-        .py(px(if compact { 6. } else { 10. }))
+        .gap(px(CARD_COL_GAP))
+        .px(px(CARD_PX))
+        .pt(px(if compact { 6. } else { 10. }))
+        .pb(px(if expanded {
+            CARD_EXPANDED_PB
+        } else if compact {
+            6.
+        } else {
+            10.
+        }))
         .overflow_hidden()
         .cursor_pointer()
         .when(selected, |d| {
@@ -1453,14 +1498,18 @@ fn render_card_row(
         .child(left_col)
         .child(right_col);
 
+    // A collapsed card has a fixed height, so every row of the virtualised list is the same size.
+    // An expanded card takes its content's height, so the gap above its first child does not
+    // depend on which rows (tags, abstract) the card shows.
     div()
         .flex()
         .flex_col()
         .flex_none()
-        .h(px(row_h))
+        .when(!expanded, |d| d.h(px(row_h)))
         .w_full()
-        .px(px(10.))
-        .py(px(2.))
+        .px(px(CARD_OUTER_PX))
+        .pt(px(2.))
+        .pb(px(if expanded { 0. } else { 2. }))
         .overflow_hidden()
         .child(card)
 }
@@ -1509,7 +1558,8 @@ fn render_card_child_row(
         .id(row_id)
         .flex()
         .flex_1()
-        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap(px(10.))
         .rounded(px(8.))
@@ -1636,30 +1686,53 @@ fn render_card_child_row(
         );
     }
 
+    // The row is as wide as the parent's list row, so the child card ends at the parent's content
+    // right edge. The guide line spans the whole row (the last row stops at its card), which
+    // makes one unbroken line down the children.
+    let (guide_left, content_left) = child_row_offsets();
+    let last_pb = if is_last {
+        CARD_CHILD_LAST_PB
+    } else {
+        CARD_CHILD_PAD_Y
+    };
+    let tail = if is_last {
+        crate::scrollbar::card_child_tail(theme.scale)
+    } else {
+        0.0
+    };
     div()
         .flex()
+        .flex_col()
         .flex_none()
-        .h(px(row_h))
+        .h(px(row_h + tail))
         .w_full()
-        .items_center()
-        .pl(px(40.))
-        .pr(px(18.))
-        // a small gap between child rows; the row height (CARD_CHILD_H) fits the content
-        .py(px(3.))
+        .px(px(CARD_OUTER_PX))
+        .pb(px(if is_last { 2. } else { 0. }))
         .overflow_hidden()
-        .when(is_last, |d| {
-            d.border_b_1().border_color(with_alpha(theme.border, 0.60))
-        })
         .child(
             div()
-                .flex_none()
-                .w(px(2.))
-                .h_full()
-                .mr(px(10.))
-                .rounded_full()
-                .bg(with_alpha(theme.primary, 0.25)),
+                .relative()
+                .flex()
+                .flex_1()
+                .w_full()
+                .items_center()
+                .px(px(CARD_PX))
+                .pt(px(CARD_CHILD_PAD_Y))
+                .pb(px(last_pb))
+                .when(is_last, |d| {
+                    d.border_b_1().border_color(with_alpha(theme.border, 0.60))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(CARD_PX + guide_left))
+                        .top(px(0.))
+                        .bottom(px(if is_last { last_pb } else { 0. }))
+                        .w(px(CARD_GUIDE_W))
+                        .bg(with_alpha(theme.primary, 0.25)),
+                )
+                .child(inner.ml(px(content_left))),
         )
-        .child(inner)
 }
 
 #[derive(Clone, Copy)]
@@ -1977,6 +2050,20 @@ mod tests {
         );
         assert_eq!(join_meta_parts(["", "   "]), "");
         assert!(!join_meta_parts(["", "2026", ""]).contains("·"));
+    }
+
+    #[test]
+    fn child_rows_line_up_with_the_card_above() {
+        let (guide_left, content_left) = child_row_offsets();
+        // The guide is centred under the chevron, which is centred in the icon column.
+        assert_eq!(guide_left + CARD_GUIDE_W / 2.0, CARD_ICON_COL_W / 2.0);
+        // Child cards start where the title column starts.
+        assert_eq!(content_left, CARD_ICON_COL_W + CARD_COL_GAP);
+        // The width constants the tag row's budget assumes are the ones the layout uses.
+        assert_eq!(
+            CARD_TAGS_CHROME_W,
+            2.0 * CARD_OUTER_PX + 2.0 * CARD_PX + CARD_ICON_COL_W + CARD_COL_GAP
+        );
     }
 
     #[test]

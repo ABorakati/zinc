@@ -251,19 +251,21 @@ mod native {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     if !this.update(cx, |state, cx| {
-                        if !state.fulltext_index_progress.as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, &displayed_progress))
-                        {
-                            return false;
-                        }
-                        let Some(status) = state.fulltext_index_status() else {
-                            return false;
-                        };
-                        if last_status.as_ref() != Some(&status) {
-                            last_status = Some(status.clone());
-                            state.upsert_toast(Some(toast), title, Some(status), ToastKind::Info, cx);
-                        }
-                        true
+                        zn_ui_theme::hot_call(|| {
+                            if !state.fulltext_index_progress.as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &displayed_progress))
+                            {
+                                return false;
+                            }
+                            let Some(status) = state.fulltext_index_status() else {
+                                return false;
+                            };
+                            if last_status.as_ref() != Some(&status) {
+                                last_status = Some(status.clone());
+                                state.upsert_toast(Some(toast), title, Some(status), ToastKind::Info, cx);
+                            }
+                            true
+                        })
                     }).unwrap_or(false) {
                         break;
                     }

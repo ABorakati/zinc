@@ -266,25 +266,27 @@ impl ZincApp {
         apply_app_shortcuts(cx, &shortcuts);
 
         cx.observe(&state, |this, state, cx| {
-            let revision = state.read(cx).shortcuts_revision;
-            if revision != this.applied_shortcuts_revision {
-                this.applied_shortcuts_revision = revision;
-                let shortcuts = state.read(cx).shortcuts.clone();
-                apply_app_shortcuts(cx, &shortcuts);
-            }
-            this.sync_reader_views(&state, cx);
-            if !state.read(cx).pending_section_moves.is_empty() {
-                this.sync_section_state(cx);
-            }
-            crate::sync_native_window_theme(cx.global::<ThemeTokens>());
-            let drag = state.update(cx, |st, _| st.pending_drag_out.take());
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some((plain, html)) = drag {
-                let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = drag;
-            cx.notify();
+            hot_call(|| {
+                let revision = state.read(cx).shortcuts_revision;
+                if revision != this.applied_shortcuts_revision {
+                    this.applied_shortcuts_revision = revision;
+                    let shortcuts = state.read(cx).shortcuts.clone();
+                    apply_app_shortcuts(cx, &shortcuts);
+                }
+                this.sync_reader_views(&state, cx);
+                if !state.read(cx).pending_section_moves.is_empty() {
+                    this.sync_section_state(cx);
+                }
+                crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+                let drag = state.update(cx, |st, _| st.pending_drag_out.take());
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((plain, html)) = drag {
+                    let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = drag;
+                cx.notify();
+            })
         })
         .detach();
 

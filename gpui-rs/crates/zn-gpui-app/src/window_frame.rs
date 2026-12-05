@@ -112,16 +112,18 @@ pub fn track_window_frame(
     let pending_moves = pending.clone();
     let _ = window.update(cx, move |_, window, cx| {
         cx.observe_window_bounds(window, move |_, window, cx| {
-            if !record_frame(&st, window, cx) {
-                return;
-            }
-            let st = st.clone();
-            // Replacing the task drops (cancels) the previous one, so only the last move saves.
-            let task = cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(SAVE_DELAY).await;
-                cx.update(|cx| st.read(cx).save_prefs_now());
+            zn_ui_theme::hot_call(|| {
+                if !record_frame(&st, window, cx) {
+                    return;
+                }
+                let st = st.clone();
+                // Replacing the task drops (cancels) the previous one, so only the last move saves.
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(SAVE_DELAY).await;
+                    cx.update(|cx| st.read(cx).save_prefs_now());
+                });
+                *pending_moves.borrow_mut() = Some(task);
             });
-            *pending_moves.borrow_mut() = Some(task);
         })
         .detach();
     });
@@ -130,9 +132,11 @@ pub fn track_window_frame(
     // frame here.
     let pending_quit = pending.clone();
     cx.on_app_quit(move |cx| {
-        if pending_quit.borrow_mut().take().is_some() {
-            st_quit.read(cx).save_prefs_now();
-        }
+        zn_ui_theme::hot_call(|| {
+            if pending_quit.borrow_mut().take().is_some() {
+                st_quit.read(cx).save_prefs_now();
+            }
+        });
         async {}
     })
     .detach();

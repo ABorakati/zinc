@@ -66,6 +66,8 @@ use crate::shortcuts::{Chord, CommandDef, ShortcutError, ShortcutRegistry};
 use crate::types::*;
 
 mod cite_jobs;
+mod filter_query;
+pub use filter_query::FILTER_QUERY_DEBOUNCE;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,6 +221,12 @@ pub struct AppState {
 
     // List query & display state
     pub filter_query: String,
+    /// `true` from a keystroke in the search box until its results are on screen.
+    pub search_pending: bool,
+    search_generation: u64,
+    /// Searches the typing path has started (tests: several quick keystrokes must run one).
+    #[doc(hidden)]
+    pub filter_query_runs: u32,
     pub qmode: QuickSearchMode,
     pub view_mode: ViewMode,
     pub card_density: CardDensity,
@@ -737,6 +745,9 @@ impl AppState {
             tag_search_query: String::new(),
             duplicate_count: 0,
             filter_query: String::new(),
+            search_pending: false,
+            search_generation: 0,
+            filter_query_runs: 0,
             qmode: prefs.qmode,
             view_mode: prefs.view_mode,
             card_density: prefs.card_density,
@@ -1733,91 +1744,9 @@ impl AppState {
     }
 
     pub fn reload_items_sync(&mut self) {
-        self.boot_generation = self.boot_generation.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.cancel_background_hydration();
-        if self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty() {
-            let res = search_items(
-                &*self.db,
-                self.filter_query.trim(),
-                SearchOpts {
-                    limit: Some(200),
-                    offset: Some(0),
-                    library: Some(self.library_id),
-                    ..Default::default()
-                },
-            );
-            if let Ok(r) = res {
-                self.fulltext_total = r.total;
-                self.fulltext_hits = r.hits;
-            }
-            return;
-        }
-
-        self.fulltext_hits.clear();
-        self.fulltext_total = 0;
-
-        let needs_client_filter = self.tag_filter.len() > 1;
-        // Small first page keeps the UI responsive; the rest of the view is hydrated on a
-        // background connection (file-backed libraries only). Everything else loads fully now.
-        #[cfg(not(target_arch = "wasm32"))]
-        let background_ok =
-            !self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:";
-        #[cfg(target_arch = "wasm32")]
-        let background_ok = false;
-        let load_everything_now = needs_client_filter || !background_ok;
-
-        let mut opts = self.build_list_options(
-            if load_everything_now {
-                ITEM_PAGE_SIZE
-            } else {
-                FIRST_PAGE_ITEMS
-            },
-            0,
-        );
-        let loaded = if load_everything_now {
-            list_all_items(&*self.db, &mut opts)
-        } else {
-            list_items(&*self.db, &opts)
-                .ok()
-                .map(|l| (l.items, l.total))
-        };
-        if let Some((all_items, list_total)) = loaded {
-            let mut items = all_items;
-            if self.tag_filter.len() > 1 {
-                items.retain(|it| {
-                    let Some(tags) = it.tags.as_ref() else {
-                        return false;
-                    };
-                    self.tag_filter
-                        .iter()
-                        .all(|want| tags.iter().any(|t| t.tag == *want))
-                });
-            }
-            if needs_client_filter {
-                self.total_items = items.len() as i64;
-                self.items = items;
-                self.groups = compute_groups_from_items(&self.items, self.group_by);
-                return;
-            }
-            self.total_items = list_total;
-            self.items = items;
-        }
-        if let Some(by) = self.group_by.api_key() {
-            if let Ok(g) = list_item_groups(&*self.db, by, opts.dir.as_deref(), &opts) {
-                self.groups = g.groups;
-            } else {
-                self.groups.clear();
-            }
-        } else {
-            self.groups.clear();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if background_ok && (self.items.len() as i64) < self.total_items {
-                self.spawn_background_hydration();
-            }
-        }
+        let query = self.items_query();
+        let result = filter_query::run_items_query(&*self.db, query);
+        self.apply_items_result(result);
     }
 
     fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
@@ -3798,7 +3727,9 @@ impl AppState {
                             .await;
                         let done = this
                             .update(cx, |st, cx| {
-                                st.check_oauth_callback(cx) || st.oauth_listener.is_none()
+                                zn_ui_theme::hot_call(|| {
+                                    st.check_oauth_callback(cx) || st.oauth_listener.is_none()
+                                })
                             })
                             .unwrap_or(true);
                         if done {

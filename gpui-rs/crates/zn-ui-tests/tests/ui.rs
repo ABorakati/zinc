@@ -42,6 +42,7 @@ mod panel_corners;
 mod pdf_citation_jump;
 mod plugin_events;
 mod plugin_permissions;
+mod quick_search_typing;
 mod reader_controls;
 mod reader_navigation_history;
 mod reader_outline_jump;

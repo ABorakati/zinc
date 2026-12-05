@@ -10,11 +10,11 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    div, px, AnyElement, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{AppState, DuplicateMergeSession};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, with_alpha};
+use zn_ui_theme::{button, divider, icon, with_alpha, ButtonVariant, ThemeTokens};
 
 /// Visible text of a field value, or `"Empty"` so an empty version can still be picked.
 fn value_text(text: &str) -> &str {
@@ -55,8 +55,10 @@ pub struct DuplicatesMergePane {
 impl DuplicatesMergePane {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |this, _, cx| {
-            this.row_bounds.borrow_mut().clear();
-            cx.notify();
+            zn_ui_theme::hot_call(|| {
+                this.row_bounds.borrow_mut().clear();
+                cx.notify();
+            });
         })
         .detach();
         Self {

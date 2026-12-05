@@ -263,7 +263,7 @@ impl WebTabView {
             Self::spawn_capture_poll(state.clone(), tab_id.clone(), cx);
         }
 
-        let state_subscription = cx.observe(&state, |this, state_entity, cx| {
+        let state_subscription = cx.observe(&state, |this, state_entity, cx| zn_ui_theme::hot_call(|| {
             let st = state_entity.read(cx);
             let now_overlay = st.open_dialog.is_some() || st.open_menu.is_some();
             let bound_port = st.service_status.connector_port;
@@ -277,7 +277,7 @@ impl WebTabView {
                 this.apply_visibility();
                 cx.notify();
             }
-        });
+        }));
 
         Self {
             tab_id,
@@ -418,7 +418,7 @@ impl WebTabView {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor().timer(CAPTURE_POLL).await;
-                let Ok(jobs) = this.update(cx, |view, cx| view.poll_capture(cx)) else {
+                let Ok(jobs) = this.update(cx, |view, cx| zn_ui_theme::hot_call(|| view.poll_capture(cx))) else {
                     return;
                 };
                 for job in jobs {

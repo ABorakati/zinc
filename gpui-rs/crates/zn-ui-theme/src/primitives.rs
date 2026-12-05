@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use gpui::{
     Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString,
-    Stateful, Styled, div, px,
+    Stateful, Styled, Svg, TimedTransformation, Transformation, div, px,
 };
 
 use crate::assets::icon;
@@ -31,6 +33,15 @@ pub const CARD_INNER_RADIUS: f32 = CARD_RADIUS - CARD_BORDER_WIDTH;
 /// 1px hairline divider (`border-soft`).
 pub fn divider(theme: &ThemeTokens) -> Div {
     div().h(px(1.)).w_full().flex_none().bg(theme.border_soft)
+}
+
+/// A small "busy" mark: the `loader` icon turning once every 0.9 seconds. Draw it only while
+/// work is running; it asks the window for a new frame while it is on screen.
+pub fn spinner(size_px: f32, color: Hsla) -> Svg {
+    icon("loader", size_px, color).with_timed_transformation(TimedTransformation::rotation(
+        Duration::from_millis(900),
+        Transformation::default(),
+    ))
 }
 
 /// Vertical 1px divider inside toolbars.

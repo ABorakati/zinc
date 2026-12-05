@@ -16,7 +16,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     bidi::{auto_bidi, is_rtl},
-    card_surface, collection_folder_color, count_badge, elastic_viewport, hot_call, icon, mix_hsla,
+    collection_folder_color, count_badge, elastic_viewport, hot_call, icon, mix_hsla,
     parse_hex_color, with_alpha, ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt,
     ZnTextInput,
 };
@@ -95,22 +95,24 @@ impl SidebarView {
 
         cx.subscribe(
             &tag_filter_input,
-            |this, _input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) => {
-                    this.state.update(cx, |st, cx| {
-                        st.tag_search_query = text.clone();
-                        cx.notify();
-                    });
-                }
-                TextInputEvent::Cancel => {
-                    this.tag_filter_input
-                        .update(cx, |inp, cx| inp.set_text("", cx));
-                    this.state.update(cx, |st, cx| {
-                        st.tag_search_query.clear();
-                        cx.notify();
-                    });
-                }
-                TextInputEvent::Submit(_) => {}
+            |this, _input, event: &TextInputEvent, cx| {
+                hot_call(|| match event {
+                    TextInputEvent::Changed(text) => {
+                        this.state.update(cx, |st, cx| {
+                            st.tag_search_query = text.clone();
+                            cx.notify();
+                        });
+                    }
+                    TextInputEvent::Cancel => {
+                        this.tag_filter_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        this.state.update(cx, |st, cx| {
+                            st.tag_search_query.clear();
+                            cx.notify();
+                        });
+                    }
+                    TextInputEvent::Submit(_) => {}
+                })
             },
         )
         .detach();
@@ -387,7 +389,10 @@ impl SidebarView {
         let handle_hover = theme.primary;
         let is_dragging_split = self.split_drag.is_some();
 
-        card_surface(&theme)
+        // No card frame: like the old app the sidebar sits flush on the window background; the
+        // gap between panes is the split handle in the library row.
+        div()
+            .min_w_0()
             .flex()
             .flex_col()
             .h_full()
@@ -1853,19 +1858,15 @@ impl SidebarView {
             .iter()
             .filter(|t| query.is_empty() || t.tag.to_ascii_lowercase().contains(&query))
             .collect();
-        filtered.sort_by(|a, b| {
-            let pa = snap
+        // The lower-case name is built once per tag, not once per comparison (a library can
+        // have tens of thousands of tags and this runs on every frame).
+        filtered.sort_by_cached_key(|t| {
+            let position = snap
                 .tag_colors
-                .get(&a.tag)
+                .get(&t.tag)
                 .map(|c| c.position)
                 .unwrap_or(usize::MAX);
-            let pb = snap
-                .tag_colors
-                .get(&b.tag)
-                .map(|c| c.position)
-                .unwrap_or(usize::MAX);
-            pa.cmp(&pb)
-                .then_with(|| a.tag.to_ascii_lowercase().cmp(&b.tag.to_ascii_lowercase()))
+            (position, t.tag.to_ascii_lowercase())
         });
 
         let total_filtered = filtered.len();

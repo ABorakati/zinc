@@ -45,6 +45,7 @@ pub use backend::zotero_local_sync::{
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, ExternalOpenHook,
+    FILTER_QUERY_DEBOUNCE,
     MetadataHttpHook, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
     WebSyncProgress, WebSyncTracker, compute_cite_preview, evaluate_saved_search,
     item_matches_condition, item_matches_saved_search,

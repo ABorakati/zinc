@@ -62,12 +62,12 @@ impl FullTextSection {
                 let state = state.clone();
                 subscriptions.push(cx.subscribe(
                     &input,
-                    move |_, _, event: &TextInputEvent, cx| match event {
+                    move |_, _, event: &TextInputEvent, cx| zn_ui_theme::hot_call(|| match event {
                         TextInputEvent::Submit(text) => {
                             state.update(cx, |s, cx| field.save(s, text, cx))
                         }
                         _ => cx.notify(),
-                    },
+                    }),
                 ));
                 input
             });
