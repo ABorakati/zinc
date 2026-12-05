@@ -7,18 +7,20 @@
       - CheckRunning:    exit 1 when Zinc runs from the install folder.
       - CheckWord:       exit 1 when Microsoft Word runs.
       - CloseApp:        close running Zinc processes (exit 1 when one stays open).
-      - PreInstall:      close running Zinc processes, stop running browser connector hosts and
-                         move a locked host binary aside (`.old-<timestamp>`), remove legacy Bun files.
+      - PreInstall:      close running Zinc processes, remove legacy Bun files and, with `-StopConnector`
+                         (the connector is selected), stop running browser connector hosts and
+                         move a locked host binary aside (`.old-<timestamp>`).
       - PostInstall:     register the browser connector host and the Microsoft Word COM add-in
                          (`-SkipConnector` / `-SkipWord` leave one out; Word is also skipped with a log
                          line when it runs). Exit code: 1 connector not registered, 2 Word add-in not registered.
       - RemoveComponent: unregister and delete the browser connector or the Word add-in (`-Component`).
                          Exit code 4 when Word runs and the add-in is left as it is.
       - PreUninstall:    stop running connector hosts, unregister the browser connector and
-                         Word add-in (skipping Word unregistration when Word is running), and
-                         optionally remove Zinc settings/logs while NEVER deleting user libraries
-                         (`*.sqlite*`, `*.db`), unreadable/valid `library.json` target folders,
-                         or root `storage\` attachments.
+                         Word add-in (skipping Word unregistration when Word is running; it only
+                         unregisters, never passes `-RemoveData`), and optionally remove only the
+                         known Zinc settings and log files. It never infers deletions from `library.json`
+                         or a database location, and never deletes `*.sqlite*`, `*.db`, `storage\`,
+                         unknown files or folders, or `library.json`.
       - PostUninstall:   remove leftover connector host `.old-*` copies and generated manifests.
     Test hooks: `-TestHive` registers the Word add-in into a private registry hive file; `-AppDataOverride`
     replaces %APPDATA% for the settings cleanup.
@@ -37,6 +39,7 @@ param(
 
     [switch]$SkipWord,
     [switch]$SkipConnector,
+    [switch]$StopConnector,
     [switch]$RemoveSettings,
     [switch]$Silent,
     [string]$TestHive = "",
@@ -181,8 +184,7 @@ function Invoke-ConnectorScript {
 
 function Invoke-WordScript {
     param(
-        [string]$ScriptName,
-        [switch]$PassRemoveData
+        [string]$ScriptName
     )
     $wordDir = Join-Path $InstallDir "word"
     $scriptPath = Join-Path $wordDir $ScriptName
@@ -200,9 +202,6 @@ function Invoke-WordScript {
     if ($TestHive) {
         $argsList += @("-TestHive", $TestHive)
     }
-    if ($PassRemoveData) {
-        $argsList += "-RemoveData"
-    }
     Write-Host "[zinc-installer] Running Word add-in $ScriptName..."
     & $ps @argsList | Out-Host
     $rc = $LASTEXITCODE
@@ -210,112 +209,65 @@ function Invoke-WordScript {
     return $rc
 }
 
-function Test-HoldsLibraryDatabase {
-    param([string]$Dir)
-    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+# True for a real folder: not missing, not a file and not a junction or symlink.
+function Test-PlainDirectory {
+    param([string]$Path)
+    try {
+        $attrs = [IO.File]::GetAttributes($Path)
+    } catch {
         return $false
     }
-    $files = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue)
-    foreach ($f in $files) {
-        $lower = $f.Name.ToLowerInvariant()
-        if ($lower.Contains(".sqlite") -or $lower.EndsWith(".db")) {
-            return $true
-        }
+    $dir = [IO.FileAttributes]::Directory
+    $reparse = [IO.FileAttributes]::ReparsePoint
+    return (($attrs -band ($dir -bor $reparse)) -eq $dir)
+}
+
+function Remove-KnownFile {
+    param([string]$Path)
+    try {
+        $attrs = [IO.File]::GetAttributes($Path)
+    } catch {
+        return
     }
-    return $false
+    if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) { return }
+    try {
+        [IO.File]::Delete($Path)
+    } catch {
+        Write-Host "[zinc-installer] Warning: could not delete $Path : $($_.Exception.Message)"
+    }
+}
+
+# Removes a folder only when it is empty.
+function Remove-EmptyDirectory {
+    param([string]$Path)
+    try {
+        [IO.Directory]::Delete($Path, $false)
+    } catch {
+        # Not empty (it holds something that is not ours) or in use: leave it.
+    }
 }
 
 function Remove-ZincSettingsSafely {
     param([string]$BaseAppData)
     $settingsDir = Join-Path $BaseAppData "zotero-next-gpui"
-    if (-not (Test-Path -LiteralPath $settingsDir -PathType Container)) {
+    # Do not infer what to delete from library.json or a database location. A library can
+    # leave attachments here without leaving its database or pointer. Delete only the files
+    # Zinc itself writes here, and only inside real folders (never through a junction).
+    if (-not (Test-PlainDirectory -Path $settingsDir)) {
         return
     }
-
-    # Exact parity with Inno's commit 7c4cb63b protection:
-    # - Never delete *.sqlite* or *.db files anywhere under settingsDir.
-    # - Never follow or delete reparse points (junctions / symlinks).
-    # - If library.json exists and is unreadable/malformed, protect ALL subfolders except `logs` and keep library.json.
-    # - If library.json has a valid `path`, protect its parent directory and keep library.json.
-    # - If settingsDir itself holds a library database, protect settingsDir\storage.
-    $protectedLibDir = ""
-    $protectAllFolders = $false
-    $libraryJsonPath = Join-Path $settingsDir "library.json"
-    if (Test-Path -LiteralPath $libraryJsonPath -PathType Leaf) {
-        try {
-            $raw = [IO.File]::ReadAllText($libraryJsonPath)
-            $parsed = $raw | ConvertFrom-Json
-            if ($parsed -and $parsed.PSObject.Properties["path"] -and ($parsed.path -is [string]) -and $parsed.path.Trim().Length -gt 0) {
-                $libPath = $parsed.path.Trim().Replace('/', '\')
-                if (-not [IO.Path]::IsPathRooted($libPath)) {
-                    $libPath = Join-Path $settingsDir $libPath
-                }
-                $parentDir = Split-Path -Parent $libPath
-                if ($parentDir) {
-                    $protectedLibDir = [IO.Path]::GetFullPath($parentDir).TrimEnd('\').ToLowerInvariant()
-                } else {
-                    $protectAllFolders = $true
-                }
-            } else {
-                $protectAllFolders = $true
-            }
-        } catch {
-            $protectAllFolders = $true
-        }
+    Write-Host "[zinc-installer] Removing Zinc settings and logs in $settingsDir (your library and attachments stay)..."
+    foreach ($name in @("ui-state.json", "startup.json", "pane-layout.json")) {
+        Remove-KnownFile -Path (Join-Path $settingsDir $name)
     }
-
-    $rootStorageDir = ""
-    if (Test-HoldsLibraryDatabase -Dir $settingsDir) {
-        $rootStorageDir = (Join-Path $settingsDir "storage").TrimEnd('\').ToLowerInvariant()
+    $logsDir = Join-Path $settingsDir "logs"
+    if (Test-PlainDirectory -Path $logsDir) {
+        foreach ($name in @("zinc.log", "zinc.log.1", "zinc.log.2", "zinc.log.3", "last-crash.log", ".running")) {
+            Remove-KnownFile -Path (Join-Path $logsDir $name)
+        }
+        Remove-EmptyDirectory -Path $logsDir
     }
-
-    function Test-IsProtectedFolder {
-        param([string]$Dir)
-        $l = $Dir.TrimEnd('\').ToLowerInvariant()
-        if ($protectAllFolders) {
-            return ((Split-Path -Leaf $l) -ne "logs")
-        }
-        if ($protectedLibDir -and ($l -eq $protectedLibDir -or $l.StartsWith($protectedLibDir + '\'))) {
-            return $true
-        }
-        if ($rootStorageDir -and ($l -eq $rootStorageDir -or $l.StartsWith($rootStorageDir + '\'))) {
-            return $true
-        }
-        if (Test-HoldsLibraryDatabase -Dir $Dir) {
-            return $true
-        }
-        return $false
-    }
-
-    function Remove-TreeSafe {
-        param([string]$Dir)
-        if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
-        $entries = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)
-        foreach ($entry in $entries) {
-            $isDir = (($entry.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
-            $isReparse = (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-            if ($isDir) {
-                if (-not $isReparse -and -not (Test-IsProtectedFolder -Dir $entry.FullName)) {
-                    Remove-TreeSafe -Dir $entry.FullName
-                }
-            } else {
-                $lower = $entry.Name.ToLowerInvariant()
-                $isDb = ($lower.Contains(".sqlite") -or $lower.Contains(".db"))
-                $isProtectedJson = ($lower -eq "library.json" -and ($protectedLibDir -or $protectAllFolders))
-                if (-not $isDb -and -not $isProtectedJson) {
-                    Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
-                }
-            }
-        }
-        # Remove the directory itself only if completely empty.
-        $remaining = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)
-        if ($remaining.Count -eq 0) {
-            Remove-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    Write-Host "[zinc-installer] Removing Zinc settings and logs in $settingsDir (preserving any libraries and attachments)..."
-    Remove-TreeSafe -Dir $settingsDir
+    Remove-EmptyDirectory -Path $settingsDir
 }
 
 switch ($Action) {
@@ -344,7 +296,9 @@ switch ($Action) {
             Write-Host "[zinc-installer] Zinc is still running and did not close."
             exit 1
         }
-        Stop-ConnectorHosts -Dir $InstallDir
+        if ($StopConnector) {
+            Stop-ConnectorHosts -Dir $InstallDir
+        }
         foreach ($legacyFile in @("zotero-next-gpui.exe", "zhw.exe", "zn_pdf.dll")) {
             $p = Join-Path $InstallDir $legacyFile
             if (Test-Path -LiteralPath $p -PathType Leaf) {
@@ -427,8 +381,7 @@ switch ($Action) {
             if (-not $TestHive -and (Test-WordRunning)) {
                 Write-Host "[zinc-installer] Word is running: skipping Word add-in unregistration (left as-is)."
             } else {
-                $passRemoveData = ($RemoveSettings -and (-not $AppDataOverride))
-                $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1" -PassRemoveData:$passRemoveData
+                $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1"
                 if ($wordRc -ne 0) {
                     Write-Host "[zinc-installer] Warning: Word add-in unregistration failed (exit code $wordRc)."
                 }

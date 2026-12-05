@@ -30,6 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Unread dots follow the old rule and file:** an item shows the dot only when it was added after Zinc began keeping read marks or you marked it unread, so an existing library no longer starts with a dot on every row. `read-state.json` keeps the old format (`_installedAt`, `items`), the first Zinc format is still read, and Space, M and Mark as Read / Unread save at once.
 - **Tag rename and delete reach every item:** child notes and attachments, trashed items and libraries of more than 5,000 items are all included.
+- **The library you chose stays the library:** a library set with `ZN_DB`, `ZN_LIBRARY` or Settings is never swapped for another library found in the default folders. If that file is missing, Zinc shows the first-run page instead of opening a different library.
+- **Sync reports attachment problems:** when some attachment files could not be uploaded or downloaded, or an attachment step failed, the sync result says so instead of showing a plain success.
+- **Word: inserting from a header, footer, text box or comment:** the citation and bibliography commands now stop with a message to move the cursor to the document body, a footnote or an endnote, instead of writing into the wrong place.
+- **Uninstall removes only Zinc's own settings and logs:** "Also remove your Zinc settings and logs" deletes the known settings files and logs, never libraries, attachments or other files, and the Word add-in is only unregistered.
 
 ## [0.3.1] - 2026-12-03
 

@@ -384,3 +384,65 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 		await h.call("h.close");
 	}, 120_000);
 });
+
+d("Cursor inserts in Word stories", () => {
+	let h: HarnessHost;
+
+	beforeAll(async () => {
+		const tmp = mkdtempSync(join(tmpdir(), "zn-word-insert-story-"));
+		h = await HarnessHost.start({ db: join(tmp, "unused.sqlite"), settings: join(tmp, "settings.json"), cache: tmp });
+		await h.call("h.start");
+	}, 90_000);
+
+	afterAll(async () => {
+		// Shutdown discards the final scratch document. Keep it off the assertion deadline.
+		await h?.stop();
+	}, 60_000);
+
+	test("cursor inserts reject unsupported Word stories without changing the document", async () => {
+		const item = (text: string) => ({ kind: "item", code: 'ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"test"}', text });
+		const bibl = { kind: "bibl", code: "ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY", text: "Bibliography" };
+		const state = () =>
+			h.call<{ story: number; start: number; end: number; text: string; fields: number; saved: boolean }>("h.insertStoryState");
+		const insert = (text: string, position?: { at: { pos: number } } | { after: { story: string; idx: number } }) =>
+			h.call("doc.insert", { ...item(text), ...position });
+		const fields = () => h.call<{ story: string; text: string }[]>("doc.fields");
+
+		// Each unsupported story starts in its own scratch document.
+		for (const [story, type] of [["header", 7], ["footer", 9], ["frame", 5], ["comment", 4]] as const) {
+			await h.call("h.newDoc");
+			await h.call("h.type", { text: "Body text" });
+			await h.call("h.unsupportedInsertStory", { story });
+			const before = await state();
+			const body = await h.call("h.text");
+			expect(before.story).toBe(type);
+			expect(before.saved).toBe(true);
+			for (const params of [item("Citation"), bibl]) {
+				await expect(h.call("doc.insert", params)).rejects.toThrow(/Move the cursor to the document body/);
+				expect(await state()).toEqual(before);
+				expect(await h.call("h.text")).toEqual(body);
+			}
+			if (story === "header") {
+				expect(await insert("At", { at: { pos: 1 } })).toEqual({ ok: true, story: "main" });
+				expect(await insert("After", { after: { story: "main", idx: 1 } })).toEqual({ ok: true, story: "main" });
+				expect((await fields()).map((f) => f.text)).toEqual(["At", "After"]);
+				const { saved: _, ...after } = await state();
+				expect(after).toEqual({ story: before.story, start: before.start, end: before.end, text: before.text, fields: before.fields });
+			}
+			await h.call("h.close");
+		}
+
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Body text" });
+		expect(await insert("Main")).toEqual({ ok: true, story: "main" });
+		for (const story of ["fn", "en"]) {
+			await h.call("h.noteAdd", { story });
+			await h.call("h.noteSelect", { story, at: "start" });
+			expect(await insert(story)).toEqual({ ok: true, story });
+			expect((await fields()).filter((f) => f.story === story).map((f) => f.text)).toEqual([story]);
+			await h.call("doc.select", { ref: { story: "main", idx: 1 } });
+			await h.call("h.cursorEnd");
+		}
+		expect((await fields()).filter((f) => f.story === "main").map((f) => f.text)).toEqual(["Main"]);
+	}, 90_000);
+});

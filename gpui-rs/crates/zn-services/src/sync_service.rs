@@ -42,6 +42,12 @@ use zn_sync::websync::service::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::{UreqHttpBackend, encode_base64};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod attachment_sync;
+
+#[cfg(not(target_arch = "wasm32"))]
+use attachment_sync::{AttachmentSync, FileCounts};
+
 /// Credentials and optional WebDAV endpoint for Zotero Cloud / WebDAV sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +82,12 @@ pub struct FullSyncSummary {
     pub pushed_items: usize,
     pub files_downloaded: usize,
     pub files_uploaded: usize,
+    /// Failed per-file operations, counted separately from errors that stopped a whole step.
+    #[serde(default)]
+    pub files_failed: usize,
+    /// Errors that prevented an attachment sync step from completing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_errors: Vec<String>,
     pub conflicts: Vec<SyncConflict>,
     pub library_version: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -493,8 +505,7 @@ pub fn run_full_zotero_sync_with_http(
     }
 
     // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing).
-    let mut files_downloaded = 0usize;
-    let mut files_uploaded = 0usize;
+    let mut attachments = AttachmentSync::default();
     let files_access = status.account.files_access.unwrap_or(false);
     if files_access {
         let files_ctx = FilesContext {
@@ -509,18 +520,32 @@ pub fn run_full_zotero_sync_with_http(
             should_stop: None,
         };
         if can_write {
-            if let Ok((uploaded, _failed)) = upload_missing(&files_ctx) {
-                files_uploaded += uploaded;
-            }
+            attachments.record(
+                "Upload missing attachments",
+                upload_missing(&files_ctx).map(|(uploaded, failed)| FileCounts {
+                    uploaded,
+                    failed,
+                    ..Default::default()
+                }),
+            );
         }
-        if let Ok(rec) = reconcile_files(&files_ctx, can_write) {
-            files_downloaded += rec.downloaded;
-            files_uploaded += rec.uploaded;
-        }
-        let mut dl_job = FileJob::default();
-        if download_missing(&files_ctx, &mut dl_job).is_ok() {
-            files_downloaded += dl_job.done;
-        }
+        attachments.record(
+            "Reconcile attachments",
+            reconcile_files(&files_ctx, can_write).map(|result| FileCounts {
+                downloaded: result.downloaded,
+                uploaded: result.uploaded,
+                failed: result.failed,
+            }),
+        );
+        let mut job = FileJob::default();
+        attachments.record(
+            "Download missing attachments",
+            download_missing(&files_ctx, &mut job).map(|()| FileCounts {
+                downloaded: job.done,
+                failed: job.failed,
+                ..Default::default()
+            }),
+        );
     }
 
     // 4. Optional WebDAV reachability probe when configured.
@@ -556,11 +581,7 @@ pub fn run_full_zotero_sync_with_http(
         })
         .unwrap_or("zotero");
 
-    let file_note = if files_downloaded > 0 || files_uploaded > 0 {
-        format!(", files ↓{files_downloaded}/↑{files_uploaded}")
-    } else {
-        String::new()
-    };
+    let file_note = attachments.message_suffix();
     let conflict_note = if conflicts.is_empty() {
         String::new()
     } else {
@@ -573,8 +594,10 @@ pub fn run_full_zotero_sync_with_http(
     Ok(FullSyncSummary {
         pulled_items,
         pushed_items,
-        files_downloaded,
-        files_uploaded,
+        files_downloaded: attachments.counts.downloaded,
+        files_uploaded: attachments.counts.uploaded,
+        files_failed: attachments.counts.failed,
+        attachment_errors: attachments.phase_errors,
         conflicts,
         library_version,
         message,
@@ -1259,6 +1282,187 @@ mod tests {
         assert!(
             pushed.iter().any(|p| p.contains("LOC00001")),
             "expected LOC00001 in pushed payloads: {pushed:?}"
+        );
+    }
+
+    struct AttachmentTestHttp;
+
+    impl HttpBackend for AttachmentTestHttp {
+        fn send(
+            &self,
+            req: HttpRequest,
+        ) -> zn_base::error::CoreResult<zn_base::traits::HttpResponse> {
+            use zn_base::traits::HttpResponse;
+
+            let mut headers = BTreeMap::new();
+            headers.insert("Last-Modified-Version".to_owned(), "10".to_owned());
+            let (status, body) = if req.url.ends_with("/keys/current") {
+                (
+                    200,
+                    json!({
+                        "userID": 42,
+                        "access": { "user": { "library": true, "write": true, "files": true } }
+                    }),
+                )
+            } else if req.url.ends_with("/UPLOADOK/file") && req.method == "POST" {
+                (200, json!({ "exists": 1 }))
+            } else if req.url.ends_with("/file") {
+                (403, json!({}))
+            } else if req.url.contains("itemKey=") {
+                (
+                    200,
+                    json!([{
+                        "key": "REM00001",
+                        "version": 10,
+                        "data": {
+                            "itemType": "book",
+                            "title": "Pulled metadata",
+                            "dateModified": "2026-05-01T10:00:00Z"
+                        }
+                    }]),
+                )
+            } else if req.url.contains("/items?") && req.url.contains("format=versions") {
+                (200, json!({ "REM00001": 10 }))
+            } else if req.url.contains("/collections?") {
+                (200, json!({}))
+            } else {
+                panic!("unexpected request: {} {}", req.method, req.url);
+            };
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    fn sync_attachments_for_test(db: &dyn SqlBackend) -> FullSyncSummary {
+        let cfg = ZoteroSyncConfig {
+            api_key: "test-api-key".to_owned(),
+            ..Default::default()
+        };
+        let summary = crate::ServicesManager::new()
+            .sync_zotero_with_http(db, None, &cfg, &AttachmentTestHttp)
+            .expect("attachment failures must not invalidate successful metadata sync");
+        assert_eq!(summary.pulled_items, 1);
+        assert_eq!(summary.library_version, 10);
+        let rows = db
+            .query_rows("SELECT title FROM items WHERE key = 'REM00001'", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_str("title"), Some("Pulled metadata"));
+        summary
+    }
+
+    #[test]
+    fn full_zotero_sync_reports_attachment_step_errors_without_transfers() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        // Make attachment enumeration fail without blocking a regular metadata item.
+        db.execute(
+            "ALTER TABLE attachments RENAME COLUMN link_mode TO unavailable_link_mode",
+            &[],
+        )
+        .unwrap();
+
+        let summary = sync_attachments_for_test(&db);
+        assert_eq!(summary.files_uploaded, 0);
+        assert_eq!(summary.files_downloaded, 0);
+        assert_eq!(summary.files_failed, 0);
+        assert_eq!(summary.attachment_errors.len(), 3);
+        for (report, step) in summary.attachment_errors.iter().zip([
+            "Upload missing attachments: ",
+            "Reconcile attachments: ",
+            "Download missing attachments: ",
+        ]) {
+            assert!(report.starts_with(step), "{report}");
+        }
+        assert!(summary.message.contains("3 attachment sync steps failed"));
+    }
+
+    #[test]
+    fn full_zotero_sync_reports_attachment_file_failures_with_partial_success() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use zn_sync::websync::state::set_state;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("zn-sync-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(dir);
+        let db_path = dir.0.join("fixture.sqlite");
+        let db = RusqliteBackend::open_library(db_path.to_str().unwrap()).unwrap();
+        let path = dir.0.join("fixture.pdf");
+        std::fs::write(&path, b"abc").unwrap();
+        let path = path.to_str().unwrap();
+
+        db.execute("INSERT INTO sync_flags(name) VALUES('suppress')", &[])
+            .unwrap();
+        for (key, local_path, md5) in [
+            ("UPLOADOK", Some(path), None),
+            ("UPLOADNO", Some(path), None),
+            ("CONFILE1", Some(path), Some("remote-md5")),
+            ("DOWNFAIL", None, None),
+        ] {
+            let data = json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "filename": "fixture.pdf",
+                "md5": md5,
+            });
+            create_item(
+                &db,
+                data.as_object().unwrap(),
+                Some(USER_LIBRARY),
+                CreateItemOptions {
+                    key: Some(key.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if let Some(path) = local_path {
+                db.execute(
+                    "UPDATE attachments SET path = ? WHERE item_key = ?",
+                    &[
+                        SqlValue::Text(path.to_owned()),
+                        SqlValue::Text(key.to_owned()),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])
+            .unwrap();
+        db.execute(
+            "INSERT INTO websync_versions(type, key, version) VALUES
+                ('item', 'UPLOADOK', 1), ('item', 'UPLOADNO', 1)",
+            &[],
+        )
+        .unwrap();
+        // The local copy still matches its base, so reconciliation attempts a download.
+        set_state(
+            &db,
+            "web_file_md5:CONFILE1",
+            Some(r#"{"md5":"900150983cd24fb0d6963f7d28e17f72","mtime":0,"size":3}"#),
+        )
+        .unwrap();
+
+        let summary = sync_attachments_for_test(&db);
+        assert_eq!(summary.files_uploaded, 1);
+        assert_eq!(summary.files_downloaded, 0);
+        assert_eq!(summary.files_failed, 3);
+        assert!(summary.attachment_errors.is_empty());
+        assert!(
+            summary
+                .message
+                .contains("files ↓0/↑1, 3 attachment file operations failed")
         );
     }
 }

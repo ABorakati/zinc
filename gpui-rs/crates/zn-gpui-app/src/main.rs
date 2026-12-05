@@ -12,6 +12,8 @@ use gpui::{
     prelude::*, px, size,
 };
 #[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{ActiveDialog, AppState, ToastKind, ViewMode};
@@ -93,9 +95,11 @@ fn parse_args() -> LaunchArgs {
 fn resolve_default_db_path_in(
     explicit: Option<String>,
     demo: bool,
-    env_db: Option<String>,
-    data_dir: &std::path::Path,
-    config_dir: &std::path::Path,
+    env_paths: [Option<String>; 2],
+    data_dir: &Path,
+    config_dir: &Path,
+    setting_dir: &Path,
+    older_config_dir: Option<&Path>,
 ) -> Option<String> {
     if demo {
         return None;
@@ -103,66 +107,63 @@ fn resolve_default_db_path_in(
     if let Some(path) = explicit.filter(|p| !p.trim().is_empty()) {
         return Some(path);
     }
-    if let Some(path) = env_db.filter(|p| !p.trim().is_empty()) {
-        return Some(path);
-    }
-    for dir in [data_dir, config_dir] {
-        let candidate = dir.join("library.sqlite");
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    // The library chosen in the first-run page or in Settings > Files: the shared setting
-    // (`<config>/zotero-next-gpui/library.json`, read by the Word add-in too) points at it.
-    // A relative path resolves against the config dir.
-    let shared_setting = config_dir.join("zotero-next-gpui").join("library.json");
-    if let Ok(text) = std::fs::read_to_string(&shared_setting)
-        && let Some(path) = zn_base::util::library_location::parse_library_setting(&text)
+    // Environment overrides (`ZN_DB`, then `ZN_LIBRARY`) and the saved choice are authoritative,
+    // even if the file is gone: do not silently open a different library. No library then shows
+    // the first-run page instead.
+    if let Some(path) = env_paths
+        .into_iter()
+        .flatten()
+        .find(|p| !p.trim().is_empty())
     {
-        let path = std::path::PathBuf::from(&path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            config_dir.join(path)
-        };
-        if path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
-        }
+        return Path::new(&path).is_file().then_some(path);
     }
-    // The default place a new library is created in (`fresh_library_path`).
-    let default_path = data_dir.join("zotero-next").join("library.sqlite");
-    if default_path.is_file() {
-        return Some(default_path.to_string_lossy().into_owned());
+    if let Some(path) = library_pointer_path(setting_dir) {
+        return path.is_file().then(|| path.to_string_lossy().into_owned());
     }
-    library_pointer_path(config_dir)
+    [Some(data_dir), Some(config_dir), older_config_dir]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("library.sqlite"))
+        // The default place a new library is created in (`fresh_library_path`).
+        .chain(std::iter::once(
+            data_dir.join("zotero-next").join("library.sqlite"),
+        ))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// The library chosen in earlier Zinc versions, which stored its location in
-/// `<config_dir>/library.json` as `{"path": "..."}` instead of keeping the library in the
-/// default folder. Without this, upgrading opens the sample library instead of the user's own.
-/// A relative path is resolved against `config_dir`. Returns `None` when the file is absent,
-/// unreadable, malformed, or points at a library that no longer exists.
+/// The library chosen in the first-run page or in Settings > Files: the shared setting
+/// (`<settings_dir>/library.json`, read by the Word add-in too) points at it. A relative
+/// path resolves against `settings_dir`. The caller checks whether it is a file.
 #[cfg(not(target_arch = "wasm32"))]
-fn library_pointer_path(config_dir: &std::path::Path) -> Option<String> {
-    let raw = std::fs::read_to_string(config_dir.join("library.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let path = value.get("path")?.as_str()?.trim();
-    if path.is_empty() {
-        return None;
-    }
-    let path = config_dir.join(path);
-    if !path.is_file() {
-        return None;
-    }
-    Some(path.to_string_lossy().into_owned())
+fn library_pointer_path(setting_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(setting_dir.join("library.json")).ok()?;
+    let path = zn_base::util::library_location::parse_library_setting(&text)?;
+    Some(setting_dir.join(path.trim()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<String> {
-    let env_db = std::env::var("ZN_DB").ok();
+    let env_paths = [
+        std::env::var("ZN_DB").ok(),
+        std::env::var("ZN_LIBRARY").ok(),
+    ];
     let data_dir = platform::app_data_dir();
     let config_dir = platform::app_config_dir();
-    resolve_default_db_path_in(explicit, demo, env_db, &data_dir, &config_dir)
+    // The folder the first-run page and Settings save the choice in (core's `settings_file`).
+    let setting_dir = PathBuf::from(zn_base::util::library_location::settings_dir(
+        &zn_base::util::platform_dirs::DirInput::default(),
+    ));
+    let older_config_dir = zn_ui_state::backend::platform_config_dir("zotero-next");
+    resolve_default_db_path_in(
+        explicit,
+        demo,
+        env_paths,
+        &data_dir,
+        &config_dir,
+        &setting_dir,
+        older_config_dir.as_deref(),
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,10 +206,10 @@ fn main() {
         let mut args = std::env::args().skip(1);
         if args.next().as_deref() == Some("--mcp-stdio") {
             let path = match (args.next(), args.next()) {
-                (Some(p), None) => std::path::PathBuf::from(p),
-                // The library the app itself would open (`ZN_DB`, then its data and config folders).
+                (Some(p), None) => p,
+                // Use the same library selection as desktop startup.
                 (None, None) => match resolve_default_db_path(None, false) {
-                    Some(p) => std::path::PathBuf::from(p),
+                    Some(p) => p,
                     None => {
                         eprintln!("zinc-gpui --mcp-stdio: no library found; pass its path");
                         std::process::exit(2);
@@ -221,7 +222,7 @@ fn main() {
             };
             // stdout carries the protocol, so nothing else may print there.
             let formatter = zn_gpui_app::mcp_cite::CiteBibliographyFormatter::new();
-            match zn_mcp::mcp::stdio::run_stdio_db_with(&path.to_string_lossy(), Some(&formatter)) {
+            match zn_mcp::mcp::stdio::run_stdio_db_with(&path, Some(&formatter)) {
                 Ok(()) => std::process::exit(0),
                 Err(err) => {
                     eprintln!("zinc-gpui --mcp-stdio: {err}");
@@ -496,187 +497,133 @@ fn main() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn resolve_default_db_path_prefers_explicit_then_env_then_data_dir() {
-        let tmp = std::env::temp_dir().join(format!(
-            "zinc-main-db-test-{}",
-            std::process::id()
-        ));
-        let data_dir = tmp.join("data");
-        let config_dir = tmp.join("config");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&config_dir).unwrap();
+    struct LibraryDirs {
+        root: PathBuf,
+        data: PathBuf,
+        config: PathBuf,
+        settings: PathBuf,
+        older_config: PathBuf,
+    }
 
-        // Demo mode always bypasses DB discovery
-        assert_eq!(
+    impl LibraryDirs {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("zinc-main-db-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let dirs = Self {
+                data: root.join("data"),
+                config: root.join("config"),
+                settings: root.join("config").join("zotero-next-gpui"),
+                older_config: root.join("zotero-next"),
+                root,
+            };
+            for dir in [&dirs.data, &dirs.settings, &dirs.older_config] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            dirs
+        }
+
+        fn resolve(
+            &self,
+            explicit: Option<String>,
+            demo: bool,
+            env_paths: [Option<String>; 2],
+        ) -> Option<String> {
             resolve_default_db_path_in(
-                Some("explicit.sqlite".into()),
-                true,
-                Some("env.sqlite".into()),
-                &data_dir,
-                &config_dir,
-            ),
-            None
-        );
+                explicit,
+                demo,
+                env_paths,
+                &self.data,
+                &self.config,
+                &self.settings,
+                Some(&self.older_config),
+            )
+        }
+    }
 
-        // Explicit --db wins over env & dirs
-        assert_eq!(
-            resolve_default_db_path_in(
-                Some("explicit.sqlite".into()),
-                false,
-                Some("env.sqlite".into()),
-                &data_dir,
-                &config_dir,
-            ),
-            Some("explicit.sqlite".into())
-        );
+    impl Drop for LibraryDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 
-        // ZN_DB env var wins when explicit is absent
-        assert_eq!(
-            resolve_default_db_path_in(
-                None,
-                false,
-                Some("env.sqlite".into()),
-                &data_dir,
-                &config_dir,
-            ),
-            Some("env.sqlite".into())
-        );
-
-        // Absent DB files return None (safe fallback)
-        assert_eq!(
-            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
-            None
-        );
-
-        // Config dir DB discovered if data dir DB does not exist
-        let config_db = config_dir.join("library.sqlite");
-        std::fs::write(&config_db, b"").unwrap();
-        assert_eq!(
-            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
-            Some(config_db.to_string_lossy().into_owned())
-        );
-
-        // Data dir DB takes priority over config dir DB
-        let data_db = data_dir.join("library.sqlite");
-        std::fs::write(&data_db, b"").unwrap();
-        assert_eq!(
-            resolve_default_db_path_in(None, false, None, &data_dir, &config_dir),
-            Some(data_db.to_string_lossy().into_owned())
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn touch(path: &Path) -> String {
+        std::fs::write(path, b"").unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
-    fn resolve_default_db_path_follows_library_json_from_earlier_versions() {
-        let tmp = std::env::temp_dir().join(format!(
-            "zinc-main-pointer-test-{}",
-            std::process::id()
-        ));
-        let data_dir = tmp.join("data");
-        let config_dir = tmp.join("config");
-        let elsewhere = tmp.join("elsewhere");
-        let _ = std::fs::remove_dir_all(&tmp);
-        for dir in [&data_dir, &config_dir, &elsewhere] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let pointer = config_dir.join("library.json");
-        let resolve = || resolve_default_db_path_in(None, false, None, &data_dir, &config_dir);
+    fn resolve_default_db_path_prefers_configured_library_over_defaults() {
+        let dirs = LibraryDirs::new("precedence");
+        touch(&dirs.data.join("library.sqlite"));
+        touch(&dirs.config.join("library.sqlite"));
+        let saved = touch(&dirs.root.join("saved.sqlite"));
+        let pointer = dirs.settings.join("library.json");
+        std::fs::write(&pointer, serde_json::json!({ "path": &saved }).to_string()).unwrap();
+        assert_eq!(dirs.resolve(None, false, [None, None]), Some(saved));
 
-        // Pointer to a library that does not exist: fall back to no library
-        let chosen = elsewhere.join("library.sqlite");
-        let json = serde_json::json!({ "path": chosen.to_string_lossy() }).to_string();
-        std::fs::write(&pointer, &json).unwrap();
-        assert_eq!(resolve(), None);
-
-        // Pointer to an existing library (absolute path, as earlier versions wrote it)
-        std::fs::write(&chosen, b"").unwrap();
-        assert_eq!(resolve(), Some(chosen.to_string_lossy().into_owned()));
-
-        // Relative path resolves against the config dir
-        std::fs::write(config_dir.join("rel.sqlite"), b"").unwrap();
-        std::fs::write(&pointer, r#"{"path": "rel.sqlite"}"#).unwrap();
+        let alias = touch(&dirs.root.join("env-library.sqlite"));
         assert_eq!(
-            resolve(),
-            Some(config_dir.join("rel.sqlite").to_string_lossy().into_owned())
+            dirs.resolve(None, false, [Some(" ".into()), Some(alias.clone())]),
+            Some(alias.clone()),
         );
+        let env_db = touch(&dirs.root.join("env-db.sqlite"));
+        let env = || [Some(env_db.clone()), Some(alias.clone())];
+        assert_eq!(dirs.resolve(None, false, env()), Some(env_db.clone()));
 
-        // Malformed, empty or wrongly typed pointers are ignored
-        for bad in ["not json", "{}", r#"{"path": ""}"#, r#"{"path": 42}"#] {
-            std::fs::write(&pointer, bad).unwrap();
-            assert_eq!(resolve(), None, "pointer {bad:?}");
-        }
+        let explicit = || Some("relative-new.sqlite".into());
+        assert_eq!(dirs.resolve(explicit(), false, env()), explicit());
+        assert_eq!(dirs.resolve(explicit(), true, env()), None);
 
-        // A library in the default data dir still wins over the pointer
-        std::fs::write(&pointer, &json).unwrap();
-        let data_db = data_dir.join("library.sqlite");
-        std::fs::write(&data_db, b"").unwrap();
-        assert_eq!(resolve(), Some(data_db.to_string_lossy().into_owned()));
-
-        // Explicit --db and ZN_DB still win over everything
-        assert_eq!(
-            resolve_default_db_path_in(
-                None,
-                false,
-                Some("env.sqlite".into()),
-                &data_dir,
-                &config_dir
-            ),
-            Some("env.sqlite".into())
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        let relative = touch(&dirs.settings.join("relative.sqlite"));
+        std::fs::write(&pointer, r#"{"path":"relative.sqlite"}"#).unwrap();
+        assert_eq!(dirs.resolve(None, false, [None, None]), Some(relative));
     }
 
     #[test]
-    fn resolve_default_db_path_follows_the_shared_library_setting() {
-        let tmp = std::env::temp_dir().join(format!(
-            "zinc-main-setting-test-{}",
-            std::process::id()
-        ));
-        let data_dir = tmp.join("data");
-        let config_dir = tmp.join("config");
-        let elsewhere = tmp.join("elsewhere");
-        let _ = std::fs::remove_dir_all(&tmp);
-        for dir in [&data_dir, &config_dir, &elsewhere] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let resolve = || resolve_default_db_path_in(None, false, None, &data_dir, &config_dir);
+    fn resolve_default_db_path_does_not_fall_back_when_configured_path_is_missing() {
+        let dirs = LibraryDirs::new("missing");
+        touch(&dirs.data.join("library.sqlite"));
+        let missing = dirs.root.join("missing.sqlite");
+        let from_env = || Some(missing.to_string_lossy().into_owned());
+        let alias = touch(&dirs.root.join("env-library.sqlite"));
+        assert_eq!(dirs.resolve(None, false, [from_env(), Some(alias)]), None);
+        assert_eq!(dirs.resolve(None, false, [None, from_env()]), None);
 
-        // The setting names a library that is not there yet: still no library.
-        let chosen = elsewhere.join("library.sqlite");
-        let setting_dir = config_dir.join("zotero-next-gpui");
-        std::fs::create_dir_all(&setting_dir).unwrap();
-        let setting = setting_dir.join("library.json");
-        let json =
-            zn_base::util::library_location::format_library_setting(None, &chosen.to_string_lossy())
-                .unwrap();
-        std::fs::write(&setting, &json).unwrap();
+        // The saved choice names a library that is not there (yet): no library, so the
+        // first-run page shows, and the next start follows it once the file exists.
+        let pointer = dirs.settings.join("library.json");
+        std::fs::write(&pointer, r#"{"path":"gone.sqlite"}"#).unwrap();
+        assert_eq!(dirs.resolve(None, false, [None, None]), None);
+        std::fs::write(&pointer, r#"{"path":"."}"#).unwrap();
+        assert_eq!(dirs.resolve(None, false, [None, None]), None);
+        let chosen = touch(&dirs.settings.join("gone.sqlite"));
+        std::fs::write(&pointer, r#"{"path":"gone.sqlite"}"#).unwrap();
+        assert_eq!(dirs.resolve(None, false, [None, None]), Some(chosen));
+    }
+
+    #[test]
+    fn resolve_default_db_path_uses_existing_default_in_fallback_order() {
+        let dirs = LibraryDirs::new("defaults");
+        let resolve = || dirs.resolve(None, false, [None, None]);
         assert_eq!(resolve(), None);
 
-        // The next start opens the library the first-run page (or Settings) chose.
-        std::fs::write(&chosen, b"").unwrap();
-        assert_eq!(
-            resolve(),
-            Some(chosen.to_string_lossy().into_owned()),
-            "the saved library setting is followed on the next start"
-        );
+        // The default place a new library is created in.
+        std::fs::create_dir_all(dirs.data.join("zotero-next")).unwrap();
+        let created = touch(&dirs.data.join("zotero-next").join("library.sqlite"));
+        assert_eq!(resolve(), Some(created));
+        let older = touch(&dirs.older_config.join("library.sqlite"));
+        assert_eq!(resolve(), Some(older));
+        let config = touch(&dirs.config.join("library.sqlite"));
+        assert_eq!(resolve(), Some(config));
+        let data = touch(&dirs.data.join("library.sqlite"));
+        assert_eq!(resolve(), Some(data.clone()));
 
-        // A new library in the default place is found without the setting too.
-        std::fs::remove_file(&setting).unwrap();
-        let default_dir = data_dir.join("zotero-next");
-        std::fs::create_dir_all(&default_dir).unwrap();
-        let default_db = default_dir.join("library.sqlite");
-        std::fs::write(&default_db, b"").unwrap();
-        assert_eq!(
-            resolve(),
-            Some(default_db.to_string_lossy().into_owned()),
-            "the default first-run library is found on the next start"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        // An invalid setting value is not a configured choice.
+        for bad in ["not json", "{}", r#"{"path":"  "}"#, r#"{"path":42}"#] {
+            std::fs::write(dirs.settings.join("library.json"), bad).unwrap();
+            assert_eq!(resolve(), Some(data.clone()), "pointer {bad:?}");
+        }
     }
 
     #[test]

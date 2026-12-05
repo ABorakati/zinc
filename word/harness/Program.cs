@@ -252,6 +252,46 @@ internal static class Program
                     nr.Select();
                     return Json.Map("story", (int)_app.Selection.StoryType, "start", (int)_app.Selection.Start);
                 }
+            case "h.unsupportedInsertStory":
+                {
+                    dynamic doc = _app.ActiveDocument;
+                    dynamic r;
+                    switch (Json.Str(p, "story"))
+                    {
+                        case "header":
+                        case "footer":
+                            bool header = Json.Str(p, "story") == "header";
+                            dynamic view = _app.ActiveWindow.View;
+                            view.Type = 3; // wdPrintView
+                            view.SeekView = header ? 1 : 4; // wdSeekPrimaryHeader / wdSeekPrimaryFooter
+                            r = _app.Selection.Range;
+                            r.Text = "Header or footer";
+                            break;
+                        case "frame":
+                            dynamic frame = doc.Shapes.AddTextbox(1, 10f, 10f, 120f, 30f, doc.Range(0, 0));
+                            r = frame.TextFrame.TextRange;
+                            r.Text = "Text box";
+                            break;
+                        case "comment":
+                            dynamic comment = doc.Comments.Add(doc.Range(0, 1), "Comment");
+                            r = comment.Range;
+                            break;
+                        default: throw new ArgumentException("expected header, footer, frame, or comment");
+                    }
+                    r.Collapse(1);
+                    r.Select();
+                    doc.Saved = true; // baseline only: never save this scratch document
+                    return Json.Map("ok", true);
+                }
+            case "h.insertStoryState":
+                {
+                    dynamic doc = _app.ActiveDocument;
+                    dynamic sel = _app.Selection;
+                    dynamic story = sel.Range.Duplicate;
+                    story.WholeStory();
+                    return Json.Map("story", (int)sel.StoryType, "start", (int)sel.Start, "end", (int)sel.End,
+                        "text", (string)story.Text, "fields", (int)story.Fields.Count, "saved", (bool)doc.Saved);
+                }
             case "h.fontOf":
                 {
                     // formatting probe: italic/superscript flags of a range
