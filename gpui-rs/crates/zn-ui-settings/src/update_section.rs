@@ -29,7 +29,33 @@ pub fn restart_to_update(
     path: PathBuf,
     cx: &mut Context<SettingsView>,
 ) -> Option<String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+    {
+        let _ = (manifest, path);
+        match zn_services::velopack_update::wait_exit_then_apply_updates() {
+            Ok(()) => {
+                // `cx.quit()` runs GPUI's `on_app_quit` handlers (flushing pending note edits
+                // in `ItemPaneView` and saving window state) before exiting so Update.exe
+                // applies the update silently and relaunches Zinc.
+                zn_ui_theme::telemetry::mark_clean_exit();
+                cx.quit();
+                None
+            }
+            Err(err) => {
+                let friendly = friendly_update_error(&err.to_string());
+                state.update(cx, |s, cx| {
+                    s.toast(
+                        "Couldn't install the update",
+                        Some(friendly.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+                Some(friendly)
+            }
+        }
+    }
+    #[cfg(all(not(feature = "velopack"), not(target_arch = "wasm32")))]
     {
         let outcome = zn_services::update_install::install_plan(manifest, path)
             .and_then(|plan| plan.restart_to_update(std::process::id()));

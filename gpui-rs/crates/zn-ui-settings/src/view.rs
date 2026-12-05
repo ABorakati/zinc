@@ -261,6 +261,7 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
     } else if lower.contains("development build") {
         "Automatic updates aren't available for this preview build.".to_owned()
     } else if lower.contains("installer")
+        || lower.contains("velopack")
         || lower.contains("replace it")
         || lower.contains("replace itself")
         || lower.contains("by hand")
@@ -1804,6 +1805,7 @@ impl SettingsView {
         ) {
             return;
         }
+        #[cfg(not(all(feature = "velopack", not(target_arch = "wasm32"))))]
         let Some(current) = zn_services::updater::installed_version() else {
             if quiet {
                 return;
@@ -1821,11 +1823,17 @@ impl SettingsView {
             cx.notify();
             return;
         };
+        #[cfg(not(all(feature = "velopack", not(target_arch = "wasm32"))))]
         let channel_key = self.extra.update_channel.as_str().to_owned();
         let channel_label = self.extra.update_channel.label();
         self.update_state = UpdateUiState::Checking;
         cx.notify();
 
+        #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+        let bg = cx
+            .background_executor()
+            .spawn(async move { zn_services::velopack_update::check_for_update() });
+        #[cfg(not(all(feature = "velopack", not(target_arch = "wasm32"))))]
         let bg = cx
             .background_executor()
             .spawn(async move { zn_services::updater::check_for_update(current, &channel_key) });
@@ -1851,7 +1859,9 @@ impl SettingsView {
                     }
                     zn_services::UpdateCheckOutcome::UpdateAvailable(manifest) => {
                         let ver = zn_services::updater::display_version(&manifest.version);
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+                        let manual_only = false;
+                        #[cfg(all(not(feature = "velopack"), not(target_arch = "wasm32")))]
                         let manual_only =
                             zn_services::update_install::manual_install_reason(&manifest).is_some();
                         #[cfg(target_arch = "wasm32")]
@@ -1944,7 +1954,7 @@ impl SettingsView {
         cx.notify();
 
         // Linux must download next to the AppImage so the swap is one atomic rename.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(feature = "velopack"), not(target_arch = "wasm32")))]
         let dest_dir = zn_services::update_install::download_dir(&manifest);
         #[cfg(target_arch = "wasm32")]
         let dest_dir = zn_services::updater::default_updates_dir();
@@ -1952,6 +1962,14 @@ impl SettingsView {
         // The download thread counts bytes; the view reads the count a few times a second.
         let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let received_bg = received.clone();
+        #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+        let bg = cx.background_executor().spawn(async move {
+            let _ = &manifest;
+            zn_services::velopack_update::download_update(&mut |r, _| {
+                received_bg.store(r, std::sync::atomic::Ordering::Relaxed);
+            })
+        });
+        #[cfg(not(all(feature = "velopack", not(target_arch = "wasm32"))))]
         let bg = cx.background_executor().spawn(async move {
             zn_services::updater::download_verified_update(&manifest, &dest_dir, &mut |r, _| {
                 received_bg.store(r, std::sync::atomic::Ordering::Relaxed);
@@ -1986,7 +2004,9 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(path) => {
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+                        let manual_reason: Option<String> = None;
+                        #[cfg(all(not(feature = "velopack"), not(target_arch = "wasm32")))]
                         let manual_reason = zn_services::update_install::manual_install_reason(
                             &manifest_for_install,
                         );

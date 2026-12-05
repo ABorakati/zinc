@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Route Settings > Updates through Velopack instead of Zinc's signed feed (trial; off by default).
+velopack = ["zn-services/velopack"]
+
 [dependencies]
 gpui.workspace = true
 serde.workspace = true

@@ -22,6 +22,8 @@ default = ["hot-reload", "v8"]
 hot-reload = ["zn-ui-theme/hot-reload", "gpui/hot-reload"]
 # citeproc-js on V8 on desktop (much faster than QuickJS; adds ~45 MB). Without it, QuickJS.
 v8 = ["zn-cite-runtime/v8"]
+# Velopack desktop installer & auto-updater trial (off by default).
+velopack = ["dep:velopack", "zn-ui-settings/velopack"]
 
 [dependencies]
 gpui.workspace = true
@@ -45,6 +47,7 @@ zn-mcp.workspace = true
 zn-base.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 serde_json.workspace = true
+velopack = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true

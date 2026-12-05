@@ -184,6 +184,26 @@ fn build_titlebar_options() -> TitlebarOptions {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    // Velopack must run first so its lifecycle hook flags (`--veloapp-install`,
+    // `--veloapp-updated`, `--veloapp-obsolete`, `--veloapp-uninstall`) execute and exit
+    // before logging, windowing, or library access.
+    //
+    // Auto-apply on startup is disabled so Zinc applies downloaded updates only when the
+    // user clicks "Restart to Update" (and never hijacks `--mcp-stdio` or `--precompile-js`).
+    //
+    // Future Windows FastCallback hooks (`on_after_install_fast_callback`,
+    // `on_after_update_fast_callback`, `on_before_uninstall_fast_callback` — Windows-only;
+    // 30 s install/uninstall and 15 s update timeout; process exits immediately afterwards):
+    //   - Register/refresh `HKCU\Software\Classes\zinc` (`zinc:` URL protocol handler)
+    //     pointing at the installed `zinc-gpui.exe`, and delete that key on uninstall.
+    //   - On first Velopack install, locate and silently uninstall any legacy NSIS or Inno
+    //     Setup Zinc install while leaving user SQLite libraries, `storage/`, and settings intact.
+    //   - On uninstall, never delete `*.sqlite*`, `*.db`, or `storage/`.
+    #[cfg(feature = "velopack")]
+    velopack::VelopackApp::build()
+        .set_auto_apply_on_startup(false)
+        .run();
+
     // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
     // to QuickJS bytecode (plus a V8 startup snapshot of citeproc-js when built with V8) and
     // exit. Runs before logging, windowing and any library access.

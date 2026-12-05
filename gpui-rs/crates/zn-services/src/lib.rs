@@ -26,6 +26,8 @@ pub mod sync_service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update_install;
 pub mod updater;
+#[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+pub mod velopack_update;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

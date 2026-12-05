@@ -406,10 +406,18 @@ pub fn current_platform() -> Option<&'static str> {
     }
 }
 
+/// Compile-time release version baked from `ZN_RELEASE` by `zn-services/build.rs`, if set
+/// and valid semver. `None` for normal development builds without `ZN_RELEASE`.
+pub fn build_version() -> Option<&'static str> {
+    option_env!("ZN_BUILD_VERSION").filter(|s| parse_version(s).is_some())
+}
+
 /// The build stamp of this packaged copy of Zinc (`0.3.0+6aaf8f4d-20261203`), from the `version.txt` the
 /// packaging scripts write: next to the executable (Windows, Linux tar.gz), in `../Resources` (macOS app),
-/// or in `../share/zinc` (AppImage). `None` for a development build, which is never offered updates.
-/// Read once per process. Always `None` in the browser build, which has no executable folder.
+/// or in `../share/zinc` (AppImage), falling back to the compile-time `ZN_RELEASE` version (`build_version`)
+/// when packaged without `version.txt` (e.g. Velopack builds). `None` for a development build, which is
+/// never offered updates. Read once per process. Always `None` in the browser build, which has no
+/// executable folder.
 pub fn installed_version() -> Option<&'static str> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -420,8 +428,10 @@ pub fn installed_version() -> Option<&'static str> {
         static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         VERSION
             .get_or_init(|| {
-                let exe = std::env::current_exe().ok()?;
-                installed_version_near(exe.parent()?)
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| installed_version_near(exe.parent()?))
+                    .or_else(|| build_version().map(str::to_owned))
             })
             .as_deref()
     }

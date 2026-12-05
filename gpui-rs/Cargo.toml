@@ -64,6 +64,8 @@ tiny_http = "0.12"
 ureq = "3"
 wry = "0.53"
 raw-window-handle = "0.6"
+# Velopack desktop installer & auto-updater (trial, behind the `velopack` feature).
+velopack = "1.2"
 
 # Shared Zinc core crates (zero-copy direct in-process Rust calls)
 zn-base = { path = "../core/native/crates/zn-base" }
