@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    Anchor, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px, relative,
 };
 use zn_ui_theme::{ThemeTokens, WhenExt, divider, icon, with_alpha};
 
@@ -381,7 +381,8 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     bar
 }
 
-/// Self-contained Select dropdown (`h-7 rounded-md border border-input px-2`, expanding menu below when open).
+/// Self-contained Select dropdown (`h-7 rounded-md border border-input px-2`). When open, its
+/// menu floats over the page below the trigger, so opening it never changes the row's height.
 pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
     dropdown_id: &'static str,
     width_px: f32,
@@ -397,7 +398,65 @@ pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
         .find(|(v, _, _)| *v == current)
         .map(|(_, l, _)| *l)
         .unwrap_or("");
+    dropdown(
+        dropdown_id,
+        width_px,
+        current_label.into(),
+        |v| v == current,
+        options,
+        is_open,
+        theme,
+        on_toggle,
+        on_select,
+    )
+}
 
+/// String-keyed Select dropdown for string-backed preferences (Reader options, CSL styles).
+pub fn choice_dropdown_str(
+    dropdown_id: &'static str,
+    width_px: f32,
+    current: &str,
+    options: &[(&'static str, &'static str, Option<&'static str>)],
+    is_open: bool,
+    theme: &ThemeTokens,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_select: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let current_label = options
+        .iter()
+        .find(|(v, _, _)| *v == current)
+        .map(|(_, l, _)| *l)
+        .unwrap_or(current);
+    dropdown(
+        dropdown_id,
+        width_px,
+        current_label.to_owned().into(),
+        |v| v == current,
+        options,
+        is_open,
+        theme,
+        on_toggle,
+        on_select,
+    )
+}
+
+/// Gap between a dropdown's trigger and its menu.
+const DROPDOWN_MENU_GAP: f32 = 4.;
+/// The menu is never narrower than this (or than the trigger).
+const DROPDOWN_MENU_MIN_W: f32 = 220.;
+
+#[allow(clippy::too_many_arguments)]
+fn dropdown<T: Copy + 'static>(
+    dropdown_id: &'static str,
+    width_px: f32,
+    current_label: SharedString,
+    is_active: impl Fn(T) -> bool,
+    options: &[(T, &'static str, Option<&'static str>)],
+    is_open: bool,
+    theme: &ThemeTokens,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
     let hover_bg = theme.accent;
     let trigger = div()
         .id(dropdown_id)
@@ -428,199 +487,100 @@ pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
         )
         .child(icon("chevrons-up-down", 14., theme.muted_foreground));
 
-    let mut wrapper = div().flex().flex_col().items_end().child(trigger);
-
-    if is_open {
-        let mut menu = div()
-            .mt(px(4.))
-            .w(px(width_px.max(220.)))
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .p(px(4.))
-            .shadow(theme.raised_shadow());
-
-        for (idx, &(value, label, hint)) in options.iter().enumerate() {
-            let active = value == current;
-            let cb = on_select.clone();
-            let mut item = div()
-                .id(SharedString::from(format!("{dropdown_id}-opt-{idx}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .rounded(px(6.))
-                .px(px(8.))
-                .py(px(5.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(theme.accent))
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_ev, window, cx| cb(value, window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .min_w_0()
-                        .child(if active {
-                            icon("check", 13., theme.primary).into_any_element()
-                        } else {
-                            div().size(px(13.)).flex_none().into_any_element()
-                        })
-                        .child(
-                            div()
-                                .text_size(px(12.5 * theme.scale))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(theme.popover_foreground)
-                                .whitespace_nowrap()
-                                .child(label),
-                        ),
-                );
-            if let Some(h) = hint {
-                item = item.child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(h),
-                );
-            }
-            menu = menu.child(item);
-        }
-        wrapper = wrapper.child(menu);
-    }
-
-    wrapper
-}
-
-/// String-keyed Select dropdown for string-backed preferences (Reader options, CSL styles).
-pub fn choice_dropdown_str(
-    dropdown_id: &'static str,
-    width_px: f32,
-    current: &str,
-    options: &[(&'static str, &'static str, Option<&'static str>)],
-    is_open: bool,
-    theme: &ThemeTokens,
-    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
-    on_select: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
-) -> Div {
-    let current_label = options
-        .iter()
-        .find(|(v, _, _)| *v == current)
-        .map(|(_, l, _)| *l)
-        .unwrap_or(current);
-
-    let hover_bg = theme.accent;
-    let trigger = div()
-        .id(dropdown_id)
+    let mut wrapper = div()
+        .relative()
         .flex()
-        .flex_row()
-        .h(px(28.))
-        .w(px(width_px))
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if is_open { theme.ring } else { theme.input })
-        .bg(theme.background)
-        .px(px(8.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(with_alpha(hover_bg, 0.55)))
-        .on_click(move |_ev, window, cx| on_toggle(window, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(13. * theme.scale))
-                .text_color(theme.foreground)
-                .child(current_label.to_owned()),
-        )
-        .child(icon("chevrons-up-down", 14., theme.muted_foreground));
-
-    let mut wrapper = div().flex().flex_col().items_end().child(trigger);
-
-    if is_open {
-        let mut menu = div()
-            .mt(px(4.))
-            .w(px(width_px.max(220.)))
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .p(px(4.))
-            .shadow(theme.raised_shadow());
-
-        for (idx, &(value, label, hint)) in options.iter().enumerate() {
-            let active = value == current;
-            let cb = on_select.clone();
-            let mut item = div()
-                .id(SharedString::from(format!("{dropdown_id}-opt-{idx}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .rounded(px(6.))
-                .px(px(8.))
-                .py(px(5.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(theme.accent))
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_ev, window, cx| cb(value, window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .min_w_0()
-                        .child(if active {
-                            icon("check", 13., theme.primary).into_any_element()
-                        } else {
-                            div().size(px(13.)).flex_none().into_any_element()
-                        })
-                        .child(
-                            div()
-                                .text_size(px(12.5 * theme.scale))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(theme.popover_foreground)
-                                .whitespace_nowrap()
-                                .child(label),
-                        ),
-                );
-            if let Some(h) = hint {
-                item = item.child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(h),
-                );
-            }
-            menu = menu.child(item);
-        }
-        wrapper = wrapper.child(menu);
+        .flex_col()
+        .items_end()
+        .child(trigger);
+    if !is_open {
+        return wrapper;
     }
 
+    // At least as wide as the trigger, and as wide as its widest entry: a label never runs
+    // into its hint.
+    let mut menu = div()
+        .id(SharedString::from(format!("{dropdown_id}-menu")))
+        .occlude()
+        .min_w(px(width_px.max(DROPDOWN_MENU_MIN_W)))
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .p(px(4.))
+        .shadow(theme.raised_shadow());
+
+    for (idx, &(value, label, hint)) in options.iter().enumerate() {
+        let active = is_active(value);
+        let cb = on_select.clone();
+        let mut item = div()
+            .id(SharedString::from(format!("{dropdown_id}-opt-{idx}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .rounded(px(6.))
+            .px(px(8.))
+            .py(px(5.))
+            .cursor_pointer()
+            .when(active, |d| d.bg(theme.accent))
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_ev, window, cx| cb(value, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(if active {
+                        icon("check", 13., theme.primary).into_any_element()
+                    } else {
+                        div().size(px(13.)).flex_none().into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(theme.popover_foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        if let Some(h) = hint {
+            item = item.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(h),
+            );
+        }
+        menu = menu.child(item);
+    }
+
+    // A zero-size point at the trigger's bottom-right corner; the menu hangs from it, drawn after
+    // the rest of the page so later rows don't paint over it, and kept inside the window.
+    wrapper = wrapper.child(
+        div()
+            .absolute()
+            .top(px(28. + DROPDOWN_MENU_GAP))
+            .right_0()
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::TopRight)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )),
+    );
     wrapper
 }
