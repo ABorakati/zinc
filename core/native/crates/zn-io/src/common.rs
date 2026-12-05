@@ -415,6 +415,10 @@ pub(crate) fn parse_name(raw: &str, creator_type: &str) -> Option<CreatorEntry> 
     }
     if s.contains(',') {
         let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
+        // Only commas and spaces (",", ", ,", ",,,"): there is no name to keep.
+        if parts.iter().all(|p| p.is_empty()) {
+            return None;
+        }
         let last = if parts.len() >= 3 {
             format!("{} {}", parts[0], parts[1]).trim().to_owned()
         } else {

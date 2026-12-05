@@ -82,3 +82,16 @@ fn ris_last_first_suffix_reads_as_last_and_first() {
         ])
     );
 }
+
+#[test]
+fn a_name_of_only_commas_is_no_creator() {
+    // A fuzzed RIS line "AU  - ," once became an author with an empty name, which is not valid Zotero data.
+    for s in [",", " , ", ", ,", ",,,"] {
+        assert!(parse_name(s, "author").is_none(), "{s:?}");
+    }
+    // A family name with nothing after the comma stays one name.
+    assert!(matches!(
+        parse_name("Smith,", "author"),
+        Some(CreatorEntry::Single { name, .. }) if name == "Smith"
+    ));
+}
