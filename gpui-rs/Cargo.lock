@@ -10645,10 +10645,8 @@ name = "zn-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "flate2",
  "serde",
  "serde_json",
- "tiny_http",
  "ureq",
  "zn-base",
  "zn-cite-runtime",
@@ -11116,6 +11114,17 @@ dependencies = [
  "wry",
  "zn-ui-state",
  "zn-ui-theme",
+]
+
+[[package]]
+name = "zn-vendor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde_json",
+ "tiny_http",
+ "ureq",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@ Items are saved with `saveTranslatedItem` in `core/src/connector/items.ts`, so a
 | --- | --- |
 | `core/src/translate/api.ts`, `service.ts` | Routes and use cases (saving, sessions for choice lists, native-first import) |
 | `core/src/translate/translators.ts` | Which folder is used, the translator index, format lists |
-| `core/src/translate/update.ts`, `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs` (`update-translators`) | Refresh a translators folder from GitHub, a folder or a tarball (`core/scripts/update-translators.ts` is the earlier Bun version) |
+| `core/src/translate/update.ts`, `gpui-rs/crates/zn-vendor/src/main.rs` (`update-translators`) | Refresh a translators folder from GitHub, a folder or a tarball (`core/scripts/update-translators.ts` is the earlier Bun version) |
 | `core/src/translate/pool.ts`, `worker.ts` | The worker pool |
 | `core/src/translate/runtime/` | The `Zotero` global the framework needs (`zotero.ts`), HTTP with limits (`http.ts`), jsdom and XPath (`dom.ts`), the `vm` sandbox (`sandbox.ts`), the three jobs (`jobs.ts`) |
 | `core/vendor/zotero/` | The vendored upstream code (git-ignored) |
@@ -31,7 +31,7 @@ Everything in `core/vendor/zotero/` is Zotero's open-source translation code, pi
 cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch [--out <dir>] [--force]
 ```
 
-CI runs the same tool through `bash scripts/zinc-vendor.sh fetch`, which installs the Linux development libraries on a runner when needed. (`core/scripts/fetch-zotero-vendor.ts` is the earlier Bun version and is no longer called.) `zinc-vendor` downloads each upstream repository as a GitHub tarball at the commit in its `PINS` table (`gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs`), keeps only the files the runtime reads, and writes `core/vendor/zotero/README.md` with the notice. It does nothing if `translators/` already exists, unless you pass `--force`. CI caches the folder on the hash of that source file, so changing a pin refreshes the cache.
+CI runs the same tool through `bash scripts/zinc-vendor.sh fetch`. It is a small crate of its own (`zn-vendor`), so it builds in seconds without the GPUI tree. (`core/scripts/fetch-zotero-vendor.ts` is the earlier Bun version and is no longer called.) `zinc-vendor` downloads each upstream repository as a GitHub tarball at the commit in its `PINS` table (`gpui-rs/crates/zn-vendor/src/main.rs`), keeps only the files the runtime reads, and writes `core/vendor/zotero/README.md` with the notice. It does nothing if `translators/` already exists, unless you pass `--force`. CI caches the folder on the hash of that source file, so changing a pin refreshes the cache.
 
 | Folder | Upstream | Used for |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ CI runs the same tool through `bash scripts/zinc-vendor.sh fetch`, which install
 | `zotero-schema/` | `zotero/zotero-schema` | `schema.json` (item types and fields) |
 | `translation-server/` | `zotero/translation-server` | Reference only: `core/src/translate/runtime/` re-implements its wiring; only `COPYING` is kept |
 
-The pinned commit hashes are in `PINS` in `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs` (the earlier `core/scripts/fetch-zotero-vendor.ts` keeps its own copy, which nothing uses any more). To move the baseline, change them there and re-run the tool with `--force`. `jsdom` and `wicked-good-xpath` (Zotero's fork, pinned in `core/package.json`) provide the DOM and XPath that translators expect.
+The pinned commit hashes are in `PINS` in `gpui-rs/crates/zn-vendor/src/main.rs` (the earlier `core/scripts/fetch-zotero-vendor.ts` keeps its own copy, which nothing uses any more). To move the baseline, change them there and re-run the tool with `--force`. `jsdom` and `wicked-good-xpath` (Zotero's fork, pinned in `core/package.json`) provide the DOM and XPath that translators expect.
 
 ## Choosing the translators folder
 

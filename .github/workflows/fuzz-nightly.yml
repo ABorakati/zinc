@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: core/vendor/zotero
-          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs') }}
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-vendor/src/main.rs') }}
       - name: Fetch vendored Zotero translation code
         if: steps.vendor.outputs.cache-hit != 'true'
         run: bash scripts/zinc-vendor.sh fetch

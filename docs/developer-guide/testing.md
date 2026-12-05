@@ -220,7 +220,7 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of `zinc_vendor.rs`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`; on Windows, build and test the browser connector's native host (`connector-host`) |
+| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of its source, `gpui-rs/crates/zn-vendor/src/main.rs`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`; on Windows, build and test the browser connector's native host (`connector-host`) |
 | `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
 | `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 

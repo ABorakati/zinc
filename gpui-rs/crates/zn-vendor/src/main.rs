@@ -230,7 +230,7 @@ fn vendor_readme() -> String {
     let mut lines = vec![
         "# Vendored Zotero translation code".to_owned(),
         String::new(),
-        "Fetched by `zinc-vendor fetch` (the pinned commits are in `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs`).".to_owned(),
+        "Fetched by `zinc-vendor fetch` (the pinned commits are in `gpui-rs/crates/zn-vendor/src/main.rs`).".to_owned(),
         String::new(),
         "NOTICE: everything in this folder is part of Zotero and is licensed under the GNU Affero General Public License, version 3".to_owned(),
         "(see `COPYING` in each subfolder). Zotero is Copyright (c) Corporation for Digital Scholarship, Vienna, Virginia, USA, and the".to_owned(),
@@ -552,7 +552,7 @@ pub fn update_translators(
         let info = serde_json::json!({
             "source": source,
             "commit": commit,
-            "fetchedAt": zn_ui_theme::telemetry::utc_timestamp_iso8601(),
+            "fetchedAt": utc_timestamp_iso8601(),
             "count": count,
         });
         fs::write(
@@ -655,6 +655,35 @@ fn main() {
         eprintln!("zinc-vendor: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// The current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ`. A copy of `zn_ui_theme::telemetry::utc_timestamp_iso8601`, so that
+/// this tool does not pull in the GPUI tree.
+fn utc_timestamp_iso8601() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let (hour, min, sec) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ members = [
     "crates/zn-gpui-web",
     "crates/zn-ui-tests",
     "crates/zn-bench",
+    "crates/zn-vendor",
 ]
 
 [workspace.package]

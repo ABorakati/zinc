@@ -22,10 +22,6 @@ zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 ureq.workspace = true
-flate2 = "1"
-
-[dev-dependencies]
-tiny_http.workspace = true
 
 [[bin]]
 name = "zinc-cite-bench"
@@ -34,10 +30,6 @@ path = "src/bin/cite_engines.rs"
 [[bin]]
 name = "zinc-cite-api"
 path = "src/bin/cite_api.rs"
-
-[[bin]]
-name = "zinc-vendor"
-path = "src/bin/zinc_vendor.rs"
 
 [[bin]]
 name = "zinc-test-library"

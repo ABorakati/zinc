@@ -1,0 +1,20 @@
+[package]
+name = "zn-vendor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `zinc-vendor`: fetches the pinned Zotero translation code and refreshes the translators. A crate of its own so that
+# CI can build it in seconds, without the GPUI tree.
+[[bin]]
+name = "zinc-vendor"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
+tiny_http.workspace = true
