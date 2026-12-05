@@ -13,7 +13,7 @@
     (`gpui-rs/packaging/nsis/installer.nsi`, the `template` key under
     `[package.metadata.packager.nsis]`). `gpui-rs/scripts/stage-packager.ps1` (cargo-packager's
     `before-packaging-command`) stages the payload: it builds the app, the Word add-in and the connector host
-    with the same functions as `package-windows.ps1` (`windows-packaging-common.ps1`). This script passes the
+    with the shared functions in `windows-packaging-common.ps1`. This script passes the
     staging folders and the build stamp to the template through environment variables, then names the outputs
     the release tooling expects, in `gpui-rs/dist/release/`:
       Zinc-<version>-win-x64-setup.exe   (+ .sha256, .version)
@@ -54,7 +54,7 @@ $RunningMacOS = if (Test-Path variable:IsMacOS) { $IsMacOS } else { $false }
 $RunningLinux = if (Test-Path variable:IsLinux) { $IsLinux } else { (-not $RunningWindows -and -not $RunningMacOS) }
 
 if (-not $OutDir) {
-    # Windows packages go where the release tooling and CI look for them (the same folder as package-windows.ps1)
+    # Windows packages go where the release tooling and CI look for them (gpui-rs/dist/release)
     $OutDir = if ($RunningWindows) { Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "release" } else { Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "packager" }
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
@@ -155,7 +155,7 @@ if ($RunningWindows -and ($Formats -contains "nsis")) {
     Invoke-OptionalCodeSign -TargetFile $SetupPath
     Write-ArtifactMetadata -ArtifactPath $SetupPath -Stamp $BuildStamp
 
-    # Portable copy: the staged app folder (zinc-gpui.exe, vendor/, version.txt), as package-windows.ps1 writes it
+    # Portable copy: the staged app folder (zinc-gpui.exe, vendor/, version.txt)
     $ZipPath = Join-Path $OutDir "Zinc-$Version-win-x64.zip"
     if (Test-Path -LiteralPath $ZipPath) {
         Remove-Item -LiteralPath $ZipPath -Force

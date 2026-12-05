@@ -2,8 +2,8 @@
 .SYNOPSIS
     Shared staging helpers for the Windows packaging scripts (dot-source this file).
 .DESCRIPTION
-    Used by gpui-rs/scripts/package-windows.ps1 (Inno Setup path), gpui-rs/scripts/stage-packager.ps1 and
-    gpui-rs/scripts/package.ps1 (cargo-packager / NSIS path), so both paths stage exactly the same payload:
+    Used by gpui-rs/scripts/stage-packager.ps1 and gpui-rs/scripts/package.ps1 (cargo-packager / NSIS),
+    so every Windows package stages the same payload:
       Resolve-ZincBuildInfo   version, short commit and build stamp (<version>+<short-sha>-<yyyymmdd>)
       Invoke-OptionalCodeSign Authenticode signing with signtool when $env:ZN_SIGN_CERT is set
       Write-ArtifactMetadata  <file>.sha256 and <file>.version sidecars

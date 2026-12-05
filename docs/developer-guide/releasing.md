@@ -70,7 +70,7 @@ Version comparison (`core/src/update/version.ts`): the numeric release part firs
 
 ## The installer
 
-The Windows installer is a per-user NSIS installer built by cargo-packager (`pwsh gpui-rs/scripts/package.ps1`, see [Building](building.md)); it is `Zinc-<version>-win-x64-setup.exe`, with a `.sha256` and a `.version` file next to it. No Inno Setup or ISCC is involved. It installs without admin rights into `%LOCALAPPDATA%\Programs\Zinc`, with optional components for the Word add-in and the browser connector, and it upgrades in place. It never touches the library or attachments, and the uninstaller asks before removing settings and logs. Its uninstall entry is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc` (`InstallLocation`, `UninstallString`, `QuietUninstallString`).
+The Windows installer is a per-user NSIS installer built by cargo-packager (`pwsh gpui-rs/scripts/package.ps1`, see [Building](building.md)); it is `Zinc-<version>-win-x64-setup.exe`, with a `.sha256` and a `.version` file next to it. It installs without admin rights into `%LOCALAPPDATA%\Programs\Zinc`, with optional components for the Word add-in and the browser connector, and it upgrades in place. It never touches the library or attachments, and the uninstaller asks before removing settings and logs. Its uninstall entry is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc` (`InstallLocation`, `UninstallString`, `QuietUninstallString`).
 
 ### Command lines
 

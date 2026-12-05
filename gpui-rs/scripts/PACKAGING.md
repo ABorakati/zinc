@@ -2,7 +2,7 @@
 
 Zinc uses [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) to build native desktop installers and bundles for Windows, macOS, and Linux from one configuration (`[package.metadata.packager]` in [`gpui-rs/crates/zn-gpui-app/Cargo.toml`](../crates/zn-gpui-app/Cargo.toml)), using only **Cargo** and **Bun** (no Node or npm).
 
-On Windows the installer is built from Zinc's own NSIS script, [`packaging/nsis/installer.nsi`](../packaging/nsis/installer.nsi), which cargo-packager renders and compiles (the `template` key under `[package.metadata.packager.nsis]`). The previous Inno Setup script ([`package-windows.ps1`](package-windows.ps1)) and the legacy shell scripts ([`package-macos.sh`](package-macos.sh), [`package-linux.sh`](package-linux.sh)) are kept in place while the two Windows installers are compared; the Windows package job in CI still builds the Inno one.
+On Windows the installer is built from Zinc's own NSIS script, [`packaging/nsis/installer.nsi`](../packaging/nsis/installer.nsi), which cargo-packager renders and compiles (the `template` key under `[package.metadata.packager.nsis]`). The macOS and Linux release files still come from the shell scripts [`package-macos.sh`](package-macos.sh) and [`package-linux.sh`](package-linux.sh); cargo-packager also builds macOS and Linux packages in CI as an extra.
 
 ---
 
@@ -58,7 +58,7 @@ Useful flags:
 
 How it fits together:
 1. `package.ps1` fixes the version and build stamp, exports `ZN_BUNDLE_DIR` (`gpui-rs/dist/zinc`), `ZN_COMPONENTS_DIR` (`gpui-rs/dist/packager-components`) and `ZN_BUILD_STAMP`, then runs `cargo packager --release` in `gpui-rs/crates/zn-gpui-app`.
-2. cargo-packager runs `before-packaging-command`, [`stage-packager.ps1`](stage-packager.ps1): it builds the app with `bundle-standalone.ps1`, writes `version.txt`, builds and stages the Word add-in and the connector host, and copies the installer helper. The Word add-in and connector are built by the same functions as the Inno path ([`windows-packaging-common.ps1`](windows-packaging-common.ps1)), so both installers carry the same payload.
+2. cargo-packager runs `before-packaging-command`, [`stage-packager.ps1`](stage-packager.ps1): it builds the app with `bundle-standalone.ps1`, writes `version.txt`, builds and stages the Word add-in and the connector host (with the shared functions in [`windows-packaging-common.ps1`](windows-packaging-common.ps1)), and copies the installer helper.
 3. cargo-packager renders `installer.nsi` and runs `makensis`. The template reads the environment variables above, so a bare `cargo packager` fails with a message; use `package.ps1`.
 4. `package.ps1` renames the installer, signs it, builds the portable zip, and writes the `.sha256` and `.version` files.
 
@@ -97,6 +97,6 @@ Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc
 
 ---
 
-## 4. Not verified by a local build
+## 4. CI
 
-The installer script and packaging scripts were written without running `makensis`, `cargo packager` or an installer. The CI job `package-cargo-packager` in [`.github/workflows/gpui-rs.yml`](../../.github/workflows/gpui-rs.yml) builds the Windows installer and uploads it as `zinc-gpui-rs-windows-packager`; the release job does not read that artifact yet.
+The `package (windows-latest)` job in [`.github/workflows/gpui-rs.yml`](../../.github/workflows/gpui-rs.yml) runs `package.ps1` and uploads the installer, the portable zip and their `.sha256` and `.version` files as `zinc-gpui-rs-windows-latest`; the `release` job attaches them to a release. The `package cargo-packager` job builds the macOS and Linux packages (`.dmg`, `.deb`, `.AppImage`) as `zinc-cargo-packager-*`, which the release job does not read. Install the installer that CI built and look at the real app before you tag a release.

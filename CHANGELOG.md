@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- **New Windows installer:** `Zinc-<version>-win-x64-setup.exe` is now an NSIS installer (still per user, no administrator rights, with the Word add-in and browser connector as options). Installing it over a copy from the earlier installer removes that copy and keeps your library, attachments and settings. For scripted installs use `/S`, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` and `/D=<folder>`; the earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work, so installed copies can update. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and **Apps & features** lists Zinc as `Zinc`.
+- **New Windows installer:** `Zinc-<version>-win-x64-setup.exe` is now built with cargo-packager, as an NSIS installer (still per user, no administrator rights, with the Word add-in and browser connector as options). Installing it over a copy from the earlier installer removes that copy and keeps your library, attachments and settings. For scripted installs use `/S`, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` and `/D=<folder>`; the earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work, so installed copies can update. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and **Apps & features** lists Zinc as `Zinc`.
 
 ### Fixed
 

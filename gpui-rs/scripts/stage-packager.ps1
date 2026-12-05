@@ -13,8 +13,7 @@
          installer/   zinc-installer-helper.ps1 (run by the installer and uninstaller)
          word/        the Microsoft Word COM add-in (addin/, install.ps1, uninstall.ps1)
          connector/   zotero-next-host.exe, install.ps1, uninstall.ps1, connector-howto.html, extension/
-       The Word add-in and the connector go through the same functions as the Inno path
-       (`windows-packaging-common.ps1`), so both installers carry the same payload.
+       The Word add-in and the connector are built by the shared functions in `windows-packaging-common.ps1`.
     5. Optionally Authenticode-signs Windows binaries when `$env:ZN_SIGN_CERT` is set.
 
     Environment knobs (typically set by `gpui-rs/scripts/package.ps1`):
