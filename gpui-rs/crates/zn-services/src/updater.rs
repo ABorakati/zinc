@@ -830,12 +830,8 @@ pub fn assert_secure_url(url: &str) -> Result<(), UpdateError> {
     assert_secure_url_inner(url, cfg!(test))
 }
 
-/// Pluggable Ed25519 signature verification backend.
-///
-/// Note: `zn-services` ships with zero additional cryptographic crate dependencies by default.
-/// [`StructuralEd25519Verifier`] validates raw 32-byte Ed25519 public key and 64-byte Ed25519
-/// signature encoding and non-degeneracy; callers that link `ring` or `ed25519-dalek` can supply
-/// a full cryptographic [`SignatureVerifier`] implementation via [`verify_manifest_with`].
+/// Pluggable Ed25519 signature verification backend; [`Ed25519Verifier`] is the real check used by
+/// [`verify_manifest`], and tests can supply another through [`verify_manifest_with`].
 pub trait SignatureVerifier: Send + Sync {
     fn verify(
         &self,
@@ -845,11 +841,12 @@ pub trait SignatureVerifier: Send + Sync {
     ) -> Result<(), UpdateError>;
 }
 
-/// Default structural Ed25519 verifier (validates 32-byte public key + 64-byte signature framing).
+/// Ed25519 signature check (RFC 8032, `verify_strict`): rejects an all-zero key or signature, an
+/// empty payload, a key that is not a valid curve point, and any signature that does not match.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct StructuralEd25519Verifier;
+pub struct Ed25519Verifier;
 
-impl SignatureVerifier for StructuralEd25519Verifier {
+impl SignatureVerifier for Ed25519Verifier {
     fn verify(
         &self,
         public_key: &[u8; 32],
@@ -871,7 +868,15 @@ impl SignatureVerifier for StructuralEd25519Verifier {
                 "canonical manifest payload is empty".to_owned(),
             ));
         }
-        Ok(())
+        let key = ed25519_dalek::VerifyingKey::from_bytes(public_key).map_err(|_| {
+            UpdateError::NoKey("the update public key is not a valid Ed25519 key".to_owned())
+        })?;
+        let sig = ed25519_dalek::Signature::from_bytes(signature);
+        key.verify_strict(message, &sig).map_err(|_| {
+            UpdateError::BadSignature(
+                "the update signature does not match the release key".to_owned(),
+            )
+        })
     }
 }
 
@@ -998,12 +1003,12 @@ pub fn verify_manifest_with(
     Ok(manifest)
 }
 
-/// Parse, validate shape, and verify a manifest JSON payload with [`StructuralEd25519Verifier`].
+/// Parse, validate shape, and verify a manifest JSON payload with [`Ed25519Verifier`].
 pub fn verify_manifest(
     raw_json: &str,
     public_key_b64: &str,
 ) -> Result<UpdateManifest, UpdateError> {
-    verify_manifest_with(raw_json, public_key_b64, &StructuralEd25519Verifier)
+    verify_manifest_with(raw_json, public_key_b64, &Ed25519Verifier)
 }
 
 /// Enforce that a manifest targets `expected_platform`.
@@ -1270,7 +1275,7 @@ pub fn check_for_update(current_version: &str, channel: &str) -> UpdateCheckOutc
         current_version,
         pubkey.as_deref(),
         platform,
-        &StructuralEd25519Verifier,
+        &Ed25519Verifier,
     )
 }
 
@@ -1621,13 +1626,32 @@ mod tests {
     }
 
     #[test]
-    fn verifies_ed25519_key_and_signature_framing() {
-        let pk_b64 = encode_base64(&[0x11u8; 32]);
-        let m = sample_manifest("https://updates.example.org/Zinc-0.2.0.exe", b"hello");
+    fn verifies_real_ed25519_signatures_and_rejects_forgeries() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_b64 = encode_base64(signing.verifying_key().as_bytes());
+        let mut m = sample_manifest("https://updates.example.org/Zinc-0.2.0.exe", b"hello");
+        m.signature = encode_base64(&signing.sign(&canonical_manifest_bytes(&m)).to_bytes());
         let json = serde_json::to_string(&m).unwrap();
-
-        let verified = verify_manifest(&json, &pk_b64).expect("valid key & signature framing");
+        let verified = verify_manifest(&json, &pk_b64).expect("correctly signed manifest");
         assert_eq!(verified.version, m.version);
+
+        // Any change to a signed field breaks the signature.
+        let mut tampered = m.clone();
+        tampered.url = "https://updates.example.org/evil.exe".to_owned();
+        assert!(matches!(
+            verify_manifest(&serde_json::to_string(&tampered).unwrap(), &pk_b64),
+            Err(UpdateError::BadSignature(_))
+        ));
+
+        // A well-formed signature from another key is rejected (the old check only looked at lengths).
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let mut forged = m.clone();
+        forged.signature = encode_base64(&other.sign(&canonical_manifest_bytes(&m)).to_bytes());
+        assert!(matches!(
+            verify_manifest(&serde_json::to_string(&forged).unwrap(), &pk_b64),
+            Err(UpdateError::BadSignature(_))
+        ));
 
         // Wrong key length rejected
         let short_key = encode_base64(&[0x11u8; 16]);
@@ -1639,11 +1663,30 @@ mod tests {
         // Wrong signature length rejected
         let mut bad_sig_m = m.clone();
         bad_sig_m.signature = encode_base64(&[0x22u8; 32]);
-        let bad_json = serde_json::to_string(&bad_sig_m).unwrap();
         assert!(matches!(
-            verify_manifest(&bad_json, &pk_b64),
+            verify_manifest(&serde_json::to_string(&bad_sig_m).unwrap(), &pk_b64),
             Err(UpdateError::BadSignature(_))
         ));
+    }
+
+    /// The published 0.3.1 Windows feed, signed by the release script (gpui-ui/scripts/release.ts
+    /// via the project's release key), must verify: the canonical bytes here match what it signed.
+    #[test]
+    fn published_release_feed_verifies_with_the_release_key() {
+        let feed = r####"{
+  "version": "0.3.1+011b954c-20261203",
+  "releasedAt": "2026-12-03T16:00:51.441Z",
+  "notes": "### Fixed\n\n- **Updates and the version shown in Settings:** Settings > Updates always said \"Zinc 0.1.0\", and the update check compared releases against 0.1.0. It now shows the installed version, so an installed release is no longer offered itself again as an update. A copy built from source says \"development build\" and does not update itself.\n\nThis also completes 0.3.0: see its notes for everything new in 0.3.x.\n",
+  "url": "https://github.com/ABorakati/zinc/releases/download/v0.3.1/Zinc-Setup-0.3.1-011b954c-20261203.exe",
+  "sha256": "2e092ec56fc09bdbcf8d6d82253ab4965a76b3beb5b47437a036f0aeddd3ef5a",
+  "size": 54794655,
+  "signature": "ufp3kgQ//+ffUZz0iBhr8L/s+JrABk+NYrydE806edjd4mh+XpE16vMRNidtNBilEMIATJE2i3TatUkOOw2lBQ=="
+}"####;
+        let pk = "+PnErG48Zh3waE1a2j+qhZwS65uGagtrYeFBpdVt678=";
+        let m = verify_manifest(feed, pk).expect("published 0.3.1 feed verifies");
+        assert_eq!(m.version, "0.3.1+011b954c-20261203");
+        let changed = feed.replace("54794655", "54794656");
+        assert!(matches!(verify_manifest(&changed, pk), Err(UpdateError::BadSignature(_))));
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub use sync_service::{
 };
 pub use updater::{
     MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256, SignatureVerifier,
-    StructuralEd25519Verifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
+    Ed25519Verifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
     canonical_json_bytes, canonical_manifest_bytes, check_for_update, compare_versions,
     configured_feed_url, configured_public_key, current_platform, decode_base64,
     default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
