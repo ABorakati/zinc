@@ -33,7 +33,14 @@ pub use crate::cards::{
 use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
 use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
-use crate::toolbar::{render_duplicates_banner, render_sort_bar, render_toolbar};
+use crate::toolbar::{
+    render_duplicates_banner, render_sort_bar, render_tag_filter_bar, render_toolbar,
+};
+pub use crate::toolbar::{
+    TAG_FILTER_BAR_PX, TAG_FILTER_CHIP_MAX_W, TAG_FILTER_GAP_X, TAG_FILTER_MAX_LINES,
+    TagFilterBarFit, fit_tag_filter_bar, tag_filter_bar_inner_width, tag_filter_chip_width,
+    tag_filter_clear_width, tag_filter_leading_width, tag_filter_more_width,
+};
 
 /// Group headings as shown in the list: `(label, count)` in display order.
 /// Empty when the list is not grouped. Used by tests and diagnostics.
@@ -79,6 +86,7 @@ pub struct ItemsPaneView {
     pub(crate) card_list_count: usize,
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
+    pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_cols: Vec<TableCol>,
@@ -194,6 +202,7 @@ impl ItemsPaneView {
             card_list_count: 0,
             card_rows: Vec::new(),
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             table_scroll_handle,
             table_rows: Vec::new(),
             table_cols: Vec::new(),
@@ -728,6 +737,7 @@ impl ItemsPaneView {
         };
 
         let toolbar = render_toolbar(&self.state, &self.search_input, &theme, cx);
+        let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
         let sort_bar = if in_fulltext {
             None
         } else {
@@ -780,6 +790,10 @@ impl ItemsPaneView {
                 cx.listener(|this, _, _w, cx| this.end_table_hscroll_drag(cx)),
             )
             .child(toolbar);
+
+        if let Some(tag_bar) = tag_filter_bar {
+            root = root.child(tag_bar);
+        }
 
         if let Some(bar) = sort_bar {
             root = root.child(bar);

@@ -1725,87 +1725,6 @@ impl SidebarView {
             return pane;
         }
 
-        // Active multi-tag AND filter chips with × and "Clear all"
-        if !snap.tag_filter.is_empty() {
-            let mut active_bar = div()
-                .mb(px(6.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.))
-                .w_full();
-            for (idx, active_tag) in snap.tag_filter.iter().enumerate() {
-                let t_rm = active_tag.clone();
-                let dot = snap
-                    .tag_colors
-                    .get(active_tag)
-                    .and_then(|c| parse_hex_color(&c.color));
-                let mut chip = div()
-                    .id(("active-tag-chip", idx))
-                    .flex()
-                    .h(px(22.))
-                    .max_w_full()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.primary_line)
-                    .bg(theme.primary_tint)
-                    .pl(px(8.))
-                    .pr(px(5.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let t = t_rm.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.remove_tag_filter(&t, cx);
-                        });
-                    }));
-                if let Some(c) = dot {
-                    chip = chip.child(div().size(px(6.)).flex_none().rounded_full().bg(c));
-                }
-                chip = chip
-                    .child(
-                        div()
-                            .max_w(px(140.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_deep)
-                            .when(is_rtl(active_tag), |d| d.text_right())
-                            .child(auto_bidi(active_tag)),
-                    )
-                    .child(icon("x", 10., theme.primary_deep));
-                active_bar = active_bar.child(chip);
-            }
-            let hover_clear = with_alpha(theme.foreground, 0.06);
-            active_bar = active_bar.child(
-                div()
-                    .id("sidebar-tags-clear-all")
-                    .flex()
-                    .h(px(22.))
-                    .items_center()
-                    .rounded_full()
-                    .px(px(7.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_clear))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |st, cx| {
-                            st.run_menu_action(MenuAction::ClearTagFilter, cx);
-                        });
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child("Clear all"),
-                    ),
-            );
-            pane = pane.child(active_bar);
-        }
-
         // Tag filter input row
         let mut search_bar = div()
             .mb(px(6.))
@@ -1920,9 +1839,12 @@ impl SidebarView {
                 let tag_for_menu = tag.tag.clone();
                 let tag_drop_bg = theme.primary_tint;
                 let tag_drop_border = theme.primary;
+                let active_border = with_alpha(theme.primary, 0.55);
+                let active_hover_border = theme.primary;
 
                 let mut pill = div()
                     .id(("tag-pill", idx))
+                    .debug_selector(move || format!("sidebar-tag-pill-{idx}"))
                     .flex()
                     .flex_none()
                     .h(px(24.))
@@ -1934,7 +1856,10 @@ impl SidebarView {
                     .px(px(10.))
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                        d.bg(theme.primary_tint)
+                            .border_color(active_border)
+                            .shadow(theme.sm_shadow())
+                            .hover(move |s| s.border_color(active_hover_border))
                     })
                     .when(!active, |d| {
                         d.bg(theme.background)
@@ -2017,6 +1942,10 @@ impl SidebarView {
                         }),
                     );
 
+                if active {
+                    pill = pill.child(icon("check", 12., theme.primary_deep));
+                }
+
                 if let Some(c) = dot_color {
                     pill = pill.child(div().size(px(7.)).flex_none().rounded_full().bg(c));
                 }
@@ -2029,7 +1958,7 @@ impl SidebarView {
                         .text_ellipsis()
                         .text_size(px(12. * theme.scale))
                         .font_weight(if active {
-                            FontWeight::MEDIUM
+                            FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
@@ -2048,7 +1977,11 @@ impl SidebarView {
                             .flex_none()
                             .text_size(px(10. * theme.scale))
                             .font_family(theme.font_mono.clone())
-                            .text_color(theme.muted_foreground)
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.muted_foreground
+                            })
                             .child(slot.to_string()),
                     );
                 }

@@ -213,7 +213,7 @@ impl Render for CardTooltip {
 }
 
 /// Hover tooltip showing a tag's full name.
-fn tag_tooltip(
+pub(crate) fn tag_tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();

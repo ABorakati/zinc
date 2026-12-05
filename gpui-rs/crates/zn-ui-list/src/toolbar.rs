@@ -1,11 +1,11 @@
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::{ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, SortLevel, ViewMode};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, pressable, spinner,
-    v_divider, with_alpha,
+    ThemeTokens, WhenExt, ZnTextInput, auto_bidi, format_number, icon, is_rtl, mix_hsla,
+    parse_hex_color, pressable, spinner, v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -724,4 +724,413 @@ pub fn render_duplicates_banner(
         ));
 
     Some(banner.into_any_element())
+}
+
+/// Maximum width of a single chip in the tag filter bar (px).
+pub const TAG_FILTER_CHIP_MAX_W: f32 = 180.0;
+/// Horizontal padding on each side of the tag filter bar (px).
+pub const TAG_FILTER_BAR_PX: f32 = 16.0;
+/// Horizontal gap between items in the tag filter bar (px).
+pub const TAG_FILTER_GAP_X: f32 = 6.0;
+/// Maximum number of wrapped lines shown by the tag filter bar before collapsing into `+N more`.
+pub const TAG_FILTER_MAX_LINES: usize = 2;
+
+/// How many active-tag chips the tag filter bar draws directly (up to two lines), how many
+/// collapse into `+N more`, and the maximum width each chip may take so it never widens the list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TagFilterBarFit {
+    pub shown: usize,
+    pub hidden: usize,
+    pub chip_max_w: f32,
+}
+
+/// Conservative estimated text width (px) for a label in the tag filter bar.
+/// Slightly overestimating ensures greedy two-line wrapping never spills onto a third line.
+fn estimated_label_width(text: &str, font_size: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 0.62 } else { 1.05 })
+        .sum();
+    (units * font_size + 4.0).ceil()
+}
+
+/// Inner width available for chips and controls inside the tag filter bar at a given pane width.
+pub fn tag_filter_bar_inner_width(pane_width: f32) -> f32 {
+    (pane_width - TAG_FILTER_BAR_PX * 2.0).max(0.0)
+}
+
+/// Estimated width of the leading `[tag icon] Tagged` label.
+pub fn tag_filter_leading_width(scale: f32) -> f32 {
+    let font_size = 12.0 * scale;
+    13.0 + 5.0 + estimated_label_width("Tagged", font_size)
+}
+
+/// Estimated width of the trailing `Clear` button.
+pub fn tag_filter_clear_width(scale: f32) -> f32 {
+    let font_size = 11.5 * scale;
+    14.0 + estimated_label_width("Clear", font_size)
+}
+
+/// Estimated width of the `+N more` collapse chip.
+pub fn tag_filter_more_width(hidden: usize, scale: f32) -> f32 {
+    let font_size = 11.5 * scale;
+    let label = format!("+{hidden} more");
+    18.0 + estimated_label_width(&label, font_size)
+}
+
+/// Horizontal chrome (border, padding, optional colour dot, remove button, gaps) inside a tag
+/// filter chip, excluding the tag text itself.
+pub fn tag_filter_chip_chrome_width(has_color_dot: bool) -> f32 {
+    if has_color_dot { 44.0 } else { 34.0 }
+}
+
+/// Estimated width of a tag filter chip, capped at `chip_max_w`.
+pub fn tag_filter_chip_width(tag: &str, has_color_dot: bool, scale: f32, chip_max_w: f32) -> f32 {
+    let font_size = 11.5 * scale;
+    let chrome = tag_filter_chip_chrome_width(has_color_dot);
+    (chrome + estimated_label_width(tag, font_size))
+        .ceil()
+        .min(chip_max_w)
+}
+
+fn wrapped_lines(items: impl IntoIterator<Item = f32>, available_width: f32, gap: f32) -> usize {
+    let mut lines = 1usize;
+    let mut line_w = 0.0_f32;
+    let mut first = true;
+    for w in items {
+        if first {
+            line_w = w;
+            first = false;
+        } else if line_w + gap + w <= available_width {
+            line_w += gap + w;
+        } else {
+            lines += 1;
+            line_w = w;
+        }
+    }
+    lines
+}
+
+/// Compute how many chips fit within `TAG_FILTER_MAX_LINES` (2) lines at `pane_width`, along with
+/// the leading `"Tagged"` label, optional `"+N more"` chip, and trailing `"Clear"` button.
+///
+/// When `pane_width <= 0.0` (first frame before prepaint measures the pane), every chip is shown
+/// at the default `TAG_FILTER_CHIP_MAX_W` cap and the bar re-renders once measured.
+pub fn fit_tag_filter_bar(
+    tags: &[(&str, bool)],
+    pane_width: f32,
+    scale: f32,
+) -> TagFilterBarFit {
+    let total = tags.len();
+    if total == 0 {
+        return TagFilterBarFit {
+            shown: 0,
+            hidden: 0,
+            chip_max_w: TAG_FILTER_CHIP_MAX_W,
+        };
+    }
+
+    let available = tag_filter_bar_inner_width(pane_width);
+    if !(available > 0.0) || !available.is_finite() {
+        return TagFilterBarFit {
+            shown: total,
+            hidden: 0,
+            chip_max_w: TAG_FILTER_CHIP_MAX_W,
+        };
+    }
+
+    let label_w = tag_filter_leading_width(scale);
+    let clear_w = tag_filter_clear_width(scale);
+    let chip_max_w = TAG_FILTER_CHIP_MAX_W
+        .min((available - clear_w - TAG_FILTER_GAP_X).max(60.0))
+        .min(available);
+
+    let chip_widths: Vec<f32> = tags
+        .iter()
+        .map(|(name, has_dot)| tag_filter_chip_width(name, *has_dot, scale, chip_max_w))
+        .collect();
+
+    for shown in (0..=total).rev() {
+        let hidden = total - shown;
+        let more_w = (hidden > 0).then(|| tag_filter_more_width(hidden, scale));
+        let lines = wrapped_lines(
+            std::iter::once(label_w)
+                .chain(chip_widths[..shown].iter().copied())
+                .chain(more_w)
+                .chain(std::iter::once(clear_w)),
+            available,
+            TAG_FILTER_GAP_X,
+        );
+        if lines <= TAG_FILTER_MAX_LINES {
+            return TagFilterBarFit {
+                shown,
+                hidden,
+                chip_max_w,
+            };
+        }
+    }
+
+    if total == 1 {
+        TagFilterBarFit {
+            shown: 1,
+            hidden: 0,
+            chip_max_w,
+        }
+    } else {
+        TagFilterBarFit {
+            shown: 0,
+            hidden: total,
+            chip_max_w,
+        }
+    }
+}
+
+/// Active tag filter bar shown directly under the item list toolbar while `tag_filter` is
+/// non-empty. Reads like a sentence ("Tagged [chip] [chip] Clear"), wraps up to two lines,
+/// truncates long tag names with an ellipsis, and collapses overflow into a `"+N more"` chip
+/// that opens the sidebar Tags pane without clearing any selected tags.
+pub fn render_tag_filter_bar(
+    this: &ItemsPaneView,
+    theme: &ThemeTokens,
+    cx: &Context<ItemsPaneView>,
+) -> Option<gpui::AnyElement> {
+    let (active_tags, tag_colors) = {
+        let st = this.state.read(cx);
+        if st.tag_filter.is_empty() {
+            return None;
+        }
+        (st.tag_filter.clone(), st.tag_colors.clone())
+    };
+
+    let measured = this.tag_bar_width.get();
+    let pane_width = if measured > 0.0 {
+        measured
+    } else {
+        this.card_pane_width.get()
+    };
+
+    let tag_entries: Vec<(&str, Option<Hsla>)> = active_tags
+        .iter()
+        .map(|name| {
+            let color = tag_colors
+                .get(name)
+                .and_then(|c| parse_hex_color(&c.color));
+            (name.as_str(), color)
+        })
+        .collect();
+    let fit_inputs: Vec<(&str, bool)> = tag_entries
+        .iter()
+        .map(|(name, color)| (*name, color.is_some()))
+        .collect();
+    let fit = fit_tag_filter_bar(&fit_inputs, pane_width, theme.scale);
+
+    let chip_h = (22.0 * theme.scale).round().max(22.0);
+    let label_font = 12.0 * theme.scale;
+    let chip_font = 11.5 * theme.scale;
+    let chip_hover_bg = with_alpha(theme.primary, 0.20);
+    let remove_hover_bg = with_alpha(theme.primary, 0.22);
+    let clear_hover_bg = with_alpha(theme.foreground, 0.06);
+    let clear_hover_fg = theme.foreground;
+
+    let mut row = div()
+        .id("tag-filter-bar")
+        .debug_selector(|| "tag-filter-bar".into())
+        .flex()
+        .flex_wrap()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(TAG_FILTER_GAP_X))
+        .gap_y(px(4.))
+        .px(px(TAG_FILTER_BAR_PX))
+        .py(px(6.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(theme.header_tint)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(5.))
+                .child(icon("tag", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(label_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Tagged"),
+                ),
+        );
+
+    for (idx, (tag_name, dot_color)) in tag_entries.iter().take(fit.shown).enumerate() {
+        let tag_for_chip = (*tag_name).to_owned();
+        let tag_for_remove = (*tag_name).to_owned();
+        let tag_for_tip = (*tag_name).to_owned();
+        let state_chip = this.state.clone();
+        let state_remove = this.state.clone();
+        let chrome = tag_filter_chip_chrome_width(dot_color.is_some());
+        let label_max_w = (fit.chip_max_w - chrome).max(20.0);
+
+        let mut chip = div()
+            .id(SharedString::from(format!("tag-filter-chip-{idx}")))
+            .debug_selector(move || format!("tag-filter-chip-{idx}"))
+            .flex()
+            .flex_none()
+            .h(px(chip_h))
+            .max_w(px(fit.chip_max_w))
+            .items_center()
+            .gap(px(4.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.primary_tint)
+            .pl(px(8.))
+            .pr(px(4.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(chip_hover_bg))
+            .tooltip(crate::cards::tag_tooltip(tag_for_tip))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                let t = tag_for_chip.clone();
+                state_chip.update(cx, |st, cx| {
+                    st.remove_tag_filter(&t, cx);
+                });
+            });
+
+        if let Some(c) = dot_color {
+            chip = chip.child(div().size(px(6.)).flex_none().rounded_full().bg(*c));
+        }
+
+        let remove_btn = div()
+            .id(SharedString::from(format!("tag-filter-chip-remove-{idx}")))
+            .debug_selector(move || format!("tag-filter-chip-remove-{idx}"))
+            .flex()
+            .flex_none()
+            .size(px(16.))
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(move |s| s.bg(remove_hover_bg))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                let t = tag_for_remove.clone();
+                state_remove.update(cx, |st, cx| {
+                    st.remove_tag_filter(&t, cx);
+                });
+            })
+            .child(icon("x", 10., theme.primary_deep));
+
+        chip = chip
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(label_max_w))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(chip_font))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary_deep)
+                    .when(is_rtl(tag_name), |d| d.text_right())
+                    .child(auto_bidi(tag_name)),
+            )
+            .child(remove_btn);
+
+        row = row.child(chip);
+    }
+
+    if fit.hidden > 0 {
+        let state_more = this.state.clone();
+        let hidden_names: Vec<&str> = tag_entries[fit.shown..]
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let more_tip = format!("Show in Tags pane: {}", hidden_names.join(", "));
+        let more_hover_bg = with_alpha(theme.primary, 0.14);
+        row = row.child(
+            div()
+                .id("tag-filter-more")
+                .debug_selector(|| "tag-filter-more".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.primary_soft)
+                .px(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(more_hover_bg))
+                .tooltip(crate::cards::tag_tooltip(more_tip))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_more.update(cx, |st, cx| {
+                        st.left_open = true;
+                        st.set_tags_section_open(true, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(format!("+{} more", fit.hidden)),
+                ),
+        );
+    }
+
+    let state_clear = this.state.clone();
+    row = row.child(
+        div()
+            .id("tag-filter-clear")
+            .debug_selector(|| "tag-filter-clear".into())
+            .flex()
+            .flex_none()
+            .h(px(chip_h))
+            .items_center()
+            .rounded_full()
+            .px(px(7.))
+            .cursor_pointer()
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(clear_hover_bg).text_color(clear_hover_fg))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                state_clear.update(cx, |st, cx| {
+                    st.run_menu_action(MenuAction::ClearTagFilter, cx);
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(chip_font))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .child("Clear"),
+            ),
+    );
+
+    let measured_width = this.tag_bar_width.clone();
+    let entity_for_width = cx.entity().clone();
+    let wrapper = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .on_children_prepainted(move |bounds, _window, cx| {
+            if let Some(first) = bounds.first() {
+                let width = f32::from(first.size.width);
+                if width > 0.0 && (width - measured_width.get()).abs() > 0.5 {
+                    measured_width.set(width);
+                    entity_for_width.update(cx, |_, cx| cx.notify());
+                }
+            }
+        })
+        .child(row);
+
+    Some(wrapper.into_any_element())
 }
