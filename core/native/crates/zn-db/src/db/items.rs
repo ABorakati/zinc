@@ -295,7 +295,12 @@ fn quick_json_match(alias: &str, like: &SqlValue, params: &mut Vec<SqlValue>) ->
 }
 
 /// Compile a `fields` or `everything` predicate over top-level items aliased `i`.
-/// Returns the predicate, its bindings, and whether every term can use `quick_all`.
+/// Returns the predicate, its bindings, and whether answering it never reads the item rows
+/// (every term is served by `quick_all`, `bbt_keys`, `item_tags` and `search`).
+///
+/// Per term, the arms are ORed cheapest first and SQLite stops at the first true one for each
+/// row; each `IN` set is built once. No arm can be NULL, so the term needs no `COALESCE`
+/// (wrapping the OR in one makes SQLite rebuild the `IN` sets and was ten times slower).
 pub fn quick_search_extended(
     q: &str,
     everything: bool,
@@ -304,7 +309,6 @@ pub fn quick_search_extended(
 ) -> (String, Vec<SqlValue>, bool) {
     let mut params = Vec::new();
     let mut parts = Vec::new();
-    let mut all_indexed = quick_all;
     for term in q
         .split(|c: char| c.is_whitespace() || c == '\u{FEFF}')
         .filter(|s| !s.is_empty())
@@ -320,54 +324,57 @@ pub fn quick_search_extended(
             continue;
         }
         let long = clean.chars().nth(2).is_some();
-        all_indexed &= long;
         let phrase = (long && (quick_all || tag_trigram))
             .then(|| SqlValue::Text(format!("\"{}\"", clean.replace('"', "\"\""))));
         let like = SqlValue::Text(format!("%{}%", like_escape(&clean)));
-        let fields = if quick_all && long {
-            params.push(phrase.as_ref().unwrap().clone());
-            params.push(like.clone());
-            // MATCH finds candidates. LIKE on the stored text rejects wider Unicode folding.
-            // If a stored NUL cuts that text short for LIKE, check the separate JSON values.
-            let json = quick_json_match("candidate", &like, &mut params);
-            format!(
-                "i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?
-                              AND CASE WHEN b LIKE ? {LIKE_ESCAPE} THEN 1
-                                       WHEN instr(b, char(0)) > 0 THEN EXISTS (
-                                           SELECT 1 FROM items candidate WHERE candidate.rowid = quick_all.rowid AND {json}
-                                       ) ELSE 0 END)"
-            )
-        } else {
-            quick_json_match("i", &like, &mut params)
-        };
-        params.push(like.clone());
-        let tags = if tag_trigram && long {
-            params.push(phrase.unwrap());
-            params.push(like);
-            format!(
-                "i.key IN (SELECT item_key FROM item_tags WHERE tag IN
-                           (SELECT tag FROM tag_trigram WHERE tag_trigram MATCH ? AND tag LIKE ? {LIKE_ESCAPE}))"
-            )
-        } else {
-            params.push(like);
-            format!(
-                "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? {LIKE_ESCAPE})"
-            )
-        };
-        let mut part = format!(
-            "COALESCE(({fields} OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {LIKE_ESCAPE}) OR {tags}"
-        );
+        let mut arms: Vec<String> = Vec::with_capacity(4);
         if let Some(m) = everything.then(|| fulltext_prefix(&clean)).flatten() {
             params.push(SqlValue::Text(m));
-            part.push_str(" OR i.rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
+            arms.push("i.rowid IN (SELECT rowid FROM search WHERE search MATCH ?)".to_owned());
         }
-        part.push_str("), 0)");
-        parts.push(part);
+        if quick_all {
+            // MATCH finds candidates (none for 1-2 characters: trigrams need three). LIKE on the
+            // stored text rejects wider Unicode folding, and runs only for rows no earlier arm
+            // accepted. If a stored NUL cuts that text short for LIKE, check the separate JSON values.
+            let candidates = if long {
+                params.push(phrase.clone().unwrap());
+                "i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) AND "
+            } else {
+                ""
+            };
+            params.push(like.clone());
+            let json = quick_json_match("i", &like, &mut params);
+            arms.push(format!(
+                "({candidates}COALESCE((SELECT CASE WHEN q.b LIKE ? {LIKE_ESCAPE} THEN 1
+                                           WHEN instr(q.b, char(0)) > 0 THEN {json} ELSE 0 END
+                              FROM quick_all q WHERE q.rowid = i.rowid), 0))"
+            ));
+        } else {
+            arms.push(quick_json_match("i", &like, &mut params));
+        }
+        params.push(like.clone());
+        arms.push(format!(
+            "i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {LIKE_ESCAPE})"
+        ));
+        if tag_trigram && long {
+            params.push(phrase.unwrap());
+            params.push(like);
+            arms.push(format!(
+                "i.key IN (SELECT item_key FROM item_tags WHERE tag IN
+                           (SELECT tag FROM tag_trigram WHERE tag_trigram MATCH ? AND tag LIKE ? {LIKE_ESCAPE}))"
+            ));
+        } else {
+            params.push(like);
+            arms.push(format!(
+                "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag LIKE ? {LIKE_ESCAPE})"
+            ));
+        }
+        parts.push(format!("({})", arms.join(" OR ")));
     }
     if parts.is_empty() {
         ("1".to_owned(), params, false)
     } else {
-        (parts.join(" AND "), params, all_indexed)
+        (parts.join(" AND "), params, quick_all)
     }
 }
 
@@ -378,7 +385,6 @@ struct FilterSql {
     from: String,
     params: Vec<SqlValue>,
     can_use_sort_index: bool,
-    indexed_quick: bool,
     unfiltered: bool,
     expensive: bool,
 }
@@ -459,6 +465,8 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
             }
         } else {
             let trigram = has_quick_index(db)?;
+            // True while every term is a trigram lookup, which never reads the item rows.
+            indexed_quick = trigram;
             // Cap terms so a pathological query cannot build an unbounded WHERE.
             for term in q.split_whitespace().take(16) {
                 if trigram && term.chars().count() >= 3 {
@@ -468,6 +476,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
                     params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
                     continue;
                 }
+                indexed_quick = false;
                 let like = format!("%{}%", like_escape(term));
                 where_parts.push(
                     "(i.title LIKE ? ESCAPE '\\' OR i.creators_summary LIKE ? ESCAPE '\\' OR CAST(i.year AS TEXT) LIKE ? ESCAPE '\\' OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? ESCAPE '\\'))".into(),
@@ -483,12 +492,26 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     let unfiltered =
         where_parts.len() == 4 && !opts.trash && driver.is_empty() && library == USER_LIBRARY;
     let has_driver = !driver.is_empty();
+    let can_use_sort_index =
+        !has_driver && library == USER_LIBRARY && !opts.trash && opts.extra_filter.is_none();
+    // The base conditions are exactly the WHERE of the partial index `items_top_added`, so
+    // scanning it answers them without reading the item rows (their `data` column is large and
+    // sits before `deleted` and `library_id`). Left to itself SQLite scans `items_by_library`
+    // and reads every row. Do it only when nothing else in the filter needs the rows: then the
+    // rows are read just for the matches, and a LIKE over row columns stays a sequential scan.
+    let top_added = can_use_sort_index
+        && !opts.publications
+        && (q_nonempty.is_none() || indexed_quick)
+        && has_index(db, "items_top_added")?;
     let from = if has_driver {
         format!("{driver} f CROSS JOIN items i ON i.key = f.k")
+    } else if top_added {
+        "items i INDEXED BY items_top_added".into()
     } else {
         "items i".into()
     };
-    let expensive = opts.extra_filter.is_some() || (q_nonempty.is_some() && extended_qmode);
+    let expensive =
+        opts.extra_filter.is_some() || (q_nonempty.is_some() && (extended_qmode || indexed_quick));
     let mut all_params = driver_params;
     all_params.extend(params);
 
@@ -496,11 +519,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         where_sql,
         from,
         params: all_params,
-        can_use_sort_index: !has_driver
-            && library == USER_LIBRARY
-            && !opts.trash
-            && opts.extra_filter.is_none(),
-        indexed_quick,
+        can_use_sort_index,
         unfiltered,
         expensive,
     })
@@ -949,17 +968,13 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
         }
     }
 
-    // Use the sort index for the page. For other sorts, the added index still keeps
-    // the indexed quick-search predicates off the item rows until there is a match.
+    // Use the sort index for the page. For other sorts, `f.from` already scans the added index.
     let mut ordered_from = None;
     if f.can_use_sort_index && (f.unfiltered || f.expensive) {
         if let Some(name) = index_name {
             if has_index(db, name)? {
                 ordered_from = Some(format!("items i INDEXED BY {name}"));
             }
-        }
-        if ordered_from.is_none() && f.indexed_quick && has_index(db, "items_top_added")? {
-            ordered_from = Some("items i INDEXED BY items_top_added".to_owned());
         }
     }
     let mut params = f.params.clone();
@@ -974,14 +989,10 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
         );
         db.query_rows(&sql, &params)
     };
-    let mut from = ordered_from.as_deref().unwrap_or(f.from.as_str());
-    let rows = match page(from) {
+    let rows = match page(ordered_from.as_deref().unwrap_or(f.from.as_str())) {
         Ok(rows) => rows,
-        // SQLite can reject a forced index with "no query solution". Retry without a hint.
-        Err(_) if ordered_from.is_some() => {
-            from = f.from.as_str();
-            page(from)?
-        }
+        // SQLite can reject a forced index with "no query solution". Retry with `f.from`.
+        Err(_) if ordered_from.is_some() => page(f.from.as_str())?,
         Err(e) => return Err(e),
     };
 
@@ -989,25 +1000,11 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
     let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
         offset + rows.len() as i64
     } else {
-        let count_from = if f.unfiltered
-            && from == f.from.as_str()
-            && ordered_from.is_none()
-            && has_index(db, "items_top_added")?
-        {
-            "items i INDEXED BY items_top_added"
-        } else if f.expensive && !f.indexed_quick {
-            f.from.as_str()
-        } else {
-            from
-        };
-        let count = |src: &str| {
-            let sql = format!("SELECT count(*) AS n FROM {src} WHERE {}", f.where_sql);
-            db.query_rows(&sql, &f.params)
-        };
-        let rows = match count(count_from) {
-            Err(_) if count_from != f.from.as_str() => count(f.from.as_str())?,
-            result => result?,
-        };
+        let sql = format!(
+            "SELECT count(*) AS n FROM {} WHERE {}",
+            f.from, f.where_sql
+        );
+        let rows = db.query_rows(&sql, &f.params)?;
         rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
     };
 
@@ -2746,5 +2743,140 @@ mod tests {
         .unwrap();
         assert!(!has_quick_all(&db).unwrap());
         check();
+    }
+
+    fn quick_keys(db: &dyn SqlBackend, q: &str, mode: &str) -> Vec<String> {
+        let opts = ListOptions {
+            q: Some(q.into()),
+            qmode: Some(mode.into()),
+            limit: Some(1000),
+            ..Default::default()
+        };
+        let mut keys: Vec<String> = list_items(db, &opts)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn quick_all_recheck_keeps_nul_and_unicode_folding_for_long_and_short_terms() {
+        let db = build_fixture();
+        // A NUL ends the text LIKE sees, so only the values before it match by LIKE on `b`;
+        // the JSON fallback then checks each value on its own.
+        create_with_key(&db, json!({ "itemType": "journalArticle", "title": "Nul item" }), "NULLAAA1");
+        db.execute(
+            "UPDATE items SET data = ? WHERE key = 'NULLAAA1'",
+            &[SqlValue::Text(
+                r#"{"itemType":"journalArticle","title":"abc\u0000def","abstractNote":"latertext"}"#.into(),
+            )],
+        )
+        .unwrap();
+        // U+017F (long s) and U+212A (Kelvin sign) fold to ASCII s and k in the trigram index,
+        // but LIKE only folds ASCII case.
+        create_with_key(&db, json!({ "itemType": "journalArticle", "title": "Fold item" }), "FOLDAAA2");
+        db.execute(
+            "UPDATE items SET data = ? WHERE key = 'FOLDAAA2'",
+            &[SqlValue::Text(
+                json!({ "itemType": "journalArticle", "title": "\u{17f}tudy of \u{212a}elvin" }).to_string(),
+            )],
+        )
+        .unwrap();
+
+        let expected: &[(&str, &[&str])] = &[
+            ("latertext", &["NULLAAA1"]),
+            ("la", &["NULLAAA1"]),
+            ("abc", &["NULLAAA1"]),
+            ("ab", &["NULLAAA1"]),
+            ("abcdef", &[]),
+            ("def", &[]),
+            ("ef", &[]),
+            ("\u{17f}tudy", &["FOLDAAA2"]),
+            ("\u{17f}t", &["FOLDAAA2"]),
+            ("\u{17f}", &["FOLDAAA2"]),
+            ("\u{212a}elvin", &["FOLDAAA2"]),
+            ("elvin", &["FOLDAAA2"]),
+            ("kelvin", &[]),
+            ("study", &[]),
+        ];
+        let battery = [
+            "latertext", "la", "abc", "ab", "abcdef", "def", "ef", "\u{17f}tudy", "\u{17f}t", "\u{212a}elvin",
+            "elvin", "\u{17f}", "kelvin", "study", "st", "kel", "nul item", "fold nul",
+        ];
+        let check = |db: &RusqliteBackend| -> Vec<(String, &'static str, Vec<String>)> {
+            let mut out = Vec::new();
+            for q in battery {
+                for mode in ["fields", "everything"] {
+                    out.push((q.to_owned(), mode, quick_keys(db, q, mode)));
+                }
+            }
+            out
+        };
+        assert!(has_quick_all(&db).unwrap());
+        let indexed = check(&db);
+        for (q, want) in expected {
+            for mode in ["fields", "everything"] {
+                let keys = &indexed.iter().find(|r| r.0 == *q && r.1 == mode).unwrap().2;
+                let hit: Vec<&str> = keys
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| matches!(*k, "NULLAAA1" | "FOLDAAA2"))
+                    .collect();
+                assert_eq!(hit.as_slice(), *want, "{mode} q={q:?}");
+            }
+        }
+        db.execute_batch(
+            "DROP TRIGGER quick_all_items_ai;
+             DROP TRIGGER quick_all_items_ad;
+             DROP TRIGGER quick_all_items_au;
+             DROP TABLE quick_all;",
+        )
+        .unwrap();
+        assert!(!has_quick_all(&db).unwrap());
+        assert_eq!(check(&db), indexed, "quick_all and the JSON path must agree");
+    }
+
+    #[test]
+    fn quick_search_pages_totals_and_positions_agree_across_modes_and_sorts() {
+        let db = build_fixture();
+        add_tags(&db, "BBBBBBB2", &["ImagingTag".into()]).unwrap();
+        for mode in ["titleCreatorYear", "fields", "everything"] {
+            for q in ["imag", "a", "sur anat", "zz"] {
+                for sort in ["dateAdded", "title", "creator", "year", "publication"] {
+                    for dir in ["asc", "desc"] {
+                        let base = ListOptions {
+                            q: Some(q.into()),
+                            qmode: Some(mode.into()),
+                            sort: Some(sort.into()),
+                            dir: Some(dir.into()),
+                            ..Default::default()
+                        };
+                        let all = list_items(&db, &ListOptions { limit: Some(1000), ..base.clone() }).unwrap();
+                        let keys: Vec<&str> = all.items.iter().map(|i| i.key.as_str()).collect();
+                        assert_eq!(all.total, keys.len() as i64, "{mode} {q:?} {sort} {dir}");
+                        for (n, key) in keys.iter().enumerate() {
+                            let one = list_items(
+                                &db,
+                                &ListOptions { limit: Some(1), offset: Some(n as i64), ..base.clone() },
+                            )
+                            .unwrap();
+                            assert_eq!(one.total, all.total, "{mode} {q:?} {sort} {dir} @{n}");
+                            assert_eq!(one.items[0].key, *key, "{mode} {q:?} {sort} {dir} @{n}");
+                            assert_eq!(item_index(&db, key, &base).unwrap(), n as i64, "{mode} {q:?} {sort} {dir}");
+                        }
+                        let grouped: i64 = list_item_groups(&db, "itemType", None, &base)
+                            .unwrap()
+                            .groups
+                            .iter()
+                            .map(|g| g.count)
+                            .sum();
+                        assert_eq!(grouped, all.total, "{mode} {q:?} groups");
+                    }
+                }
+            }
+        }
     }
 }
