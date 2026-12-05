@@ -27,7 +27,8 @@ jobs:
   core:
     name: core/native (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # A cold cache (no saved target) builds the whole core workspace on Windows, which takes over 20 minutes.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
