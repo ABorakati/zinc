@@ -872,6 +872,10 @@ pub struct PersistedPrefs {
     pub tags_section_open: bool,
     #[serde(default = "default_true")]
     pub show_auto_tags: bool,
+    /// Rubber-band stretch when a list is scrolled past its top or bottom ("Elastic scrolling" in
+    /// Settings > Appearance). Older preference files have no such field.
+    #[serde(default = "default_true")]
+    pub elastic_scrolling: bool,
     /// Reader defaults from Settings > Reader.
     #[serde(default = "default_reader_zoom")]
     pub reader_default_zoom: String,
@@ -936,6 +940,7 @@ impl Default for PersistedPrefs {
             collections_section_open: true,
             tags_section_open: true,
             show_auto_tags: true,
+            elastic_scrolling: true,
             reader_default_zoom: default_reader_zoom(),
             reader_appearance: default_reader_appearance(),
             reader_scroll_mode: default_reader_scroll_mode(),

@@ -17,8 +17,8 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, attachment_icon, format_number, icon, item_type_icon, item_type_label,
-    mix_hsla, parse_hex_color, with_alpha,
+    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, format_number, icon,
+    item_type_icon, item_type_label, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -1208,6 +1208,7 @@ pub(crate) fn render_table_view(
     this: &mut ItemsPaneView,
     theme: &ThemeTokens,
     window: &mut Window,
+    stretch: f32,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
     let pending_action = this.state.read(cx).pending_table_column_action.clone();
@@ -1342,6 +1343,15 @@ pub(crate) fn render_table_view(
             0.0
         };
         let hscrollbar = render_table_hscrollbar(this, theme, cx);
+        // Scrolling past the first or last row stretches the rows a little (see `overscroll`).
+        let edge_handle = scroll_handle.clone();
+        let wheel = elastic_listener(&this.elastic, move || {
+            let handle = edge_handle.0.borrow();
+            ScrollEdges::from_offset(
+                f32::from(handle.base_handle.offset().y),
+                f32::from(handle.base_handle.max_offset().y),
+            )
+        });
 
         div()
             .relative()
@@ -1351,7 +1361,8 @@ pub(crate) fn render_table_view(
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(list)
+            .child(wheel)
+            .child(stretch_layer(stretch, list))
             .children(scrollbar)
             .children(hscrollbar)
             .into_any_element()

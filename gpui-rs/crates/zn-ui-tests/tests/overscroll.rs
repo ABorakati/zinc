@@ -1,0 +1,335 @@
+//! Headless end-to-end test for the elastic overscroll of the item list.
+//!
+//! A throwaway library of 1,500 items is shown in the real `ItemsPaneView`. The test scrolls to the
+//! end of the list, keeps scrolling with the wheel, sees the rows stretch, lets the frames run and
+//! sees the stretch go back to zero while the list's real scroll position never moved.
+//! `data/library.sqlite` is never touched.
+
+use std::time::Duration;
+
+use gpui::{
+    point, px, size, AppContext as _, Entity, IntoElement, Modifiers, MouseButton, ScrollDelta,
+    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext,
+};
+use zn_ui_list::ItemsPaneView;
+use zn_ui_state::{AppState, ViewMode};
+use zn_ui_tests::{seed_large_library, EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_theme::MAX_STRETCH;
+
+const ITEMS: usize = 300;
+const FRAME: Duration = Duration::from_millis(16);
+
+struct Rig<'a> {
+    cx: &'a mut VisualTestContext,
+    view: Entity<ItemsPaneView>,
+    state: Entity<AppState>,
+    _fixture: TempLibraryFixture,
+    _env: EnvIsolationGuard,
+}
+
+fn rig<'a>(cx: &'a mut TestAppContext, mode: ViewMode) -> Rig<'a> {
+    let fixture = seed_large_library(ITEMS).expect("seed temp library");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    let mut r = Rig {
+        cx: vcx,
+        view,
+        state,
+        _fixture: fixture,
+        _env: env,
+    };
+    r.wait_for_full_load();
+    r.state.update(r.cx, |st, cx| {
+        st.view_mode = mode;
+        cx.notify();
+    });
+    r.settle();
+    r
+}
+
+impl Rig<'_> {
+    fn wait_for_full_load(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            self.state
+                .update(self.cx, |st, cx| st.poll_service_events(cx));
+            let (loaded, total) = self.cx.read(|cx| {
+                let st = self.state.read(cx);
+                (st.items.len() as i64, st.total_items)
+            });
+            if total > 0 && loaded == total {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "list never finished loading: {loaded} of {total}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn redraw(&mut self) {
+        let v = self.view.clone();
+        self.cx.draw(
+            point(px(0.), px(0.)),
+            size(px(1000.), px(800.)),
+            move |_, _| v.into_element(),
+        );
+    }
+
+    /// Let timers run and draw twice (the first frame measures the rows, the second places them).
+    fn settle(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
+        self.redraw();
+        self.redraw();
+    }
+
+    /// One frame of animation: the clock moves 16 ms and the list draws.
+    fn frame(&mut self) {
+        self.cx.executor().advance_clock(FRAME);
+        self.redraw();
+    }
+
+    fn wheel(&mut self, dy: f32) {
+        self.cx.simulate_event(ScrollEvent {
+            position: point(px(400.), px(400.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+    }
+
+    fn stretch(&self) -> f32 {
+        self.cx.read(|cx| self.view.read(cx).overscroll_stretch())
+    }
+
+    fn fraction(&self) -> f32 {
+        self.cx
+            .read(|cx| self.view.read(cx).scroll_fraction())
+            .expect("scroll position")
+    }
+
+    fn at_end(&self, mode: ViewMode) -> bool {
+        self.cx.read(|cx| match mode {
+            ViewMode::Cards => self.view.read(cx).last_card_row_visible(),
+            ViewMode::Table => self.view.read(cx).table_scrolled_to_end(),
+        })
+    }
+
+    /// Wheel the list to its very end. Wheel steps that are not past an edge scroll normally.
+    fn scroll_to_end(&mut self, mode: ViewMode) {
+        for _ in 0..200 {
+            if self.at_end(mode) {
+                return;
+            }
+            self.wheel(-20_000.);
+            self.settle();
+        }
+        panic!("never reached the end of the list");
+    }
+
+    fn table_top(&self) -> f32 {
+        self.cx
+            .read(|cx| f32::from(self.view.read(cx).table_viewport_bounds().origin.y))
+    }
+
+    /// Run frames until the stretch is gone. Returns the stretch after each frame.
+    fn run_until_settled(&mut self) -> Vec<f32> {
+        let mut seen = Vec::new();
+        for _ in 0..120 {
+            self.frame();
+            seen.push(self.stretch());
+            if self.stretch() == 0.0 {
+                return seen;
+            }
+        }
+        panic!("the stretch never settled: {seen:?}");
+    }
+}
+
+fn stretch_past_the_end_then_settle(cx: &mut TestAppContext, mode: ViewMode) {
+    let mut r = rig(cx, mode);
+    r.scroll_to_end(mode);
+    assert_eq!(r.stretch(), 0.0, "scrolling up to the end is not a stretch");
+    let rest_top = r.table_top();
+    let at_rest = r.fraction();
+    assert!(at_rest > 0.99, "at the end of the list, got {at_rest}");
+
+    // More wheel past the end: the rows stretch upwards (negative), a little at a time.
+    r.wheel(-40.);
+    r.redraw();
+    let first = r.stretch();
+    assert!(first < 0.0, "stretched past the bottom, got {first}");
+    for _ in 0..6 {
+        r.wheel(-40.);
+    }
+    r.redraw();
+    let pulled = r.stretch();
+    assert!(
+        pulled < first,
+        "more wheel stretches further ({first} -> {pulled})"
+    );
+    assert!(
+        pulled.abs() < MAX_STRETCH,
+        "the stretch is capped, got {pulled}"
+    );
+    assert!(
+        pulled.abs() - first.abs() < 6.0 * first.abs(),
+        "resistance grows: {first} px for the first 40 px of wheel, {pulled} px for 280"
+    );
+
+    // The rows really are drawn shifted; the list's own scroll position did not move.
+    if mode == ViewMode::Table {
+        let shift = r.table_top() - rest_top;
+        assert!(
+            (shift - pulled).abs() < 1.0,
+            "table drawn {shift} px up, stretch {pulled}"
+        );
+    }
+    assert_eq!(
+        r.fraction(),
+        at_rest,
+        "the real scroll position is untouched while stretched"
+    );
+    assert!(r.at_end(mode), "still at the end");
+
+    // The wheel stops: it springs back smoothly, only ever getting smaller, and ends at zero.
+    let mut prev = pulled.abs();
+    let seen = r.run_until_settled();
+    for s in &seen {
+        assert!(*s <= 0.0, "crossed to the other side: {seen:?}");
+        assert!(
+            s.abs() <= prev + 0.01,
+            "grew while springing back: {seen:?}"
+        );
+        prev = s.abs();
+    }
+    assert!(
+        seen.len() >= 8,
+        "it snapped instead of springing: {} frames",
+        seen.len()
+    );
+    assert!(seen.len() < 60, "it took {} frames", seen.len());
+    assert_eq!(r.stretch(), 0.0);
+    assert_eq!(
+        r.fraction(),
+        at_rest,
+        "the real scroll position is unchanged after the spring-back"
+    );
+    assert!(r.at_end(mode));
+    if mode == ViewMode::Table {
+        assert!(
+            (r.table_top() - rest_top).abs() < 0.01,
+            "rows are back in place"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_card_list_stretches_past_its_end_and_springs_back(cx: &mut TestAppContext) {
+    stretch_past_the_end_then_settle(cx, ViewMode::Cards);
+}
+
+#[gpui::test]
+fn the_table_stretches_past_its_end_and_springs_back(cx: &mut TestAppContext) {
+    stretch_past_the_end_then_settle(cx, ViewMode::Table);
+}
+
+#[gpui::test]
+fn at_the_top_the_wheel_stretches_down_and_scrolling_back_relaxes_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    assert_eq!(r.fraction(), 0.0);
+
+    // Wheel up at the top: the rows are pulled down.
+    r.wheel(60.);
+    r.redraw();
+    let pulled = r.stretch();
+    assert!(pulled > 0.0 && pulled < MAX_STRETCH, "got {pulled}");
+    assert_eq!(r.fraction(), 0.0);
+
+    // The other way relaxes the stretch first; the list itself does not move yet.
+    r.wheel(-30.);
+    r.redraw();
+    let relaxed = r.stretch();
+    assert!(relaxed < pulled && relaxed > 0.0, "{pulled} -> {relaxed}");
+    assert_eq!(
+        r.fraction(),
+        0.0,
+        "relaxing the stretch does not scroll the list"
+    );
+    r.wheel(-2000.);
+    r.redraw();
+    assert_eq!(r.stretch(), 0.0, "never flips to the other side");
+    assert_eq!(r.fraction(), 0.0);
+
+    // With the stretch gone, wheeling down scrolls the list as before.
+    r.wheel(-300.);
+    r.settle();
+    assert!(r.fraction() > 0.0, "the list scrolls normally");
+    assert_eq!(r.stretch(), 0.0);
+}
+
+#[gpui::test]
+fn a_click_springs_the_stretch_back_at_once(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    r.wheel(80.);
+    r.redraw();
+    let pulled = r.stretch();
+    assert!(pulled > 0.0);
+    // Without a click the stretch would hold for a moment: after one frame it is unchanged.
+    r.frame();
+    assert_eq!(r.stretch(), pulled, "held while the wheel was just used");
+
+    r.cx.simulate_mouse_down(
+        point(px(400.), px(400.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    r.cx.simulate_mouse_up(
+        point(px(400.), px(400.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    r.frame();
+    r.frame();
+    assert!(r.stretch() < pulled, "the click started the spring-back");
+    r.run_until_settled();
+}
+
+#[gpui::test]
+fn turning_elastic_scrolling_off_stops_the_stretch(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = false;
+        cx.notify();
+    });
+    r.settle();
+    r.wheel(80.);
+    r.redraw();
+    assert_eq!(r.stretch(), 0.0, "no stretch with the setting off");
+    assert_eq!(r.fraction(), 0.0);
+
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = true;
+        cx.notify();
+    });
+    r.settle();
+    r.wheel(80.);
+    r.redraw();
+    assert!(r.stretch() > 0.0, "and back with it on");
+
+    // Turning it off while stretched drops the stretch on the next frame.
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = false;
+        cx.notify();
+    });
+    r.redraw();
+    assert_eq!(r.stretch(), 0.0);
+}

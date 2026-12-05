@@ -29,7 +29,10 @@ use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_relat
 use zn_ui_state::{
     AppState, ItemSection, MenuAction, PopupMenuItem, SectionDestination, ToastKind,
 };
-use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
+use zn_ui_theme::{
+    ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, ZnTextInput, card_surface,
+    elastic_viewport, hot_call,
+};
 
 use crate::note_toolbar::NotePanel;
 use crate::header::{render_header, render_section_tabs};
@@ -99,6 +102,8 @@ pub struct ItemPaneView {
     pub(crate) related_search_input: Entity<ZnTextInput>,
     pub(crate) bulk_tag_input: Entity<ZnTextInput>,
     pub(crate) body_scroll: ScrollHandle,
+    /// Rubber-band stretch when the item pane's body is scrolled past its top or bottom.
+    pub(crate) elastic: ElasticScroll,
     pub(crate) open_note_key: Option<String>,
     pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_color_panel: NoteColorPanel,
@@ -245,6 +250,7 @@ impl ItemPaneView {
             related_search_input,
             bulk_tag_input,
             body_scroll: ScrollHandle::new(),
+            elastic: ElasticScroll::new(),
             open_note_key: None,
             note_view_mode: NoteViewMode::Rich,
             note_color_panel: NoteColorPanel::None,
@@ -1601,6 +1607,8 @@ impl ItemPaneView {
         self.ensure_native_editor(window, cx);
         self.open_pending_title_edit(window, cx);
         let theme = cx.global::<ThemeTokens>().clone();
+        let elastic = self.elastic.clone();
+        let stretch = elastic.frame(self.state.read(cx).elastic_scrolling, window, cx);
         let (multi_count, detail_opt) = {
             let s = self.state.read(cx);
             (s.selected_keys.len(), s.selected_detail.clone())
@@ -1690,7 +1698,13 @@ impl ItemPaneView {
                     .overflow_hidden()
                     .child(render_header(self, &detail, &theme, cx))
                     .child(render_section_tabs(self, &detail, &order, &theme, cx))
-                    .child(
+                    .child(elastic_viewport(
+                        &elastic,
+                        stretch,
+                        {
+                            let handle = self.body_scroll.clone();
+                            move || ScrollEdges::of_handle(&handle)
+                        },
                         div()
                             .on_children_prepainted(move |_bounds, _window, _cx| {
                                 // A tab click keeps its tab active (`scroll_spy_jump_pending`
@@ -1720,7 +1734,7 @@ impl ItemPaneView {
                             })
                             .child(render_plugin_sections(self, &detail, &theme, cx))
                             .child(div().h(px(48.)).w_full().flex_none()),
-                    )
+                    ))
             }
         } else {
             render_empty_state(&theme)

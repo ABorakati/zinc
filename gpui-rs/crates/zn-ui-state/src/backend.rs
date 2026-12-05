@@ -191,6 +191,8 @@ pub struct AppState {
     pub collections_section_open: bool,
     pub tags_section_open: bool,
     pub show_auto_tags: bool,
+    /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
+    pub elastic_scrolling: bool,
 
     // Library / sidebar data
     pub libraries: Vec<Library>,
@@ -706,6 +708,7 @@ impl AppState {
             collections_section_open: prefs.collections_section_open,
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
+            elastic_scrolling: prefs.elastic_scrolling,
             libraries: Vec::new(),
             library_id: USER_LIBRARY,
             view: LibraryView::MyLibrary,
@@ -979,6 +982,7 @@ impl AppState {
                 collections_section_open: self.collections_section_open,
                 tags_section_open: self.tags_section_open,
                 show_auto_tags: self.show_auto_tags,
+                elastic_scrolling: self.elastic_scrolling,
                 reader_default_zoom: self.reader_default_zoom.clone(),
                 reader_appearance: self.reader_appearance.clone(),
                 reader_scroll_mode: self.reader_scroll_mode.clone(),

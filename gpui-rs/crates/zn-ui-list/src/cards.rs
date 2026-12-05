@@ -12,8 +12,8 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
-    format_number, icon, item_type_icon, item_type_label, mix_hsla, parse_hex_color, with_alpha,
-    ThemeTokens, WhenExt,
+    elastic_listener, format_number, icon, item_type_icon, item_type_label, mix_hsla,
+    parse_hex_color, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
 };
 
 use crate::drag::{build_drag_payload, DragGhostView};
@@ -321,9 +321,30 @@ fn push_card_item_and_children(
     }
 }
 
+/// Which ends of the card list the view sits on. Read from the rows the list has laid out: the
+/// first row at offset zero is the top, the last row's bottom at the view's bottom is the end.
+/// A list whose rows all fit has no edges (it does not stretch).
+fn card_list_edges(state: &gpui::ListState) -> ScrollEdges {
+    let count = state.item_count();
+    if count == 0 {
+        return ScrollEdges::default();
+    }
+    let first = state.logical_scroll_top();
+    let view = state.viewport_bounds();
+    let top = first.item_ix == 0 && f32::from(first.offset_in_item) <= 0.5;
+    let bottom = state
+        .bounds_for_item(count - 1)
+        .is_some_and(|b| b.bottom() <= view.bottom() + px(1.0) && b.bottom() > view.top());
+    if top && bottom {
+        return ScrollEdges::default();
+    }
+    ScrollEdges { top, bottom }
+}
+
 pub(crate) fn render_cards_view(
     this: &mut ItemsPaneView,
     theme: &ThemeTokens,
+    stretch: f32,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
     let (rows, is_empty, empty_msg) = {
@@ -380,6 +401,8 @@ pub(crate) fn render_cards_view(
     }
 
     let list_state = this.card_list_state.clone();
+    let edge_state = this.card_list_state.clone();
+    let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
     let vlist = list(list_state, move |row_idx, _window, cx| {
         entity.update(cx, |this, cx| render_single_card_row(this, row_idx, cx))
@@ -409,7 +432,8 @@ pub(crate) fn render_cards_view(
                 entity_for_width.update(cx, |_, cx| cx.notify());
             }
         })
-        .child(vlist)
+        .child(wheel)
+        .child(stretch_layer(stretch, vlist))
         .children(scrollbar)
         .into_any_element()
 }

@@ -284,6 +284,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["font size", "zoom", "larger", "smaller", "scale", "12px", "13px", "14px", "15px"],
     },
     SettingMeta {
+        id: "appearance.elastic_scrolling",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Elastic scrolling",
+        description: Some("Lists and panels stretch a little when you scroll past the top or bottom, then spring back. Turn off for plain scrolling."),
+        keywords: &["rubber band", "bounce", "overscroll", "spring", "animation", "reduce motion", "motion"],
+    },
+    SettingMeta {
         id: "appearance.reset",
         section: SectionId::Appearance,
         group: None,

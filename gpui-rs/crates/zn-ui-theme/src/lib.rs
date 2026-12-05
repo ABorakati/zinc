@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod bidi;
 pub mod daily_log;
+pub mod overscroll;
 pub mod platform;
 pub mod primitives;
 pub mod telemetry;
@@ -13,6 +14,10 @@ pub use bidi::{
     field_direction, is_rtl, is_rtl_language, language_to_iso6391, safe_truncate_chars,
 };
 pub use gpui;
+pub use overscroll::{
+    ElasticScroll, MAX_STRETCH, Overscroll, ScrollEdges, WheelRoute, elastic_listener,
+    elastic_viewport, route_wheel, stretch_layer,
+};
 pub use primitives::{
     ButtonVariant, CARD_BORDER_WIDTH, CARD_INNER_RADIUS, CARD_RADIUS, WhenExt, button, card_surface, count_badge, divider, format_number,
     icon_button, toggle_switch, v_divider,

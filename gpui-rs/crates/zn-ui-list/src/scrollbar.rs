@@ -367,12 +367,19 @@ pub struct ScrollbarGeometry {
 }
 
 impl ItemsPaneView {
+    /// A list's bounds as laid out are shifted by the elastic stretch, the scrollbar strip is
+    /// not: take the shift out so pointer positions still map onto the thumb.
+    fn unstretched(&self, mut bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        bounds.origin.y -= px(self.elastic.stretch());
+        bounds
+    }
+
     fn scroll_metrics(&self) -> Option<Metrics> {
         let model = &self.scrollbar.model;
         let loaded_max_of = |viewport: f32| (model.loaded_height() - viewport).max(0.0);
         match self.scrollbar.mode {
             ViewMode::Cards => {
-                let viewport = self.card_list_state.viewport_bounds();
+                let viewport = self.unstretched(self.card_list_state.viewport_bounds());
                 let vh = f32::from(viewport.size.height);
                 if vh <= 0.0 {
                     return None;
@@ -389,7 +396,7 @@ impl ItemsPaneView {
             }
             ViewMode::Table => {
                 let handle = self.table_scroll_handle.0.borrow();
-                let viewport = handle.base_handle.bounds();
+                let viewport = self.unstretched(handle.base_handle.bounds());
                 let vh = f32::from(viewport.size.height);
                 if vh <= 0.0 {
                     return None;

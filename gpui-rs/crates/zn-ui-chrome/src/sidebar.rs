@@ -5,8 +5,8 @@ use gpui::ExternalPaths;
 use gpui::{
     div, px, relative, rgb, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Window,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, ActiveTab, AppState, Collection,
@@ -16,8 +16,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     bidi::{auto_bidi, is_rtl},
-    card_surface, collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color,
-    with_alpha, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    card_surface, collection_folder_color, count_badge, elastic_viewport, hot_call, icon, mix_hsla,
+    parse_hex_color, with_alpha, ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt,
+    ZnTextInput,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -37,6 +38,12 @@ pub struct SidebarView {
     searches_section_open: bool,
     groups_section_open: bool,
     split_drag: Option<(f32, f32)>,
+    /// Scroll position and rubber-band stretch of the top pane (Library, Collections, ...).
+    scroll: ScrollHandle,
+    elastic: ElasticScroll,
+    /// The same for the Tags pane.
+    tags_scroll: ScrollHandle,
+    tags_elastic: ElasticScroll,
 }
 
 impl Focusable for SidebarView {
@@ -117,6 +124,10 @@ impl SidebarView {
             searches_section_open: true,
             groups_section_open: true,
             split_drag: None,
+            scroll: ScrollHandle::new(),
+            elastic: ElasticScroll::new(),
+            tags_scroll: ScrollHandle::new(),
+            tags_elastic: ElasticScroll::new(),
         }
     }
 
@@ -281,10 +292,13 @@ impl SidebarView {
 
     fn render_inner(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
+        let elastic_on = self.state.read(cx).elastic_scrolling;
+        let stretch = self.elastic.frame(elastic_on, window, cx);
+        let tags_stretch = self.tags_elastic.frame(elastic_on, window, cx);
 
         let snap = {
             let st = self.state.read(cx);
@@ -335,6 +349,7 @@ impl SidebarView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .pr(px(4.))
             .pb(px(4.));
 
@@ -389,7 +404,10 @@ impl SidebarView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end))
             // Top scrollable pane (Library + Saved Searches + Collections + Groups)
-            .child(scroll_content)
+            .child(elastic_viewport(&self.elastic, stretch, {
+                let scroll = self.scroll.clone();
+                move || ScrollEdges::of_handle(&scroll)
+            }, scroll_content))
             // Draggable 12px split handle between Collections and Tags
             .child(
                 div()
@@ -422,7 +440,7 @@ impl SidebarView {
                     ),
             )
             // Bottom TAGS pane
-            .child(self.render_tags_pane(&snap, tags_fraction, &theme, cx))
+            .child(self.render_tags_pane(&snap, tags_fraction, tags_stretch, &theme, cx))
     }
 
     fn render_library_section(
@@ -1609,6 +1627,7 @@ impl SidebarView {
         &self,
         snap: &SidebarSnapshot,
         tags_fraction: f32,
+        tags_stretch: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2046,17 +2065,24 @@ impl SidebarView {
             }
         }
 
-        pane.child(
+        pane.child(elastic_viewport(
+            &self.tags_elastic,
+            tags_stretch,
+            {
+                let scroll = self.tags_scroll.clone();
+                move || ScrollEdges::of_handle(&scroll)
+            },
             div()
                 .id("sidebar-tags-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.tags_scroll)
                 .pr(px(4.))
                 .pb(px(6.))
                 .child(wrap),
-        )
+        ))
     }
 }
 

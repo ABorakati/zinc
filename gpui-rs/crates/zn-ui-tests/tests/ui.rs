@@ -36,6 +36,7 @@ mod native_notes;
 mod notifications;
 mod plugin_host_ui;
 mod open_snapshot;
+mod overscroll;
 mod panel_borders;
 mod panel_corners;
 mod pdf_citation_jump;

@@ -24,9 +24,10 @@ use zn_ui_state::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 use zn_ui_theme::{
-    ButtonVariant, ColorSchemeId, FontChoice, TextInputEvent, ThemeMode, ThemeTokens, WhenExt,
-    ZnTextInput, button, divider, format_number, hot_call, icon, icon_button, parse_hex_color,
-    toggle_switch, v_divider, with_alpha,
+    ButtonVariant, ColorSchemeId, ElasticScroll, FontChoice, ScrollEdges, TextInputEvent,
+    ThemeMode, ThemeTokens, WhenExt, ZnTextInput, button, divider, elastic_viewport,
+    format_number, hot_call, icon, icon_button, parse_hex_color, toggle_switch, v_divider,
+    with_alpha,
 };
 
 use crate::controls::{
@@ -644,6 +645,7 @@ pub(crate) struct SettingsSnapshot {
     collections_section_open: bool,
     tags_section_open: bool,
     show_auto_tags: bool,
+    elastic_scrolling: bool,
 
     qmode: QuickSearchMode,
     view_mode: ViewMode,
@@ -709,6 +711,7 @@ impl SettingsSnapshot {
             collections_section_open: s.collections_section_open,
             tags_section_open: s.tags_section_open,
             show_auto_tags: s.show_auto_tags,
+            elastic_scrolling: s.elastic_scrolling,
             qmode: s.qmode,
             view_mode: s.view_mode,
             card_density: s.card_density,
@@ -769,6 +772,9 @@ pub struct SettingsView {
     /// The zotero.org API key field in Settings > Sync (empty once a key is sent).
     pub(crate) zotero_key_input: Entity<ZnTextInput>,
     csl_list_scroll: ScrollHandle,
+    /// The page's own scroll position, and its rubber-band stretch past the ends.
+    body_scroll: ScrollHandle,
+    elastic: ElasticScroll,
     csl_list_focus: FocusHandle,
     /// The rows the style list drew last, for moving the selection with Up / Down.
     csl_nav_rows: std::cell::RefCell<Vec<CslNavRow>>,
@@ -1096,6 +1102,8 @@ impl SettingsView {
             name_pattern_input,
             proxy_input,
             csl_list_scroll: ScrollHandle::new(),
+            body_scroll: ScrollHandle::new(),
+            elastic: ElasticScroll::new(),
             csl_list_focus: cx.focus_handle(),
             csl_nav_rows: std::cell::RefCell::new(Vec::new()),
             pane_px: 0.,
@@ -2139,7 +2147,16 @@ impl SettingsView {
 
         let left_nav = self.render_left_nav(&snap, &tokens, searching, &theme, cx);
         let search_bar = self.render_search_bar(&snap, searching, total_matches, &theme, cx);
-        let body = self.render_body(&snap, &tokens, searching, &theme, cx);
+        let stretch = self.elastic.frame(snap.elastic_scrolling, window, cx);
+        let body = elastic_viewport(
+            &self.elastic,
+            stretch,
+            {
+                let scroll = self.body_scroll.clone();
+                move || ScrollEdges::of_handle(&scroll)
+            },
+            self.render_body(&snap, &tokens, searching, &theme, cx),
+        );
 
         div()
             .flex()
@@ -2448,6 +2465,7 @@ impl SettingsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .px(px(24.))
             .pb(px(96.))
             .items_center()
@@ -2557,6 +2575,22 @@ impl SettingsView {
                         });
                     },
                 )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.elastic_scrolling" => {
+                let ctrl = toggle_switch(
+                    "settings-elastic-scrolling",
+                    snap.elastic_scrolling,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.elastic_scrolling = !s.elastic_scrolling;
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                })
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }

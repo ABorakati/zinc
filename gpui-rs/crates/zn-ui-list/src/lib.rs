@@ -22,7 +22,7 @@ use gpui::{
 use zn_ui_state::{
     AppState, CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, ToastKind, ViewMode,
 };
-use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
+use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
 use crate::cards::{CardListRow, render_cards_view};
 
@@ -89,6 +89,8 @@ pub struct ItemsPaneView {
     pub(crate) table_hscroll: crate::table::TableHScrollState,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
+    /// Rubber-band stretch when the list is scrolled past its first or last row.
+    pub(crate) elastic: ElasticScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -195,6 +197,7 @@ impl ItemsPaneView {
             table_hscroll: Default::default(),
             resizing_col: None,
             scrollbar: Default::default(),
+            elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
         }
     }
@@ -204,6 +207,12 @@ impl ItemsPaneView {
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// How far the list is stretched past its first or last row right now, in pixels (positive
+    /// moves the rows down, negative up; zero at rest). Tests use it to see the elastic effect.
+    pub fn overscroll_stretch(&self) -> f32 {
+        self.elastic.stretch()
     }
 
     /// Does the quick search box have the keyboard? (Tests use it to see that Ctrl+F worked.)
@@ -719,12 +728,15 @@ impl ItemsPaneView {
             render_duplicates_banner(&self.state, &theme, cx)
         };
 
+        let elastic_on = !in_fulltext && self.state.read(cx).elastic_scrolling;
+        let stretch = self.elastic.frame(elastic_on, window, cx);
+
         let body = if in_fulltext {
             render_fulltext_view(&self.state, &theme, cx)
         } else {
             match view_mode {
-                ViewMode::Cards => render_cards_view(self, &theme, cx),
-                ViewMode::Table => render_table_view(self, &theme, window, cx),
+                ViewMode::Cards => render_cards_view(self, &theme, stretch, cx),
+                ViewMode::Table => render_table_view(self, &theme, window, stretch, cx),
             }
         };
 
