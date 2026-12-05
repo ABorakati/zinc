@@ -676,6 +676,8 @@ pub struct OpenMenu {
     pub position: Point<Pixels>,
     pub width: f32,
     pub items: Vec<PopupMenuItem>,
+    /// The entry the arrow keys are on (an index into `items`); `None` until a key moves it.
+    pub highlight: Option<usize>,
 }
 
 /// A change applied to every item in a selection.
@@ -896,6 +898,14 @@ pub struct PersistedPrefs {
     pub openurl_resolver: String,
     #[serde(default)]
     pub fulltext_settings: Option<zn_services::fulltext_sources::FullTextSettings>,
+    /// Order of the item right-click menu's entries (ids, top to bottom). Empty means the default
+    /// order; older preference files have no such field.
+    #[serde(default)]
+    pub item_menu_order: Vec<String>,
+    /// Item menu entries shown at the top level (`true`) or inside "More" (`false`) differently
+    /// from the default. Entries not listed use their default.
+    #[serde(default)]
+    pub item_menu_switches: std::collections::BTreeMap<String, bool>,
 }
 
 impl Default for PersistedPrefs {
@@ -950,6 +960,8 @@ impl Default for PersistedPrefs {
             auto_tag: true,
             openurl_resolver: String::new(),
             fulltext_settings: None,
+            item_menu_order: Vec::new(),
+            item_menu_switches: Default::default(),
         }
     }
 }

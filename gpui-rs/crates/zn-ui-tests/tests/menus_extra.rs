@@ -16,7 +16,8 @@ use zn_db::db::items::get_item_detail;
 use zn_gpui_app::ZincApp;
 use zn_ui_state::backend::load_read_keys_from;
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, ExtraState, LibraryView, PopupMenuItem, ReaderTabInfo,
+    ActiveDialog, ActiveTab, AppState, ExtraState, ItemMenuEntry, LibraryView, PersistedPrefs,
+    PopupMenuItem, ReaderTabInfo,
 };
 use zn_ui_tests::{
     run_headless_gpui_with_fixture, EnvIsolationGuard, TempLibraryFixture, ZnTestHarness,
@@ -149,8 +150,15 @@ fn menu_labels(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Choose the entry of the open menu with this label, as a click does.
+/// Choose the entry of the open menu with this label, as a click does. An entry that is not at the
+/// top level is reached through "More ›".
 fn click(h: &ZnTestHarness, cx: &mut gpui::App, label: &str) {
+    if label != "More ›"
+        && !menu_labels(h, cx).iter().any(|l| l == label)
+        && menu_labels(h, cx).iter().any(|l| l == "More ›")
+    {
+        click(h, cx, "More ›");
+    }
     let (action, disabled) = {
         let st = h.state.read(cx);
         let menu = st.open_menu.as_ref().expect("a menu is open");
@@ -200,34 +208,40 @@ fn toast_titles(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
 // ---------------------------------------------------------------- the menu
 
 #[test]
-fn item_menu_has_the_entries_the_old_app_had() {
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn item_menu_keeps_the_entries_the_old_app_had_at_the_top_level_or_in_more() {
     let fixture = TempLibraryFixture::empty("menus-extra-entries").expect("fixture");
     seed_three(&fixture);
     run_headless_gpui_with_fixture(fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
-        let got = menu_labels(&h, cx);
+        let top = menu_labels(&h, cx);
         for want in [
-            "Open",
+            "View Online",
+            "Add to collection ›",
+            "Create Bibliography from Items…",
+            "Export Item…",
+            "More ›",
+        ] {
+            assert!(top.iter().any(|l| l == want), "missing \"{want}\" in {top:?}");
+        }
+        click(&h, cx, "More ›");
+        let more = menu_labels(&h, cx);
+        for want in [
             "Locate ›",
             "References…",
             "Mark as Read",
             "Mark as Unread",
             "Show in collection… ›",
-            "Add to collection ›",
             "Show in My Publications",
-            "Create Bibliography from Items…",
-            "Export Item…",
         ] {
-            assert!(
-                got.iter().any(|l| l == want),
-                "missing \"{want}\" in {got:?}"
-            );
+            assert!(more.iter().any(|l| l == want), "missing \"{want}\" in {more:?}");
         }
     });
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing() {
     let fixture = TempLibraryFixture::empty("menus-extra-open").expect("fixture");
     seed_three(&fixture);
@@ -236,9 +250,9 @@ fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing() {
         let seen = capture_urls(&h, cx);
 
         open_menu_for(&h, cx, ALPHA);
-        click(&h, cx, "Open");
+        click(&h, cx, "View Online");
         open_menu_for(&h, cx, BETA);
-        click(&h, cx, "Open");
+        click(&h, cx, "View Online");
         assert_eq!(
             *seen.lock().unwrap(),
             ["https://example.org/alpha", "https://doi.org/10.1000/beta"],
@@ -257,6 +271,7 @@ fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn locate_submenu_follows_the_engine_list_and_the_list_is_kept() {
     const OPEN_SEARCH: &str = r#"<?xml version="1.0"?>
 <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/" xmlns:z="http://www.zotero.org/namespaces/openSearch#">
@@ -379,6 +394,7 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn engines_import_from_zotero_by_name() {
     let fixture = TempLibraryFixture::empty("menus-extra-import").expect("fixture");
     let zotero = fixture.dir.join("zotero-data");
@@ -419,6 +435,7 @@ fn engines_import_from_zotero_by_name() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn collection_entries_add_show_and_tick() {
     let fixture = TempLibraryFixture::empty("menus-extra-collections").expect("fixture");
     seed_three(&fixture);
@@ -512,6 +529,7 @@ fn collection_entries_add_show_and_tick() {
         h.state
             .update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
         open_menu_for(&h, cx, BARE);
+        click(&h, cx, "More ›");
         let greyed = h
             .state
             .read(cx)
@@ -526,6 +544,7 @@ fn collection_entries_add_show_and_tick() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn read_marks_my_publications_export_and_references_entries_act() {
     let fixture = TempLibraryFixture::empty("menus-extra-acts").expect("fixture");
     seed_three(&fixture);
@@ -564,6 +583,7 @@ fn read_marks_my_publications_export_and_references_entries_act() {
         };
         assert_eq!(in_pubs(&db), Some(true));
         open_menu_for(&h, cx, ALPHA);
+        click(&h, cx, "More ›");
         assert!(menu_labels(&h, cx).contains(&"Remove from My Publications".to_owned()));
         click(&h, cx, "Remove from My Publications");
         assert_eq!(in_pubs(&db), None);
@@ -596,6 +616,7 @@ fn read_marks_my_publications_export_and_references_entries_act() {
 // ---------------------------------------------------------------- read state
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn read_state_follows_the_old_rule_and_format() {
     let fixture = TempLibraryFixture::empty("menus-extra-read-state").expect("fixture");
     // The file the old app wrote: it began in 2020, and it knows ALPHA is read.
@@ -659,6 +680,7 @@ fn read_state_follows_the_old_rule_and_format() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn read_state_survives_a_restart() {
     let fixture = TempLibraryFixture::empty("menus-extra-read-restart").expect("fixture");
     seed_three(&fixture);
@@ -713,6 +735,7 @@ fn read_state_survives_a_restart() {
 // ---------------------------------------------------------------- tags
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items() {
     let fixture = TempLibraryFixture::empty("menus-extra-tags").expect("fixture");
     {
@@ -788,6 +811,7 @@ fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items() {
 // ---------------------------------------------------------------- tabs at the state level
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn tab_functions_walk_library_documents_and_settings() {
     let fixture = TempLibraryFixture::empty("menus-extra-tabs-state").expect("fixture");
     run_headless_gpui_with_fixture(fixture, |fixture, cx| {
@@ -1019,4 +1043,437 @@ fn tab_keys_switch_and_close_tabs(cx: &mut TestAppContext) {
     r.press(&format!("{MAIN}-w"));
     assert_eq!(r.active_tab(), ActiveTab::Library, "Ctrl+W closed Settings");
     assert!(!r.cx.read(|cx| r.state.read(cx).settings_open));
+}
+
+// ---------------------------------------------------------------- the shorter, customisable menu
+
+/// The entries of a menu as a list of labels, with "-" for a divider.
+fn shape(items: &[PopupMenuItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| match i {
+            PopupMenuItem::Action { label, .. } => label.clone(),
+            PopupMenuItem::Heading(text) => format!("# {text}"),
+            PopupMenuItem::Separator => "-".to_owned(),
+        })
+        .collect()
+}
+
+fn menu_shape(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
+    h.state
+        .read(cx)
+        .open_menu
+        .as_ref()
+        .map(|m| shape(&m.items))
+        .unwrap_or_default()
+}
+
+fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu() {
+    let fixture = TempLibraryFixture::empty("menus-extra-default-shape").expect("fixture");
+    seed_three(&fixture);
+    seed_item(
+        &fixture,
+        "NOTE0001",
+        "note",
+        "A loose note",
+        json!({}),
+        OLD,
+        0,
+        None,
+    );
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+
+        // A regular item: open, attach, collect and copy, then the Trash, then More.
+        open_menu_for(&h, cx, ALPHA);
+        assert_eq!(
+            menu_shape(&h, cx),
+            strs(&[
+                "View Online",
+                "Show File",
+                "-",
+                "Add Note",
+                "Add Attachment ›",
+                "Find full text",
+                "-",
+                "Add to collection ›",
+                "Duplicate Item",
+                "-",
+                "Copy Citation",
+                "Copy Bibliography",
+                "Create Bibliography from Items…",
+                "Export Item…",
+                "-",
+                "Move to Trash",
+                "-",
+                "More ›",
+            ])
+        );
+
+        // A loose note can be given a parent, but takes no notes, attachments or full text.
+        open_menu_for(&h, cx, "NOTE0001");
+        let note = menu_shape(&h, cx);
+        assert!(note.contains(&"Create Parent Item…".to_owned()), "{note:?}");
+        for gone in ["Add Note", "Add Attachment ›", "Find full text"] {
+            assert!(!note.contains(&gone.to_owned()), "{gone} for a note: {note:?}");
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn everything_the_old_menu_offered_is_still_reachable() {
+    let fixture = TempLibraryFixture::empty("menus-extra-reachable").expect("fixture");
+    seed_three(&fixture);
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+        open_menu_for(&h, cx, ALPHA);
+        let mut reachable = menu_labels(&h, cx);
+        click(&h, cx, "More ›");
+        let more = menu_shape(&h, cx);
+        reachable.extend(menu_labels(&h, cx));
+        for want in [
+            "View Online",
+            "Locate ›",
+            "References…",
+            "Copy Citation",
+            "Copy Bibliography",
+            "Drag / Quick Copy Citation",
+            "Copy DOI",
+            "Mark as Read",
+            "Mark as Unread",
+            "Show in collection… ›",
+            "Add to collection ›",
+            "Show in My Publications",
+            "Create Bibliography from Items…",
+            "Export Item…",
+            "Find full text",
+            "Pin Better BibTeX Citekey",
+            "Copy Citation Key",
+            "Refresh Citation Key",
+            "Duplicate Item",
+            "Rename File from Parent Metadata",
+            "Rename File…",
+            "Show File",
+            "Move Files to Folder…",
+            "Copy Files to Folder…",
+            "Convert Linked Files to Stored Files",
+            "Attach Newest File from Folder",
+            "Star Item",
+            "Move to Trash",
+        ] {
+            assert!(reachable.iter().any(|l| l == want), "\"{want}\" is not reachable: {reachable:?}");
+        }
+        // More starts with Back and ends with the way to Settings.
+        assert_eq!(more.first().map(String::as_str), Some("‹ Back"));
+        assert_eq!(more.last().map(String::as_str), Some("Customise menu…"));
+        // The things that stay at the top level are not repeated inside More.
+        for top_level in ["Show File", "Duplicate Item", "Move to Trash", "Export Item…"] {
+            assert!(!more.contains(&top_level.to_owned()), "{top_level} twice");
+        }
+
+        click(&h, cx, "Customise menu…");
+        let st = h.state.read(cx);
+        assert!(st.settings_open && st.settings_section == "general");
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn trash_and_selection_conditions_still_apply() {
+    let fixture = TempLibraryFixture::empty("menus-extra-conditions").expect("fixture");
+    seed_three(&fixture);
+    seed_item(&fixture, "GONE0001", "book", "Thrown away", json!({}), OLD, 1, None);
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+
+        // In the Trash: Restore and Delete Permanently take the place of Move to Trash.
+        h.state
+            .update(cx, |st, cx| st.set_view(LibraryView::Trash, cx));
+        open_menu_for(&h, cx, "GONE0001");
+        let top = menu_labels(&h, cx);
+        assert!(top.contains(&"Restore from Trash".to_owned()), "{top:?}");
+        assert!(top.contains(&"Delete Permanently…".to_owned()), "{top:?}");
+        for gone in ["Move to Trash", "Duplicate Item", "Add Note", "Add Attachment ›", "Show File"] {
+            assert!(!top.contains(&gone.to_owned()), "{gone} in the Trash: {top:?}");
+        }
+
+        // Several items: the plural labels and the merge entry (inside More).
+        h.state
+            .update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
+        h.state.update(cx, |st, _| {
+            st.selected_keys = vec![ALPHA.to_owned(), BETA.to_owned()];
+            st.primary_selected = Some(ALPHA.to_owned());
+        });
+        open_menu_for(&h, cx, ALPHA);
+        let top = menu_labels(&h, cx);
+        assert!(top.contains(&"Duplicate Items".to_owned()), "{top:?}");
+        assert!(top.contains(&"Move 2 Items to Trash".to_owned()), "{top:?}");
+        assert!(top.contains(&"Export 2 Items…".to_owned()), "{top:?}");
+        for gone in ["Add Note", "Add Attachment ›"] {
+            assert!(!top.contains(&gone.to_owned()), "{gone} for two items: {top:?}");
+        }
+        click(&h, cx, "More ›");
+        assert!(menu_labels(&h, cx).contains(&"Merge Items…".to_owned()));
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn add_note_and_add_attachment_act_on_the_item() {
+    let fixture = TempLibraryFixture::empty("menus-extra-add-note").expect("fixture");
+    seed_three(&fixture);
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+
+        open_menu_for(&h, cx, BETA);
+        click(&h, cx, "Add Note");
+        {
+            let st = h.state.read(cx);
+            assert_eq!(st.primary_selected.as_deref(), Some(BETA), "the item is selected");
+            assert!(st.editing_note_key.is_some(), "the new note opens for typing");
+        }
+        let db = fixture.open_db().expect("open fixture");
+        let detail = get_item_detail(&db, BETA).expect("detail").expect("item");
+        assert_eq!(
+            detail.children.iter().filter(|c| c.item_type == "note").count(),
+            1,
+            "a child note was added"
+        );
+
+        open_menu_for(&h, cx, BETA);
+        click(&h, cx, "Add Attachment ›");
+        assert_eq!(
+            menu_labels(&h, cx),
+            ["‹ Back", "Attach File…", "Attach Link to URI…"]
+        );
+        click(&h, cx, "Attach Link to URI…");
+        assert_eq!(
+            h.state.read(cx).pending_attach_form,
+            Some((BETA.to_owned(), false)),
+            "the item pane is asked for the link form"
+        );
+        open_menu_for(&h, cx, BETA);
+        click(&h, cx, "Add Attachment ›");
+        click(&h, cx, "Attach File…");
+        assert_eq!(
+            h.state.read(cx).pending_attach_form,
+            Some((BETA.to_owned(), true))
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn hiding_and_reordering_entries_changes_the_menu_and_is_saved() {
+    let fixture = TempLibraryFixture::empty("menus-extra-customise").expect("fixture");
+    seed_three(&fixture);
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+        open_menu_for(&h, cx, ALPHA);
+        let default_shape = menu_shape(&h, cx);
+
+        h.state.update(cx, |st, cx| {
+            // Copy Bibliography goes into More, Mark as Read / Unread comes out, and Export
+            // moves above Create Bibliography.
+            st.set_item_menu_entry_shown(ItemMenuEntry::CopyBibliography, false, cx);
+            st.set_item_menu_entry_shown(ItemMenuEntry::MarkRead, true, cx);
+            st.move_item_menu_entry(ItemMenuEntry::Export, -1, cx);
+        });
+        open_menu_for(&h, cx, ALPHA);
+        let changed = menu_shape(&h, cx);
+        assert_eq!(
+            changed,
+            strs(&[
+                "View Online",
+                "Show File",
+                "-",
+                "Add Note",
+                "Add Attachment ›",
+                "Find full text",
+                "-",
+                "Add to collection ›",
+                "Duplicate Item",
+                "-",
+                "Mark as Read",
+                "Mark as Unread",
+                "-",
+                "Copy Citation",
+                "Export Item…",
+                "Create Bibliography from Items…",
+                "-",
+                "Move to Trash",
+                "-",
+                "More ›",
+            ])
+        );
+        click(&h, cx, "More ›");
+        assert!(
+            menu_labels(&h, cx).contains(&"Copy Bibliography".to_owned()),
+            "a hidden entry is inside More"
+        );
+        assert!(
+            !menu_labels(&h, cx).contains(&"Mark as Read".to_owned()),
+            "an entry moved up is no longer inside More"
+        );
+
+        // The choice is in the preferences file and survives reopening the library.
+        let layout = h.state.read(cx).item_menu.clone();
+        let saved: PersistedPrefs = serde_json::from_str(
+            &std::fs::read_to_string(zn_ui_state::backend::prefs_path().expect("prefs path"))
+                .expect("prefs file written"),
+        )
+        .expect("valid prefs JSON");
+        assert_eq!(
+            zn_ui_state::ItemMenuLayout::from_prefs(&saved.item_menu_order, &saved.item_menu_switches),
+            layout
+        );
+        let reopened = ZnTestHarness::from_fixture(fixture, cx).expect("reopen the library");
+        assert_eq!(reopened.state.read(cx).item_menu, layout);
+        open_menu_for(&reopened, cx, ALPHA);
+        assert_eq!(menu_shape(&reopened, cx), changed);
+
+        // Restore default.
+        h.state
+            .update(cx, |st, cx| st.restore_default_item_menu(cx));
+        open_menu_for(&h, cx, ALPHA);
+        assert_eq!(menu_shape(&h, cx), default_shape);
+        let saved: PersistedPrefs = serde_json::from_str(
+            &std::fs::read_to_string(zn_ui_state::backend::prefs_path().expect("prefs path"))
+                .expect("prefs file written"),
+        )
+        .expect("valid prefs JSON");
+        assert!(saved.item_menu_order.is_empty() && saved.item_menu_switches.is_empty());
+        let reopened = ZnTestHarness::from_fixture(fixture, cx).expect("reopen the library");
+        assert!(reopened.state.read(cx).item_menu.is_default());
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
+fn the_popup_never_grows_past_the_window_and_scrolls_when_it_must() {
+    let fixture = TempLibraryFixture::empty("menus-extra-popup-height").expect("fixture");
+    seed_three(&fixture);
+    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+        open_menu_for(&h, cx, ALPHA);
+        click(&h, cx, "More ›");
+        let items = h.state.read(cx).open_menu.as_ref().unwrap().items.clone();
+        let full = zn_ui_state::full_height(&items);
+        assert!(full > 400.0, "More is a long menu ({full}px)");
+        for window_h in [260.0_f32, 420.0, 600.0, 900.0] {
+            for click_y in [0.0, 40.0, window_h / 2.0, window_h - 20.0, window_h + 50.0] {
+                let width = zn_ui_state::menu_width(260., &items, 1.0);
+                let at = zn_ui_state::place_menu(30., click_y, width, full, (1000., window_h));
+                assert!(
+                    at.top >= 8.0 - 0.01 && at.top + at.height <= window_h - 8.0 + 0.01,
+                    "menu {at:?} leaves a {window_h}px window (click at {click_y})"
+                );
+                assert_eq!(at.scrolls, full > at.height + 0.5);
+                if window_h - 16.0 < full {
+                    assert!(at.scrolls, "a {full}px menu must scroll in {window_h}px");
+                }
+            }
+        }
+    });
+}
+
+/// The popup in a real window: arrow keys, Home and End move the highlight and the menu scrolls
+/// so that the highlighted entry stays inside it.
+#[gpui::test]
+fn arrow_keys_highlight_entries_and_scroll_them_into_view(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "menus-extra-popup-keys");
+    let rows: Vec<PopupMenuItem> = (0..60)
+        .map(|i| PopupMenuItem::Action {
+            label: format!("Row {i}"),
+            icon: None,
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: i == 1,
+            action: zn_ui_state::MenuAction::Noop,
+        })
+        .collect();
+    r.state.update(r.cx, |s, cx| {
+        s.open_popup_menu(point(px(20.), px(20.)), 260., rows, cx)
+    });
+    r.settle();
+    r.settle();
+    let highlight = |r: &Rig| r.cx.read(|cx| r.state.read(cx).open_menu.as_ref().and_then(|m| m.highlight));
+    let overlay = r.cx.read(|cx| r.app.read(cx).test_overlay_host().clone());
+    let scroll = |r: &Rig| r.cx.read(|cx| overlay.read(cx).menu_scroll_state());
+    assert_eq!(highlight(&r), None);
+    let (top, max) = scroll(&r);
+    assert!(top == 0.0 && max > 0.0, "a 60-entry menu scrolls inside the window ({top}, {max})");
+
+    r.press("down");
+    assert_eq!(highlight(&r), Some(0));
+    r.press("down");
+    assert_eq!(highlight(&r), Some(2), "a greyed-out entry is skipped");
+
+    for _ in 0..30 {
+        r.press("down");
+    }
+    assert_eq!(highlight(&r), Some(32));
+    r.settle();
+    let (scrolled, _) = scroll(&r);
+    assert!(scrolled > 0.0, "the menu followed the highlight down");
+    let (row, view) = r
+        .cx
+        .read(|cx| overlay.read(cx).menu_entry_bounds(32))
+        .expect("the highlighted entry was laid out");
+    assert!(
+        f32::from(row.top()) - scrolled >= f32::from(view.top()) - 1.0
+            && f32::from(row.bottom()) - scrolled <= f32::from(view.bottom()) + 1.0,
+        "entry 32 ({row:?}) is inside the menu ({view:?}) when scrolled by {scrolled}"
+    );
+
+    r.press("end");
+    assert_eq!(highlight(&r), Some(59));
+    r.settle();
+    let (bottom, max) = scroll(&r);
+    assert!((bottom - max).abs() < 1.0, "End scrolls to the bottom ({bottom} of {max})");
+
+    r.press("home");
+    assert_eq!(highlight(&r), Some(0));
+    r.settle();
+    assert_eq!(scroll(&r).0, 0.0, "Home scrolls back to the top");
+
+    r.press("up");
+    assert_eq!(highlight(&r), Some(59), "Up from the first entry wraps to the last");
+}
+
+/// Enter opens the highlighted entry; Left goes back out of a submenu.
+#[gpui::test]
+fn enter_and_left_work_in_the_item_menu(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "menus-extra-popup-enter");
+    r.state.update(r.cx, |s, cx| {
+        let item = s.items.iter().find(|i| i.key == ALPHA).cloned().unwrap();
+        let entries = zn_ui_list::item_context_menu(s, &item);
+        s.open_popup_menu(point(px(20.), px(20.)), 260., entries, cx);
+    });
+    r.settle();
+    r.press("end");
+    r.press("enter");
+    let labels_now = |r: &Rig| {
+        r.cx.read(|cx| {
+            r.state
+                .read(cx)
+                .open_menu
+                .as_ref()
+                .map(|m| labels(&m.items))
+                .unwrap_or_default()
+        })
+    };
+    let more = labels_now(&r);
+    assert_eq!(more.first().map(String::as_str), Some("‹ Back"), "End then Enter opens More");
+    assert!(more.contains(&"Customise menu…".to_owned()));
+    r.press("left");
+    assert!(labels_now(&r).contains(&"More ›".to_owned()), "Left goes back");
 }

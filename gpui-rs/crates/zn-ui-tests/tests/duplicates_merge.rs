@@ -18,7 +18,7 @@ use zn_db::db::tags::add_tags;
 use zn_services::detect_duplicate_sets;
 use zn_ui_chrome::DuplicatesMergePane;
 use zn_ui_list::item_context_menu;
-use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{ActiveDialog, AppState, ExtraAction, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 const KEPT: &str = "AAAA0001";
@@ -489,8 +489,30 @@ fn merge_items_opens_the_pane_for_a_hand_picked_selection(cx: &mut TestAppContex
             .iter()
             .find(|i| i.key == OTHER)
             .expect("item loaded");
-        item_context_menu(st, item)
+        // "Merge Items…" is not in the default top level: it is inside "More".
+        let menu = item_context_menu(st, item);
+        assert!(
+            !menu.iter().any(|entry| matches!(
+                entry,
+                PopupMenuItem::Action {
+                    action: MenuAction::OpenMergeItems(_),
+                    ..
+                }
+            )),
+            "Merge Items… is not at the top level by default"
+        );
+        let more = menu
             .into_iter()
+            .find_map(|entry| match entry {
+                PopupMenuItem::Action {
+                    action: MenuAction::Extra(ExtraAction::Enter(items)),
+                    label,
+                    ..
+                } if label == "More ›" => Some(items),
+                _ => None,
+            })
+            .expect("the More submenu");
+        more.into_iter()
             .find_map(|entry| match entry {
                 PopupMenuItem::Action {
                     action: action @ MenuAction::OpenMergeItems(_),

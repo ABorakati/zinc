@@ -168,6 +168,17 @@ pub struct OverlayHostView {
     confirm_uninstall_plugin: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_install: Option<PluginInstallPrompt>,
+    /// The popup menu's scroll position (a long menu scrolls inside the window).
+    menu_scroll: gpui::ScrollHandle,
+    /// Which menu the scroll position belongs to: a new menu starts at the top.
+    menu_identity: std::cell::Cell<u64>,
+    /// The highlighted entry the scroll position last made visible.
+    menu_revealed: std::cell::Cell<Option<usize>>,
+    /// The edge chevron the mouse is on keeps scrolling: -1 up, 1 down, 0 none.
+    menu_auto_dir: i8,
+    menu_auto_gen: u64,
+    /// Where the mouse was last seen over the popup menu (NaN: not yet).
+    menu_mouse_at: std::cell::Cell<(f32, f32)>,
 }
 
 impl OverlayHostView {
@@ -465,6 +476,12 @@ impl OverlayHostView {
             confirm_uninstall_plugin: None,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_install: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            menu_identity: std::cell::Cell::new(0),
+            menu_revealed: std::cell::Cell::new(None),
+            menu_auto_dir: 0,
+            menu_auto_gen: 0,
+            menu_mouse_at: std::cell::Cell::new((f32::NAN, f32::NAN)),
         }
     }
 
@@ -939,6 +956,10 @@ impl OverlayHostView {
         let plugin_install_open = self.plugin_install.is_some();
         #[cfg(target_arch = "wasm32")]
         let plugin_install_open = false;
+        if open_menu.is_none() {
+            // The next menu starts at the top, even when it holds the same entries.
+            self.menu_identity.set(0);
+        }
         if open_menu.is_none()
             && open_dialog.is_none()
             && toasts.is_empty()
@@ -980,82 +1001,207 @@ impl OverlayHostView {
         root
     }
 
-    fn render_popup_menu(
+    /// Keys for the open popup menu: arrows, Home and End move the highlight (the menu scrolls to
+    /// keep it in view), Enter or Right opens the highlighted entry, Left goes back out of a
+    /// submenu. Escape is the dismiss action. Returns whether the key was used.
+    pub fn handle_menu_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.state.read(cx).open_menu.is_none() {
+            return false;
+        }
+        let m = &ks.modifiers;
+        if m.control || m.platform || m.alt {
+            return false;
+        }
+        if let Some(nav) = zn_ui_state::MenuNav::from_key(ks) {
+            return self.state.update(cx, |st, cx| st.menu_navigate(nav, cx));
+        }
+        let chosen = match ks.key.as_str() {
+            "enter" | "space" => self.state.read(cx).menu_highlighted(),
+            "right" => self
+                .state
+                .read(cx)
+                .menu_highlighted()
+                .filter(|(label, _)| label.ends_with('›')),
+            "left" => self.state.read(cx).menu_back_action(),
+            _ => None,
+        };
+        match chosen {
+            Some((label, action)) => {
+                self.execute_menu_item(label, action, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How far the popup menu is scrolled and how far it could scroll (pixels), as laid out in the
+    /// last frame. Tests read it to check the highlighted entry is brought into view.
+    pub fn menu_scroll_state(&self) -> (f32, f32) {
+        (
+            -f32::from(self.menu_scroll.offset().y),
+            f32::from(self.menu_scroll.max_offset().y),
+        )
+    }
+
+    /// The popup menu entry `index` (as in `OpenMenu::items`): its place and the menu's, from the
+    /// last frame, so tests can check the entry sits inside the visible part of the menu.
+    pub fn menu_entry_bounds(
         &self,
+        index: usize,
+    ) -> Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)> {
+        Some((self.menu_scroll.bounds_for_item(index)?, self.menu_scroll.bounds()))
+    }
+
+    /// Scroll the popup menu by `delta` pixels (positive moves down), within its limits.
+    fn scroll_menu_by(&mut self, delta: f32, cx: &mut Context<Self>) -> bool {
+        let offset = self.menu_scroll.offset();
+        let max = f32::from(self.menu_scroll.max_offset().y).max(0.0);
+        let y = (f32::from(offset.y) - delta).clamp(-max, 0.0);
+        if (y - f32::from(offset.y)).abs() < 0.01 {
+            return false;
+        }
+        self.menu_scroll.set_offset(gpui::point(offset.x, px(y)));
+        cx.notify();
+        true
+    }
+
+    /// Start (`dir` of 1 or -1) or stop (0) scrolling the popup menu while the mouse rests on an
+    /// edge chevron.
+    fn set_menu_auto_scroll(&mut self, dir: i8, cx: &mut Context<Self>) {
+        if self.menu_auto_dir == dir {
+            return;
+        }
+        self.menu_auto_dir = dir;
+        self.menu_auto_gen += 1;
+        if dir == 0 {
+            return;
+        }
+        let generation = self.menu_auto_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+            let keep = this
+                .update(cx, |view, cx| {
+                    view.menu_auto_gen == generation
+                        && view.state.read(cx).open_menu.is_some()
+                        && view.scroll_menu_by(f32::from(dir) * 7.0, cx)
+                })
+                .unwrap_or(false);
+            if !keep {
+                // Let the next visit to a chevron start again.
+                let _ = this.update(cx, |view, _| {
+                    if view.menu_auto_gen == generation {
+                        view.menu_auto_dir = 0;
+                    }
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn render_popup_menu(
+        &mut self,
         menu: &OpenMenu,
         theme: &ThemeTokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use std::hash::{Hash, Hasher};
+
         let vp = window.viewport_size();
+        let menu_w = zn_ui_state::menu_width(menu.width, &menu.items, theme.scale);
+        let full_h = zn_ui_state::full_height(&menu.items);
+        let place = zn_ui_state::place_menu(
+            f32::from(menu.position.x),
+            f32::from(menu.position.y),
+            menu_w,
+            full_h,
+            (f32::from(vp.width), f32::from(vp.height)),
+        );
+
+        // A different menu (a submenu, or a new click) starts at the top with nothing revealed.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        menu.items.len().hash(&mut hasher);
+        for it in &menu.items {
+            if let PopupMenuItem::Action { label, .. } = it {
+                label.hash(&mut hasher);
+            }
+        }
+        f32::from(menu.position.x).to_bits().hash(&mut hasher);
+        f32::from(menu.position.y).to_bits().hash(&mut hasher);
+        let identity = hasher.finish();
+        if self.menu_identity.get() != identity {
+            self.menu_identity.set(identity);
+            self.menu_revealed.set(None);
+            self.menu_auto_dir = 0;
+            self.menu_mouse_at.set((f32::NAN, f32::NAN));
+            self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+
+        // Keep the arrow-key highlight in view: the first and last entries scroll to the very
+        // ends, any other one by the least that shows it whole.
+        if self.menu_revealed.get() != menu.highlight {
+            self.menu_revealed.set(menu.highlight);
+            if let Some(at) = menu.highlight {
+                let actions: Vec<usize> = menu
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, it)| matches!(it, PopupMenuItem::Action { .. }).then_some(i))
+                    .collect();
+                if actions.first() == Some(&at) {
+                    self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                } else if actions.last() == Some(&at) {
+                    self.menu_scroll.scroll_to_bottom();
+                } else {
+                    self.menu_scroll.scroll_to_item(at);
+                }
+            }
+        }
+
+        // What the scroll position says right now (one frame behind the layout).
+        let scroll_y = f32::from(self.menu_scroll.offset().y);
+        let measured_max = f32::from(self.menu_scroll.max_offset().y);
+        let max_scroll = if measured_max > 0.5 {
+            measured_max
+        } else {
+            (full_h - place.height).max(0.0)
+        };
+        let can_up = place.scrolls && scroll_y < -1.0;
+        let can_down = place.scrolls && -scroll_y < max_scroll - 1.0;
+
+        let accent = theme.accent;
+        let destructive = theme.destructive;
         let has_lead = menu.items.iter().any(|it| match it {
             PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
             _ => false,
         });
-        let auto_w: f32 = menu
-            .items
-            .iter()
-            .map(|it| match it {
-                PopupMenuItem::Action {
-                    label, shortcut, ..
-                } => {
-                    let lead_w = if has_lead { 24.0 } else { 0.0 };
-                    let label_w = label.chars().count() as f32 * 7.8 * theme.scale;
-                    let sc_w = shortcut.as_ref().map_or(0.0, |s| {
-                        18.0 + s.chars().count() as f32 * 6.8 * theme.scale
-                    });
-                    lead_w + label_w + sc_w + 38.0
-                }
-                PopupMenuItem::Heading(text) => {
-                    text.chars().count() as f32 * 7.2 * theme.scale + 24.0
-                }
-                PopupMenuItem::Separator => 0.0,
-            })
-            .fold(180.0f32, f32::max);
-        let menu_w = menu.width.max(auto_w).clamp(180.0, 380.0);
-        let est_h: f32 = 10.0
-            + menu
-                .items
-                .iter()
-                .map(|it| match it {
-                    PopupMenuItem::Separator => 9.0,
-                    PopupMenuItem::Heading(_) => 26.0,
-                    PopupMenuItem::Action { .. } => 30.0,
-                })
-                .sum::<f32>();
 
-        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
-        let max_y = (f32::from(vp.height) - est_h.min(480.0) - 8.0).max(8.0);
-        let left = f32::from(menu.position.x).clamp(8.0, max_x);
-        let top = f32::from(menu.position.y).clamp(8.0, max_y);
-
-        let mut panel = div()
-            .id("overlay-menu-panel")
-            .occlude()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(menu_w))
-            .max_h(px(480.))
-            .overflow_y_scroll()
+        let mut scroller = div()
+            .id("overlay-menu-scroll")
             .flex()
             .flex_col()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .w_full()
+            .max_h(px((place.height - 2.0).max(0.0)))
+            .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
             .p(px(4.))
-            .shadow(theme.raised_shadow())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-
-        let accent = theme.accent;
-        let destructive = theme.destructive;
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                // The mouse took over from the keys (a menu that scrolls under a resting mouse
+                // does not count: the pointer must really move).
+                let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                let last = this.menu_mouse_at.replace(at);
+                if last.0.is_finite() && (at.0 - last.0).abs() + (at.1 - last.1).abs() > 2.0 {
+                    this.state.update(cx, |st, cx| st.menu_clear_highlight(cx));
+                }
+            }));
 
         for (idx, item) in menu.items.iter().enumerate() {
             match item {
                 PopupMenuItem::Separator => {
-                    panel = panel.child(
+                    scroller = scroller.child(
                         div()
                             .my(px(4.))
                             .h(px(1.))
@@ -1065,7 +1211,7 @@ impl OverlayHostView {
                     );
                 }
                 PopupMenuItem::Heading(text) => {
-                    panel = panel.child(
+                    scroller = scroller.child(
                         div().flex().flex_none().px(px(8.)).py(px(4.)).child(
                             div()
                                 .text_size(px(11. * theme.scale))
@@ -1094,6 +1240,7 @@ impl OverlayHostView {
                     } else {
                         accent
                     };
+                    let highlighted = menu.highlight == Some(idx);
 
                     let mut row = div()
                         .id(("overlay-menu-item", idx))
@@ -1108,6 +1255,7 @@ impl OverlayHostView {
                         .when(!*disabled, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                         })
+                        .when(highlighted, move |d| d.bg(hover_bg))
                         .when(*disabled, |d| d.opacity(0.45));
 
                     if !*disabled {
@@ -1165,9 +1313,101 @@ impl OverlayHostView {
                         );
                     }
 
-                    panel = panel.child(row);
+                    scroller = scroller.child(row);
                 }
             }
+        }
+
+        let mut panel = div()
+            .id("overlay-menu-panel")
+            .occlude()
+            .absolute()
+            .left(px(place.left))
+            .top(px(place.top))
+            .w(px(place.width))
+            .max_h(px(place.height))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.raised_shadow())
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(scroller);
+
+        // A scrollbar thumb, so a long menu visibly scrolls.
+        if place.scrolls && max_scroll > 0.5 {
+            let track = (place.height - 2.0 - 16.0).max(20.0);
+            let view_h = place.height - 2.0;
+            let thumb_h = (track * view_h / (view_h + max_scroll)).clamp(24.0, track);
+            let progress = (-scroll_y / max_scroll).clamp(0.0, 1.0);
+            panel = panel.child(
+                div()
+                    .absolute()
+                    .right(px(2.))
+                    .top(px(8. + (track - thumb_h) * progress))
+                    .w(px(4.))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(with_alpha(theme.muted_foreground, 0.5)),
+            );
+        }
+
+        // A fade and a chevron at each edge that has more entries beyond it: hover scrolls that
+        // way, a click jumps a page.
+        let edge = |dir: i8, cx: &mut Context<Self>| {
+            let up = dir < 0;
+            let solid = theme.popover;
+            let clear = with_alpha(theme.popover, 0.0);
+            // Opaque at the edge, clear towards the entries.
+            let fade = gpui::linear_gradient(
+                if up { 180. } else { 0. },
+                gpui::linear_color_stop(solid, 0.),
+                gpui::linear_color_stop(clear, 1.),
+            );
+            let host = cx.entity();
+            let host_hover = host.clone();
+            let el = div()
+                .id(if up {
+                    "overlay-menu-more-up"
+                } else {
+                    "overlay-menu-more-down"
+                })
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .h(px(26.))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .bg(fade)
+                .on_hover(move |hovered, _window, app| {
+                    let dir = if *hovered { dir } else { 0 };
+                    host_hover.update(app, |view, cx| view.set_menu_auto_scroll(dir, cx));
+                })
+                .on_click(move |_, _window, app| {
+                    app.stop_propagation();
+                    host.update(app, |view, cx| {
+                        view.scroll_menu_by(f32::from(dir) * 150.0, cx);
+                    });
+                })
+                .child(icon(
+                    if up { "chevron-up" } else { "chevron-down" },
+                    14.,
+                    theme.muted_foreground,
+                ));
+            if up {
+                el.items_start().top(px(0.))
+            } else {
+                el.items_end().bottom(px(0.))
+            }
+        };
+        if can_up {
+            panel = panel.child(edge(-1, cx));
+        }
+        if can_down {
+            panel = panel.child(edge(1, cx));
         }
 
         div()

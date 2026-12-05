@@ -263,6 +263,8 @@ pub struct AppState {
     pub collapsed_itempane_sections: HashSet<String>,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
+    /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
+    pub item_menu: crate::item_menu::ItemMenuLayout,
     /// Sections the window layout shows in panels of their own (kept in step by the app).
     pub detached_sections: Vec<ItemSection>,
     /// True while the window layout is being customised (kept in step by the app).
@@ -276,6 +278,9 @@ pub struct AppState {
     /// An item whose title the item pane should open for editing as soon as it shows that item (set after Duplicate
     /// Item and Create Parent Item, so the new item can be named right away). The pane clears it.
     pub pending_title_edit: Option<String>,
+    /// An item whose attach form (`true`: a local file, `false`: a web address) the item pane should open as soon as
+    /// it shows that item ("Add Attachment" in the item menu). The pane clears it.
+    pub pending_attach_form: Option<(String, bool)>,
 
     // Settings state
     pub settings_section: String,
@@ -766,6 +771,10 @@ impl AppState {
             active_itempane_section: "info".into(),
             collapsed_itempane_sections: HashSet::new(),
             item_section_order: merge_section_order(&prefs.item_section_order),
+            item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
+                &prefs.item_menu_order,
+                &prefs.item_menu_switches,
+            ),
             detached_sections: Vec::new(),
             layout_editing: false,
             dragging_section: None,
@@ -773,6 +782,7 @@ impl AppState {
             editing_note_key: None,
             editing_field: None,
             pending_title_edit: None,
+            pending_attach_form: None,
             settings_section: "appearance".into(),
             settings_query: String::new(),
             theme_mode: prefs.theme_mode,
@@ -992,6 +1002,8 @@ impl AppState {
                 auto_tag: self.auto_tag,
                 openurl_resolver: self.openurl_resolver.clone(),
                 fulltext_settings: Some(self.fulltext_settings.clone()),
+                item_menu_order: self.item_menu.to_prefs().0,
+                item_menu_switches: self.item_menu.to_prefs().1,
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -3921,6 +3933,7 @@ impl AppState {
             position,
             width,
             items,
+            highlight: None,
         });
         cx.notify();
     }

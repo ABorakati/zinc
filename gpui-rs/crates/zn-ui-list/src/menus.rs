@@ -1,6 +1,6 @@
 use zn_ui_state::{
-    AppState, GroupBy, ItemSummary, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode,
-    SortLevel,
+    AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
+    PopupMenuItem, QuickSearchMode, SortLevel,
 };
 
 use crate::groups::{field_str, is_regular, is_starred, open_label};
@@ -382,364 +382,470 @@ pub fn add_sort_level_menu(existing: &[SortLevel]) -> Vec<PopupMenuItem> {
     out
 }
 
+/// The item right-click menu: the entries Settings > General > Item menu shows at the top level
+/// (Zotero's order and grouping by default) and a "More" submenu with the rest.
 pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem> {
-    let in_trash = st.view == LibraryView::Trash;
     let keys = if st.is_selected(&item.key) && st.selected_keys.len() > 1 {
         st.selected_keys.clone()
     } else {
         vec![item.key.clone()]
     };
-    let starred = is_starred(item);
-    let mut out = Vec::new();
+    let mut top: Vec<(u8, Vec<PopupMenuItem>)> = Vec::new();
+    let mut more: Vec<(u8, Vec<PopupMenuItem>)> = Vec::new();
+    for &(entry, shown) in st.item_menu.entries() {
+        let items = item_menu_entry_items(st, item, &keys, entry);
+        if items.is_empty() {
+            continue;
+        }
+        let side = if shown { &mut top } else { &mut more };
+        side.push((entry.group(), items));
+    }
 
-    if !in_trash && item.item_type == "attachment" && st.is_retrievable_pdf_attachment(&item.key) {
-        let pdf_keys: Vec<String> = keys
-            .iter()
-            .filter(|k| st.is_retrievable_pdf_attachment(k))
-            .cloned()
-            .collect();
-        if !pdf_keys.is_empty() {
-            out.push(action_item(
-                "Retrieve Metadata for PDF",
-                Some("wand-sparkles"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::RetrieveMetadataForPdf(pdf_keys),
-            ));
+    let mut out = join_menu_groups(top);
+    let mut more_items = join_menu_groups(more);
+    if !more_items.is_empty() {
+        more_items.push(PopupMenuItem::Separator);
+    }
+    more_items.push(action_item(
+        "Customise menu…",
+        Some("settings"),
+        None,
+        false,
+        false,
+        false,
+        MenuAction::OpenSettingsSection("general".into()),
+    ));
+    if !out.is_empty() {
+        out.push(PopupMenuItem::Separator);
+    }
+    out.push(action_item(
+        "More ›",
+        Some("ellipsis"),
+        None,
+        false,
+        false,
+        false,
+        MenuAction::Extra(ExtraAction::Enter(more_items)),
+    ));
+    out
+}
+
+/// Entries of one group sit together; a divider goes between neighbouring groups.
+fn join_menu_groups(parts: Vec<(u8, Vec<PopupMenuItem>)>) -> Vec<PopupMenuItem> {
+    let mut out = Vec::new();
+    let mut last_group = None;
+    for (group, items) in parts {
+        if last_group.is_some_and(|g| g != group) {
             out.push(PopupMenuItem::Separator);
         }
+        last_group = Some(group);
+        out.extend(items);
     }
+    out
+}
 
-    if let Some(ref pa) = item.primary_attachment {
-        out.push(action_item(
-            open_label(&pa.content_type),
-            Some("file-text"),
+/// "Find PDF via library sign-in", when the library's sign-in page can fetch this item's PDF.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_pdf_via_library_entry(st: &AppState, item: &ItemSummary) -> Option<PopupMenuItem> {
+    (st.view != LibraryView::Trash && st.can_find_pdf_via_library(&item.key)).then(|| {
+        action_item(
+            "Find PDF via library sign-in",
+            Some("shield"),
             None,
             false,
             false,
             false,
-            MenuAction::OpenItemPrimary(item.key.clone()),
-        ));
-    }
-    // Open (an item with no file), Locate and References…, as the old app's menu opened.
-    out.extend(st.item_menu_open_entries(item, &keys));
-    out.push(PopupMenuItem::Separator);
+            MenuAction::FindPdfViaLibrary(item.key.clone()),
+        )
+    })
+}
 
-    out.push(action_item(
-        "Copy Citation",
-        Some("copy"),
-        Some("Ctrl+Shift+C"),
-        false,
-        false,
-        false,
-        MenuAction::CopyCitation(item.key.clone()),
-    ));
-    out.push(action_item(
-        "Copy Bibliography",
-        Some("quote"),
-        Some("Ctrl+Shift+A"),
-        false,
-        false,
-        false,
-        MenuAction::CopyBibliography(item.key.clone()),
-    ));
-    out.push(action_item(
-        "Drag / Quick Copy Citation",
-        Some("clipboard-copy"),
-        Some("Shift+Drag"),
-        false,
-        false,
-        false,
-        MenuAction::CopyBibliography(item.key.clone()),
-    ));
+#[cfg(target_arch = "wasm32")]
+fn find_pdf_via_library_entry(_st: &AppState, _item: &ItemSummary) -> Option<PopupMenuItem> {
+    None
+}
 
-    if let Some(doi) = field_str(item, "DOI") {
-        out.push(action_item(
-            "Copy DOI",
-            Some("link"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::CopyDoi(doi),
-        ));
-    }
-
-    // Mark as Read / Unread, the collections, My Publications, then Create Bibliography,
-    // Export and Move to Storage Folder.
-    out.push(PopupMenuItem::Separator);
-    out.extend(st.item_menu_organize_entries(item, &keys));
-    out.push(PopupMenuItem::Separator);
-    out.extend(st.item_menu_output_entries(item, &keys));
-
-    if is_regular(item) {
-        out.push(PopupMenuItem::Separator);
-        out.push(action_item(
-            "Find full text",
-            Some("download"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::FindFullText(item.key.clone()),
-        ));
-        #[cfg(not(target_arch = "wasm32"))]
-        if !in_trash && st.can_find_pdf_via_library(&item.key) {
+/// What one entry of the item menu adds for this item and selection: nothing when it does not
+/// apply (the entry then leaves no gap).
+fn item_menu_entry_items(
+    st: &AppState,
+    item: &ItemSummary,
+    keys: &[String],
+    entry: ItemMenuEntry,
+) -> Vec<PopupMenuItem> {
+    let in_trash = st.view == LibraryView::Trash;
+    let mut out = Vec::new();
+    match entry {
+        ItemMenuEntry::Open => {
+            if let Some(ref pa) = item.primary_attachment {
+                out.push(action_item(
+                    open_label(&pa.content_type),
+                    Some("file-text"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenItemPrimary(item.key.clone()),
+                ));
+            } else {
+                out.push(st.item_menu_open_entry(item));
+            }
+        }
+        ItemMenuEntry::ShowFile => {
+            if !in_trash {
+                out.push(action_item(
+                    "Show File",
+                    Some("folder-open"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::ShowAttachmentFile(keys.to_vec()),
+                ));
+            }
+        }
+        ItemMenuEntry::Locate => out.push(st.item_menu_locate_entry(item)),
+        ItemMenuEntry::References => out.extend(st.item_menu_references_entry(item, keys)),
+        ItemMenuEntry::AddNote => out.extend(st.item_menu_add_note_entry(item, keys)),
+        ItemMenuEntry::AddAttachment => out.extend(st.item_menu_add_attachment_entry(item, keys)),
+        ItemMenuEntry::FindFullText => {
+            if is_regular(item) {
+                out.push(action_item(
+                    "Find full text",
+                    Some("download"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::FindFullText(item.key.clone()),
+                ));
+                out.extend(find_pdf_via_library_entry(st, item));
+            }
+        }
+        ItemMenuEntry::RetrieveMetadata => {
+            if !in_trash
+                && item.item_type == "attachment"
+                && st.is_retrievable_pdf_attachment(&item.key)
+            {
+                let pdf_keys: Vec<String> = keys
+                    .iter()
+                    .filter(|k| st.is_retrievable_pdf_attachment(k))
+                    .cloned()
+                    .collect();
+                if !pdf_keys.is_empty() {
+                    out.push(action_item(
+                        "Retrieve Metadata for PDF",
+                        Some("wand-sparkles"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::RetrieveMetadataForPdf(pdf_keys),
+                    ));
+                }
+            }
+        }
+        ItemMenuEntry::FileTools => {
+            if !in_trash {
+                out.push(action_item(
+                    "Rename File from Parent Metadata",
+                    Some("file-pen"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::RenameAttachmentFromMetadata(keys.to_vec()),
+                ));
+                out.push(action_item(
+                    "Rename File…",
+                    Some("edit"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::RenameAttachmentFile(keys.to_vec()),
+                ));
+                out.push(action_item(
+                    "Move Files to Folder…",
+                    Some("folder-open"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::MoveAttachmentFiles {
+                        keys: keys.to_vec(),
+                        copy: false,
+                    },
+                ));
+                out.push(action_item(
+                    "Copy Files to Folder…",
+                    Some("copy"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::MoveAttachmentFiles {
+                        keys: keys.to_vec(),
+                        copy: true,
+                    },
+                ));
+                out.push(action_item(
+                    "Convert Linked Files to Stored Files",
+                    Some("file-input"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::ConvertAttachmentToStored(keys.to_vec()),
+                ));
+                out.push(action_item(
+                    "Attach Newest File from Folder",
+                    Some("download"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::AttachNewestFile(keys.to_vec()),
+                ));
+            }
+        }
+        ItemMenuEntry::AddToCollection => {
+            out.push(st.item_menu_add_to_collection_entry(item, keys));
+        }
+        ItemMenuEntry::ShowInCollection => out.push(st.item_menu_show_in_collection_entry(item)),
+        ItemMenuEntry::MyPublications => out.extend(st.item_menu_publications_entry(item, keys)),
+        ItemMenuEntry::RemoveFromCollection => {
+            // Inside a collection the items can leave it and stay in the library.
+            if let (false, LibraryView::Collection(collection_key)) = (in_trash, &st.view) {
+                out.push(action_item(
+                    if keys.len() > 1 {
+                        format!("Remove {} Items from Collection", keys.len())
+                    } else {
+                        "Remove Item from Collection".into()
+                    },
+                    Some("minus"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::ConfirmRemoveItemsFromCollection {
+                        collection_key: collection_key.clone(),
+                        keys: keys.to_vec(),
+                    },
+                ));
+            }
+        }
+        ItemMenuEntry::DuplicateItem => {
+            // Duplicate Item copies top-level items.
+            if !in_trash {
+                out.push(action_item(
+                    if keys.len() > 1 {
+                        "Duplicate Items"
+                    } else {
+                        "Duplicate Item"
+                    },
+                    Some("copy"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::DuplicateItems(keys.to_vec()),
+                ));
+            }
+        }
+        ItemMenuEntry::CreateParent => {
+            // Create Parent Item is for a standalone attachment or note.
+            if !in_trash
+                && keys.len() == 1
+                && matches!(item.item_type.as_str(), "attachment" | "note")
+            {
+                out.push(action_item(
+                    "Create Parent Item…",
+                    Some("corner-left-up"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenCreateParentDialog(item.key.clone()),
+                ));
+            }
+        }
+        ItemMenuEntry::MergeItems => {
+            if !in_trash {
+                let merge_keys: Vec<String> = keys
+                    .iter()
+                    .filter(|k| st.items.iter().any(|i| &i.key == *k && is_regular(i)))
+                    .cloned()
+                    .collect();
+                if merge_keys.len() > 1 {
+                    out.push(action_item(
+                        "Merge Items…",
+                        Some("git-merge"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenMergeItems(merge_keys),
+                    ));
+                }
+            }
+        }
+        ItemMenuEntry::MarkRead => out.extend(st.item_menu_mark_read_entries(keys)),
+        ItemMenuEntry::Star => {
+            let starred = is_starred(item);
             out.push(action_item(
-                "Find PDF via library sign-in",
-                Some("shield"),
+                if starred { "Remove Star" } else { "Star Item" },
+                Some("star"),
                 None,
+                starred,
                 false,
                 false,
-                false,
-                MenuAction::FindPdfViaLibrary(item.key.clone()),
+                MenuAction::ToggleStar(item.key.clone()),
             ));
         }
-        out.push(action_item(
-            "Pin Better BibTeX Citekey",
-            Some("pin"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::PinCitekey(item.key.clone()),
-        ));
-        out.push(action_item(
-            "Copy Citation Key",
-            Some("key-round"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::CopyCitationKeys(keys.clone()),
-        ));
-        out.push(action_item(
-            "Refresh Citation Key",
-            Some("refresh-cw"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::RefreshCitationKeys(keys.clone()),
-        ));
-    }
-
-    if !in_trash {
-        out.push(PopupMenuItem::Separator);
-        // Duplicate Item copies top-level items; Create Parent Item is for a standalone attachment or note.
-        out.push(action_item(
-            if keys.len() > 1 {
-                "Duplicate Items"
-            } else {
-                "Duplicate Item"
-            },
+        ItemMenuEntry::CopyCitation => out.push(action_item(
+            "Copy Citation",
             Some("copy"),
-            None,
+            Some("Ctrl+Shift+C"),
             false,
             false,
             false,
-            MenuAction::DuplicateItems(keys.clone()),
-        ));
-        if keys.len() == 1 && matches!(item.item_type.as_str(), "attachment" | "note") {
-            out.push(action_item(
-                "Create Parent Item…",
-                Some("corner-left-up"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::OpenCreateParentDialog(item.key.clone()),
-            ));
+            MenuAction::CopyCitation(item.key.clone()),
+        )),
+        ItemMenuEntry::CopyBibliography => out.push(action_item(
+            "Copy Bibliography",
+            Some("quote"),
+            Some("Ctrl+Shift+A"),
+            false,
+            false,
+            false,
+            MenuAction::CopyBibliography(item.key.clone()),
+        )),
+        ItemMenuEntry::QuickCopy => out.push(action_item(
+            "Drag / Quick Copy Citation",
+            Some("clipboard-copy"),
+            Some("Shift+Drag"),
+            false,
+            false,
+            false,
+            MenuAction::CopyBibliography(item.key.clone()),
+        )),
+        ItemMenuEntry::CopyDoi => {
+            if let Some(doi) = field_str(item, "DOI") {
+                out.push(action_item(
+                    "Copy DOI",
+                    Some("link"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::CopyDoi(doi),
+                ));
+            }
         }
-        out.push(PopupMenuItem::Separator);
-        out.push(action_item(
-            "Rename File from Parent Metadata",
-            Some("file-pen"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::RenameAttachmentFromMetadata(keys.clone()),
-        ));
-        out.push(action_item(
-            "Rename File…",
-            Some("edit"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::RenameAttachmentFile(keys.clone()),
-        ));
-        out.push(action_item(
-            "Show File",
-            Some("folder-open"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::ShowAttachmentFile(keys.clone()),
-        ));
-        out.push(action_item(
-            "Move Files to Folder…",
-            Some("folder-open"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::MoveAttachmentFiles {
-                keys: keys.clone(),
-                copy: false,
-            },
-        ));
-        out.push(action_item(
-            "Copy Files to Folder…",
-            Some("copy"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::MoveAttachmentFiles {
-                keys: keys.clone(),
-                copy: true,
-            },
-        ));
-        out.push(action_item(
-            "Convert Linked Files to Stored Files",
-            Some("file-input"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::ConvertAttachmentToStored(keys.clone()),
-        ));
-        out.push(action_item(
-            "Attach Newest File from Folder",
-            Some("download"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::AttachNewestFile(keys.clone()),
-        ));
-        let merge_keys: Vec<String> = keys
-            .iter()
-            .filter(|k| st.items.iter().any(|i| &i.key == *k && is_regular(i)))
-            .cloned()
-            .collect();
-        if merge_keys.len() > 1 {
-            out.push(action_item(
-                "Merge Items…",
-                Some("git-merge"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::OpenMergeItems(merge_keys),
-            ));
+        ItemMenuEntry::CitationKey => {
+            if is_regular(item) {
+                out.push(action_item(
+                    "Pin Better BibTeX Citekey",
+                    Some("pin"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::PinCitekey(item.key.clone()),
+                ));
+                out.push(action_item(
+                    "Copy Citation Key",
+                    Some("key-round"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::CopyCitationKeys(keys.to_vec()),
+                ));
+                out.push(action_item(
+                    "Refresh Citation Key",
+                    Some("refresh-cw"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::RefreshCitationKeys(keys.to_vec()),
+                ));
+            }
+        }
+        ItemMenuEntry::CreateBibliography => {
+            out.push(st.item_menu_create_bibliography_entry(keys));
+        }
+        ItemMenuEntry::Export => out.push(st.item_menu_export_entry(keys)),
+        ItemMenuEntry::StorageFolder => out.extend(st.item_menu_storage_entry(item, keys)),
+        ItemMenuEntry::PluginActions => {
+            for entry in st
+                .plugins
+                .menus
+                .iter()
+                .filter(|m| m.location == "item" && is_plugin_enabled(st, &m.plugin_id))
+            {
+                out.push(action_item(
+                    entry.label.clone(),
+                    entry.icon.as_deref().or(Some("puzzle")),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::RunPluginAction {
+                        plugin_id: entry.plugin_id.clone(),
+                        action_id: entry.id.clone(),
+                    },
+                ));
+            }
+        }
+        ItemMenuEntry::Trash => {
+            if in_trash {
+                out.push(action_item(
+                    if keys.len() > 1 {
+                        format!("Restore {} Items", keys.len())
+                    } else {
+                        "Restore from Trash".into()
+                    },
+                    Some("rotate-ccw"),
+                    Some("Del"),
+                    false,
+                    false,
+                    false,
+                    MenuAction::RestoreItems(keys.to_vec()),
+                ));
+                // In the Trash the Delete key deletes for good, so the menu offers the same thing.
+                out.push(action_item(
+                    if keys.len() > 1 {
+                        format!("Delete {} Items Permanently…", keys.len())
+                    } else {
+                        "Delete Permanently…".into()
+                    },
+                    Some("trash-2"),
+                    None,
+                    false,
+                    true,
+                    false,
+                    MenuAction::ConfirmDeletePermanently(keys.to_vec()),
+                ));
+            } else {
+                out.push(action_item(
+                    if keys.len() > 1 {
+                        format!("Move {} Items to Trash", keys.len())
+                    } else {
+                        "Move to Trash".into()
+                    },
+                    Some("trash-2"),
+                    Some("Del"),
+                    false,
+                    true,
+                    false,
+                    MenuAction::MoveItemsToTrash(keys.to_vec()),
+                ));
+            }
         }
     }
-
-    out.push(PopupMenuItem::Separator);
-    out.push(action_item(
-        if starred { "Remove Star" } else { "Star Item" },
-        Some("star"),
-        None,
-        starred,
-        false,
-        false,
-        MenuAction::ToggleStar(item.key.clone()),
-    ));
-
-    let plugin_items: Vec<_> = st
-        .plugins
-        .menus
-        .iter()
-        .filter(|m| m.location == "item" && is_plugin_enabled(st, &m.plugin_id))
-        .collect();
-    if !plugin_items.is_empty() {
-        out.push(PopupMenuItem::Separator);
-        for entry in plugin_items {
-            out.push(action_item(
-                entry.label.clone(),
-                entry.icon.as_deref().or(Some("puzzle")),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::RunPluginAction {
-                    plugin_id: entry.plugin_id.clone(),
-                    action_id: entry.id.clone(),
-                },
-            ));
-        }
-    }
-
-    out.push(PopupMenuItem::Separator);
-    if in_trash {
-        out.push(action_item(
-            if keys.len() > 1 {
-                format!("Restore {} Items", keys.len())
-            } else {
-                "Restore from Trash".into()
-            },
-            Some("rotate-ccw"),
-            Some("Del"),
-            false,
-            false,
-            false,
-            MenuAction::RestoreItems(keys.clone()),
-        ));
-        // In the Trash the Delete key deletes for good, so the menu offers the same thing.
-        out.push(action_item(
-            if keys.len() > 1 {
-                format!("Delete {} Items Permanently…", keys.len())
-            } else {
-                "Delete Permanently…".into()
-            },
-            Some("trash-2"),
-            None,
-            false,
-            true,
-            false,
-            MenuAction::ConfirmDeletePermanently(keys),
-        ));
-    } else {
-        out.push(action_item(
-            if keys.len() > 1 {
-                format!("Move {} Items to Trash", keys.len())
-            } else {
-                "Move to Trash".into()
-            },
-            Some("trash-2"),
-            Some("Del"),
-            false,
-            true,
-            false,
-            MenuAction::MoveItemsToTrash(keys.clone()),
-        ));
-        // Inside a collection the items can leave it and stay in the library.
-        if let LibraryView::Collection(collection_key) = &st.view {
-            out.push(action_item(
-                if keys.len() > 1 {
-                    format!("Remove {} Items from Collection", keys.len())
-                } else {
-                    "Remove Item from Collection".into()
-                },
-                Some("minus"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::ConfirmRemoveItemsFromCollection {
-                    collection_key: collection_key.clone(),
-                    keys,
-                },
-            ));
-        }
-    }
-
     out
 }
 

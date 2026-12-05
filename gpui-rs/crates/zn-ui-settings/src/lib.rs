@@ -4,6 +4,7 @@ mod controls;
 mod fulltext_section;
 #[cfg(not(target_arch = "wasm32"))]
 mod fulltext_sources_section;
+mod item_menu_section;
 mod locate_section;
 mod sections;
 mod sync_section;

@@ -1058,6 +1058,48 @@ impl ItemPaneView {
         self.body_scroll.scroll_to_top_of_item(idx);
     }
 
+    /// "Add Attachment" in the item menu: once the pane shows that item, it opens the attach form (a local file or a
+    /// web address). A request for an item that is no longer the selected one is dropped. The pane that shows the
+    /// Attachments section answers.
+    fn open_pending_attach_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (key, file, shown, selected) = {
+            let s = self.state.read(cx);
+            let Some((key, file)) = s.pending_attach_form.clone() else {
+                return;
+            };
+            let here = match self.only_section {
+                Some(only) => only == ItemSection::Attachments,
+                None => !s.detached_sections.contains(&ItemSection::Attachments),
+            };
+            if !here {
+                return;
+            }
+            let shown = s
+                .selected_detail
+                .as_ref()
+                .is_some_and(|d| s.selected_keys.len() <= 1 && data_str(d, "key") == key);
+            (key, file, shown, s.primary_selected.clone())
+        };
+        if !shown {
+            if selected.as_deref() != Some(key.as_str()) {
+                self.state.update(cx, |s, _| s.pending_attach_form = None);
+            }
+            return;
+        }
+        self.state.update(cx, |s, _| s.pending_attach_form = None);
+        if self.only_section.is_none() {
+            self.jump_to_section(ItemSection::Attachments.id(), cx);
+        }
+        let mode = if file {
+            AttachFormMode::LocalFile
+        } else {
+            AttachFormMode::LinkedUrl
+        };
+        if self.attach_form_mode != mode {
+            self.open_attach_form(mode, window, cx);
+        }
+    }
+
     /// After Duplicate Item or Create Parent Item the pane opens the new item's title for editing, once it shows
     /// that item. A request for an item that is no longer the selected one is dropped.
     fn open_pending_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1606,6 +1648,7 @@ impl ItemPaneView {
     ) -> impl IntoElement + use<> {
         self.ensure_native_editor(window, cx);
         self.open_pending_title_edit(window, cx);
+        self.open_pending_attach_form(window, cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let elastic = self.elastic.clone();
         let stretch = elastic.frame(self.state.read(cx).elastic_scrolling, window, cx);

@@ -357,6 +357,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["unread", "read", "dots", "status", "indicator"],
     },
     SettingMeta {
+        id: "general.item_menu",
+        section: SectionId::General,
+        group: Some("Item menu"),
+        label: "Item menu",
+        description: Some("Choose which actions the right-click menu of an item shows, and in what order. The rest are in \"More\" at the end of the menu."),
+        keywords: &["item menu", "right-click", "context menu", "more", "customise", "customize", "actions", "reorder", "restore default"],
+    },
+    SettingMeta {
         id: "general.openurl",
         section: SectionId::General,
         group: Some("Locate"),

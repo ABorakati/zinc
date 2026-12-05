@@ -140,6 +140,12 @@ pub enum ExtraAction {
     ShowReferences(String),
     /// Move (or copy, as Settings says) the files into the storage folder.
     MoveToStorage(Vec<String>),
+    /// "Add Note": a new child note on the item, open for typing.
+    AddNote(String),
+    /// "Attach File…": show the item pane's attach form for a local file.
+    AttachFile(String),
+    /// "Attach Link to URI…": show the item pane's attach form for a web address.
+    AttachLink(String),
 }
 
 fn act(
@@ -206,50 +212,111 @@ impl AppState {
         get_item_detail(&*self.db, key).ok().flatten()
     }
 
-    /// Open, Locate and References… (the top of the menu).
-    pub fn item_menu_open_entries(&self, item: &ItemSummary, keys: &[String]) -> Vec<PopupMenuItem> {
-        let mut out = Vec::new();
-        // An item with a file already has the typed "Open PDF" row; the rest get a plain "Open".
-        if item.primary_attachment.is_none() {
-            out.push(act(
-                "Open",
-                "book-open",
-                false,
-                extra(ExtraAction::OpenItem(item.key.clone())),
-            ));
-        }
+    /// "Open PDF" is built by the list for an item with a file. An item without one gets "View
+    /// Online" when it has a web address (its own, its DOI or a linked address), else a plain "Open".
+    pub fn item_menu_open_entry(&self, item: &ItemSummary) -> PopupMenuItem {
+        let detail = self.extra_detail(&item.key);
+        let online = detail.as_ref().is_some_and(|d| {
+            crate::locate::view_online_url(&LocateItem::from_data(&d.data)).is_some()
+                || d.children
+                    .iter()
+                    .any(|c| c.item_type == "attachment" && c.link_mode.as_deref() == Some("linked_url"))
+        });
+        act(
+            if online { "View Online" } else { "Open" },
+            "book-open",
+            false,
+            extra(ExtraAction::OpenItem(item.key.clone())),
+        )
+    }
+
+    /// The "Locate ›" submenu.
+    pub fn item_menu_locate_entry(&self, item: &ItemSummary) -> PopupMenuItem {
         let detail = self.extra_detail(&item.key);
         let locate = self.locate_menu_items(detail.as_ref());
-        out.push(act(
+        act(
             "Locate ›",
             "globe",
             false,
             extra(ExtraAction::Enter(locate)),
-        ));
-        if keys.len() == 1
-            && is_regular_type(&item.item_type)
-            && self.view != LibraryView::Trash
-        {
-            out.push(act(
-                "References…",
-                "library",
-                false,
-                extra(ExtraAction::ShowReferences(item.key.clone())),
-            ));
-        }
-        out
+        )
     }
 
-    /// Mark as Read / Unread, Show in collection…, Add to collection and My Publications.
-    pub fn item_menu_organize_entries(
+    /// "References…" for a single regular item that is not in the Trash.
+    pub fn item_menu_references_entry(
         &self,
         item: &ItemSummary,
         keys: &[String],
-    ) -> Vec<PopupMenuItem> {
-        let in_trash = self.view == LibraryView::Trash;
+    ) -> Option<PopupMenuItem> {
+        (keys.len() == 1 && is_regular_type(&item.item_type) && self.view != LibraryView::Trash)
+            .then(|| {
+                act(
+                    "References…",
+                    "library",
+                    false,
+                    extra(ExtraAction::ShowReferences(item.key.clone())),
+                )
+            })
+    }
+
+    /// "Add Note" for a single regular item in a library that can be changed.
+    pub fn item_menu_add_note_entry(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> Option<PopupMenuItem> {
+        (keys.len() == 1
+            && is_regular_type(&item.item_type)
+            && self.view != LibraryView::Trash)
+            .then(|| {
+                act(
+                    "Add Note",
+                    "file-text",
+                    self.is_active_library_readonly(),
+                    extra(ExtraAction::AddNote(item.key.clone())),
+                )
+            })
+    }
+
+    /// "Add Attachment ›": a file or a link, for a single regular item.
+    pub fn item_menu_add_attachment_entry(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> Option<PopupMenuItem> {
+        if keys.len() != 1 || !is_regular_type(&item.item_type) || self.view == LibraryView::Trash {
+            return None;
+        }
         let read_only = self.is_active_library_readonly();
-        let detail = self.extra_detail(&item.key);
-        let mut out = vec![
+        let choices = vec![
+            act(
+                "Attach File…",
+                "paperclip",
+                false,
+                extra(ExtraAction::AttachFile(item.key.clone())),
+            ),
+            act(
+                "Attach Link to URI…",
+                "link",
+                false,
+                extra(ExtraAction::AttachLink(item.key.clone())),
+            ),
+        ];
+        Some(act(
+            "Add Attachment ›",
+            "paperclip",
+            read_only,
+            if read_only {
+                MenuAction::Noop
+            } else {
+                extra(ExtraAction::Enter(choices))
+            },
+        ))
+    }
+
+    /// Mark as Read and Mark as Unread.
+    pub fn item_menu_mark_read_entries(&self, keys: &[String]) -> Vec<PopupMenuItem> {
+        vec![
             act(
                 "Mark as Read",
                 "check",
@@ -268,15 +335,18 @@ impl AppState {
                     read: false,
                 }),
             ),
-            PopupMenuItem::Separator,
-        ];
+        ]
+    }
 
+    /// "Show in collection… ›": the collections the item is in.
+    pub fn item_menu_show_in_collection_entry(&self, item: &ItemSummary) -> PopupMenuItem {
+        let detail = self.extra_detail(&item.key);
         let mine: HashSet<String> = detail
             .as_ref()
             .map(|d| d.collections.iter().cloned().collect())
             .unwrap_or_default();
         let shown = self.collections_in_item(&mine);
-        out.push(act(
+        act(
             "Show in collection… ›",
             "folder-search",
             shown.is_empty(),
@@ -285,72 +355,96 @@ impl AppState {
             } else {
                 extra(ExtraAction::Enter(shown))
             },
-        ));
+        )
+    }
 
-        // One item shows which collections it is already in (ticked); several can all be picked.
-        let already: HashSet<String> = if keys.len() == 1 { mine } else { HashSet::new() };
+    /// "Add to collection ›": the collection tree. One item shows which collections it is
+    /// already in (ticked); several can all be picked.
+    pub fn item_menu_add_to_collection_entry(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> PopupMenuItem {
+        let in_trash = self.view == LibraryView::Trash;
+        let read_only = self.is_active_library_readonly();
+        let already: HashSet<String> = if keys.len() == 1 {
+            self.extra_detail(&item.key)
+                .map(|d| d.collections.iter().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let tree = self.collection_tree_menu(keys, &already);
         let disabled = in_trash || read_only;
-        out.push(act(
+        act(
             "Add to collection ›",
             "folder-input",
             disabled,
-            if disabled {
-                MenuAction::Noop
-            } else if tree.is_empty() {
+            if disabled || tree.is_empty() {
                 MenuAction::Noop
             } else {
                 extra(ExtraAction::Enter(tree))
             },
-        ));
-
-        if !in_trash && is_regular_type(&item.item_type) && self.library_id == USER_LIBRARY {
-            let published = self.view == LibraryView::Publications
-                || detail
-                    .as_ref()
-                    .and_then(|d| d.data.get("inPublications"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-            out.push(if published {
-                act(
-                    "Remove from My Publications",
-                    "book-x",
-                    read_only,
-                    extra(ExtraAction::SetInPublications {
-                        keys: keys.to_vec(),
-                        publish: false,
-                    }),
-                )
-            } else {
-                act(
-                    "Show in My Publications",
-                    "book-marked",
-                    read_only,
-                    extra(ExtraAction::SetInPublications {
-                        keys: keys.to_vec(),
-                        publish: true,
-                    }),
-                )
-            });
-        }
-        out
+        )
     }
 
-    /// Create Bibliography from Items…, Export Item(s)… and Move to Storage Folder.
-    pub fn item_menu_output_entries(
+    /// "Show in My Publications" / "Remove from My Publications".
+    pub fn item_menu_publications_entry(
         &self,
         item: &ItemSummary,
         keys: &[String],
-    ) -> Vec<PopupMenuItem> {
-        let in_trash = self.view == LibraryView::Trash;
-        let n = keys.len();
-        let mut out = vec![act(
+    ) -> Option<PopupMenuItem> {
+        if self.view == LibraryView::Trash
+            || !is_regular_type(&item.item_type)
+            || self.library_id != USER_LIBRARY
+        {
+            return None;
+        }
+        let read_only = self.is_active_library_readonly();
+        let published = self.view == LibraryView::Publications
+            || self
+                .extra_detail(&item.key)
+                .as_ref()
+                .and_then(|d| d.data.get("inPublications"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        Some(if published {
+            act(
+                "Remove from My Publications",
+                "book-x",
+                read_only,
+                extra(ExtraAction::SetInPublications {
+                    keys: keys.to_vec(),
+                    publish: false,
+                }),
+            )
+        } else {
+            act(
+                "Show in My Publications",
+                "book-marked",
+                read_only,
+                extra(ExtraAction::SetInPublications {
+                    keys: keys.to_vec(),
+                    publish: true,
+                }),
+            )
+        })
+    }
+
+    /// "Create Bibliography from Items…".
+    pub fn item_menu_create_bibliography_entry(&self, keys: &[String]) -> PopupMenuItem {
+        act(
             "Create Bibliography from Items…",
             "book-marked",
             false,
             extra(ExtraAction::CreateBibliography(keys.to_vec())),
-        )];
-        out.push(act(
+        )
+    }
+
+    /// "Export Item…" / "Export N Items…".
+    pub fn item_menu_export_entry(&self, keys: &[String]) -> PopupMenuItem {
+        let n = keys.len();
+        act(
             if n > 1 {
                 format!("Export {n} Items…")
             } else {
@@ -359,13 +453,21 @@ impl AppState {
             "download",
             false,
             extra(ExtraAction::ExportItems(keys.to_vec())),
-        ));
+        )
+    }
+
+    /// "Move to Storage Folder" / "Copy to Storage Folder", when a storage folder is set and the item has files.
+    pub fn item_menu_storage_entry(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> Option<PopupMenuItem> {
         #[cfg(not(target_arch = "wasm32"))]
-        if !in_trash && self.library_id == USER_LIBRARY && item.attachment_count > 0 {
+        if self.view != LibraryView::Trash && self.library_id == USER_LIBRARY && item.attachment_count > 0 {
             let storage = self.attachment_storage();
             if storage.dir.is_some() {
                 let copying = storage.behavior == "copy";
-                out.push(act(
+                return Some(act(
                     if copying {
                         "Copy to Storage Folder"
                     } else {
@@ -378,8 +480,8 @@ impl AppState {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (item, in_trash);
-        out
+        let _ = (item, keys);
+        None
     }
 
     fn collection_path(&self, key: &str) -> String {
@@ -745,6 +847,7 @@ impl AppState {
                         position: menu.position,
                         width: menu.width,
                         items: shown,
+                        highlight: None,
                     });
                     cx.notify();
                 }
@@ -755,6 +858,7 @@ impl AppState {
                         position: menu.position,
                         width: menu.width,
                         items,
+                        highlight: None,
                     });
                     cx.notify();
                 }
@@ -813,6 +917,12 @@ impl AppState {
                 cx.notify();
             }
             ExtraAction::ShowReferences(key) => self.show_item_references(&key, cx),
+            ExtraAction::AddNote(key) => {
+                self.select_only(&key, cx);
+                self.create_child_note(&key, cx);
+            }
+            ExtraAction::AttachFile(key) => self.request_attach_form(key, true, cx),
+            ExtraAction::AttachLink(key) => self.request_attach_form(key, false, cx),
             ExtraAction::MoveToStorage(keys) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -991,6 +1101,126 @@ impl AppState {
         self.extra.pending_reader_sidebar = Some((att.clone(), "references".to_owned()));
         self.open_attachment_tab(&att, &title, key, cx);
         cx.notify();
+    }
+}
+
+/// A key that moves the highlight in an open popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuNav {
+    Next,
+    Previous,
+    First,
+    Last,
+}
+
+impl MenuNav {
+    /// The navigation a key press asks for (arrows, Home and End; Tab moves like the arrows).
+    pub fn from_key(ks: &Keystroke) -> Option<Self> {
+        let m = &ks.modifiers;
+        if m.control || m.platform || m.alt {
+            return None;
+        }
+        match (ks.key.as_str(), m.shift) {
+            ("down", false) | ("tab", false) => Some(Self::Next),
+            ("up", false) | ("tab", true) => Some(Self::Previous),
+            ("home", false) | ("pageup", false) => Some(Self::First),
+            ("end", false) | ("pagedown", false) => Some(Self::Last),
+            _ => None,
+        }
+    }
+}
+
+impl AppState {
+    /// Make `key` the only selected item (the list's selection and the item pane follow).
+    fn select_only(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.selected_keys.len() == 1 && self.primary_selected.as_deref() == Some(key) {
+            return;
+        }
+        let Some(index) = self.items.iter().position(|i| i.key == key) else {
+            return;
+        };
+        self.selected_keys = vec![key.to_owned()];
+        self.primary_selected = Some(key.to_owned());
+        self.focus_index = index;
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.load_selected_detail_sync();
+        self.sync_services_selection();
+        cx.notify();
+    }
+
+    /// Ask the item pane to show its attach form (a local file or a web address) for the item.
+    fn request_attach_form(&mut self, key: String, file: bool, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        self.select_only(&key, cx);
+        self.pending_attach_form = Some((key, file));
+        cx.notify();
+    }
+
+    /// Move the highlight of the open popup menu (arrow keys, Home, End). The highlight skips
+    /// dividers, headings and greyed-out entries, and wraps around. Returns whether a menu is open.
+    pub fn menu_navigate(&mut self, nav: MenuNav, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.open_menu.as_mut() else {
+            return false;
+        };
+        let usable: Vec<usize> = menu
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                PopupMenuItem::Action { disabled: false, .. } => Some(i),
+                _ => None,
+            })
+            .collect();
+        let at = menu.highlight.and_then(|h| usable.iter().position(|&i| i == h));
+        let next = match (nav, at) {
+            (_, _) if usable.is_empty() => None,
+            (MenuNav::First, _) | (MenuNav::Next, None) => usable.first().copied(),
+            (MenuNav::Last, _) | (MenuNav::Previous, None) => usable.last().copied(),
+            (MenuNav::Next, Some(p)) => Some(usable[(p + 1) % usable.len()]),
+            (MenuNav::Previous, Some(p)) => Some(usable[(p + usable.len() - 1) % usable.len()]),
+        };
+        if menu.highlight != next {
+            menu.highlight = next;
+            cx.notify();
+        }
+        true
+    }
+
+    /// Forget the keyboard highlight (the mouse took over).
+    pub fn menu_clear_highlight(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.open_menu.as_mut() {
+            if menu.highlight.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// The highlighted entry's label and action, as a click on it would give.
+    pub fn menu_highlighted(&self) -> Option<(String, MenuAction)> {
+        let menu = self.open_menu.as_ref()?;
+        match menu.items.get(menu.highlight?)? {
+            PopupMenuItem::Action {
+                label,
+                action,
+                disabled: false,
+                ..
+            } => Some((label.clone(), action.clone())),
+            _ => None,
+        }
+    }
+
+    /// The "‹ Back" entry of a submenu, if the open menu is one.
+    pub fn menu_back_action(&self) -> Option<(String, MenuAction)> {
+        let menu = self.open_menu.as_ref()?;
+        match menu.items.first()? {
+            PopupMenuItem::Action { label, action, .. } if label.starts_with('‹') => {
+                Some((label.clone(), action.clone()))
+            }
+            _ => None,
+        }
     }
 }
 

@@ -2,8 +2,10 @@ pub mod attachment_kind;
 pub mod backend;
 pub mod collection_style;
 pub mod demo;
+pub mod item_menu;
 pub mod item_sections;
 pub mod locate;
+pub mod menu_layout;
 pub mod shortcuts;
 pub mod types;
 
@@ -58,11 +60,13 @@ pub use backend::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{ExportFullRequest, ExportFullResult, ExportScope};
 pub use collection_style::*;
+pub use item_menu::{ItemMenuEntry, ItemMenuLayout};
+pub use menu_layout::{MenuPlacement, full_height, item_height, menu_width, place_menu};
 pub use item_sections::{
     DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order,
     move_section_before, section_order_to_ids, step_section,
 };
-pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, UrlOpenHook};
+pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, MenuNav, UrlOpenHook};
 pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};
 pub use types::*;
 #[cfg(not(target_arch = "wasm32"))]

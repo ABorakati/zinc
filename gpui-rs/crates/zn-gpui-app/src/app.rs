@@ -535,6 +535,20 @@ impl ZincApp {
         }
     }
 
+    /// An open popup menu takes the arrow keys, Home, End, Enter, Left and Right before anything
+    /// else in the window sees them.
+    fn on_capture_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).open_menu.is_none() {
+            return;
+        }
+        if self
+            .overlay_host
+            .update(cx, |overlay, cx| overlay.handle_menu_key(&ev.keystroke, cx))
+        {
+            cx.stop_propagation();
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+W, Ctrl+1 to 9), the quick search box and
         // adding an item.
@@ -2295,6 +2309,7 @@ impl ZincApp {
             .text_size(px(13. * theme.scale))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_capture_key_down))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -2401,6 +2416,11 @@ impl ZincApp {
     /// The item list view (tests ask whether the quick search box has the keyboard).
     pub fn test_items_pane(&self) -> &Entity<ItemsPaneView> {
         &self.items_pane
+    }
+
+    /// The popup menu and dialog layer (tests read how far the open menu has scrolled).
+    pub fn test_overlay_host(&self) -> &Entity<OverlayHostView> {
+        &self.overlay_host
     }
 
     /// Turn "Customise layout" on or off, as the keyboard shortcut does.

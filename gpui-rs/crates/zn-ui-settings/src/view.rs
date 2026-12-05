@@ -761,6 +761,7 @@ pub struct SettingsView {
     accent_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
     locate_view: Entity<crate::locate_section::LocateSettingsView>,
+    item_menu_view: Entity<crate::item_menu_section::ItemMenuSettingsView>,
     proxy_input: Entity<ZnTextInput>,
     csl_search_input: Entity<ZnTextInput>,
     csl_install_input: Entity<ZnTextInput>,
@@ -1077,12 +1078,15 @@ impl SettingsView {
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext_settings = crate::fulltext_section::FulltextSettings::new(state.clone(), cx);
         let locate_view = cx.new(|cx| crate::locate_section::LocateSettingsView::new(state.clone(), cx));
+        let item_menu_view =
+            cx.new(|cx| crate::item_menu_section::ItemMenuSettingsView::new(state.clone(), cx));
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext = crate::fulltext_sources_section::FullTextSection::new(state.clone(), cx);
         Self {
             state,
             bbt,
             locate_view,
+            item_menu_view,
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_settings,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2789,6 +2793,13 @@ impl SettingsView {
                     theme,
                 )
             }
+            "general.item_menu" => setting_row_block(
+                meta.label,
+                meta.description,
+                last,
+                self.item_menu_view.clone().into_any_element(),
+                theme,
+            ),
             "general.locate_engines" => setting_row_block(
                 meta.label,
                 meta.description,
