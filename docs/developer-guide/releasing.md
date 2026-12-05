@@ -70,18 +70,21 @@ Version comparison (`core/src/update/version.ts`): the numeric release part firs
 
 ## The installer
 
-`bun gpui-ui/scripts/installer.ts` writes `gpui-ui/out/installer/Zinc-Setup-<version>.exe` (the `+` in the stamp becomes `-`) and `Zinc-Setup-<version>.json` with the version, size and SHA-256. It uses Inno Setup 7 and `gpui-ui/installer/zotero-next.iss`. Options and how Inno Setup is found are in [Building](building.md). In short, it is a per-user install with no admin rights into `%LOCALAPPDATA%\Programs\Zinc`, with optional components for the Word add-in and the browser connector, and it upgrades in place (same AppId). It never touches the library, logs or settings; the uninstaller asks before removing settings and logs.
+The Windows installer is a per-user NSIS installer built by cargo-packager (`pwsh gpui-rs/scripts/package.ps1`, see [Building](building.md)); it is `Zinc-<version>-win-x64-setup.exe`, with a `.sha256` and a `.version` file next to it. No Inno Setup or ISCC is involved. It installs without admin rights into `%LOCALAPPDATA%\Programs\Zinc`, with optional components for the Word add-in and the browser connector, and it upgrades in place. It never touches the library or attachments, and the uninstaller asks before removing settings and logs. Its uninstall entry is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc` (`InstallLocation`, `UninstallString`, `QuietUninstallString`).
 
 ### Command lines
 
 ```
-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                  silent install or upgrade (what the updater runs)
-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZNRELAUNCH      ... and start the app afterwards
-Setup.exe ... /COMPONENTS="app" | "app,word" | "app,word,connector"  /TASKS="desktopicon"  /DIR="..."  /LOG="file"
-unins000.exe /VERYSILENT /SUPPRESSMSGBOXES [/REMOVEDATA]           silent uninstall (/REMOVEDATA also removes settings and logs)
+Setup.exe /S                                                          silent install or upgrade
+Setup.exe /S /ZNRELAUNCH                                              ... and start the app afterwards
+Setup.exe /S /COMPONENTS="app" | "app,word" | "app,word,connector"   /TASKS="desktopicon"  /DIR="..."   (/D=<folder> must be last, no quotes)
+Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                    the Inno switches, still accepted (what installed copies' updaters run)
+uninstall.exe /S [/REMOVEDATA]                                        silent uninstall (/REMOVEDATA also removes settings and logs)
 ```
 
-Test hooks: `/ZNTESTHIVE="file"` registers the Word add-in into a private registry hive instead of HKCU, and `/ZNAPPDATA="dir"` redirects the "remove settings" step. `installer.ts --test` builds an installer with its own AppId and name for sandbox runs; it registers the connector host as `com.zotero_next.connector_host_test` so it never replaces a real registration.
+`/VERYSILENT`, `/SILENT` and `/SUPPRESSMSGBOXES` mean silent; `/NORESTART` and `/LOG=` are ignored (there is no installer log switch). Without `/COMPONENTS`, an update keeps the installed components and a fresh silent install gets app, Word add-in and connector. Test hooks: `/ZNTESTHIVE="file"` registers the Word add-in into a private registry hive instead of HKCU, and `/ZNAPPDATA="dir"` redirects the "remove settings" step.
+
+**Migration from Inno.** If an Inno-based install exists (uninstall key `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C4D2B7A0-5E31-4F68-9A1B-3D8E6F20A5C7}_is1`), the new installer closes Zinc, runs the old `unins000.exe` silently (library, attachments and settings stay) and then installs. If that fails, it takes over the same folder and removes the old uninstall entry, so a user never ends up with two copies.
 
 A running app is detected. Interactively the user is asked to close it; in a silent run the app is closed gracefully (WM_CLOSE, 15 s) or the install fails. If Word is open, the add-in is left as it is.
 
@@ -184,7 +187,7 @@ What the app does (`core/src/update/`, `gpui-ui/src/update/`):
 
 - It checks about 20 seconds after the first items load, then every 24 hours, if "Check automatically" is on (default). "Download automatically" is off by default. "Check now" always works.
 - It downloads to `%LOCALAPPDATA%\zotero-next-gpui\updates\zotero-next-<version>-setup.exe`, resumable. Size and SHA-256 must match the signed manifest or the file is deleted; it is verified again right before running.
-- "Install now" closes the database cleanly, starts the installer detached with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZNRELAUNCH` and exits. "Install on exit" does the same at the next normal quit, without `/ZNRELAUNCH`. A crash exit installs nothing. `ZN_INSTALLER_ARGS` (a JSON array, with `{pid}` and `{file}` placeholders) overrides the arguments.
+- "Install now" closes the database cleanly, starts the installer detached with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZNRELAUNCH` and exits. The NSIS installer still accepts these Inno switches (`/VERYSILENT` and `/SUPPRESSMSGBOXES` mean silent, `/NORESTART` is ignored), so installed copies can update through it. "Install on exit" does the same at the next normal quit, without `/ZNRELAUNCH`. A crash exit installs nothing. `ZN_INSTALLER_ARGS` (a JSON array, with `{pid}` and `{file}` placeholders) overrides the arguments.
 - The relaunched app is started from the old one, so it inherits the old process's environment. A packaged app replaces an inherited `ZN_PDF_DLL`, `ZN_ROOT`, `ZN_READER_HOST`, `ZN_NOTE_HOST`, `ZN_ZOTERO_VENDOR` or worker path that points into another Zinc package folder, or at nothing, so the new version loads its own files. Other values stay as the user's overrides (`gpui-ui/src/packagedEnv.ts`).
 - Logs go to `%APPDATA%\zotero-next-gpui\logs`, area `update`.
 

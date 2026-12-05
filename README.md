@@ -269,9 +269,9 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 1. Open the **Releases** page of this repository (it is public, so you need no sign-in) and download `Zinc-<version>-win-x64-setup.exe` (or the portable `Zinc-<version>-win-x64.zip`).
 2. Run it. It installs **per user**, into `%LOCALAPPDATA%\Programs\Zinc`. It does not need administrator rights and does not touch your library.
 3. Windows SmartScreen will warn that the publisher is unknown, because the installer is not code-signed yet. Click **More info**, then **Run anyway**.
-4. The Setup wizard has optional **Word add-in** and **Browser connector** components (both ticked by default). You can also tick a desktop shortcut.
+4. The installer has optional **Word add-in** and **Browser connector** components (both ticked by default). You can also tick a desktop shortcut.
 
-Updating is the same: run a newer installer over the top, or let the app's signed auto-update do it. Uninstalling removes the program files only, and asks before removing settings and logs. It never removes a library. Details on the installer and packaging are in [Building from source](docs/developer-guide/building.md).
+Updating is the same: run a newer installer over the top, or let the app's signed auto-update do it. If a copy from an older Zinc installer is found, the new installer removes it for you and keeps your library, attachments and settings. Uninstalling (**Apps & features**, entry **Zinc**) removes the program files only, and asks before removing settings and logs. It never removes a library. For scripted installs, add `/S` (silent) and, if you like, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` (start Zinc again afterwards) or `/D=<folder>` (last, no quotes). The earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work. Details on the installer and packaging are in [Building from source](docs/developer-guide/building.md).
 
 ### Linux
 
@@ -344,7 +344,7 @@ The Word add-in has its own MCP server for the open document. The core's server 
 
 ## Building from source
 
-Building the pure-Rust desktop app requires only the **Rust toolchain** (`cargo`, Rust 2024 edition) — no Bun, Node, or npm is needed at build time or run time. For the WebAssembly browser edition, add the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`. The Windows installer needs Inno Setup 7, and the Word add-in needs the .NET SDK (both Windows only). Full instructions are in [Building from source](docs/developer-guide/building.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Building the pure-Rust desktop app requires only the **Rust toolchain** (`cargo`, Rust 2024 edition) — no Bun, Node, or npm is needed at build time or run time. For the WebAssembly browser edition, add the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`. The Windows installer is built with `cargo-packager` (`cargo install cargo-packager --locked`, which downloads NSIS itself), and the Word add-in needs the .NET SDK and Bun (both Windows only). Full instructions are in [Building from source](docs/developer-guide/building.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ```bash
 # Run the pure-Rust workspace tests
@@ -360,8 +360,8 @@ cargo run --release -p zn-gpui-app -- --demo
 Package standalone releases (zero Bun/Node artifacts):
 
 ```bash
-# Windows (portable ZIP + Inno Setup installer; add -IncludeWord -IncludeConnector for full setup)
-pwsh gpui-rs/scripts/package-windows.ps1
+# Windows (portable ZIP + NSIS installer with the Word add-in and browser connector; needs cargo-packager)
+pwsh gpui-rs/scripts/package.ps1
 
 # Linux (AppImage + portable .tar.gz)
 bash gpui-rs/scripts/package-linux.sh

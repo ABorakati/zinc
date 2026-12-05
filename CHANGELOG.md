@@ -22,6 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Locate engines you can change:** Settings > General > Locate lists the search engines of an item's Locate menu. Turn each on or off, move it, remove it, add one from the address of an OpenSearch description, import the engines from Zotero's data folder (read only) or restore the default. Engine addresses can use the item's title, year, author and other fields. The item pane's Locate button shows the same list, with View Online, Library Lookup, Search Google Scholar and Show File first.
 - **Keys:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / Ctrl+PageUp) switch tabs, Ctrl+1 to Ctrl+8 go to that tab, Ctrl+9 to the last, Ctrl+W closes the tab. Ctrl+F or Ctrl+Shift+K goes to the quick search box, Ctrl+N adds an item, Ctrl+Shift+N adds one by identifier, and Ctrl+Shift+F opens Advanced Search from anywhere in the window. All of them can be changed in Settings > Shortcuts, and the Keyboard Shortcuts list shows the keys now in force.
 
+### Changed
+
+- **New Windows installer:** `Zinc-<version>-win-x64-setup.exe` is now an NSIS installer (still per user, no administrator rights, with the Word add-in and browser connector as options). Installing it over a copy from the earlier installer removes that copy and keeps your library, attachments and settings. For scripted installs use `/S`, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` and `/D=<folder>`; the earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work, so installed copies can update. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and **Apps & features** lists Zinc as `Zinc`.
+
 ### Fixed
 
 - **Unread dots follow the old rule and file:** an item shows the dot only when it was added after Zinc began keeping read marks or you marked it unread, so an existing library no longer starts with a dot on every row. `read-state.json` keeps the old format (`_installedAt`, `items`), the first Zinc format is still read, and Space, M and Mark as Read / Unread save at once.

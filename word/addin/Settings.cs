@@ -147,9 +147,15 @@ namespace ZoteroNext.Word
                     add(Path.Combine(local, "Programs", dir, exeName));
             try
             {
-                // the installer's uninstall entries (Inno Setup: <AppId>_is1), per user
+                // the installer's uninstall entries, per user: NSIS (key "Zinc"), then Inno Setup (<AppId>_is1)
                 var installLocations = new List<string>();
                 using (var u = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
+                {
+                    using (var n = u == null ? null : u.OpenSubKey("Zinc"))
+                    {
+                        var nsisLoc = n == null ? null : n.GetValue("InstallLocation") as string;
+                        if (!string.IsNullOrEmpty(nsisLoc)) installLocations.Add(nsisLoc);
+                    }
                     if (u != null)
                         foreach (var name in u.GetSubKeyNames())
                         {
@@ -160,6 +166,7 @@ namespace ZoteroNext.Word
                                 if (!string.IsNullOrEmpty(loc)) installLocations.Add(loc);
                             }
                         }
+                }
                 foreach (var exeName in new[] { "zinc-gpui.exe", "zotero-next-gpui.exe" })
                     foreach (var loc in installLocations)
                     {

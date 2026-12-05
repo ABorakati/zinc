@@ -85,7 +85,7 @@ describe("workflows", () => {
 					if (typeof uploaded !== "string") return false;
 					if (dl.with?.name !== undefined) return uploaded === name;
 					const glob = new RegExp(`^${name.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-					return glob.test(uploaded.replace(/\$\{\{[^}]*\}\}/g, "x"));
+					return glob.test(uploaded.replace(/\$\{\{\s*matrix\.os\s*\}\}/g, "windows-latest").replace(/\$\{\{[^}]*\}\}/g, "x"));
 				};
 				const dir = String(dl.with?.path);
 				// the job that uploads it is one of its needs (or behind one)

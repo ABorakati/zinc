@@ -14,7 +14,7 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 ### Optional targets
 
 - **Browser WebAssembly edition (`zn-gpui-web`)**: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` (`cargo install wasm-bindgen-cli`).
-- **Windows installer (`package-windows.ps1`)**: PowerShell 7 (`pwsh`) and Inno Setup 7 (`ISCC.exe`, found via `ZN_ISCC`, standard install folders, or `PATH`).
+- **Windows installer (`package.ps1`)**: PowerShell 7 (`pwsh`) and `cargo-packager` (`cargo install cargo-packager --locked`). cargo-packager downloads NSIS itself, so Inno Setup is no longer needed for this path. The Word add-in needs the .NET SDK and Bun (next line). The previous Inno path (`package-windows.ps1`, being retired) still needs Inno Setup 7 (`ISCC.exe`, found via `ZN_ISCC`, standard install folders, or `PATH`).
 - **Windows Word add-in (`word/`)**: .NET SDK (`dotnet`) with .NET Framework 4.8 targeting assemblies (pulled automatically from NuGet) and Bun 1.4.5 for `word/sidebar`.
 - **Linux AppImage (`package-linux.sh`)**: `appimagetool` (optional; skipped gracefully if absent, still produces the `.tar.gz` archive).
 - **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.4.5 (only needed for legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`; fetching the vendored Zotero code needs only Rust, see below).
@@ -128,14 +128,14 @@ All packaging scripts stage a 100% self-contained, Bun-free and Node-free bundle
 ### Windows
 
 ```powershell
-# Portable ZIP (Zinc-<version>-win-x64.zip) + Inno Setup installer (Zinc-<version>-win-x64-setup.exe)
-pwsh gpui-rs/scripts/package-windows.ps1
-
-# Full installer including the Word COM add-in and pure-Rust browser connector host
-pwsh gpui-rs/scripts/package-windows.ps1 -IncludeWord -IncludeConnector
+# Portable ZIP (Zinc-<version>-win-x64.zip) + per-user NSIS installer (Zinc-<version>-win-x64-setup.exe),
+# including the Word COM add-in and the pure-Rust browser connector host
+pwsh gpui-rs/scripts/package.ps1
 ```
 
-Options: `-Version <ver>` (or `$env:ZN_RELEASE`), `-Offline`, `-SkipBuild`, `-OutDir <dir>`. Setting `$env:ZN_SIGN_CERT` enables optional Authenticode signing via `signtool.exe`. To stage only the standalone folder without zipping or running Inno Setup, run `pwsh gpui-rs/scripts/bundle-standalone.ps1 -Release`.
+`cargo-packager` builds the installer from `gpui-rs/packaging/nsis/installer.nsi` and downloads NSIS the first time. The installer is per user (`%LOCALAPPDATA%\Programs\Zinc`, no administrator rights), with the Word add-in and browser connector as components, a `zinc:` URL protocol and a Start-menu shortcut. It accepts `/S`, `/D=<folder>`, `/COMPONENTS="app,word,connector"`, `/TASKS="desktopicon"`, `/DIR="<folder>"` and `/ZNRELAUNCH`, and also the earlier Inno switches (`/VERYSILENT`, `/SILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/LOG=`) so installed copies can still update through it. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and the Add/Remove Programs entry is `Zinc`. Options: `-Version <ver>`, `-Offline`, `-SkipBuild`, `-SkipWord`, `-SkipConnector`, `-OutDir <dir>`. Setting `$env:ZN_SIGN_CERT` enables optional Authenticode signing via `signtool.exe`. To stage only the standalone folder without zipping or building the installer, run `pwsh gpui-rs/scripts/bundle-standalone.ps1 -Release`.
+
+The previous Inno path (`pwsh gpui-rs/scripts/package-windows.ps1`, being retired) still builds the same file names. Its full installer needs `-IncludeWord -IncludeConnector`, and it takes `-Version`, `-Offline`, `-SkipBuild` and `-OutDir` as before.
 
 ### Linux
 
@@ -189,7 +189,7 @@ The extension bundle also builds `zn-core-wasm` from `core/native` (the browser 
 cargo build --release --manifest-path core/native/Cargo.toml -p zn-connector-host --bin zotero-next-host
 ```
 
-`package-windows.ps1 -IncludeConnector` builds and stages `zotero-next-host.exe` automatically alongside `connector-host/install.ps1` and `uninstall.ps1` (which register the HKCU native-messaging manifest for Chrome and Edge). To bundle the unpacked MV3 extension too, clone `https://github.com/ABorakati/zinc-connector.git` (branch `zotero-next`) into a sibling folder `zotero-next-connector` (or set `ZN_CONNECTOR_DIR`).
+`package.ps1` builds and stages `zotero-next-host.exe` automatically alongside `connector-host/install.ps1` and `uninstall.ps1` (which register the HKCU native-messaging manifest for Chrome and Edge); the previous `package-windows.ps1` does the same with `-IncludeConnector`. To bundle the unpacked MV3 extension too, clone `https://github.com/ABorakati/zinc-connector.git` (branch `zotero-next`) into a sibling folder `zotero-next-connector` (or set `ZN_CONNECTOR_DIR`).
 
 ### Word add-in (`word/`)
 

@@ -4,7 +4,7 @@ Zinc runs on Windows, Linux and macOS. Each release on the **Releases** page of 
 
 | System | Download | Needs |
 | --- | --- | --- |
-| Windows 10 or 11, 64-bit | `Zinc-Setup-<version>.exe` | Nothing else. No administrator rights. |
+| Windows 10 or 11, 64-bit | `Zinc-<version>-win-x64-setup.exe` | Nothing else. No administrator rights. |
 | Linux, 64-bit (x86-64) | `Zinc-<version>-x86_64.AppImage` | A desktop on X11 or Wayland (through XWayland). For snapshots, EPUBs and the note editor: GTK 4 and WebKitGTK 6. |
 | macOS 13 or later, Apple Silicon | `Zinc-<version>-arm64.dmg` | Nothing else. Intel Macs are not supported. |
 
@@ -12,7 +12,7 @@ Some parts are Windows only for now: the Word add-in, the Zinc browser connector
 
 ## Windows
 
-1. Download `Zinc-Setup-<version>.exe`. Version 0.1.2 and earlier are named `ZoteroNext-Setup-<version>.exe`.
+1. Download `Zinc-<version>-win-x64-setup.exe`. Earlier releases were named `Zinc-Setup-<version>.exe` (version 0.1.2 and earlier: `ZoteroNext-Setup-<version>.exe`).
 2. Run it. If Windows shows **Windows protected your PC** (SmartScreen), click **More info**, then **Run anyway**. The installer is not code-signed yet, so Windows does not know the publisher.
 3. Choose the components and tasks:
    - **Word add-in**: ticked by default. See [The Word add-in](word.md). Untick it if you do not use Word.
@@ -20,25 +20,25 @@ Some parts are Windows only for now: the Word add-in, the Zinc browser connector
    - A desktop shortcut (optional).
 4. Finish. Start **Zinc** from the Start menu.
 
-The program goes into `%LOCALAPPDATA%\Programs\Zinc`, with a Start-menu shortcut and an entry in **Apps & features** (under the current user). Older builds used `%LOCALAPPDATA%\Programs\Zotero Next`. The installer never touches your library, your settings or your logs.
+The program goes into `%LOCALAPPDATA%\Programs\Zinc`, with a Start-menu shortcut and an entry named **Zinc** in **Apps & features** (under the current user). Older builds used `%LOCALAPPDATA%\Programs\Zotero Next`. The installer never touches your library, your settings or your logs.
 
 ### Upgrading
 
-Run a newer installer over the old one, or let the app update itself ([Updates](updates.md); versions 0.1.11 and later can do this, earlier ones need the installer). Files are replaced in place and your choice of components is remembered. If Zinc is running, the installer asks to close it. A silent install closes it for you and fails if the app does not close within 15 seconds. If Word is open, the installer leaves an installed add-in as it is.
+Run a newer installer over the old one, or let the app update itself ([Updates](updates.md); versions 0.1.11 and later can do this, earlier ones need the installer). Files are replaced in place and your choice of components is remembered. If Zinc is running, the installer asks to close it. A silent install closes it for you and fails if the app does not close. If Word is open, the installer leaves an installed add-in as it is. If a copy from an older Zinc installer is found, the new installer closes Zinc, removes that copy and installs the new one. Your library, attachments and settings are kept, and you never end up with two copies of Zinc.
 
 ### Silent install
 
 For scripted installs:
 
 ```
-Zinc-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+Zinc-<version>-win-x64-setup.exe /S
 ```
 
-Useful extras: `/COMPONENTS="app"`, `"app,word"` or `"app,word,connector"`, `/TASKS="desktopicon"`, `/DIR="<folder>"` and `/LOG="<file>"`. The full list is in `gpui-ui/installer/README.md`.
+Useful extras: `/COMPONENTS="app"`, `"app,word"` or `"app,word,connector"`, `/TASKS="desktopicon"`, `/ZNRELAUNCH` (start Zinc again after a silent install) and `/DIR="<folder>"`. The standard NSIS switch `/D=<folder>` also works, but it must be the last switch and takes no quotes. Without `/COMPONENTS`, an update keeps the components you already have, and a new install gets all three. The earlier switches `/VERYSILENT`, `/SILENT` and `/SUPPRESSMSGBOXES` still mean silent, and `/NORESTART` and `/LOG=` are ignored, so Zinc copies installed with the older installer can still update. The installer has no log switch.
 
 ### Uninstall
 
-Use **Apps & features**, or `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES` from the install folder. The uninstaller removes the program files and its registry entries (and the Word add-in's registration). It then asks **Also remove settings and logs?** (the default is No). Answering yes removes `%APPDATA%\zotero-next-gpui` apart from any `*.sqlite` and `*.db` files, the web tabs' WebView2 profile, and the Word add-in's own data folders. A library is never removed.
+Use **Apps & features** (the entry is **Zinc**), or run `uninstall.exe /S` from the install folder. Add `/REMOVEDATA` to remove settings and logs too. The uninstaller removes the program files and its registry entries (and the Word add-in's registration). Run by hand, it then asks whether to also remove settings and logs (the default is No). A silent run keeps them unless you pass `/REMOVEDATA`. Removing them deletes `%APPDATA%\zotero-next-gpui` apart from any `*.sqlite` and `*.db` files, the web tabs' WebView2 profile, and the Word add-in's own data folders. A library is never removed.
 
 ## Linux
 
@@ -83,7 +83,7 @@ The steps below are written for the agent.
 3. **Download the release asset** from the latest release, https://github.com/ABorakati/zinc/releases/latest (public, no sign-in needed). With the GitHub CLI:
 
    ```sh
-   # pattern: Windows "Zinc-Setup-*.exe", Linux "Zinc-*-x86_64.AppImage", macOS "Zinc-*-arm64.dmg"
+   # pattern: Windows "Zinc-*-win-x64-setup.exe", Linux "Zinc-*-x86_64.AppImage", macOS "Zinc-*-arm64.dmg"
    gh release download --repo ABorakati/zinc --pattern "<pattern>" --dir <temporary folder> --clobber
    ```
 
@@ -93,9 +93,9 @@ The steps below are written for the agent.
    - **Windows** (PowerShell), with the parts the user chose:
 
      ```powershell
-     $setup = Get-ChildItem <temporary folder> -Filter "Zinc-Setup-*.exe" | Select-Object -Last 1
-     Start-Process $setup.FullName -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/COMPONENTS="app,word,connector"', '/LOG="<temporary folder>\install.log"'
-     Test-Path "$env:LOCALAPPDATA\Programs\Zinc\zotero-next-gpui.exe"   # must be True; if not, report the end of install.log
+     $setup = Get-ChildItem <temporary folder> -Filter "Zinc-*-win-x64-setup.exe" | Select-Object -Last 1
+     Start-Process $setup.FullName -Wait -ArgumentList '/S', '/COMPONENTS="app,word,connector"'
+     Test-Path "$env:LOCALAPPDATA\Programs\Zinc\zinc-gpui.exe"   # must be True; if not, tell the user the install failed
      ```
 
      There is no administrator prompt, and a silent install shows no SmartScreen warning.

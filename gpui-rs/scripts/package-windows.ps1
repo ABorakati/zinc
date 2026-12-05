@@ -33,41 +33,19 @@ $GpuiRsRoot = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent $GpuiRsRoot
 $BundleScript = Join-Path $ScriptDir "bundle-standalone.ps1"
 $BundleDir = Join-Path $GpuiRsRoot "dist\zinc"
+. (Join-Path $ScriptDir "windows-packaging-common.ps1")
+$PSDefaultParameterValues["Invoke-OptionalCodeSign:Tag"] = "package-windows"
+$PSDefaultParameterValues["Write-ArtifactMetadata:Tag"] = "package-windows"
 
 if (-not $OutDir) {
     $OutDir = Join-Path $GpuiRsRoot "dist\release"
 }
 
 # 1. Resolve version and build stamp (<version>+<short-sha>-<yyyymmdd>)
-if (-not $Version) {
-    if ($env:ZN_RELEASE) {
-        $Version = $env:ZN_RELEASE.Trim()
-    } else {
-        $cargoToml = Get-Content -LiteralPath (Join-Path $GpuiRsRoot "Cargo.toml") -Raw
-        if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $Version = $Matches[1]
-        } else {
-            $Version = "0.1.0"
-        }
-    }
-}
-$Version = $Version.TrimStart("v")
-
-$GitSha = "00000000"
-try {
-    $shaOut = & git -C $RepoRoot rev-parse --short=8 HEAD 2>$null
-    if ($LASTEXITCODE -eq 0 -and $shaOut) {
-        $GitSha = $shaOut.Trim()
-    }
-} catch {
-    # git unavailable in source tarball; keep default sha
-}
-$BuildDate = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
-$BuildStamp = "$Version+$GitSha-$BuildDate"
-
-$NumParts = @($Version -split '[^0-9]+' | Where-Object { $_ -ne "" })
-while ($NumParts.Count -lt 4) { $NumParts += "0" }
-$NumVersion = ($NumParts[0..3] -join ".")
+$BuildInfo = Resolve-ZincBuildInfo -GpuiRsRoot $GpuiRsRoot -RepoRoot $RepoRoot -Version $Version
+$Version = $BuildInfo.Version
+$BuildStamp = $BuildInfo.BuildStamp
+$NumVersion = $BuildInfo.NumVersion
 
 Write-Host "[package-windows] Version: $Version (stamp: $BuildStamp)" -ForegroundColor Cyan
 
@@ -85,60 +63,6 @@ if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
 # Write version stamp into staged bundle
 Set-Content -LiteralPath (Join-Path $BundleDir "version.txt") -Value $BuildStamp -Encoding UTF8 -NoNewline
 
-# Helper: optional Authenticode signing via signtool
-function Invoke-OptionalCodeSign {
-    param([Parameter(Mandatory = $true)][string]$TargetFile)
-
-    if (-not $env:ZN_SIGN_CERT) {
-        return
-    }
-    $signtool = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
-    if (-not $signtool) {
-        $kitCandidates = @(
-            Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending
-        )
-        if ($kitCandidates.Count -gt 0) {
-            $signtool = $kitCandidates[0].FullName
-        }
-    } else {
-        $signtool = $signtool.Source
-    }
-    if (-not $signtool) {
-        throw "ZN_SIGN_CERT is set, but signtool.exe was not found on PATH or in Windows Kits."
-    }
-
-    $timestampUrl = if ($env:ZN_SIGN_TIMESTAMP) { $env:ZN_SIGN_TIMESTAMP } else { "http://timestamp.digicert.com" }
-    $signArgs = @("sign", "/fd", "SHA256", "/tr", $timestampUrl, "/td", "SHA256")
-    if (Test-Path -LiteralPath $env:ZN_SIGN_CERT -PathType Leaf) {
-        $signArgs += @("/f", $env:ZN_SIGN_CERT)
-        if ($env:ZN_SIGN_PASSWORD) {
-            $signArgs += @("/p", $env:ZN_SIGN_PASSWORD)
-        }
-    } else {
-        # Certificate thumbprint / subject from Windows certificate store
-        $signArgs += @("/sha1", $env:ZN_SIGN_CERT)
-    }
-    $signArgs += $TargetFile
-
-    Write-Host "[package-windows] Signing $(Split-Path -Leaf $TargetFile) with signtool..."
-    & $signtool @signArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool failed with exit code $LASTEXITCODE for $TargetFile"
-    }
-}
-
-function Write-ArtifactMetadata {
-    param(
-        [Parameter(Mandatory = $true)][string]$ArtifactPath,
-        [Parameter(Mandatory = $true)][string]$Stamp
-    )
-    $hash = (Get-FileHash -LiteralPath $ArtifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $leaf = Split-Path -Leaf $ArtifactPath
-    Set-Content -LiteralPath "$ArtifactPath.sha256" -Value "$hash  $leaf" -Encoding Ascii
-    Set-Content -LiteralPath "$ArtifactPath.version" -Value $Stamp -Encoding Ascii
-    Write-Host "[package-windows] SHA-256 ($leaf): $hash"
-}
 
 Invoke-OptionalCodeSign -TargetFile $ExePath
 
@@ -159,27 +83,7 @@ $WordStageDir = $null
 $WordScriptsDir = Join-Path $RepoRoot "word"
 if ($IncludeWord) {
     $WordStageDir = Join-Path $OutDir "word-stage"
-    $WordDllPath = Join-Path $WordStageDir "addin\ZoteroNextWord.dll"
-    $WordSidebarPath = Join-Path $WordStageDir "addin\sidebar\index.html"
-    $WordBuildScript = Join-Path $WordScriptsDir "build.ps1"
-    if (-not ($SkipBuild -and (Test-Path -LiteralPath $WordDllPath -PathType Leaf) -and (Test-Path -LiteralPath $WordSidebarPath -PathType Leaf))) {
-        if (-not (Test-Path -LiteralPath $WordBuildScript -PathType Leaf)) {
-            throw "Word add-in build script not found at: $WordBuildScript"
-        }
-        if (Test-Path -LiteralPath $WordStageDir) {
-            Remove-Item -LiteralPath $WordStageDir -Recurse -Force
-        }
-        Write-Host "[package-windows] Building Word COM add-in into $WordStageDir..." -ForegroundColor Cyan
-        & pwsh -NoProfile -File $WordBuildScript -OutDir $WordStageDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "word/build.ps1 failed with exit code $LASTEXITCODE"
-        }
-    }
-    if (-not (Test-Path -LiteralPath $WordDllPath -PathType Leaf) -or -not (Test-Path -LiteralPath $WordSidebarPath -PathType Leaf)) {
-        throw "Word add-in staging incomplete in $WordStageDir (missing ZoteroNextWord.dll or sidebar/index.html)"
-    }
-    Invoke-OptionalCodeSign -TargetFile $WordDllPath
-    Write-Host "[package-windows] Staged Word COM add-in from $WordStageDir"
+    Build-ZincWordAddin -RepoRoot $RepoRoot -StageDir $WordStageDir -SkipBuild:$SkipBuild -Tag "package-windows"
 }
 
 $ConnStageDir = $null
@@ -187,71 +91,9 @@ $ConnHasHowto = $false
 $ConnHasExtension = $false
 if ($IncludeConnector) {
     $ConnStageDir = Join-Path $OutDir "connector-stage"
-    $ConnHostDst = Join-Path $ConnStageDir "zotero-next-host.exe"
-    $ConnScriptsSrc = Join-Path $RepoRoot "connector-host"
-    $NativeManifest = Join-Path $RepoRoot "core\native\Cargo.toml"
-    $NativeTargetDir = Join-Path $RepoRoot "core\native\target"
-    $BuiltHostExe = Join-Path $NativeTargetDir "release\zotero-next-host.exe"
-
-    New-Item -ItemType Directory -Path $ConnStageDir -Force | Out-Null
-    if (-not ($SkipBuild -and (Test-Path -LiteralPath $ConnHostDst -PathType Leaf))) {
-        $hostCargoArgs = @(
-            "build",
-            "--release",
-            "-p", "zn-connector-host",
-            "--bin", "zotero-next-host",
-            "--manifest-path", $NativeManifest,
-            "--target-dir", $NativeTargetDir
-        )
-        if ($Offline) { $hostCargoArgs += "--offline" }
-        Write-Host "[package-windows] Building pure-Rust connector host: cargo $($hostCargoArgs -join ' ')" -ForegroundColor Cyan
-        & cargo @hostCargoArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build zn-connector-host failed with exit code $LASTEXITCODE"
-        }
-        if (-not (Test-Path -LiteralPath $BuiltHostExe -PathType Leaf)) {
-            throw "Expected built connector host not found at: $BuiltHostExe"
-        }
-        Copy-Item -LiteralPath $BuiltHostExe -Destination $ConnHostDst -Force
-    }
-    if (-not (Test-Path -LiteralPath $ConnHostDst -PathType Leaf)) {
-        throw "Connector host not found at: $ConnHostDst"
-    }
-    Invoke-OptionalCodeSign -TargetFile $ConnHostDst
-
-    foreach ($scriptName in @("install.ps1", "uninstall.ps1")) {
-        $srcScript = Join-Path $ConnScriptsSrc $scriptName
-        if (-not (Test-Path -LiteralPath $srcScript -PathType Leaf)) {
-            throw "Connector script not found at: $srcScript"
-        }
-        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $ConnStageDir $scriptName) -Force
-    }
-
-    $HowtoSrc = @(
-        (Join-Path $GpuiRsRoot "assets\connector-howto.html")
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if ($HowtoSrc) {
-        Copy-Item -LiteralPath $HowtoSrc -Destination (Join-Path $ConnStageDir "connector-howto.html") -Force
-        $ConnHasHowto = $true
-    }
-
-    # Optionally bundle the unpacked Chrome/Edge MV3 extension if a built sibling checkout exists.
-    $ExtRepo = if ($env:ZN_CONNECTOR_DIR) { $env:ZN_CONNECTOR_DIR } else { Join-Path (Split-Path -Parent $RepoRoot) "zotero-next-connector" }
-    $ExtBuildSrc = Join-Path $ExtRepo "build\manifestv3"
-    $ExtDst = Join-Path $ConnStageDir "extension"
-    if (Test-Path -LiteralPath (Join-Path $ExtBuildSrc "manifest.json") -PathType Leaf) {
-        if (Test-Path -LiteralPath $ExtDst) {
-            Remove-Item -LiteralPath $ExtDst -Recurse -Force
-        }
-        New-Item -ItemType Directory -Path $ExtDst -Force | Out-Null
-        foreach ($entry in (Get-ChildItem -LiteralPath $ExtBuildSrc -Force | Where-Object { $_.Name -ne "_metadata" })) {
-            Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $ExtDst $entry.Name) -Recurse -Force
-        }
-    }
-    if (Test-Path -LiteralPath (Join-Path $ExtDst "manifest.json") -PathType Leaf) {
-        $ConnHasExtension = $true
-    }
-    Write-Host "[package-windows] Staged browser connector host in $ConnStageDir (extension bundled: $ConnHasExtension)"
+    $conn = Build-ZincConnector -RepoRoot $RepoRoot -GpuiRsRoot $GpuiRsRoot -StageDir $ConnStageDir -SkipBuild:$SkipBuild -Offline:$Offline -Tag "package-windows"
+    $ConnHasHowto = $conn.HasHowto
+    $ConnHasExtension = $conn.HasExtension
 }
 
 # 5. Generate Inno Setup (.iss) script (per-user %LOCALAPPDATA%\Programs\Zinc, no admin, preserves user data)

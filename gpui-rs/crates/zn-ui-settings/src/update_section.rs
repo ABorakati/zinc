@@ -1,7 +1,7 @@
 //! The Updates settings row that installs a downloaded update ("Restart to Update").
 //!
 //! The row and its click actions live here so the shared settings view only holds a match arm
-//! and a short method. The install itself is `zn_services::update_install` (Windows Inno Setup
+//! and a short method. The install itself is `zn_services::update_install` (Windows NSIS
 //! installer, Linux AppImage swap, macOS Zinc.app swap).
 
 use std::path::{Path, PathBuf};

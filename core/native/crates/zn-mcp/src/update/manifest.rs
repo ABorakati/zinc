@@ -1840,7 +1840,7 @@ pub trait UpdateEnv {
     }
 }
 
-/// Build silent installer CLI arguments (`installerArgs` parity).
+/// Build silent NSIS installer CLI arguments: `/S`, plus `/ZNRELAUNCH` when `relaunch` is set.
 pub fn installer_args(
     pid: u32,
     file: &str,
@@ -1859,11 +1859,7 @@ pub fn installer_args(
             .map(|s| s.replace("{pid}", &pid_s).replace("{file}", file))
             .collect();
     }
-    let mut args = vec![
-        "/VERYSILENT".to_owned(),
-        "/SUPPRESSMSGBOXES".to_owned(),
-        "/NORESTART".to_owned(),
-    ];
+    let mut args = vec!["/S".to_owned()];
     if relaunch {
         args.push("/ZNRELAUNCH".to_owned());
     }
@@ -2773,15 +2769,7 @@ mod tests {
 
         u.install_now();
         assert_eq!(env.installer_calls.borrow().len(), 1);
-        assert_eq!(
-            env.installer_calls.borrow()[0].1,
-            vec![
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/ZNRELAUNCH"
-            ]
-        );
+        assert_eq!(env.installer_calls.borrow()[0].1, vec!["/S", "/ZNRELAUNCH"]);
         assert_eq!(*env.exits.borrow(), vec![0]);
 
         // installer_args override & placeholders

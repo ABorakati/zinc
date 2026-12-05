@@ -63,7 +63,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 		</div>
 		<div class="wrap" style="margin-top: 2.5rem">
 			<p class="fine">Silent install, for scripts:</p>
-			<pre class="typed">Zinc-Setup-{version}-&lt;build&gt;.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPONENTS="app,word,connector"</pre>
+			<pre class="typed">Zinc-{version}-win-x64-setup.exe /S /COMPONENTS="app,word,connector"</pre>
 		</div>
 	</section>
 
@@ -168,7 +168,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 				</div>
 				<div class="ledger-row">
 					<h3><span class="row-icon"><Icon name="hammer" size={18} /></span>Build from source</h3>
-					<p>Rust (cargo) on Windows, Linux or macOS; Inno Setup 7 for the Windows installer. The desktop app needs no Bun or Node.</p>
+					<p>Rust (cargo) on Windows, Linux or macOS; cargo-packager for the Windows installer. The desktop app needs no Bun or Node.</p>
 					<a class="btn btn-ghost btn-sm" href={`${base}developer-guide/building/`}>Building guide<Icon name="arrow-right" size={14} /></a>
 				</div>
 			</div>

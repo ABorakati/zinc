@@ -5,10 +5,9 @@
 //! `core/native/crates/zn-mcp/src/update/platform.rs` `SelfReplace`):
 //! - The download is verified again (exact size, then SHA-256) right before it runs. A mismatch
 //!   deletes the file, reports an error, and the old version keeps running.
-//! - Windows: the Inno Setup installer runs silently with the same components as installed
-//!   (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, plus `/ZNRELAUNCH` to start Zinc again after
-//!   Zinc exits). `ZN_INSTALLER_ARGS` (a JSON string array, with `{pid}` and `{file}`) overrides
-//!   the list without a rebuild.
+//! - Windows: the NSIS installer (cargo-packager) runs silently with the same components as
+//!   installed (`/S`, plus `/ZNRELAUNCH` to start Zinc again after Zinc exits). `ZN_INSTALLER_ARGS`
+//!   (a JSON string array, with `{pid}` and `{file}`) overrides the list without a rebuild.
 //! - Linux (AppImage): the verified download, next to the AppImage, is made executable and
 //!   renamed over `$APPIMAGE` at exit (one atomic rename; the running app keeps the old file
 //!   open). "Restart to Update" starts the new AppImage once this process is gone.
@@ -41,7 +40,7 @@ mod native {
     /// Environment variable that overrides the Windows installer arguments (JSON string array).
     pub const INSTALLER_ARGS_ENV: &str = "ZN_INSTALLER_ARGS";
 
-    /// Inno Setup switch that starts Zinc again once a silent upgrade finished.
+    /// NSIS installer switch that starts Zinc again once a silent upgrade finished.
     pub const RELAUNCH_PARAM: &str = "/ZNRELAUNCH";
 
     /// Streaming buffer size for re-reading a downloaded update.
@@ -50,7 +49,7 @@ mod native {
     /// How this copy puts a verified download in place.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum InstallMethod {
-        /// Windows: the downloaded Inno Setup installer runs once Zinc exits.
+        /// Windows: the downloaded NSIS installer runs once Zinc exits.
         WindowsInstaller,
         /// Linux AppImage and macOS Zinc.app: the download replaces the running copy.
         SelfReplace,
@@ -58,16 +57,12 @@ mod native {
         Manual(String),
     }
 
-    /// The switches of the silent Inno Setup installer, without any environment override.
+    /// The switches of the silent NSIS installer, without any environment override.
     ///
     /// No `/COMPONENTS` or `/TASKS` is passed, so an upgrade keeps the components the installed
     /// copy already has instead of adding or dropping optional parts.
     pub fn default_installer_args(relaunch: bool) -> Vec<String> {
-        let mut args = vec![
-            "/VERYSILENT".to_owned(),
-            "/SUPPRESSMSGBOXES".to_owned(),
-            "/NORESTART".to_owned(),
-        ];
+        let mut args = vec!["/S".to_owned()];
         if relaunch {
             args.push(RELAUNCH_PARAM.to_owned());
         }
@@ -483,7 +478,7 @@ mod tests {
     #[test]
     fn silent_installer_arguments_keep_the_installed_components() {
         let args = default_installer_args(false);
-        assert_eq!(args, vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+        assert_eq!(args, vec!["/S"]);
         assert!(
             !args.iter().any(|a| a.starts_with("/COMPONENTS")
                 || a.starts_with("/TASKS")
@@ -493,8 +488,8 @@ mod tests {
 
         let relaunch = default_installer_args(true);
         assert_eq!(relaunch.last().map(String::as_str), Some(RELAUNCH_PARAM));
-        assert_eq!(relaunch.len(), 4);
-        assert!(relaunch[..3].iter().all(|a| args.contains(a)));
+        assert_eq!(relaunch.len(), 2);
+        assert!(relaunch[..1].iter().all(|a| args.contains(a)));
     }
 
     #[test]
@@ -506,8 +501,8 @@ mod tests {
             (Some(""), default.clone()),
             (Some("  "), default.clone()),
             (Some("not json"), default.clone()),
-            (Some(r#"["/S", 4]"#), default.clone()),
-            (Some(r#"{"args": ["/S"]}"#), default.clone()),
+            (Some(r#"["/QUIET", 4]"#), default.clone()),
+            (Some(r#"{"args": ["/QUIET"]}"#), default.clone()),
         ];
         for (override_json, expected) in cases {
             assert_eq!(
@@ -526,13 +521,13 @@ mod tests {
             pid: 4242,
             file,
             relaunch: true,
-            override_json: Some(r#"["/S", "/LOG={file}.log", "/WAIT={pid}", "/ZNRELAUNCH"]"#),
+            override_json: Some(r#"["/QUIET", "/OUT={file}.out", "/WAIT={pid}", "/ZNRELAUNCH"]"#),
         });
         assert_eq!(
             overridden,
             vec![
-                "/S".to_owned(),
-                format!("/LOG={file}.log"),
+                "/QUIET".to_owned(),
+                format!("/OUT={file}.out"),
                 "/WAIT=4242".to_owned(),
                 "/ZNRELAUNCH".to_owned(),
             ]
@@ -621,15 +616,7 @@ mod tests {
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, file.display().to_string());
-        assert_eq!(
-            calls[0].1,
-            vec![
-                "/VERYSILENT".to_owned(),
-                "/SUPPRESSMSGBOXES".to_owned(),
-                "/NORESTART".to_owned(),
-                RELAUNCH_PARAM.to_owned(),
-            ]
-        );
+        assert_eq!(calls[0].1, vec!["/S".to_owned(), RELAUNCH_PARAM.to_owned()]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -988,7 +975,7 @@ mod tests {
         #[cfg(not(windows))]
         assert!(
             !matches!(plan.method(), InstallMethod::WindowsInstaller),
-            "only Windows runs the Inno Setup installer"
+            "only Windows runs the NSIS installer"
         );
 
         let _ = fs::remove_dir_all(&dir);

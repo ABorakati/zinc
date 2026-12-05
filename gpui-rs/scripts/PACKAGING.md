@@ -1,8 +1,8 @@
 # Packaging Zinc with `cargo-packager`
 
-Zinc uses [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) to build native desktop installers and bundles for Windows, macOS, and Linux from one configuration (`[package.metadata.packager]` in [`gpui-rs/crates/zn-gpui-app/Cargo.toml`](../crates/zn-gpui-app/Cargo.toml)), using only **Cargo** and **Bun** (no Node, npm, or Inno Setup required for the new path).
+Zinc uses [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) to build native desktop installers and bundles for Windows, macOS, and Linux from one configuration (`[package.metadata.packager]` in [`gpui-rs/crates/zn-gpui-app/Cargo.toml`](../crates/zn-gpui-app/Cargo.toml)), using only **Cargo** and **Bun** (no Node or npm).
 
-The previous Windows Inno Setup script ([`package-windows.ps1`](package-windows.ps1)) and legacy shell scripts ([`package-macos.sh`](package-macos.sh), [`package-linux.sh`](package-linux.sh)) are kept in place for side-by-side comparison during migration.
+On Windows the installer is built from Zinc's own NSIS script, [`packaging/nsis/installer.nsi`](../packaging/nsis/installer.nsi), which cargo-packager renders and compiles (the `template` key under `[package.metadata.packager.nsis]`). The previous Inno Setup script ([`package-windows.ps1`](package-windows.ps1)) and the legacy shell scripts ([`package-macos.sh`](package-macos.sh), [`package-linux.sh`](package-linux.sh)) are kept in place while the two Windows installers are compared; the Windows package job in CI still builds the Inno one.
 
 ---
 
@@ -14,14 +14,13 @@ The previous Windows Inno Setup script ([`package-windows.ps1`](package-windows.
    ```powershell
    cargo install cargo-packager --locked
    ```
-   > Installing from crates.io with `cargo install` also unpacks `cargo-packager`'s default `installer.nsi` into `~/.cargo/registry/src`, which [`package.ps1`](package.ps1) uses on Windows to wire all four NSIS lifecycle hooks.
 3. **`citeproc_commonjs.js`**: either install `core/` dependencies (`cd core && bun install`) or point `ZN_CITEPROC_JS` at a local `citeproc_commonjs.js`.
 
 ### Windows (NSIS installer)
-- **NSIS (`makensis`)** (auto-downloaded by `cargo-packager` if not on `PATH`, or install via `winget install NSIS.NSIS`).
-- **.NET SDK** + **Bun** to build the Word COM add-in (`word/build.ps1`). Pass `-SkipWord` if you only want to package the desktop app.
-- Optional: a sibling `zotero-next-connector` checkout (or `ZN_CONNECTOR_DIR`) with `build/manifestv3/manifest.json` to bundle the unpacked Chrome/Edge MV3 extension alongside the native host.
-- Optional code signing: set `ZN_SIGN_CERT` (PFX path or certificate SHA-1 thumbprint), plus optional `ZN_SIGN_PASSWORD` and `ZN_SIGN_TIMESTAMP`.
+- **NSIS**: cargo-packager downloads NSIS and its plug-ins itself (needs internet access the first time).
+- **.NET SDK** + **Bun** (and `bun install` in `core/`) to build the Word COM add-in (`word/build.ps1`). Pass `-SkipWord` to leave the add-in out.
+- Optional: a sibling `zotero-next-connector` checkout (or `ZN_CONNECTOR_DIR`) with `build/manifestv3/manifest.json` to bundle the unpacked Chrome/Edge extension alongside the native host.
+- Optional code signing: set `ZN_SIGN_CERT` (PFX path or certificate SHA-1 thumbprint), plus optional `ZN_SIGN_PASSWORD` and `ZN_SIGN_TIMESTAMP`. `zinc-gpui.exe`, the Word add-in DLL, the connector host and the setup `.exe` are signed (the uninstaller inside the installer is not).
 
 ### macOS (`.app` and `.dmg`)
 - Xcode Command Line Tools (`xcode-select --install`).
@@ -36,20 +35,32 @@ The previous Windows Inno Setup script ([`package-windows.ps1`](package-windows.
 
 ---
 
-## 2. Building Packages
+## 2. Building packages
 
-Run [`gpui-rs/scripts/package.ps1`](package.ps1) from the repository root on the target OS. Outputs (plus `.sha256` and `.version` sidecars) are written to `gpui-rs/dist/packager/`.
+Run [`gpui-rs/scripts/package.ps1`](package.ps1) from the repository root on the target OS.
 
-### Windows (`.exe` NSIS installer)
+### Windows (`.exe` installer and portable `.zip`)
 ```powershell
 pwsh gpui-rs/scripts/package.ps1
 ```
+Outputs go to `gpui-rs/dist/release/`, with the names the update feed, the release job and the download page use:
+
+| File | What |
+| --- | --- |
+| `Zinc-<version>-win-x64-setup.exe` (+ `.sha256`, `.version`) | per-user installer |
+| `Zinc-<version>-win-x64.zip` (+ `.sha256`, `.version`) | portable copy (`zinc-gpui.exe`, `vendor/`, `version.txt`) |
+
 Useful flags:
-- `-SkipWord` / `-SkipConnector`: omit the Word add-in or browser connector during quick local packaging tests.
+- `-SkipWord` / `-SkipConnector`: leave the Word add-in or the browser connector out of the installer (quick local tests).
 - `-Offline`: pass `--offline` to Cargo.
-- `-SkipBuild`: reuse already-built release binaries.
-- `-Version 0.2.0`: override the version stamp (defaults to `gpui-rs/Cargo.toml` or `ZN_RELEASE`).
-- `-NsisTemplate <path>`: supply a specific base `installer.nsi` if `cargo-packager` was installed as a prebuilt binary without `~/.cargo/registry/src`.
+- `-SkipBuild`: reuse already built release binaries.
+- `-Version 0.2.0`: override the version (defaults to `ZN_RELEASE`, else `gpui-rs/Cargo.toml`).
+
+How it fits together:
+1. `package.ps1` fixes the version and build stamp, exports `ZN_BUNDLE_DIR` (`gpui-rs/dist/zinc`), `ZN_COMPONENTS_DIR` (`gpui-rs/dist/packager-components`) and `ZN_BUILD_STAMP`, then runs `cargo packager --release` in `gpui-rs/crates/zn-gpui-app`.
+2. cargo-packager runs `before-packaging-command`, [`stage-packager.ps1`](stage-packager.ps1): it builds the app with `bundle-standalone.ps1`, writes `version.txt`, builds and stages the Word add-in and the connector host, and copies the installer helper. The Word add-in and connector are built by the same functions as the Inno path ([`windows-packaging-common.ps1`](windows-packaging-common.ps1)), so both installers carry the same payload.
+3. cargo-packager renders `installer.nsi` and runs `makensis`. The template reads the environment variables above, so a bare `cargo packager` fails with a message; use `package.ps1`.
+4. `package.ps1` renames the installer, signs it, builds the portable zip, and writes the `.sha256` and `.version` files.
 
 ### macOS (`.app` and `.dmg`)
 ```powershell
@@ -64,31 +75,28 @@ pwsh gpui-rs/scripts/package.ps1
 # Or directly:
 cd gpui-rs/crates/zn-gpui-app && cargo packager --release --formats deb,appimage
 ```
+macOS and Linux packages and their sidecar files are written to `gpui-rs/dist/packager/`.
 
 ---
 
-## 3. What Moved from Inno Setup (and Key Choices)
+## 3. The Windows installer
 
-| Feature | Previous Inno Setup (`package-windows.ps1`) | `cargo-packager` NSIS (`package.ps1` + `hooks.nsh`) |
-| --- | --- | --- |
-| **Per-user install (no admin)** | `PrivilegesRequired=lowest`, `%LOCALAPPDATA%\Programs\Zinc` | `install-mode = "currentUser"` (no admin; NSIS default path `%LOCALAPPDATA%\Zinc`) |
-| **Optional components page** | Checkboxes for App (fixed), Word add-in, Browser connector | **Changed:** `cargo-packager`'s NSIS has no optional-components page, so the Word add-in and browser connector files are **always installed** and **registered by default** for the current user (`HKCU`). |
-| **Closing running Zinc** | Prompts OK/Cancel (or closes gracefully in `/SILENT`, 15 s timeout) | Kept in `NSIS_HOOK_PREINSTALL` & `NSIS_HOOK_PREUNINSTALL` (`hooks.nsh` + `preinstall-section`) |
-| **Connector host move-aside** | Ends `zotero-next-host.exe`, deletes old `.old-*`, renames locked host to `.old-<timestamp>` | Kept in `NSIS_HOOK_PREINSTALL` & `zinc-installer-helper.ps1` |
-| **Word running check** | Prompts Yes/No/Cancel interactively; skips silently | **Simplified:** skips Word add-in registration/unregistration with a `DetailPrint` log line whenever `WINWORD.EXE` is running (leaving existing COM registration untouched) |
-| **Add-in & connector scripts** | Runs `connector\install.ps1` and `word\install.ps1` post-install, `uninstall.ps1` on uninstall, sets `HKCU\Software\ZoteroNextWord\Launcher` | Kept in `NSIS_HOOK_POSTINSTALL` & `NSIS_HOOK_PREUNINSTALL` via `zinc-installer-helper.ps1` (64-bit `Sysnative` PowerShell 5.1) |
-| **`zinc:` URL protocol** | Custom `[Registry]` entries under `HKCU\Software\Classes\zinc` | Handled natively on Windows, macOS, and Linux via `deep-link-protocols` |
-| **File associations** | None | None (not registered previously) |
-| **Library-safe uninstall** | Prompts to remove settings/logs (default No = keep); protects `*.sqlite*`, `*.db`, `library.json` target, unreadable `library.json`, root `storage\`, reparse points | Kept in `NSIS_HOOK_PREUNINSTALL` + `zinc-installer-helper.ps1`. **`appdata-paths` is intentionally omitted** because `cargo-packager`'s built-in `appdata-paths` deletes folders with `RMDir /r`, which could wipe a user's SQLite library. |
-| **Legacy Bun cleanup** | Deletes `zotero-next-gpui.exe`, `zhw.exe`, `zn_pdf.dll`, `reader-host`, `note-host`, `pdfium-licenses` | Kept in `NSIS_HOOK_PREINSTALL` |
-| **Shortcuts** | Start Menu + optional Desktop shortcut + Connector how-to shortcut | Start Menu & Desktop shortcuts from `cargo-packager` NSIS + Connector how-to shortcut in `NSIS_HOOK_POSTINSTALL` |
+| Feature | Behaviour |
+| --- | --- |
+| Install | Per user into `%LOCALAPPDATA%\Programs\Zinc`, no administrator rights. Components: Zinc, Microsoft Word add-in, browser connector (all on by default) and an optional desktop shortcut. `zinc:` URL protocol and Start menu shortcut under `HKCU`. |
+| Update or reinstall over an NSIS install | Closes a running Zinc, replaces the program folders, keeps the components that are installed (a silent run without `/COMPONENTS`) and re-registers the add-in and connector. |
+| Replacing an Inno Setup install | Detects the old uninstall entry (`HKCU\...\Uninstall\{C4D2B7A0-5E31-4F68-9A1B-3D8E6F20A5C7}_is1`), closes Zinc, runs the old `unins000.exe` silently (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, run in place with `_?=`) which keeps the library, attachments and settings, then installs into the same folder. If the old uninstaller does not finish, the installer installs over its folder and removes the old uninstall entry. Either way there is one Zinc. |
+| Silent install | `Setup.exe /S [/COMPONENTS="app,word,connector"] [/TASKS="desktopicon"] [/DIR="folder"] [/ZNRELAUNCH]`. `/ZNRELAUNCH` starts Zinc again after a silent install (what the updater passes). |
+| Old Inno switches | `/VERYSILENT`, `/SILENT` and `/SUPPRESSMSGBOXES` also mean silent; `/NORESTART` and `/LOG=` are ignored. An already installed Zinc downloads the new installer and runs it with these switches, so existing installs can update. New builds send `/S`. |
+| Uninstall | `uninstall.exe` in the install folder (also **Apps & features**). Removes the program files, registrations, shortcuts and registry entries. Never deletes a library or attachments. Interactive: asks whether to also remove settings and logs (default No). Silent: `uninstall.exe /S [/REMOVEDATA]`. |
+| Microsoft Word open | The add-in cannot change while Word runs: a window asks to close Word (Yes retry, No leave the add-in as it is, Cancel stop); a silent run leaves the add-in as it is. |
+| Connector host in use | A browser restarts `zotero-next-host.exe` within a second of ending it: it is moved aside as `.old-<timestamp>` and deleted on a later install. |
+| Test hooks | `/ZNTESTHIVE="file"` registers the Word add-in into a private registry hive; `/ZNAPPDATA="dir"` redirects the settings folder of the cleanup. |
+
+Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc-installer-helper.ps1) for closing programs, the connector and Word registrations, and the library-safe settings cleanup (it never deletes `*.sqlite*`, `*.db`, a `library.json` target folder or `storage\`).
 
 ---
 
-## 4. What Is Not Done Yet
+## 4. Not verified by a local build
 
-- **Native `installer-hooks` in `cargo-packager`:** `cargo-packager 0.11.8` only exposes `preinstall-section` and `template` (unlike Tauri v2's `tauri-bundler`, which added `installer-hooks`). Until `cargo-packager` adds `installer-hooks`, `package.ps1` patches the installed `installer.nsi` to `!include` [`gpui-rs/packaging/nsis/hooks.nsh`](../packaging/nsis/hooks.nsh). Bare `cargo packager --release` without `package.ps1` runs `PreInstall` and `PreUninstall` via `preinstall-section`, but skips `PostInstall` registration.
-- **Portable archives & auto-update feed:** `cargo-packager` produces installers/bundles (`.exe`, `.app`, `.dmg`, `.deb`, `.AppImage`) rather than the portable Windows `.zip`, macOS `.app.zip` updater archive, or Linux `.tar.gz` — and `/ZNRELAUNCH` silent relaunch after auto-update is not yet wired into NSIS.
-- **Word file lock during in-place upgrade:** Inno Setup skipped copying `word/addin/*` when Word was open; NSIS copies all resources unconditionally, so closing Microsoft Word before upgrading is recommended.
-- **macOS signing / notarisation & Windows release cutover:** The CI job `package-cargo-packager` in [`.github/workflows/gpui-rs.yml`](../../.github/workflows/gpui-rs.yml) builds and uploads test artifacts alongside the existing `package` job; it is not yet attached to GitHub Releases.
-- **Linux/macOS closed-app connector & Word add-in:** Still Windows-only, same as before.
+The installer script and packaging scripts were written without running `makensis`, `cargo packager` or an installer. The CI job `package-cargo-packager` in [`.github/workflows/gpui-rs.yml`](../../.github/workflows/gpui-rs.yml) builds the Windows installer and uploads it as `zinc-gpui-rs-windows-packager`; the release job does not read that artifact yet.

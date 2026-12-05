@@ -571,15 +571,7 @@ fn install_now_downloads_first_when_the_update_is_only_available() {
     let calls = env.installer_calls.borrow();
     assert_eq!(calls.len(), 1, "{:?}", u.model().state);
     assert_eq!(calls[0].0, FakeEnv::installer_path("0.2.0"));
-    assert_eq!(
-        calls[0].1,
-        [
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/ZNRELAUNCH"
-        ]
-    );
+    assert_eq!(calls[0].1, ["/S", "/ZNRELAUNCH"]);
     assert_eq!(*env.exits.borrow(), vec![0]);
 }
 
@@ -673,10 +665,7 @@ fn install_on_exit_runs_the_installer_once_after_a_normal_verified_exit_without_
     {
         let calls = env.installer_calls.borrow();
         assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0].1,
-            ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
-        );
+        assert_eq!(calls[0].1, ["/S"]);
     }
     u.on_exit(0);
     assert_eq!(

@@ -1,29 +1,42 @@
 <#
 .SYNOPSIS
-    Windows NSIS installer/uninstaller helper for Zinc (compatible with Windows PowerShell 5.1).
+    Windows installer/uninstaller helper for Zinc (compatible with Windows PowerShell 5.1).
 .DESCRIPTION
-    Called by the NSIS hooks in `gpui-rs/packaging/nsis/hooks.nsh` (and the fallback
-    `preinstall-section` in `gpui-rs/crates/zn-gpui-app/Cargo.toml`) to perform:
-      - PreInstall:   close running Zinc processes, stop running browser connector hosts and
-                      move a locked host binary aside (`.old-<timestamp>`), remove legacy Bun files.
-      - PostInstall:  register the browser connector host and the Microsoft Word COM add-in
-                      (skipping Word registration with a log line when Word is running).
-      - PreUninstall: stop running connector hosts, unregister the browser connector and
-                      Word add-in (skipping Word unregistration when Word is running), and
-                      optionally remove Zinc settings/logs while NEVER deleting user libraries
-                      (`*.sqlite*`, `*.db`), unreadable/valid `library.json` target folders,
-                      or root `storage\` attachments (matching commit 7c4cb63b).
-      - PostUninstall: remove leftover connector host `.old-*` copies and generated manifests.
+    Called by the NSIS installer in `gpui-rs/packaging/nsis/installer.nsi` (installed to `<install dir>\installer\`
+    so the uninstaller can run it too). Actions:
+      - CheckRunning:    exit 1 when Zinc runs from the install folder.
+      - CheckWord:       exit 1 when Microsoft Word runs.
+      - CloseApp:        close running Zinc processes (exit 1 when one stays open).
+      - PreInstall:      close running Zinc processes, stop running browser connector hosts and
+                         move a locked host binary aside (`.old-<timestamp>`), remove legacy Bun files.
+      - PostInstall:     register the browser connector host and the Microsoft Word COM add-in
+                         (`-SkipConnector` / `-SkipWord` leave one out; Word is also skipped with a log
+                         line when it runs). Exit code: 1 connector not registered, 2 Word add-in not registered.
+      - RemoveComponent: unregister and delete the browser connector or the Word add-in (`-Component`).
+                         Exit code 4 when Word runs and the add-in is left as it is.
+      - PreUninstall:    stop running connector hosts, unregister the browser connector and
+                         Word add-in (skipping Word unregistration when Word is running), and
+                         optionally remove Zinc settings/logs while NEVER deleting user libraries
+                         (`*.sqlite*`, `*.db`), unreadable/valid `library.json` target folders,
+                         or root `storage\` attachments.
+      - PostUninstall:   remove leftover connector host `.old-*` copies and generated manifests.
+    Test hooks: `-TestHive` registers the Word add-in into a private registry hive file; `-AppDataOverride`
+    replaces %APPDATA% for the settings cleanup.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("PreInstall", "PostInstall", "PreUninstall", "PostUninstall")]
+    [ValidateSet("CheckRunning", "CheckWord", "CloseApp", "PreInstall", "PostInstall", "RemoveComponent", "PreUninstall", "PostUninstall")]
     [string]$Action,
 
     [Parameter(Mandatory = $true)]
     [string]$InstallDir,
 
+    [ValidateSet("connector", "word")]
+    [string]$Component,
+
+    [switch]$SkipWord,
+    [switch]$SkipConnector,
     [switch]$RemoveSettings,
     [switch]$Silent,
     [string]$TestHive = "",
@@ -83,7 +96,7 @@ function Stop-ZincGracefully {
     $running = @(Get-MatchingProcesses -Names $appNames -UnderDir $Dir)
     foreach ($p in $running) {
         Write-Host "[zinc-installer] Closing $($p.Name) (PID $($p.ProcessId))..."
-        & taskkill.exe /PID $p.ProcessId 2>&1 | Out-Null
+        try { & taskkill.exe /PID $p.ProcessId 2>&1 | Out-Null } catch { }
     }
     $waited = 0
     while ((@(Get-MatchingProcesses -Names $appNames -UnderDir $Dir)).Count -gt 0 -and $waited -lt 15000) {
@@ -133,7 +146,7 @@ function Stop-ConnectorHosts {
     $procs = @(Get-MatchingProcesses -Names @("zotero-next-host.exe") -UnderDir $connDir)
     foreach ($p in $procs) {
         Write-Host "[zinc-installer] Ending connector host process $($p.ProcessId)"
-        & taskkill.exe /F /PID $p.ProcessId 2>&1 | Out-Null
+        try { & taskkill.exe /F /PID $p.ProcessId 2>&1 | Out-Null } catch { }
     }
     if ($procs.Count -gt 0) {
         Start-Sleep -Milliseconds 500
@@ -160,7 +173,7 @@ function Invoke-ConnectorScript {
         $argsList += @("-HostExe", (Join-Path $connDir "zotero-next-host.exe"))
     }
     Write-Host "[zinc-installer] Running connector $ScriptName..."
-    & $ps @argsList
+    & $ps @argsList | Out-Host
     $rc = $LASTEXITCODE
     Write-Host "[zinc-installer] Connector $ScriptName exited with code $rc"
     return $rc
@@ -191,7 +204,7 @@ function Invoke-WordScript {
         $argsList += "-RemoveData"
     }
     Write-Host "[zinc-installer] Running Word add-in $ScriptName..."
-    & $ps @argsList
+    & $ps @argsList | Out-Host
     $rc = $LASTEXITCODE
     Write-Host "[zinc-installer] Word add-in $ScriptName exited with code $rc"
     return $rc
@@ -306,6 +319,26 @@ function Remove-ZincSettingsSafely {
 }
 
 switch ($Action) {
+    "CheckRunning" {
+        $appNames = @("zinc-gpui.exe", "zotero-next-gpui.exe", "zhw.exe")
+        if ((@(Get-MatchingProcesses -Names $appNames -UnderDir $InstallDir)).Count -gt 0) {
+            exit 1
+        }
+    }
+
+    "CheckWord" {
+        if (Test-WordRunning) {
+            exit 1
+        }
+    }
+
+    "CloseApp" {
+        if (-not (Stop-ZincGracefully -Dir $InstallDir)) {
+            Write-Host "[zinc-installer] Zinc is still running and did not close."
+            exit 1
+        }
+    }
+
     "PreInstall" {
         if (-not (Stop-ZincGracefully -Dir $InstallDir)) {
             Write-Host "[zinc-installer] Zinc is still running and did not close."
@@ -327,13 +360,17 @@ switch ($Action) {
     }
 
     "PostInstall" {
-        $connRc = Invoke-ConnectorScript -ScriptName "install.ps1"
-        if ($connRc -ne 0) {
-            Write-Host "[zinc-installer] Warning: browser connector registration failed (exit code $connRc)."
+        $exitCode = 0
+        if (-not $SkipConnector) {
+            $connRc = Invoke-ConnectorScript -ScriptName "install.ps1"
+            if ($connRc -ne 0) {
+                Write-Host "[zinc-installer] Warning: browser connector registration failed (exit code $connRc)."
+                $exitCode = $exitCode -bor 1
+            }
         }
 
         $wordInstall = Join-Path $InstallDir "word\install.ps1"
-        if (Test-Path -LiteralPath $wordInstall -PathType Leaf) {
+        if ((-not $SkipWord) -and (Test-Path -LiteralPath $wordInstall -PathType Leaf)) {
             if (-not $TestHive -and (Test-WordRunning)) {
                 Write-Host "[zinc-installer] Word is running: skipping Word add-in registration (left as-is). Close Word and re-run Setup or run `"$wordInstall`" -AddinDir `"$InstallDir\word\addin`" later."
             } else {
@@ -349,8 +386,31 @@ switch ($Action) {
                 $wordRc = Invoke-WordScript -ScriptName "install.ps1"
                 if ($wordRc -ne 0) {
                     Write-Host "[zinc-installer] Warning: Word add-in registration failed (exit code $wordRc)."
+                    $exitCode = $exitCode -bor 2
                 }
             }
+        }
+        exit $exitCode
+    }
+
+    "RemoveComponent" {
+        if ($Component -eq "connector") {
+            Stop-ConnectorHosts -Dir $InstallDir
+            $connRc = Invoke-ConnectorScript -ScriptName "uninstall.ps1"
+            if ($connRc -ne 0) {
+                Write-Host "[zinc-installer] Warning: browser connector unregistration failed (exit code $connRc)."
+            }
+            Remove-Item -LiteralPath (Join-Path $InstallDir "connector") -Recurse -Force -ErrorAction SilentlyContinue
+        } elseif ($Component -eq "word") {
+            if (-not $TestHive -and (Test-WordRunning)) {
+                Write-Host "[zinc-installer] Word is running: the Word add-in is left as it is."
+                exit 4
+            }
+            $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1"
+            if ($wordRc -ne 0) {
+                Write-Host "[zinc-installer] Warning: Word add-in unregistration failed (exit code $wordRc)."
+            }
+            Remove-Item -LiteralPath (Join-Path $InstallDir "word") -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
