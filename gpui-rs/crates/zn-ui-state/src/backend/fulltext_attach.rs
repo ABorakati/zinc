@@ -404,9 +404,9 @@ mod native {
             show_toast: bool,
             cx: &mut Context<Self>,
         ) {
-            if show_toast {
-                cx.notify();
-            }
+            let progress = show_toast.then(|| self.upsert_toast(
+                None, "Looking for PDFs…", Some(format!("0 of {} items", keys.len())), ToastKind::Info, cx,
+            ));
             let finder = self.fulltext_pdf_finder.clone();
             let settings = Arc::new(self.fulltext_settings.clone());
             let proxy = Arc::new(self.proxy_config().clone());
@@ -417,7 +417,12 @@ mod native {
                 let mut added_keys: Vec<String> = Vec::new();
                 let mut first_issue = None;
                 let mut needs_sign_in = false;
-                for key in keys {
+                for (index, key) in keys.into_iter().enumerate() {
+                    if let Some(id) = progress {
+                        let _ = this.update(cx, |st, cx| {
+                            st.upsert_toast(Some(id), "Looking for PDFs…", Some(format!("{} of {total} items", index + 1)), ToastKind::Info, cx);
+                        });
+                    }
                     let Ok(parent) = this.update(cx, |st, _| inspect_parent(&*st.db, &key)) else {
                         return;
                     };
@@ -483,6 +488,9 @@ mod native {
                         cx.notify();
                     }
                     if show_toast {
+                        if let Some(id) = progress {
+                            st.dismiss_notification(id, cx);
+                        }
                         let (issue, kind) = if needs_sign_in {
                             (NEEDS_SIGN_IN, ToastKind::Info)
                         } else {

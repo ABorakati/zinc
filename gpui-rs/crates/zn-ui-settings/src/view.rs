@@ -1818,7 +1818,7 @@ impl SettingsView {
                         let for_download = manifest.clone();
                         view.update_state = UpdateUiState::Available(manifest);
                         view.state.update(cx, |s, cx| {
-                            s.toast(
+                            s.update_notification(
                                 format!("Update available: Zinc {ver}"),
                                 Some("You can download the update right from Settings.".into()),
                                 ToastKind::Info,
@@ -1932,7 +1932,7 @@ impl SettingsView {
                             manual_reason,
                         };
                         view.state.update(cx, |s, cx| {
-                            s.toast(
+                            s.update_notification(
                                 format!("Zinc {display_ver} is ready"),
                                 Some(detail.into()),
                                 ToastKind::Success,

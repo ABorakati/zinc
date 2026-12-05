@@ -1008,10 +1008,11 @@ impl OverlayHostView {
             root = root.child(self.render_plugin_install_prompt(&prompt, &theme, cx));
         }
 
-        // The tray lists every toast, including the newest, so it stands in for the stack.
+        // Temporary toasts remain visible even while the tray is open.
         if tray_open {
             root = root.child(self.render_notification_tray(&notifications, &theme, cx));
-        } else if !toasts.is_empty() {
+        }
+        if !toasts.is_empty() {
             root = root.child(self.render_toasts(&toasts, &theme, cx));
         }
 

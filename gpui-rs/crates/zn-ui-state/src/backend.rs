@@ -1074,8 +1074,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// Show a toast. Info and Success toasts hide themselves after `TOAST_AUTO_HIDE_SECS`;
-    /// Error toasts stay until the user dismisses them. Every toast is also kept in the tray.
+    /// Show a temporary toast; errors remain visible a little longer.
     pub fn toast(
         &mut self,
         title: impl Into<String>,
@@ -1086,9 +1085,20 @@ impl AppState {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
         self.push_toast(id, title.into(), desc, kind);
-        if kind.auto_hide_secs().is_some() {
-            self.schedule_toast_hide(id, TOAST_AUTO_HIDE_SECS, cx);
+        if let Some(secs) = kind.auto_hide_secs() {
+            self.schedule_toast_hide(id, secs, cx);
         }
+        cx.notify();
+    }
+
+    /// Show an update in the tray until dismissed or replaced by a newer update.
+    pub fn update_notification(&mut self, title: impl Into<String>, desc: Option<String>, kind: ToastKind, cx: &mut Context<Self>) {
+        let old: Vec<u64> = self.notifications.iter().filter(|n| n.is_update).map(|n| n.id).collect();
+        for id in old { self.dismiss_notification(id, cx); }
+        let id = self.next_toast_id;
+        let title = title.into();
+        self.toast(title.clone(), desc.clone(), kind, cx);
+        self.record_notification(id, title, desc, kind, true);
         cx.notify();
     }
 
@@ -1116,9 +1126,16 @@ impl AppState {
                 return existing_id;
             }
         }
-        let new_id = self.next_toast_id;
-        self.next_toast_id += 1;
+        let new_id = if let Some(existing_id) = id.filter(|id| self.notifications.iter().any(|n| n.id == *id)) {
+            existing_id
+        } else {
+            let new_id = self.next_toast_id;
+            self.next_toast_id += 1;
+            self.record_notification(new_id, title.clone(), desc.clone(), kind, false);
+            new_id
+        };
         self.push_toast(new_id, title, desc, kind);
+        self.mirror_notification(new_id);
         if kind.auto_hide_secs().is_some() {
             self.schedule_toast_hide(new_id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
         }
@@ -1140,9 +1157,8 @@ impl AppState {
         &self.toasts[start..]
     }
 
-    /// Put a toast on screen (dropping the oldest once the stack is full) and add its tray entry.
+    /// Put a temporary toast on screen, dropping the oldest once the stack is full.
     fn push_toast(&mut self, id: u64, title: String, desc: Option<String>, kind: ToastKind) {
-        self.record_notification(id, title.clone(), desc.clone(), kind);
         self.toasts.push(ToastMessage {
             id,
             title,
@@ -1162,12 +1178,14 @@ impl AppState {
         title: String,
         desc: Option<String>,
         kind: ToastKind,
+        is_update: bool,
     ) {
         let unread = !self.notification_tray_open;
         self.notifications.insert(
             0,
             NotificationEntry {
                 id,
+                is_update,
                 title,
                 description: desc,
                 kind,

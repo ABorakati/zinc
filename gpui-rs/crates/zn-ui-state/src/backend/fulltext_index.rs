@@ -277,16 +277,15 @@ mod native {
                     state.fulltext_index_progress = None;
                     state.services.acknowledge_db_self_write();
                     state.reload_items_sync();
+                    state.dismiss_notification(toast, cx);
                     match result {
-                        Ok(report) => state.upsert_toast(
-                            Some(toast),
+                        Ok(report) => state.toast(
                             if rebuild { "Search index rebuilt" } else { "Finished indexing missing files" },
                             Some(report.summary()),
                             if report.failed == 0 && report.locked == 0 { ToastKind::Success } else { ToastKind::Info },
                             cx,
                         ),
-                        Err(error) => state.upsert_toast(
-                            Some(toast),
+                        Err(error) => state.toast(
                             "Could not update the search index",
                             Some(error.to_string()),
                             ToastKind::Error,

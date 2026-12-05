@@ -406,7 +406,7 @@ impl ToastKind {
     pub fn auto_hide_secs(self) -> Option<u64> {
         match self {
             ToastKind::Info | ToastKind::Success => Some(TOAST_AUTO_HIDE_SECS),
-            ToastKind::Error => None,
+            ToastKind::Error => Some(TOAST_AUTO_HIDE_SECS * 2),
         }
     }
 }
@@ -425,6 +425,8 @@ pub struct ToastMessage {
 #[derive(Debug, Clone)]
 pub struct NotificationEntry {
     pub id: u64,
+    /// Whether this entry represents an update rather than a running job.
+    pub is_update: bool,
     pub title: String,
     pub description: Option<String>,
     pub kind: ToastKind,

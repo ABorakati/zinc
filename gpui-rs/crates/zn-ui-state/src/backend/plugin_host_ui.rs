@@ -103,11 +103,8 @@ impl AppState {
 
         if let Some(duration_ms) = toast.duration_ms {
             self.schedule_toast_hide(id, u64::from(duration_ms).div_ceil(1000), cx);
-        } else {
-            self.next_toast_hide_token = self.next_toast_hide_token.wrapping_add(1);
-            if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == id) {
-                existing.hide_token = self.next_toast_hide_token;
-            }
+        } else if let Some(secs) = kind.auto_hide_secs() {
+            self.schedule_toast_hide(id, secs, cx);
         }
         cx.notify();
     }

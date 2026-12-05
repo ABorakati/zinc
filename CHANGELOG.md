@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Notifications close on their own:** ordinary messages pop up and close without piling up in the notification tray. Only an available update stays until you act on it, and Find Full Text or full-text indexing stays while it runs; its result pops up when it finishes.
 - **Clicking a note under an item opens it:** in the card and table views, clicking a child note now opens it in the item pane, expanding and scrolling to the Notes section when it was collapsed or out of view.
 - **Unread dots follow the old rule and file:** an item shows the dot only when it was added after Zinc began keeping read marks or you marked it unread, so an existing library no longer starts with a dot on every row. `read-state.json` keeps the old format (`_installedAt`, `items`), the first Zinc format is still read, and Space, M and Mark as Read / Unread save at once.
 - **Tag rename and delete reach every item:** child notes and attachments, trashed items and libraries of more than 5,000 items are all included.
