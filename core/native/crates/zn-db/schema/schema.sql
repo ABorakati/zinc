@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS item_tags (
 	type INTEGER NOT NULL DEFAULT 0,    -- 0 manual, 1 automatic (Zotero's convention)
 	PRIMARY KEY (item_key, tag)
 );
-CREATE INDEX IF NOT EXISTS item_tags_tag ON item_tags(tag);
+-- (tag, item_key): "which items have this tag" is answered from the index alone.
+CREATE INDEX IF NOT EXISTS item_tags_tag_key ON item_tags(tag, item_key);
 
 -- One row per attachment item (items.item_type = 'attachment').
 CREATE TABLE IF NOT EXISTS attachments (

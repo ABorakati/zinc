@@ -523,7 +523,7 @@ const TAG_TRIGRAM_INSERT: &str = "
         SELECT 1 FROM tag_trigram WHERE rowid = tag_trigram_ids.id
       );";
 
-// item_tags_tag lets each existence check stop at the first remaining use.
+// The (tag, item_key) index lets each existence check stop at the first remaining use.
 const TAG_TRIGRAM_DELETE: &str = "
     DELETE FROM tag_trigram
       WHERE rowid = (SELECT id FROM tag_trigram_ids WHERE tag = old.tag)
@@ -730,6 +730,20 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
     Ok(out_str)
 }
 
+/// Indexes that need no schema version: an index adds no data and changes no format, so older
+/// Zinc builds (and any SQLite) open the file exactly as before and keep the index current.
+/// Created on every open when missing. Best effort: a read-only or busy file still opens, and
+/// only the searches that use the index are slower.
+fn ensure_indexes(db: &dyn SqlBackend) {
+    // (tag, item_key) answers "which items have this tag" without reading `item_tags` rows, as
+    // Everything / All Fields search does for every tag matching a term. It serves every
+    // lookup the older (tag) index did, so that one goes once this one exists.
+    let _ = db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS item_tags_tag_key ON item_tags(tag, item_key);
+         DROP INDEX IF EXISTS item_tags_tag;",
+    );
+}
+
 /// Brings the library database to `SCHEMA_HEAD`.
 pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreResult<MigrateResult> {
     db.execute_batch("PRAGMA busy_timeout = 10000")?;
@@ -740,6 +754,7 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
         )));
     }
     if from == SCHEMA_HEAD {
+        ensure_indexes(db);
         return Ok(MigrateResult {
             from,
             to: SCHEMA_HEAD,
@@ -828,12 +843,15 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
     });
 
     match res {
-        Ok(to) => Ok(MigrateResult {
-            from,
-            to,
-            applied,
-            backup: backup_path,
-        }),
+        Ok(to) => {
+            ensure_indexes(db);
+            Ok(MigrateResult {
+                from,
+                to,
+                applied,
+                backup: backup_path,
+            })
+        }
         Err(e) => {
             if e.to_string().contains("newer version of Zinc") {
                 return Err(e);
@@ -877,6 +895,77 @@ mod tests {
         let libs = db.query_rows("SELECT id, type, name FROM libraries", &[]).unwrap();
         assert_eq!(libs.len(), 1);
         assert_eq!(libs[0].get_str("name"), Some("My Library"));
+    }
+
+    fn index_names(db: &dyn SqlBackend) -> Vec<String> {
+        db.query_rows(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'item_tags' ORDER BY name",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get_str("name").map(str::to_owned))
+        .collect()
+    }
+
+    fn tag_lookup_plan(db: &dyn SqlBackend) -> String {
+        db.query_rows(
+            "EXPLAIN QUERY PLAN SELECT item_key FROM item_tags WHERE tag IN ('a', 'b')",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get_str("detail").map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    }
+
+    #[test]
+    fn tag_lookups_use_the_covering_index_on_new_and_existing_libraries() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert!(index_names(&db).contains(&"item_tags_tag_key".to_owned()));
+        assert!(!index_names(&db).contains(&"item_tags_tag".to_owned()));
+        assert!(
+            tag_lookup_plan(&db).contains("COVERING INDEX item_tags_tag_key"),
+            "{}",
+            tag_lookup_plan(&db)
+        );
+
+        // A library already at the head version, made before the index existed, gets it on
+        // the next open without a version change.
+        db.execute_batch(
+            "DROP INDEX item_tags_tag_key; CREATE INDEX item_tags_tag ON item_tags(tag);",
+        )
+        .unwrap();
+        let r = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert!(r.applied.is_empty());
+        assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
+        assert!(index_names(&db).contains(&"item_tags_tag_key".to_owned()));
+        assert!(!index_names(&db).contains(&"item_tags_tag".to_owned()));
+    }
+
+    #[test]
+    fn a_read_only_library_without_the_index_still_opens() {
+        let dir = std::env::temp_dir().join(format!("zn-idx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.sqlite");
+        let path = path.to_str().unwrap();
+        {
+            let db = RusqliteBackend::open_file(path).unwrap();
+            migrate(&db, path, MigrateOptions::default()).unwrap();
+            db.execute_batch(
+                "DROP INDEX item_tags_tag_key; CREATE INDEX item_tags_tag ON item_tags(tag);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let ro = RusqliteBackend::open_readonly(path).unwrap();
+        let r = migrate(&ro, path, MigrateOptions::default()).unwrap();
+        assert_eq!(r.to, SCHEMA_HEAD);
+        assert!(index_names(&ro).contains(&"item_tags_tag".to_owned()), "nothing was changed");
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
