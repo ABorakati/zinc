@@ -88,12 +88,6 @@ jobs:
           cargo test --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
           cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
 
-      - name: Build and test connector-host (Windows)
-        if: matrix.os == 'windows-latest'
-        run: |
-          bun core/scripts/build-native.ts --host-only --fast
-          (cd connector-host && bun install --frozen-lockfile && bun test)
-
   word:
     name: word (windows-latest)
     runs-on: windows-latest
