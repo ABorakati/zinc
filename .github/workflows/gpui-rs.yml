@@ -95,7 +95,8 @@ jobs:
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir gpui-rs/target
+        # --no-fail-fast: one failing test program must not hide the results of the others.
+        run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --no-fail-fast --target-dir gpui-rs/target
 
   wasm32:
     name: wasm32 check

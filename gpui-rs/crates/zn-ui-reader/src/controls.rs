@@ -1284,9 +1284,14 @@ mod tests {
             assert!(cmd.args.iter().any(|a| a.contains("-Verb Print")));
             assert!(cmd.args.iter().any(|a| a.contains("C:\\docs\\paper.pdf")));
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            assert_eq!(cmd.program, "lp");
+            assert_eq!(cmd.program, "open");
+            assert_eq!(cmd.args, vec!["C:\\docs\\paper.pdf".to_owned()]);
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            assert_eq!(cmd.program, "xdg-open");
             assert_eq!(cmd.args, vec!["C:\\docs\\paper.pdf".to_owned()]);
         }
         assert!(!cmd.description.is_empty());
