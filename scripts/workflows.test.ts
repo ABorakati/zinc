@@ -64,7 +64,12 @@ describe("workflows", () => {
 				expect(id, `${f}: ${id} has write permissions`).toMatch(/^(release|pages)/);
 				for (const s of job.steps ?? []) {
 					expect(s.uses ?? "", `${f} ${id}`).not.toMatch(/^(actions\/checkout|oven-sh\/setup-bun|actions\/cache)@/);
-					// the step may gather the files first (gpui-rs.yml), but what it runs is `gh release upload`
+					// the step may gather the files first (gpui-rs.yml), but what it runs is `gh release upload`;
+					// the only other step allowed re-checks the release tag through `gh api` (it can move while packaging)
+					if (s.run && s.name === "Verify the release tag points to the workflow commit") {
+						expect(s.run, `${f} ${id}`).not.toMatch(/\.\/|\bbun\b|\bcargo\b|\bnpm\b|\bnode\b|\bpwsh\b|\bpython\b/);
+						continue;
+					}
 					if (s.run) expect(s.run, `${f} ${id}`).toMatch(/(^|\n)\s*gh release upload /);
 				}
 			}
