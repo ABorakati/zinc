@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Unread dots follow the old rule and file:** an item shows the dot only when it was added after Zinc began keeping read marks or you marked it unread, so an existing library no longer starts with a dot on every row. `read-state.json` keeps the old format (`_installedAt`, `items`), the first Zinc format is still read, and Space, M and Mark as Read / Unread save at once.
 - **Tag rename and delete reach every item:** child notes and attachments, trashed items and libraries of more than 5,000 items are all included.
+- **Arabic and Hebrew are drawn in the right order on Windows again:** Arabic letters join and read from the right, Hebrew is no longer reversed, and a line takes its direction from its first letter. Colored, underlined, struck-through and highlighted Arabic or Hebrew text now keeps its own style on every platform.
 
 ## [0.3.1] - 2026-12-03
 
