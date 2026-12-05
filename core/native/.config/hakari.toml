@@ -1,0 +1,17 @@
+# cargo-hakari configuration for Zinc's core/native workspace.
+# Regenerate after changing dependencies:
+#   cargo hakari --manifest-path core/native/Cargo.toml generate
+#   cargo hakari --manifest-path core/native/Cargo.toml manage-deps
+
+hakari-package = "zn-core-workspace-hack"
+dep-format-version = "4"
+resolver = "3"
+
+# Include all supported desktop targets plus wasm32-unknown-unknown so native-only
+# crates/features stay target-gated and never break zn-core-wasm.
+platforms = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+]

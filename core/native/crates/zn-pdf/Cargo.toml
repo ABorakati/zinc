@@ -17,6 +17,10 @@ serde_json.workspace = true
 hayro-interpret = { workspace = true, optional = true }
 hayro-syntax = { workspace = true, optional = true }
 kurbo = { workspace = true, optional = true }
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
 [dev-dependencies]
 flate2.workspace = true
+
+[lints]
+workspace = true

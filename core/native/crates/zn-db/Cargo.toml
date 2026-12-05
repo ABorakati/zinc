@@ -11,6 +11,10 @@ zn-base = { path = "../zn-base" }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusqlite.workspace = true
+
+[lints]
+workspace = true

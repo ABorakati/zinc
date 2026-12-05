@@ -1,0 +1,9 @@
+# Clippy configuration for the core/native workspace (adapted from ohmyrust / BeautifulRust).
+# Keep test ergonomics smooth while enforcing safety & hygiene lints in production code.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+# Flag functions with more than 3 boolean parameters; prefer descriptive enums for new multi-flag APIs.
+max-fn-params-bools = 3

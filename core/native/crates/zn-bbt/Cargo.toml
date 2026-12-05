@@ -12,3 +12,7 @@ zn-io = { path = "../zn-io" }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+# cargo-hakari configuration for Zinc's gpui-rs workspace.
+# Regenerate after changing dependencies:
+#   cargo hakari --manifest-path gpui-rs/Cargo.toml generate
+#   cargo hakari --manifest-path gpui-rs/Cargo.toml manage-deps
+
+hakari-package = "zn-gpui-workspace-hack"
+dep-format-version = "4"
+resolver = "3"
+
+# Include all supported desktop targets plus wasm32-unknown-unknown so native-only
+# crates/features stay target-gated and never break zn-gpui-web.
+platforms = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+]
+
+# Exclude test/bench crates from traversal so test-only features (`test-support`, `proptest`)
+# never leak into production or wasm32 binaries.
+[traversal-excludes]
+workspace-members = [
+    "zn-ui-tests",
+    "zn-bench",
+]
+
+# Keep vendored GPUI crates out of workspace-hack output (while still traversing their
+# transitive crates above so shared deps like `bitflags` unify cleanly).
+[final-excludes]
+workspace-members = [
+    "zn-ui-tests",
+    "zn-bench",
+]
+third-party = [
+    { name = "gpui-unofficial", path = "third_party/gpui" },
+    { name = "gpui-windows-gpui-unofficial", path = "third_party/gpui_windows" },
+    { name = "gpui-platform-gpui-unofficial" },
+    { name = "gpui-web-gpui-unofficial" },
+    { name = "collections-gpui-unofficial" },
+    { name = "http-client-gpui-unofficial" },
+]

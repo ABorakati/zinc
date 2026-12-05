@@ -13,3 +13,7 @@ zn-services = { path = "../zn-services" }
 zn-base.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
+
+[lints]
+workspace = true

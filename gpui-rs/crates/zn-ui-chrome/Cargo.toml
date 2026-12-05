@@ -9,6 +9,10 @@ gpui.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-plugin-sup.workspace = true
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

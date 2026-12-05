@@ -270,6 +270,8 @@ mod imp {
     // -------------------------------------------------------------------------
 
     pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border_rgb: u32) {
+        // SAFETY: Called on the GUI thread; `find_zinc_hwnd` returns null or a valid top-level
+        // HWND on this thread, and every `DwmSetWindowAttribute` pointer points to a live `u32`.
         unsafe {
             let hwnd = find_zinc_hwnd();
             if hwnd.is_null() {
@@ -325,6 +327,8 @@ mod imp {
         let path_str = path.to_string_lossy();
         let wide_path = wide(&path_str);
 
+        // SAFETY: Called on the GUI thread; `wide_path` is NUL-terminated UTF-16, `hwnd` is
+        // checked non-null before Win32 icon messages, and returned `HICON` handles are checked.
         unsafe {
             let hwnd = find_zinc_hwnd();
             if hwnd.is_null() {
@@ -727,6 +731,9 @@ mod imp {
             build_cf_html(html_fragment)
         };
 
+        // SAFETY: Called on the GUI STA thread; `OleInitialize`/`OleUninitialize` are paired,
+        // COM pointers from `DataObject::create`/`DropSource::create` have refcount 1 and are
+        // released after `DoDragDrop` returns.
         unsafe {
             let init = OleInitialize(null_mut());
             if init < 0 {
@@ -762,6 +769,8 @@ mod imp {
     // -------------------------------------------------------------------------
 
     pub fn force_show_and_lift(log_status: bool) {
+        // SAFETY: Called on the GUI thread; `hwnd` is checked non-null before passing to Win32
+        // windowing APIs, and `r` is a valid stack-allocated `Rect`.
         unsafe {
             let hwnd = find_zinc_hwnd();
             if hwnd.is_null() {

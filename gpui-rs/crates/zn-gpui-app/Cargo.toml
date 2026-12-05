@@ -36,6 +36,7 @@ zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-ui-settings = { path = "../zn-ui-settings" }
 zn-ui-richtext = { path = "../zn-ui-richtext" }
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true
@@ -122,3 +123,6 @@ priority = "optional"
 
 [package.metadata.packager.appimage]
 # AppImage bundles the binary, resources, icons, and .desktop entry (including zinc:// deep link).
+
+[lints]
+workspace = true

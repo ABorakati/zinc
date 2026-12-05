@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/zn-gpui-workspace-hack",
     "crates/zn-ui-theme",
     "crates/zn-cite-runtime",
     "crates/zn-wasm-runtime",
@@ -24,6 +25,17 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+
+[workspace.lints.cargo]
+# Workspace-hack crates exist solely for cargo-hakari feature unification and are never imported in Rust source.
+unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+# Safety & hygiene guardrails (adapted from ohmyrust / BeautifulRust).
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "warn"
 
 [workspace.dependencies]
 gpui = { package = "gpui-unofficial", version = "1.30.2", default-features = false }

@@ -8,6 +8,10 @@
 		"format": "bun fmt",
 		"format:check": "bun fmt --check",
 		"lint": "bun scripts/lint.ts",
-		"lint:fix": "bun scripts/lint.ts --fix ."
+		"lint:fix": "bun scripts/lint.ts --fix .",
+		"rust:doctor": "bun scripts/rust-hygiene.ts doctor",
+		"rust:audit": "bun scripts/rust-hygiene.ts audit --changed",
+		"rust:clean": "bun scripts/rust-hygiene.ts clean",
+		"rust:gate": "bun scripts/rust-hygiene.ts gate"
 	}
 }

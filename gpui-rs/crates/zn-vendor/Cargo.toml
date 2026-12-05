@@ -15,6 +15,10 @@ anyhow.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 flate2 = "1"
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [dev-dependencies]
 tiny_http.workspace = true
+
+[lints]
+workspace = true

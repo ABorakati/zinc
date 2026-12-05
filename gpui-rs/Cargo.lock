@@ -10786,6 +10786,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -10796,6 +10797,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-io",
 ]
 
@@ -10826,6 +10828,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -10852,6 +10855,7 @@ dependencies = [
  "zn-base",
  "zn-bbt",
  "zn-cite",
+ "zn-gpui-workspace-hack",
 ]
 
 [[package]]
@@ -10862,6 +10866,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-io",
  "zn-ops",
@@ -10875,6 +10880,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-core",
+ "zn-core-workspace-hack",
  "zn-ops",
 ]
 
@@ -10888,6 +10894,7 @@ dependencies = [
  "zn-bbt",
  "zn-cite",
  "zn-connector",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-io",
  "zn-mcp",
@@ -10902,6 +10909,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-core-workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "crc32fast",
+ "fastrand",
+ "flate2",
+ "futures-channel",
+ "futures-sink",
+ "futures-util",
+ "indexmap 2.14.2",
+ "memchr",
+ "once_cell",
+ "percent-encoding",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_core",
+ "smallvec",
+ "stable_deref_trait",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "wasm-bindgen",
+ "yoke",
+ "zerofrom",
+]
+
+[[package]]
 name = "zn-db"
 version = "0.1.0"
 dependencies = [
@@ -10910,6 +10945,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -10924,6 +10960,7 @@ dependencies = [
  "zn-base",
  "zn-cite-runtime",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-mcp",
  "zn-ui-chrome",
  "zn-ui-itempane",
@@ -10953,9 +10990,122 @@ dependencies = [
  "zn-base",
  "zn-db",
  "zn-gpui-app",
+ "zn-gpui-workspace-hack",
  "zn-ui-reader",
  "zn-ui-state",
  "zn-ui-theme",
+]
+
+[[package]]
+name = "zn-gpui-workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrayvec",
+ "async-channel",
+ "base64 0.23.1",
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "bytemuck",
+ "byteorder",
+ "cipher",
+ "concurrent-queue",
+ "cranelift-bitset",
+ "crc32fast",
+ "crypto-common",
+ "digest",
+ "dispatch2",
+ "either",
+ "errno",
+ "event-listener",
+ "event-listener-strategy",
+ "fastrand",
+ "flate2",
+ "form_urlencoded",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-lite",
+ "futures-util",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "half",
+ "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
+ "http",
+ "httparse",
+ "icu_collections",
+ "icu_normalizer",
+ "indexmap 2.14.2",
+ "inout",
+ "keyring",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "lock_api",
+ "log",
+ "memchr",
+ "miniz_oxide 0.8.9",
+ "moxcms",
+ "num-traits",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-uniform-type-identifiers",
+ "object 0.40.0",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "parking_lot_core 0.9.12",
+ "percent-encoding",
+ "phf 0.13.1",
+ "phf_shared 0.13.1",
+ "proc-macro2",
+ "pulley-interpreter",
+ "quote",
+ "rand 0.9.5",
+ "rand_core 0.6.4",
+ "raw-window-handle",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "rustix 1.1.6",
+ "semver 1.0.28",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "simd-adler32",
+ "slab",
+ "slotmap",
+ "smallvec",
+ "subtle",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "tinystr",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "tracing",
+ "ttf-parser",
+ "url",
+ "uuid",
+ "wasm-encoder",
+ "wasmparser",
+ "wasmtime-internal-core",
+ "web-sys",
+ "winapi",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-numerics 0.3.1",
+ "windows-sys 0.61.2",
+ "writeable",
+ "yoke",
+ "zerocopy",
+ "zeroize",
+ "zerotrie",
+ "zn-pdf",
+ "zune-jpeg",
+ "zvariant",
 ]
 
 [[package]]
@@ -10966,6 +11116,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -10975,6 +11126,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-search",
 ]
@@ -10986,6 +11138,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -10997,6 +11150,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-io",
  "zn-search",
@@ -11012,6 +11166,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -11022,6 +11177,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -11031,6 +11187,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -11044,6 +11201,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "web-time",
+ "zn-core-workspace-hack",
 ]
 
 [[package]]
@@ -11055,6 +11213,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-pdf",
 ]
@@ -11077,6 +11236,7 @@ dependencies = [
  "zn-connector-host",
  "zn-core",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-io",
  "zn-mcp",
  "zn-ops",
@@ -11097,6 +11257,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
  "zn-db",
  "zn-search",
 ]
@@ -11107,6 +11268,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
  "serde_json",
+ "zn-gpui-workspace-hack",
  "zn-plugin-sup",
  "zn-ui-state",
  "zn-ui-theme",
@@ -11120,6 +11282,7 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-notes",
  "zn-richtext",
  "zn-ui-reader",
@@ -11134,6 +11297,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
  "serde_json",
+ "zn-gpui-workspace-hack",
  "zn-ui-state",
  "zn-ui-theme",
 ]
@@ -11154,6 +11318,7 @@ dependencies = [
  "zn-base",
  "zn-connector",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-notes",
  "zn-pdf",
  "zn-pdf-annot",
@@ -11170,6 +11335,7 @@ dependencies = [
  "log",
  "serde_json",
  "web-time",
+ "zn-gpui-workspace-hack",
  "zn-richtext",
  "zn-ui-theme",
 ]
@@ -11183,6 +11349,7 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-cite-runtime",
+ "zn-gpui-workspace-hack",
  "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
@@ -11202,6 +11369,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-io",
  "zn-notes",
  "zn-ops",
@@ -11262,6 +11430,7 @@ dependencies = [
  "serde_json",
  "subsecond",
  "web-time",
+ "zn-gpui-workspace-hack",
 ]
 
 [[package]]
@@ -11273,6 +11442,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "wry",
+ "zn-gpui-workspace-hack",
  "zn-ui-state",
  "zn-ui-theme",
 ]
@@ -11286,6 +11456,7 @@ dependencies = [
  "serde_json",
  "tiny_http",
  "ureq",
+ "zn-gpui-workspace-hack",
 ]
 
 [[package]]
@@ -11309,6 +11480,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-io",
  "zn-ops",
  "zn-pdf-annot",
@@ -11324,6 +11496,7 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-bbt",
+ "zn-core-workspace-hack",
  "zn-db",
 ]
 

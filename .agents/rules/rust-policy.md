@@ -40,7 +40,7 @@ Keep desktop Zinc strictly **1 OS process** (`zinc-gpui`). For JS/TS legacy suit
   - `core/native/.cargo/config.toml` uses `rust-lld` (`linker-flavor=lld-link`).
   - `gpui-rs/.cargo/config.toml` uses `scripts/win-link.cmd` (fast Windows MSVC linker wrapper for GPUI binaries).
   Both work on stable Rust without `-Z` flags and stay CI-safe.
-- **Never commit `rustc-wrapper = "kache"`** to repo `.cargo/config.toml` (CI runners do not have `kache`). Keep `kache` machine-local (`~/.cargo/config.toml` or `RUSTC_WRAPPER`).
+- **Never commit `rustc-wrapper = "kache"`** to repo `.cargo/config.toml` (CI runners do not have `kache`). Keep `kache` machine-local (`~/.cargo/config.toml` or `RUSTC_WRAPPER`), and keep **one `RUSTC_WRAPPER` only** — never stack `kache`, `sccache`, and `cargo-steward` in the same environment (`bun run rust:doctor` checks for conflicts).
 - **Do not flip ad-hoc `RUSTFLAGS`, `CARGO_INCREMENTAL=0`, or extra profiles during dev loops.** Changing flags busts Cargo fingerprints and duplicates artifacts across `target/`.
 
 ## 3. WebAssembly (`wasm32-unknown-unknown`) Rules
@@ -51,6 +51,9 @@ Keep desktop Zinc strictly **1 OS process** (`zinc-gpui`). For JS/TS legacy suit
 - Embed all fonts and icons on `wasm32` in `zn-ui-theme/src/assets.rs` and avoid unbundled OS system font fallbacks.
 
 ## 4. Fast Feedback Loops & Parallel Agent Rules
+- **Fast iteration & feature unification**:
+  - `bacon.toml` provides background watch jobs (`bacon`, `bacon clippy`, `bacon nextest`, `bacon wasm`, `bacon core`, etc.).
+  - Both workspaces use `cargo-hakari` (`zn-core-workspace-hack` and `zn-gpui-workspace-hack`, with `wasm32-unknown-unknown` in `.config/hakari.toml`) to unify dependency features across crates; after changing `Cargo.toml` dependencies, run `cargo hakari generate && cargo hakari manage-deps` in the edited workspace.
 - Iterate on the single crate you edited with `--lib`:
   ```powershell
   cargo test --offline --manifest-path gpui-rs/Cargo.toml -p <crate> --lib
@@ -68,10 +71,15 @@ Keep desktop Zinc strictly **1 OS process** (`zinc-gpui`). For JS/TS legacy suit
 
 ## 5. Disk Hygiene
 - Prefer targeted cleans (`cargo clean --manifest-path gpui-rs/Cargo.toml -p <crate>`) over full cleans during active development.
+- Run `bun run rust:clean` to inspect target directory sizes (`CARGO_TARGET_DIR`, `gpui-rs/target`, `core/native/target`) and pass `--apply` to prune stale `release/build/zn-*` folders or invoke `cargo-gc` / `cargo-steward` when installed (`cargo-gc` composes cleanly with `kache`).
 - Once release artifacts are copied (`gpui-rs/dist/`, `core/native/zn_core.node`, `connector-host/dist/zotero-next-host.exe`), `target/` directories are disposable if disk space gets tight.
 - Periodically check and prune unused `rustup` toolchains (`rustup toolchain list`).
 
-## 6. Runtime, SQLite & Safety Invariants
+## 6. Runtime, SQLite, Lints & Safety Invariants
+- **Workspace lints & `clippy.toml`**: Both `gpui-rs/` and `core/native/` enforce `[workspace.lints.clippy]` (`undocumented_unsafe_blocks = "deny"`, `await_holding_lock = "deny"`, `dbg_macro = "deny"`, `todo = "warn"`), with `clippy.toml` exempting `.unwrap()`/`.expect()`/`println!` inside `#[cfg(test)]`.
+- **Explicit `unsafe` & lint suppressions**: Every `unsafe` block requires a preceding `// SAFETY:` comment explaining the upheld invariant. New `#[allow(...)]` attributes should include `reason = "..."` (or prefer `#[expect(..., reason = "...")]`).
+- **No new production panics or silent I/O drops**: Avoid `.unwrap()`, `.expect()`, `panic!()`, `dbg!()`, `todo!()`, and `let _ = <fallible_io>` in new production code; propagate errors with `?` (`thiserror` in core library crates, `anyhow` in app/service crates). Prefer borrowing (`&str`, `&[T]`) before reaching for `.clone()` or `Arc<Mutex<T>>`.
+- **Hygiene & supply-chain checks**: Run `bun run rust:doctor` (toolchain & wrapper conflicts), `bun run rust:audit` (fast zero-compile scan of changed Rust files), and `cargo deny check` (configured in root `deny.toml` when `cargo-deny` is installed). Report missing optional tools honestly as degraded/skipped — never claim a skipped gate passed.
 - **SQLite concurrency**: Always set `PRAGMA busy_timeout = 10000` *before* running migrations in `RusqliteBackend::open_library`. Background workers on an already-migrated library must use `RusqliteBackend::open_existing` and serialize concurrent DB writes rather than spawning unbounded connections.
 - **UTF-8 safety**: Never byte-slice `&str` on untrusted text (XML, BibTeX, RIS, NBIB, HTML). Operate on `&[u8]` or verify `is_char_boundary` / `char_indices`.
 - **Library safety**: Never open or modify `data/library.sqlite` in tests, benchmarks, or verification scripts; use `:memory:` or throwaway temp directories.

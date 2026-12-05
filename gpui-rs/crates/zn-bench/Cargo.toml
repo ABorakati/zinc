@@ -34,3 +34,6 @@ path = "src/bin/cite_api.rs"
 [[bin]]
 name = "zinc-test-library"
 path = "src/bin/test_library.rs"
+
+[lints]
+workspace = true

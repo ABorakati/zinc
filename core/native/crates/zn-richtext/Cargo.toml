@@ -16,6 +16,7 @@ web-time = "1"
 html5ever = "0.29"
 markup5ever = "0.14"
 unicode-normalization = { workspace = true }
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
 [features]
 # `fuzz`: the random-edit generator (`zn_richtext::fuzz`) for the `pm_bridge` example
@@ -24,3 +25,6 @@ fuzz = []
 [[example]]
 name = "pm_bridge"
 required-features = ["fuzz"]
+
+[lints]
+workspace = true

@@ -1,0 +1,63 @@
+# Background Rust check / clippy / nextest watcher for Zinc's dual workspaces.
+# Jobs run through `cargo gc` so debug/wasm artifacts self-compact using [gc] caps in ~/.cargo/config.toml.
+# Usage:
+#   bacon                  # default: gpui-rs workspace check (lib + bins)
+#   bacon clippy           # gpui-rs clippy
+#   bacon nextest          # gpui-rs cargo-nextest
+#   bacon wasm             # gpui-rs zn-gpui-web wasm32 check
+#   bacon core             # core/native workspace check
+#   bacon core-clippy      # core/native clippy
+#   bacon core-nextest     # core/native cargo-nextest
+#   bacon core-wasm        # core/native zn-core-wasm wasm32 check
+
+default_job = "check"
+env.CARGO_TERM_COLOR = "always"
+
+[jobs.check]
+command = ["cargo", "gc", "check", "--offline", "--manifest-path", "gpui-rs/Cargo.toml", "--workspace", "--color", "always"]
+watch = ["gpui-rs/crates", "gpui-rs/Cargo.toml", "core/native/crates"]
+need_stdout = false
+
+[jobs.clippy]
+command = ["cargo", "gc", "clippy", "--offline", "--manifest-path", "gpui-rs/Cargo.toml", "--workspace", "--lib", "--color", "always"]
+watch = ["gpui-rs/crates", "gpui-rs/Cargo.toml", "gpui-rs/clippy.toml", "core/native/crates"]
+need_stdout = false
+
+[jobs.nextest]
+command = ["cargo", "gc", "nextest", "run", "--offline", "--manifest-path", "gpui-rs/Cargo.toml", "--workspace", "--color", "always"]
+watch = ["gpui-rs/crates", "core/native/crates"]
+need_stdout = true
+
+[jobs.wasm]
+command = ["cargo", "gc", "check", "--offline", "--manifest-path", "gpui-rs/Cargo.toml", "-p", "zn-gpui-web", "--target", "wasm32-unknown-unknown", "--color", "always"]
+watch = ["gpui-rs/crates", "core/native/crates"]
+need_stdout = false
+
+[jobs.core]
+command = ["cargo", "gc", "check", "--offline", "--manifest-path", "core/native/Cargo.toml", "--workspace", "--target-dir", "core/native/target", "--color", "always"]
+watch = ["core/native/crates", "core/native/Cargo.toml"]
+need_stdout = false
+
+[jobs.core-clippy]
+command = ["cargo", "gc", "clippy", "--offline", "--manifest-path", "core/native/Cargo.toml", "--workspace", "--lib", "--target-dir", "core/native/target", "--color", "always"]
+watch = ["core/native/crates", "core/native/Cargo.toml", "core/native/clippy.toml"]
+need_stdout = false
+
+[jobs.core-nextest]
+command = ["cargo", "gc", "nextest", "run", "--offline", "--manifest-path", "core/native/Cargo.toml", "--workspace", "--target-dir", "core/native/target", "--color", "always"]
+watch = ["core/native/crates"]
+need_stdout = true
+
+[jobs.core-wasm]
+command = ["cargo", "gc", "check", "--offline", "--manifest-path", "core/native/Cargo.toml", "-p", "zn-core-wasm", "--target", "wasm32-unknown-unknown", "--target-dir", "core/native/target", "--color", "always"]
+watch = ["core/native/crates"]
+need_stdout = false
+
+[keybindings]
+c = "job:clippy"
+t = "job:nextest"
+w = "job:wasm"
+1 = "job:core"
+2 = "job:core-clippy"
+3 = "job:core-nextest"
+4 = "job:core-wasm"

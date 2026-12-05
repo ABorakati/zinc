@@ -301,11 +301,13 @@ pub fn compile_global_script_in(ctx: &Ctx<'_>, source: &str, name: &str) -> Resu
             (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
         )
     };
+    // SAFETY: `jsv` is a freshly created QuickJS value belonging to `ctx`.
     let val = unsafe { Value::from_raw(ctx.clone(), jsv) };
     if val.is_exception() {
         return Err(anyhow!("compile of {name} failed: {:?}", ctx.catch()));
     }
     let mut len: usize = 0;
+    // SAFETY: `raw` is a live JSContext, `len` is a valid writable pointer, and `val` is owned by `ctx`.
     let buf = unsafe {
         qjs::JS_WriteObject(
             raw,
@@ -320,7 +322,9 @@ pub fn compile_global_script_in(ctx: &Ctx<'_>, source: &str, name: &str) -> Resu
             ctx.catch()
         ));
     }
+    // SAFETY: `buf` is non-null and points to `len` initialized bytes allocated by `JS_WriteObject`.
     let out = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
+    // SAFETY: `buf` was allocated by QuickJS in `raw` via `JS_WriteObject` and is no longer referenced.
     unsafe { qjs::js_free(raw, buf as _) };
     Ok(out)
 }
@@ -359,14 +363,18 @@ pub fn eval_global_bytecode_split(
             qjs::JS_READ_OBJ_BYTECODE as i32,
         )
     };
+    // SAFETY: `obj` was returned by `JS_ReadObject` for `ctx`; inspecting its tag does not move it.
     if unsafe { qjs::JS_VALUE_GET_TAG(obj) } == qjs::JS_TAG_EXCEPTION {
+        // SAFETY: `obj` is an unowned exception value belonging to `ctx`; wrap to release it cleanly.
         let _ = unsafe { Value::from_raw(ctx.clone(), obj) };
         return Err(BytecodeEvalError::Rejected(anyhow!(
             "QuickJS rejected bytecode: {:?}",
             ctx.catch()
         )));
     }
+    // SAFETY: `obj` is a valid non-exception bytecode object owned by `raw`; `JS_EvalFunction` consumes it.
     let res = unsafe { qjs::JS_EvalFunction(raw, obj) };
+    // SAFETY: `res` is a freshly returned QuickJS value belonging to `ctx`.
     let val = unsafe { Value::from_raw(ctx.clone(), res) };
     if val.is_exception() {
         return Err(BytecodeEvalError::Threw(anyhow!("{:?}", ctx.catch())));
@@ -387,12 +395,15 @@ pub fn eval_global_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<()> {
             qjs::JS_READ_OBJ_BYTECODE as i32,
         )
     };
+    // SAFETY: `obj` was returned by `JS_ReadObject` for `ctx`; inspecting its tag does not move it.
     if unsafe { qjs::JS_VALUE_GET_TAG(obj) } == qjs::JS_TAG_EXCEPTION {
+        // SAFETY: `obj` is an unowned exception value belonging to `ctx`; wrap to release it cleanly.
         let _ = unsafe { Value::from_raw(ctx.clone(), obj) };
         return Err(anyhow!("QuickJS rejected bytecode: {:?}", ctx.catch()));
     }
-    // JS_EvalFunction consumes `obj`.
+    // SAFETY: `obj` is a valid non-exception bytecode object owned by `raw`; `JS_EvalFunction` consumes it.
     let res = unsafe { qjs::JS_EvalFunction(raw, obj) };
+    // SAFETY: `res` is a freshly returned QuickJS value belonging to `ctx`.
     let val = unsafe { Value::from_raw(ctx.clone(), res) };
     if val.is_exception() {
         return Err(anyhow!("evaluating bytecode failed: {:?}", ctx.catch()));

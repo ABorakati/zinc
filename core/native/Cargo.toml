@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zn-base",
+    "crates/zn-core-workspace-hack",
     "crates/zn-io",
     "crates/zn-bbt",
     "crates/zn-cite",
@@ -28,6 +29,17 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+
+[workspace.lints.cargo]
+# Workspace-hack crates exist solely for cargo-hakari feature unification and are never imported in Rust source.
+unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+# Safety & hygiene guardrails (adapted from ohmyrust / BeautifulRust).
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "warn"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

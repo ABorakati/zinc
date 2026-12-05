@@ -286,6 +286,7 @@ impl ReplaceOps for NativeReplaceOps {
                     fn access(pathname: *const std::ffi::c_char, mode: i32) -> i32;
                 }
                 const W_OK: i32 = 2;
+                // SAFETY: `c` is a valid NUL-terminated `CString` for the duration of the call.
                 return unsafe { access(c.as_ptr(), W_OK) } == 0;
             }
             false

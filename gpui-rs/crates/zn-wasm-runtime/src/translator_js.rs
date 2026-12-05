@@ -6976,6 +6976,7 @@ mod bytecode_tests {
     #[test]
     fn bytecode_outside_the_app_folder_needs_this_installs_tag() {
         let _serial = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by `COUNTER_TESTS`; no other test thread mutates `ZN_JS_CACHE_DIR`.
         unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
         let dir = temp("foreign");
         std::fs::write(dir.join("t.js"), TRANSLATOR).unwrap();
@@ -7041,6 +7042,7 @@ mod bytecode_tests {
     #[test]
     #[ignore]
     fn translator_run_timing() {
+        // SAFETY: ignored manual timing harness run standalone in a single test process.
         unsafe { std::env::set_var("ZN_JS_CACHE_DIR", "off") };
         let dir = temp("timing");
         std::fs::write(dir.join("t.js"), TRANSLATOR).unwrap();

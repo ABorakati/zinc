@@ -10,3 +10,7 @@ publish = false
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
+
+[lints]
+workspace = true

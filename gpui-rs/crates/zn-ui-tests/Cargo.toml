@@ -52,3 +52,6 @@ path = "tests/ui.rs"
 [[test]]
 name = "fuzz_rust"
 path = "tests/fuzz_rust.rs"
+
+[lints]
+workspace = true

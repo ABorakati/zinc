@@ -56,13 +56,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GTK, WebKitGTK, XKB, and Vulkan development libraries
+      - name: Install Linux GTK, WebKitGTK, XKB, Vulkan, and mold linker
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            clang \
+            mold \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libxkbcommon-dev \
@@ -72,16 +74,16 @@ jobs:
             libasound2-dev \
             libfontconfig1-dev \
             libssl-dev
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-      - name: Cache GPUI test dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up kache Rust build cache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
-          workspaces: gpui-rs
-          cache-bin: false
-          # Keep the local path crates too: the vendored GPUI in third_party/ is the heaviest
-          # crate, and rebuilding it on every run costs more than its share of the cache.
-          cache-workspace-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key-prefix: kache-gpui-test
+          max-size: 8GiB
+          pr-comment: false
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
@@ -130,14 +132,13 @@ jobs:
         shell: bash
         run: rustup target add wasm32-unknown-unknown
 
-      - name: Cache wasm32 check dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up kache Rust build cache (wasm32)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
-          workspaces: |
-            gpui-rs
-            core/native
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key-prefix: kache-wasm32
+          max-size: 6GiB
+          pr-comment: false
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check gpui-rs zn-gpui-web for wasm32-unknown-unknown
         shell: bash
@@ -179,13 +180,15 @@ jobs:
             exit 1
           fi
 
-      - name: Install Linux desktop packaging libraries
+      - name: Install Linux desktop packaging libraries and mold linker
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            clang \
+            mold \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libxkbcommon-dev \
@@ -196,17 +199,16 @@ jobs:
             libfontconfig1-dev \
             libssl-dev \
             file
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-      - name: Cache Cargo registry and release target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up kache Rust build cache (release packaging)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gpui-rs/target
-          key: cargo-gpui-rs-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
-          restore-keys: |
-            cargo-gpui-rs-pkg-${{ runner.os }}-${{ runner.arch }}-
+          cache-key-prefix: kache-gpui-pkg
+          max-size: 8GiB
+          pr-comment: false
+          save-cache: true
 
       # Lucide SVGs are checked into gpui-rs/assets/icons; fetch only citeproc_commonjs.js via curl+tar (zero Bun/Node required).
       - name: Stage static vendor assets (citeproc_commonjs.js; icons from gpui-rs/assets/icons)
@@ -230,16 +232,12 @@ jobs:
         working-directory: core
         run: bun install --frozen-lockfile
 
-      - name: Cache cargo-packager binary and core/native target (Windows)
+      - name: Cache cargo-packager binary (Windows)
         if: matrix.os == 'windows-latest'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/bin/cargo-packager*
-            core/native/target
-          key: cargo-packager-win-${{ runner.arch }}-${{ hashFiles('core/native/Cargo.lock', 'core/native/crates/**/Cargo.toml') }}
-          restore-keys: |
-            cargo-packager-win-${{ runner.arch }}-
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-bin-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Install cargo-packager (Windows)
         if: matrix.os == 'windows-latest'
@@ -313,13 +311,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux desktop packaging libraries
+      - name: Install Linux desktop packaging libraries and mold linker
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            clang \
+            mold \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libxkbcommon-dev \
@@ -330,19 +330,22 @@ jobs:
             libfontconfig1-dev \
             libssl-dev \
             file
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-      - name: Cache Cargo registry, cargo-packager binary, and release targets
+      - name: Cache cargo-packager binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/bin/cargo-packager*
-            ~/.cargo/registry
-            ~/.cargo/git
-            gpui-rs/target
-            core/native/target
-          key: cargo-packager-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/Cargo.lock', 'core/native/crates/**/Cargo.toml') }}
-          restore-keys: |
-            cargo-packager-${{ runner.os }}-${{ runner.arch }}-
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-bin-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Set up kache Rust build cache (cargo-packager)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        with:
+          cache-key-prefix: kache-gpui-packager
+          max-size: 8GiB
+          pr-comment: false
+          save-cache: true
 
       - name: Install cargo-packager
         shell: pwsh

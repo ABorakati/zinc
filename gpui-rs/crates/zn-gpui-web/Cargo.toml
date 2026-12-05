@@ -18,6 +18,7 @@ zn-gpui-app = { path = "../zn-gpui-app", default-features = false }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-theme = { path = "../zn-ui-theme", default-features = false }
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true
@@ -28,3 +29,6 @@ wasm-bindgen.workspace = true
 console_error_panic_hook.workspace = true
 web-sys.workspace = true
 js-sys.workspace = true
+
+[lints]
+workspace = true

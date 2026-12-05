@@ -11,6 +11,7 @@ zn-base = { path = "../zn-base" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
 serde.workspace = true
 serde_json.workspace = true
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }
@@ -20,3 +21,6 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["webgpu"] }
+
+[lints]
+workspace = true
