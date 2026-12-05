@@ -1330,10 +1330,14 @@ fn installer_filename(manifest: &UpdateManifest) -> String {
 /// Stream-download an update installer into `dest_dir`, enforcing HTTPS, platform matching,
 /// strict byte cap (`min(manifest.size, MAX_INSTALLER_BYTES)`), exact byte count, and SHA-256
 /// digest before renaming the file into its final verified path.
+///
+/// `on_progress(received, total)` is called once before the first byte and after every chunk;
+/// `total` is the size the signed feed declares, so the caller can show a percentage.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download_verified_update(
     manifest: &UpdateManifest,
     dest_dir: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, UpdateError> {
     let normalized = validate_manifest_shape(manifest)?;
     if let Some(expected_plat) = current_platform() {
@@ -1380,6 +1384,7 @@ pub fn download_verified_update(
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    on_progress(0, normalized.size);
 
     loop {
         let n = match reader.read(&mut buf) {
@@ -1408,6 +1413,7 @@ pub fn download_verified_update(
         }
         hasher.update(&buf[..n]);
         received += n as u64;
+        on_progress(received, normalized.size);
     }
 
     if let Err(e) = file.flush() {
@@ -1450,6 +1456,7 @@ pub fn download_verified_update(
 pub fn download_verified_update(
     _manifest: &UpdateManifest,
     _dest_dir: &Path,
+    _on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, UpdateError> {
     Err(UpdateError::Disabled(
         "Automatic updates are not available in browser WASM builds.".to_owned(),
@@ -1746,9 +1753,15 @@ mod tests {
             &format!("http://127.0.0.1:{port}/good.exe"),
             &good_payload,
         );
-        let saved = download_verified_update(&good_manifest, &dest)
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        let saved = download_verified_update(&good_manifest, &dest, &mut |r, t| seen.push((r, t)))
             .expect("valid download should verify");
         assert_eq!(fs::read(&saved).expect("read saved"), good_payload);
+        // Progress starts at 0, never goes back, and ends at the declared size.
+        let size = good_payload.len() as u64;
+        assert_eq!(seen.first(), Some(&(0, size)));
+        assert_eq!(seen.last(), Some(&(size, size)));
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress went backwards: {seen:?}");
 
         // 2. Hash mismatch is rejected and does not leave partial file behind
         let mut hash_manifest = sample_manifest(
@@ -1756,7 +1769,7 @@ mod tests {
             &vec![0x11u8; 4096],
         );
         hash_manifest.version = "0.2.1".to_owned();
-        let hash_err = download_verified_update(&hash_manifest, &dest).unwrap_err();
+        let hash_err = download_verified_update(&hash_manifest, &dest, &mut |_, _| {}).unwrap_err();
         assert!(matches!(hash_err, UpdateError::HashMismatch { .. }));
 
         // 3. Oversize stream (> declared manifest.size) aborts immediately with TooLarge
@@ -1765,7 +1778,7 @@ mod tests {
             &vec![0x77u8; 64 * 1024],
         );
         oversize_manifest.version = "0.2.2".to_owned();
-        let size_err = download_verified_update(&oversize_manifest, &dest).unwrap_err();
+        let size_err = download_verified_update(&oversize_manifest, &dest, &mut |_, _| {}).unwrap_err();
         assert!(matches!(size_err, UpdateError::TooLarge { .. }));
 
         // Ensure no lingering `.part` files remain after errors

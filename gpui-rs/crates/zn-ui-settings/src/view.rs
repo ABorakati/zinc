@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity,
     FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, px, rgb,
+    WeakEntity, Window, div, px, relative, rgb,
 };
 use zn_cite_runtime::{CiteRuntimeEngine, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview};
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,7 +183,12 @@ enum UpdateUiState {
     Checking,
     UpToDate,
     Available(zn_services::UpdateManifest),
-    Downloading(zn_services::UpdateManifest),
+    /// `received` of `total` bytes so far; `total` is the size the signed feed declares.
+    Downloading {
+        manifest: zn_services::UpdateManifest,
+        received: u64,
+        total: u64,
+    },
     Downloaded {
         version: String,
         path: PathBuf,
@@ -201,6 +206,32 @@ pub(crate) fn zinc_version_label() -> String {
         Some(stamp) => format!("Zinc {}", zn_services::updater::display_version(stamp)),
         None => "Zinc (development build)".to_owned(),
     }
+}
+
+/// "Downloading Zinc 0.3.2… 42% · 17.0 of 40.0 MB": the Updates row while an update downloads.
+fn download_label(version: &str, received: u64, total: u64) -> String {
+    if total == 0 {
+        return format!("Downloading Zinc {version}…");
+    }
+    let received = received.min(total);
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    format!(
+        "Downloading Zinc {version}… {}% · {:.1} of {:.1} MB",
+        received * 100 / total,
+        mb(received),
+        mb(total)
+    )
+}
+
+/// A thin bar under the Updates row that fills as the update downloads.
+fn download_bar(received: u64, total: u64, theme: &ThemeTokens) -> Div {
+    let fraction = if total == 0 { 0.0 } else { received.min(total) as f32 / total as f32 };
+    div()
+        .w(px(240.))
+        .h(px(4.))
+        .rounded_full()
+        .bg(with_alpha(theme.foreground, 0.12))
+        .child(div().h_full().rounded_full().bg(theme.primary).w(relative(fraction)))
 }
 
 pub(crate) fn friendly_update_error(raw: &str) -> String {
@@ -1762,7 +1793,7 @@ impl SettingsView {
     fn run_update_check(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
-            UpdateUiState::Checking | UpdateUiState::Downloading(_)
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
         ) {
             return;
         }
@@ -1894,11 +1925,15 @@ impl SettingsView {
         manifest: zn_services::UpdateManifest,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.update_state, UpdateUiState::Downloading(_)) {
+        if matches!(self.update_state, UpdateUiState::Downloading { .. }) {
             return;
         }
         let display_ver = zn_services::updater::display_version(&manifest.version);
-        self.update_state = UpdateUiState::Downloading(manifest.clone());
+        self.update_state = UpdateUiState::Downloading {
+            manifest: manifest.clone(),
+            received: 0,
+            total: manifest.size,
+        };
         cx.notify();
 
         // Linux must download next to the AppImage so the swap is one atomic rename.
@@ -1907,9 +1942,37 @@ impl SettingsView {
         #[cfg(target_arch = "wasm32")]
         let dest_dir = zn_services::updater::default_updates_dir();
         let manifest_for_install = manifest.clone();
+        // The download thread counts bytes; the view reads the count a few times a second.
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let received_bg = received.clone();
         let bg = cx.background_executor().spawn(async move {
-            zn_services::updater::download_verified_update(&manifest, &dest_dir)
+            zn_services::updater::download_verified_update(&manifest, &dest_dir, &mut |r, _| {
+                received_bg.store(r, std::sync::atomic::Ordering::Relaxed);
+            })
         });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let still_downloading = this.update(cx, |view, cx| match &mut view.update_state {
+                    UpdateUiState::Downloading { received: shown, .. } => {
+                        let now = received.load(std::sync::atomic::Ordering::Relaxed);
+                        if *shown != now {
+                            *shown = now;
+                            cx.notify();
+                        }
+                        true
+                    }
+                    _ => false,
+                });
+                if !matches!(still_downloading, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
@@ -4223,12 +4286,11 @@ impl SettingsView {
                             zn_services::updater::display_version(&m.version)
                         )
                     }
-                    UpdateUiState::Downloading(m) => {
-                        format!(
-                            "Downloading Zinc {}…",
-                            zn_services::updater::display_version(&m.version)
-                        )
-                    }
+                    UpdateUiState::Downloading { manifest: m, received, total } => download_label(
+                        &zn_services::updater::display_version(&m.version),
+                        *received,
+                        *total,
+                    ),
                     UpdateUiState::Downloaded { version, .. } => {
                         format!("Zinc {version} downloaded and ready to install.")
                     }
@@ -4477,10 +4539,11 @@ impl SettingsView {
                             BadgeTone::Primary,
                             "Checking…",
                         ),
-                        UpdateUiState::Downloading(m) => (
-                            format!(
-                                "Downloading Zinc {}…",
-                                zn_services::updater::display_version(&m.version)
+                        UpdateUiState::Downloading { manifest: m, received, total } => (
+                            download_label(
+                                &zn_services::updater::display_version(&m.version),
+                                *received,
+                                *total,
                             ),
                             BadgeTone::Primary,
                             "Downloading…",
@@ -4499,12 +4562,26 @@ impl SettingsView {
                             "Check for Updates",
                         ),
                     };
+                    let progress = match &self.update_state {
+                        UpdateUiState::Downloading { received, total, .. } => {
+                            Some(download_bar(*received, *total, theme))
+                        }
+                        _ => None,
+                    };
                     let ctrl = div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(status_badge(badge_text, badge_tone, theme))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(6.))
+                                .child(status_badge(badge_text, badge_tone, theme))
+                                .children(progress),
+                        )
                         .child(
                             button(
                                 "settings-updates-check",
@@ -8352,6 +8429,24 @@ fn extract_csl_category(xml: &str) -> String {
 mod tests {
     use super::*;
     use crate::sections::{ALL_SHORTCUTS, matching_settings_for_section, matching_shortcuts};
+
+    #[test]
+    fn download_label_shows_percent_and_megabytes() {
+        assert_eq!(download_label("0.3.2", 0, 0), "Downloading Zinc 0.3.2…");
+        assert_eq!(
+            download_label("0.3.2", 0, 40 * 1_048_576),
+            "Downloading Zinc 0.3.2… 0% · 0.0 of 40.0 MB"
+        );
+        assert_eq!(
+            download_label("0.3.2", 17 * 1_048_576, 40 * 1_048_576),
+            "Downloading Zinc 0.3.2… 42% · 17.0 of 40.0 MB"
+        );
+        // A server that sends more than the feed said never shows past 100%.
+        assert_eq!(
+            download_label("0.3.2", 50 * 1_048_576, 40 * 1_048_576),
+            "Downloading Zinc 0.3.2… 100% · 40.0 of 40.0 MB"
+        );
+    }
 
     #[test]
     fn settings_sections_include_updates_shortcuts_and_advanced() {
