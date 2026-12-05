@@ -8,18 +8,25 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{
-    App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
-    prelude::*, px, size,
+    App, Focusable, TitlebarOptions, Window, WindowDecorations, WindowOptions, prelude::*, px,
+    size,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native};
+use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native, window_frame};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_ui_state::{ActiveDialog, AppState, ToastKind, ViewMode};
+use zn_ui_state::{
+    ActiveDialog, AppState, ToastKind, ViewMode,
+    window_frame::{LaunchRequest, window_frame_disabled},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
     register_hot_reload_handler, telemetry,
 };
+
+/// Smallest size the main window can be resized to.
+#[cfg(not(target_arch = "wasm32"))]
+const WINDOW_MIN_SIZE: (f32, f32) = (800.0, 540.0);
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LaunchArgs {
@@ -329,28 +336,48 @@ fn main() {
                 _ => {}
             }
 
-            let (win_w, win_h) = if let Some(display) = cx.primary_display() {
-                let db = display.bounds();
-                let max_w = (f32::from(db.size.width) - 48.0).max(960.0);
-                let max_h = (f32::from(db.size.height) - 96.0).max(640.0);
-                let w = launch.width.unwrap_or_else(|| 1320.0_f32.min(max_w));
-                let h = launch.height.unwrap_or_else(|| 804.0_f32.min(max_h));
-                (w, h)
+            // Reopen where the window was last time, unless this is the demo library or an
+            // automated run (`ZN_AUTOMATION`). Explicit `--width` / `--height` win over the
+            // saved size, and such a one-off size is not remembered.
+            let remember_frame = !window_frame_disabled(
+                launch.demo,
+                std::env::var("ZN_AUTOMATION").ok().as_deref(),
+            );
+            let size_overridden = launch.width.is_some() || launch.height.is_some();
+            let saved_frame = if remember_frame {
+                app_state.read(cx).window_frame.clone()
             } else {
-                (
-                    launch.width.unwrap_or(1280.0),
-                    launch.height.unwrap_or(780.0),
-                )
+                None
             };
+            let (window_bounds, display_id, plan) = window_frame::initial_window_bounds(
+                saved_frame.as_ref(),
+                LaunchRequest {
+                    width: launch.width,
+                    height: launch.height,
+                    min_size: WINDOW_MIN_SIZE,
+                    can_position: window_frame::can_position_windows(cx),
+                },
+                cx,
+            );
+            let (win_w, win_h) = {
+                let b = window_bounds.get_bounds();
+                (f32::from(b.size.width), f32::from(b.size.height))
+            };
+            if plan.restored {
+                telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
+            }
 
-            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let window = cx
                 .open_window(
                     WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_bounds: Some(window_bounds),
+                        display_id,
                         titlebar: Some(build_titlebar_options()),
                         app_id: Some("org.zinc.app".to_owned()),
-                        window_min_size: Some(size(px(800.0), px(540.0))),
+                        window_min_size: Some(size(
+                            px(WINDOW_MIN_SIZE.0),
+                            px(WINDOW_MIN_SIZE.1),
+                        )),
                         window_decorations: Some(WindowDecorations::Server),
                         tabbing_identifier: Some("org.zinc.app.main".to_owned()),
                         focus: true,
@@ -360,6 +387,14 @@ fn main() {
                     |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
                 )
                 .expect("failed to open Zinc GPUI window");
+            // The window's one "should close" handler also saves the window's frame, so the
+            // frame tracker hands its closing step to the note-saving handler below.
+            let save_frame_on_close: Box<dyn Fn(&mut Window, &mut App)> =
+                if remember_frame && !size_overridden {
+                    window_frame::track_window_frame(&window, app_state.clone(), cx)
+                } else {
+                    Box::new(|_, _| {})
+                };
 
             // The "System" theme follows the operating system's light or dark setting, now and
             // whenever it changes while Zinc is open.
@@ -380,7 +415,12 @@ fn main() {
             // covered by the item pane itself).
             let _ = window.update(cx, |view, window, cx| {
                 let pane = view.item_pane().downgrade();
-                zn_ui_itempane::ItemPaneView::save_note_edits_before_window_closes(pane, window, cx);
+                zn_ui_itempane::ItemPaneView::save_note_edits_before_window_closes_then(
+                    pane,
+                    window,
+                    cx,
+                    save_frame_on_close,
+                );
             });
 
             // Wire live `subsecond` hot-reload handler via an atomic generation counter

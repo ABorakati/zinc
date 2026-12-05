@@ -430,8 +430,20 @@ impl ItemPaneView {
     /// Save pending note edits when `window` is about to close. This sets the window's one
     /// "should close" handler, so call it once, where the window is opened.
     pub fn save_note_edits_before_window_closes(pane: WeakEntity<Self>, window: &Window, cx: &gpui::App) {
-        window.on_window_should_close(cx, move |_window, cx| {
+        Self::save_note_edits_before_window_closes_then(pane, window, cx, |_, _| {});
+    }
+
+    /// Like `save_note_edits_before_window_closes`, and then runs `then`, for other work the
+    /// window's single "should close" handler has to do (saving the window's position).
+    pub fn save_note_edits_before_window_closes_then(
+        pane: WeakEntity<Self>,
+        window: &Window,
+        cx: &gpui::App,
+        then: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    ) {
+        window.on_window_should_close(cx, move |window, cx| {
             let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+            then(window, cx);
             true
         });
     }
