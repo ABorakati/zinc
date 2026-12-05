@@ -79,6 +79,10 @@ impl AppState {
                 Err(_) => self.bbt.backfill_done = true,
             }
         }
+        match bbt_service::auto_pin_due(&*self.db) {
+            Ok(n) => keys_changed |= n > 0,
+            Err(err) => eprintln!("Warning: could not automatically pin citation keys: {err}"),
+        }
         if keys_changed {
             self.services.acknowledge_db_self_write();
             if self.visible_columns.iter().any(|c| c == "citationKey") || self.show_card_citekey {

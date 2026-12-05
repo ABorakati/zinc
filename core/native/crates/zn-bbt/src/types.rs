@@ -133,6 +133,8 @@ pub struct BbtSettings {
     pub cite_command: String,
     /// Seconds to wait after the last change before an "on change" auto-export rewrites its file.
     pub auto_export_delay: f64,
+    /// Seconds of quiet before a generated citation key is pinned; zero disables it.
+    pub auto_pin_delay: f64,
     /// Seconds of quiet before an "on idle" auto-export rewrites its file.
     pub auto_export_idle: f64,
 }
@@ -155,6 +157,7 @@ impl Default for BbtSettings {
             quick_copy: QuickCopyFormat::Latex,
             cite_command: "cite".to_owned(),
             auto_export_delay: 5.0,
+            auto_pin_delay: 0.0,
             auto_export_idle: 30.0,
         }
     }

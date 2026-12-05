@@ -169,6 +169,30 @@ pub fn flush_keys(db: &dyn SqlBackend) -> CoreResult<usize> {
     flush_dirty(db)
 }
 
+/// Pin generated keys after their items have remained unchanged for the configured delay.
+pub fn auto_pin_due(db: &dyn SqlBackend) -> CoreResult<usize> {
+    let delay = get_bbt_settings(db)?.auto_pin_delay;
+    if delay <= 0.0 {
+        return Ok(0);
+    }
+    let rows = db.query_rows(
+        &format!("SELECT i.key FROM items i JOIN bbt_keys k ON k.item_key = i.key
+             JOIN libraries l ON l.id = i.library_id
+             WHERE {REGULAR_ITEM_FILTER} AND i.deleted = 0 AND k.pinned = 0
+             AND (l.id = 1 OR l.editable = 1) AND (julianday('now') - julianday(i.date_modified)) * 86400.0 >= ?"),
+        &[SqlValue::Real(delay)],
+    )?;
+    let keys: Vec<String> = rows.iter().filter_map(|r| r.get_str("key").map(str::to_owned)).collect();
+    let mut pinned = 0;
+    for key in keys {
+        if key_info(db, &key)?.is_some_and(|info| !info.pinned) {
+            pin_key(db, &key, None)?;
+            pinned += 1;
+        }
+    }
+    Ok(pinned)
+}
+
 /// Result of one [`backfill_keys_step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillStep {
@@ -384,7 +408,7 @@ pub fn set_bbt_settings(db: &dyn SqlBackend, patch: &Map<String, Value>) -> Core
             {
                 return Err(CoreError::http(400, "unknown quick copy format"));
             }
-            if (k == "autoExportDelay" || k == "autoExportIdle")
+            if (k == "autoExportDelay" || k == "autoExportIdle" || k == "autoPinDelay")
                 && !v.as_f64().is_some_and(|n| (0.0..=86400.0).contains(&n))
             {
                 return Err(CoreError::http(400, format!("{k} must be 0-86400 seconds")));

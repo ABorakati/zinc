@@ -642,6 +642,9 @@ fn backfill_generates_keys_for_items_that_never_had_one() {
 #[test]
 fn settings_round_trip_and_validation() {
     let db = library();
+    assert_eq!(settings_of(&db).auto_pin_delay, 0.0);
+    assert_eq!(settings(&db, json!({ "autoPinDelay": 600 })).auto_pin_delay, 600.0);
+    assert_eq!(settings_of(&db).auto_pin_delay, 600.0);
     assert_eq!(
         settings_of(&db).citekey_format,
         "auth.lower + shorttitle(3,3) + year"
@@ -668,11 +671,35 @@ fn settings_round_trip_and_validation() {
     reject(json!({ "citekeyFold": "yes" }), "citekeyFold");
     reject(json!({ "quickCopy": "wrongformat" }), "quick copy");
     reject(json!({ "autoExportDelay": -1 }), "autoExportDelay");
+    reject(json!({ "autoPinDelay": -1 }), "autoPinDelay");
+    reject(json!({ "autoPinDelay": 86401 }), "autoPinDelay");
     assert_eq!(
         settings_of(&db).quick_copy,
         QuickCopyFormat::Pandoc,
         "a rejected patch stores nothing"
     );
+}
+
+#[test]
+fn auto_pin_waits_for_quiet_items_and_preserves_existing_pins() {
+    let db = library();
+    let old = add(&db, paper("Old"));
+    let fresh = add(&db, paper("Fresh"));
+    let pinned = add(&db, paper("Pinned"));
+    pin_key(&db, &pinned, Some("fixedKey")).expect("pin");
+    flush_keys(&db).expect("generate keys");
+    db.execute(
+        "UPDATE items SET date_modified = '2020-01-01T00:00:00Z' WHERE key IN (?, ?)",
+        &[SqlValue::Text(old.clone()), SqlValue::Text(pinned.clone())],
+    ).expect("age items");
+    assert_eq!(auto_pin_due(&db).expect("disabled"), 0);
+    assert!(!key_info(&db, &old).unwrap().unwrap().pinned);
+    settings(&db, json!({ "autoPinDelay": 600 }));
+    assert_eq!(auto_pin_due(&db).expect("pin due"), 1);
+    assert!(key_info(&db, &old).unwrap().unwrap().pinned);
+    assert!(!key_info(&db, &fresh).unwrap().unwrap().pinned);
+    key_is(&db, &pinned, "fixedKey", true);
+    assert_eq!(auto_pin_due(&db).expect("already pinned"), 0);
 }
 
 // ---------------------------------------------------------------- /api/bbt over handle_bbt_api
