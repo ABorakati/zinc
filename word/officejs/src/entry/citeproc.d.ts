@@ -1,5 +1,5 @@
-// Ambient types for citeproc when word/officejs typechecks word/sidebar -> core/src/cite/docformat.ts
-// (mirrors core/src/cite/citeproc.d.ts; tsconfig.json cannot be edited from the packaging part).
+// Ambient types for citeproc when word/officejs typechecks word/sidebar -> word/shared/src/cite/docformat.ts
+// (mirrors word/shared/src/cite/citeproc.d.ts; tsconfig.json cannot be edited from the packaging part).
 declare module "citeproc" {
 	interface Sys {
 		retrieveLocale(lang: string): string | false;

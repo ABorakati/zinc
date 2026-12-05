@@ -1,7 +1,13 @@
+pub mod duplicates_merge_pane;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod export_full_dialog;
+mod advanced_search;
+pub mod first_run;
 pub mod overlays;
 pub mod sidebar;
 pub mod top_bar;
 
+pub use duplicates_merge_pane::DuplicatesMergePane;
 pub use overlays::OverlayHostView;
 pub use sidebar::SidebarView;
 pub use top_bar::TopBarView;

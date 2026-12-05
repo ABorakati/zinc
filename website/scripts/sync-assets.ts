@@ -1,6 +1,6 @@
 // Copies what the site shows from outside website/ into public/ (run by the docs:* scripts before dev and build).
 //   docs/screenshots/**  -> public/screenshots/**   (generated copy, git-ignored)
-//   the app icon         -> public/icon.svg, icon.png (gpui-rs/assets, else gpui-ui/assets or app/assets)
+//   the app icon         -> public/icon.svg, icon.png (gpui-rs/assets, else app/assets)
 //   the Word sidebar     -> public/word-demo/**      (live demo build, generated, git-ignored)
 //   the browser app demo -> public/app-demo/**       (pure-Rust gpui-rs WASM build, generated, git-ignored)
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ rmSync(out, { recursive: true, force: true });
 if (existsSync(shots)) cpSync(shots, out, { recursive: true });
 else mkdirSync(out, { recursive: true });
 
-for (const dir of [join(repo, "gpui-rs", "assets"), join(repo, "gpui-ui", "assets"), join(repo, "app", "assets")]) {
+for (const dir of [join(repo, "gpui-rs", "assets"), join(repo, "app", "assets")]) {
 	let copied = false;
 	for (const f of ["icon.svg", "icon.png"]) {
 		if (existsSync(join(dir, f))) {
@@ -33,25 +33,12 @@ for (const dir of [join(repo, "gpui-rs", "assets"), join(repo, "gpui-ui", "asset
 	const demo = join(site, "public", "word-demo");
 	rmSync(demo, { recursive: true, force: true });
 	mkdirSync(demo, { recursive: true });
-	const nativeBrowserStub: import("bun").BunPlugin = {
-		name: "word-demo-native-stub",
-		setup(b) {
-			b.onResolve({ filter: /[/\\]native(\.ts)?$/ }, (a) =>
-				a.importer.replaceAll("\\", "/").includes("/core/src/") ? { path: a.path, namespace: "native-stub" } : undefined,
-			);
-			b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({
-				contents: "export const nativeSlice = () => null; export const parseNativeHttpError = () => null;",
-				loader: "js",
-			}));
-		},
-	};
 	const r = await Bun.build({
 		entrypoints: [join(side, "src", "demo.ts")],
 		outdir: demo,
 		target: "browser",
 		format: "esm",
 		minify: true,
-		plugins: [nativeBrowserStub],
 	});
 	if (!r.success) {
 		for (const l of r.logs) console.error(l);

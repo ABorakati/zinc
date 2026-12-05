@@ -104,6 +104,7 @@ impl Log for ZincLogger {
                     sink.write_line(&line);
                 }
             }
+            crate::daily_log::log_record(record.level(), record.target(), &safe_msg);
         }
         if record.level() <= self.stderr_level {
             eprintln!("[{} {}] {safe_msg}", record.level(), record.target());
@@ -200,6 +201,7 @@ pub fn init_logging() -> Option<PreviousCrash> {
 
     if log::set_logger(logger).is_ok() {
         log::set_max_level(max_level);
+        crate::daily_log::init_global(dir.clone());
         install_panic_hook(dir);
         log::info!(
             target: "zinc::boot",
@@ -404,7 +406,8 @@ pub fn redact_sensitive(input: &str) -> String {
         }
     }
 
-    out
+    // Then the wider pass the daily log uses (assigned secrets, key-like strings, note fields).
+    crate::daily_log::redact(&out)
 }
 
 fn detect_and_mark_running(dir: &Path) -> Option<PreviousCrash> {
@@ -484,6 +487,11 @@ fn install_panic_hook(dir: PathBuf) {
                 }
             }
         }
+        crate::daily_log::log_message(
+            "fatal",
+            "core",
+            &format!("panic on thread {thread_name} at {location}: {payload}"),
+        );
         prev_hook(info);
     }));
 }

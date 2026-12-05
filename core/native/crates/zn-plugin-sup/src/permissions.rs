@@ -101,12 +101,8 @@ pub fn capability_tier(id: &str) -> Option<RiskTier> {
 /// Lower case, no outer brackets, no trailing dots.
 pub fn normalize_host(host: &str) -> String {
     let trimmed = host.trim().to_ascii_lowercase();
-    let stripped = trimmed
-        .strip_prefix('[')
-        .unwrap_or(&trimmed);
-    let stripped = stripped
-        .strip_suffix(']')
-        .unwrap_or(stripped);
+    let stripped = trimmed.strip_prefix('[').unwrap_or(&trimmed);
+    let stripped = stripped.strip_suffix(']').unwrap_or(stripped);
     stripped.trim_end_matches('.').to_string()
 }
 
@@ -466,10 +462,7 @@ pub fn parse_host_entry(entry: &str) -> CoreResult<ParsedHostEntry> {
 
     let (host_raw, port) = match rest.split_once(':') {
         Some((h, p_str)) => {
-            if p_str.is_empty()
-                || p_str.len() > 5
-                || !p_str.bytes().all(|b| b.is_ascii_digit())
-            {
+            if p_str.is_empty() || p_str.len() > 5 || !p_str.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(bad());
             }
             let p: u32 = p_str.parse().map_err(|_| bad())?;
@@ -539,10 +532,25 @@ fn is_public_suffix_like(host: &str) -> bool {
                 "mil", "sch", "ltd", "plc",
             ];
             const MULTI_TENANT: &[&str] = &[
-                "github.io", "gitlab.io", "herokuapp.com", "appspot.com", "pages.dev",
-                "workers.dev", "netlify.app", "vercel.app", "web.app", "firebaseapp.com",
-                "blogspot.com", "cloudfront.net", "azurewebsites.net", "amazonaws.com",
-                "s3.amazonaws.com", "onrender.com", "fly.dev", "glitch.me", "repl.co",
+                "github.io",
+                "gitlab.io",
+                "herokuapp.com",
+                "appspot.com",
+                "pages.dev",
+                "workers.dev",
+                "netlify.app",
+                "vercel.app",
+                "web.app",
+                "firebaseapp.com",
+                "blogspot.com",
+                "cloudfront.net",
+                "azurewebsites.net",
+                "amazonaws.com",
+                "s3.amazonaws.com",
+                "onrender.com",
+                "fly.dev",
+                "glitch.me",
+                "repl.co",
             ];
             (tld.len() == 2 && SLDS.contains(sld)) || MULTI_TENANT.contains(&host)
         }
@@ -591,9 +599,7 @@ fn parse_http_url(input: &str) -> Option<ParsedHttpUrl> {
         return None;
     };
 
-    let authority_end = rest
-        .find(['/', '?', '#', '\\'])
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() {
         return None;
@@ -633,7 +639,16 @@ fn parse_http_url(input: &str) -> Option<ParsedHttpUrl> {
             || raw_host.bytes().any(|b| {
                 matches!(
                     b,
-                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']'
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'/'
+                        | b'\\'
+                        | b'?'
+                        | b'#'
+                        | b'@'
+                        | b'['
+                        | b']'
                         | b'%'
                 )
             })
@@ -871,11 +886,7 @@ pub fn evaluate_permission_check(granted: &[String], required: &str) -> bool {
 }
 
 /// Computes `permissions.check` state for one permission ID (`granted | denied | optional | undeclared`).
-pub fn permission_state(
-    m: &PluginManifest,
-    grants: &Grants,
-    permission: &str,
-) -> PermissionState {
+pub fn permission_state(m: &PluginManifest, grants: &Grants, permission: &str) -> PermissionState {
     let d = declared_permissions(m);
     if permission == "net.hosts" {
         if !grants.net_hosts.is_empty() {
@@ -1106,7 +1117,9 @@ pub struct ApprovalDiff {
     pub groups: Vec<PromptGroup>,
 }
 
-fn diff_install_permissions_with_seen(
+/// Computes the install/upgrade permission diff, counting the ids the user was already shown
+/// (`seen`, from `grants.json`) so an update only asks about what it really added.
+pub fn diff_install_permissions_with_seen(
     prev_manifest: Option<&PluginManifest>,
     next_manifest: &PluginManifest,
     seen_override: Option<&[String]>,
@@ -1180,17 +1193,15 @@ fn diff_install_permissions_with_seen(
         .cloned()
         .collect();
 
-    let mut required = Vec::with_capacity(
-        added_required_capabilities.len() + added_required_net_hosts.len(),
-    );
+    let mut required =
+        Vec::with_capacity(added_required_capabilities.len() + added_required_net_hosts.len());
     required.extend(added_required_capabilities.iter().cloned());
     for h in &added_required_net_hosts {
         required.push(format!("{NET_PREFIX}{h}"));
     }
 
-    let mut optional = Vec::with_capacity(
-        added_optional_capabilities.len() + added_optional_net_hosts.len(),
-    );
+    let mut optional =
+        Vec::with_capacity(added_optional_capabilities.len() + added_optional_net_hosts.len());
     optional.extend(added_optional_capabilities.iter().cloned());
     for h in &added_optional_net_hosts {
         optional.push(format!("{NET_PREFIX}{h}"));
@@ -1375,16 +1386,37 @@ mod tests {
     #[test]
     fn net_host_glob_and_security_edge_cases() {
         // Wildcard subdomains & suffix spoofing
-        assert!(host_pattern_matches("*.example.org", "https://api.example.org/v1"));
-        assert!(host_pattern_matches("*.example.org", "https://a.b.example.org/v1"));
-        assert!(!host_pattern_matches("*.example.org", "https://example.org/v1"));
-        assert!(!host_pattern_matches("*.example.org", "https://evil-example.org/v1"));
-        assert!(!host_pattern_matches("*.example.org", "http://api.example.org/v1"));
-        assert!(!host_pattern_matches("*.example.org", "https://api.example.org:8443/v1"));
+        assert!(host_pattern_matches(
+            "*.example.org",
+            "https://api.example.org/v1"
+        ));
+        assert!(host_pattern_matches(
+            "*.example.org",
+            "https://a.b.example.org/v1"
+        ));
+        assert!(!host_pattern_matches(
+            "*.example.org",
+            "https://example.org/v1"
+        ));
+        assert!(!host_pattern_matches(
+            "*.example.org",
+            "https://evil-example.org/v1"
+        ));
+        assert!(!host_pattern_matches(
+            "*.example.org",
+            "http://api.example.org/v1"
+        ));
+        assert!(!host_pattern_matches(
+            "*.example.org",
+            "https://api.example.org:8443/v1"
+        ));
 
         // Wildcard never matches IP literals or private suffixes
         assert!(!host_pattern_matches("*.0.0.1", "https://127.0.0.1/"));
-        assert!(!host_pattern_matches("http://*.0.0.1:8080", "http://127.0.0.1:8080/"));
+        assert!(!host_pattern_matches(
+            "http://*.0.0.1:8080",
+            "http://127.0.0.1:8080/"
+        ));
         assert!(!host_pattern_matches("*.8.8", "https://8.8.8.8/"));
         assert!(!host_pattern_matches("*.localhost", "https://a.localhost/"));
         assert!(!host_pattern_matches("*.local", "https://a.local/"));
@@ -1403,17 +1435,44 @@ mod tests {
         assert!(!host_pattern_matches("*", "ftp://example.com/"));
 
         // Exact private hosts require matching scheme, host, and port
-        assert!(host_pattern_matches("http://localhost:11434", "http://localhost:11434/api"));
-        assert!(host_pattern_matches("http://localhost:11434", "http://localhost.:11434/api"));
-        assert!(!host_pattern_matches("http://localhost:11434", "http://localhost:11435/api"));
-        assert!(!host_pattern_matches("http://localhost:11434", "https://localhost:11434/api"));
-        assert!(!host_pattern_matches("http://localhost:11434", "http://127.0.0.1:11434/api"));
-        assert!(host_pattern_matches("http://127.0.0.1", "http://127.0.0.1:80/"));
-        assert!(!host_pattern_matches("http://127.0.0.1", "http://127.0.0.1:8080/"));
+        assert!(host_pattern_matches(
+            "http://localhost:11434",
+            "http://localhost:11434/api"
+        ));
+        assert!(host_pattern_matches(
+            "http://localhost:11434",
+            "http://localhost.:11434/api"
+        ));
+        assert!(!host_pattern_matches(
+            "http://localhost:11434",
+            "http://localhost:11435/api"
+        ));
+        assert!(!host_pattern_matches(
+            "http://localhost:11434",
+            "https://localhost:11434/api"
+        ));
+        assert!(!host_pattern_matches(
+            "http://localhost:11434",
+            "http://127.0.0.1:11434/api"
+        ));
+        assert!(host_pattern_matches(
+            "http://127.0.0.1",
+            "http://127.0.0.1:80/"
+        ));
+        assert!(!host_pattern_matches(
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/"
+        ));
 
         // Userinfo and backslash spoofing rejected
-        assert!(!host_pattern_matches("example.org", "https://example.org@evil.org/"));
-        assert!(!host_pattern_matches("example.org", "https://evil.org\\@example.org/"));
+        assert!(!host_pattern_matches(
+            "example.org",
+            "https://example.org@evil.org/"
+        ));
+        assert!(!host_pattern_matches(
+            "example.org",
+            "https://evil.org\\@example.org/"
+        ));
 
         // WHATWG numeric IP canonicalization in exact rules
         assert_eq!(net_host_tier("http://0x7f.1:8080").unwrap(), RiskTier::High);
@@ -1421,13 +1480,23 @@ mod tests {
         assert_eq!(net_host_tier("*.0.0.1").unwrap(), RiskTier::High);
         assert_eq!(net_host_tier("*").unwrap(), RiskTier::High);
         assert_eq!(net_host_tier("*.crossref.org").unwrap(), RiskTier::Medium);
-        assert_eq!(net_host_tier("https://api.openalex.org").unwrap(), RiskTier::Medium);
-        assert_eq!(permission_tier("net.hosts:*.crossref.org"), Some(RiskTier::Medium));
+        assert_eq!(
+            net_host_tier("https://api.openalex.org").unwrap(),
+            RiskTier::Medium
+        );
+        assert_eq!(
+            permission_tier("net.hosts:*.crossref.org"),
+            Some(RiskTier::Medium)
+        );
         assert_eq!(permission_tier("net.hosts:*"), Some(RiskTier::High));
 
         // Coarse JSON check
-        assert!(check_net_host_allowed(r#"["*.example.org"]"#, "https://sub.example.org/a").unwrap());
-        assert!(!check_net_host_allowed(r#"["*.example.org"]"#, "https://evil-example.org/a").unwrap());
+        assert!(
+            check_net_host_allowed(r#"["*.example.org"]"#, "https://sub.example.org/a").unwrap()
+        );
+        assert!(
+            !check_net_host_allowed(r#"["*.example.org"]"#, "https://evil-example.org/a").unwrap()
+        );
     }
 
     #[test]
@@ -1439,10 +1508,19 @@ mod tests {
         ];
         assert!(evaluate_permission_check(&granted, "library.read"));
         assert!(!evaluate_permission_check(&granted, "library.write"));
-        assert!(!evaluate_permission_check(&granted, "not.a.real.capability"));
+        assert!(!evaluate_permission_check(
+            &granted,
+            "not.a.real.capability"
+        ));
         assert!(evaluate_permission_check(&granted, "net.hosts"));
-        assert!(evaluate_permission_check(&granted, "net.hosts:https://api.example.org"));
-        assert!(!evaluate_permission_check(&granted, "net.hosts:https://other.org"));
+        assert!(evaluate_permission_check(
+            &granted,
+            "net.hosts:https://api.example.org"
+        ));
+        assert!(!evaluate_permission_check(
+            &granted,
+            "net.hosts:https://other.org"
+        ));
     }
 
     #[test]
@@ -1475,14 +1553,23 @@ mod tests {
         assert_eq!(first.previous_version, None);
         assert!(first.needs_approval);
         assert_eq!(first.added_required_capabilities, vec!["library.read"]);
-        assert_eq!(first.added_required_net_hosts, vec!["https://api.example.org"]);
+        assert_eq!(
+            first.added_required_net_hosts,
+            vec!["https://api.example.org"]
+        );
         assert_eq!(first.added_optional_capabilities, vec!["shell.reveal"]);
         assert_eq!(first.groups.len(), 2);
         assert_eq!(first.groups[0].tier, RiskTier::Low);
         assert_eq!(first.groups[0].items.len(), 2);
         assert_eq!(first.groups[1].tier, RiskTier::Medium);
-        assert_eq!(first.groups[1].items[0].id, "net.hosts:https://api.example.org");
-        assert_eq!(first.groups[1].items[0].reason.as_deref(), Some("Fetches metadata"));
+        assert_eq!(
+            first.groups[1].items[0].id,
+            "net.hosts:https://api.example.org"
+        );
+        assert_eq!(
+            first.groups[1].items[0].reason.as_deref(),
+            Some("Fetches metadata")
+        );
 
         // Upgrade adding a high-risk cap + wildcard net host, dropping optional shell.reveal
         let v2 = PluginManifest {
@@ -1556,17 +1643,34 @@ mod tests {
     fn semver_compare_parity() {
         assert_eq!(semver_compare("1.2.0", "1.10.0"), Ordering::Less);
         assert_eq!(semver_compare("2.0.0", "2.0"), Ordering::Equal);
-        assert_eq!(semver_compare("1.0.0-beta.2", "1.0.0-beta.10"), Ordering::Less);
+        assert_eq!(
+            semver_compare("1.0.0-beta.2", "1.0.0-beta.10"),
+            Ordering::Less
+        );
         assert_eq!(semver_compare("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
         assert_eq!(semver_compare("1.0.0+build5", "1.0.0"), Ordering::Equal);
     }
 
     #[test]
     fn dotless_and_intranet_suffix_hosts_are_private() {
-        for h in ["intranet", "fileserver", "nas.lan", "x.home.arpa", "a.corp", "a.intranet", "a.localdomain"] {
+        for h in [
+            "intranet",
+            "fileserver",
+            "nas.lan",
+            "x.home.arpa",
+            "a.corp",
+            "a.intranet",
+            "a.localdomain",
+        ] {
             assert!(is_private_host(h), "{h}");
         }
-        for h in ["192.0.2.1", "198.51.100.7", "203.0.113.9", "100.64.0.1", "0.1.2.3"] {
+        for h in [
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "100.64.0.1",
+            "0.1.2.3",
+        ] {
             assert!(is_private_host(h), "{h}");
         }
         assert!(!is_private_host("example.com"));
@@ -1578,6 +1682,9 @@ mod tests {
             assert_eq!(net_host_tier(e).unwrap(), RiskTier::High, "{e}");
         }
         assert_eq!(net_host_tier("*.example.com").unwrap(), RiskTier::Medium);
-        assert_eq!(net_host_tier("api.example.co.uk").unwrap(), RiskTier::Medium);
+        assert_eq!(
+            net_host_tier("api.example.co.uk").unwrap(),
+            RiskTier::Medium
+        );
     }
 }

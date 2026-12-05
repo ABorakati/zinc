@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AttachmentEntry, CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema, is_issn,
-    is_valid_doi_start, parse_name, replace_hyphen_runs_with_endash, text_to_note_html, write_json_str,
-    write_parsed_item_full_json,
+    creator_type_for, get_schema, is_issn, is_valid_doi_start, parse_name,
+    replace_hyphen_runs_with_endash, text_to_note_html, write_json_str,
+    write_parsed_item_full_json, AttachmentEntry, CreatorEntry, FieldVal, ItemFields,
+    ItemTypeSchema,
 };
-use super::xml::{XmlDoc, parse_xml_str};
+use super::xml::{parse_xml_str, XmlDoc};
 
 fn ns_key_for(uri: &str) -> String {
     if uri.is_empty() {
@@ -237,11 +238,11 @@ impl<'a> RdfGraph<'a> {
         format!("{}:{}", ns_key_for(&uri[..c + 1]), &uri[c + 1..])
     }
 
-    fn ensure(&mut self, node: u32) -> usize {
-        if let Some(&idx) = self.by_node.get(&node) {
-            return idx;
-        }
-        let about = self.attr(node, "rdf", "about").or_else(|| self.attr(node, "rdf", "ID"));
+    /// Creates the resource for `node` (allocating its id) without reading its properties.
+    fn register(&mut self, node: u32) -> usize {
+        let about = self
+            .attr(node, "rdf", "about")
+            .or_else(|| self.attr(node, "rdf", "ID"));
         let id = if let Some(a) = about {
             a
         } else if let Some(nid) = self.attr(node, "rdf", "nodeID") {
@@ -267,14 +268,39 @@ impl<'a> RdfGraph<'a> {
             self.by_id.insert(id, idx);
             self.by_id_order.push(idx);
         }
-        self.fill(idx);
         idx
     }
 
-    fn fill(&mut self, r_idx: usize) {
-        let node = self.resources[r_idx].node;
-        let kids: Vec<u32> = self.doc.node_children(node).to_vec();
-        for c in kids {
+    /// The resource for `node`, with its properties and, depth-first, the resources nested in
+    /// them. Iterative: a hostile file can nest thousands of levels, which must not overflow the
+    /// stack.
+    fn ensure(&mut self, node: u32) -> usize {
+        if let Some(&idx) = self.by_node.get(&node) {
+            return idx;
+        }
+        let root = self.register(node);
+        // One frame per resource being filled: the resource, the children of its node, the next
+        // child to read, and the predicate that waits for the nested resource just pushed.
+        let mut stack: Vec<(usize, Vec<u32>, usize, Option<String>)> =
+            vec![(root, self.doc.node_children(node).to_vec(), 0, None)];
+        while let Some(frame) = stack.last_mut() {
+            let r_idx = frame.0;
+            let next = frame.1.get(frame.2).copied();
+            let Some(c) = next else {
+                stack.pop();
+                if let Some((parent, _, _, pending)) = stack.last_mut() {
+                    if let Some(pred) = pending.take() {
+                        let target_id = self.resources[r_idx].id.clone();
+                        self.resources[*parent].props.push(RdfProp {
+                            pred,
+                            lit: None,
+                            res_id: Some(target_id),
+                        });
+                    }
+                }
+                continue;
+            };
+            frame.2 += 1;
             let pred = self.key(c);
             if pred == "rdf:type" {
                 if let Some(target) = self.attr(c, "rdf", "resource") {
@@ -291,13 +317,19 @@ impl<'a> RdfGraph<'a> {
                     res_id: Some(res_attr),
                 });
             } else if let Some(&first_child) = self.doc.node_children(c).first() {
-                let target_idx = self.ensure(first_child);
-                let target_id = self.resources[target_idx].id.clone();
-                self.resources[r_idx].props.push(RdfProp {
-                    pred,
-                    lit: None,
-                    res_id: Some(target_id),
-                });
+                if let Some(&target_idx) = self.by_node.get(&first_child) {
+                    let target_id = self.resources[target_idx].id.clone();
+                    self.resources[r_idx].props.push(RdfProp {
+                        pred,
+                        lit: None,
+                        res_id: Some(target_id),
+                    });
+                } else {
+                    let target_idx = self.register(first_child);
+                    let kids = self.doc.node_children(first_child).to_vec();
+                    frame.3 = Some(pred);
+                    stack.push((target_idx, kids, 0, None));
+                }
             } else {
                 let full = self.doc.full_text_id(c);
                 let t = full.trim();
@@ -310,6 +342,7 @@ impl<'a> RdfGraph<'a> {
                 }
             }
         }
+        root
     }
 
     fn lit(&self, r_idx: Option<usize>, preds: &[&str]) -> String {
@@ -361,7 +394,12 @@ impl<'a> RdfGraph<'a> {
             .props
             .iter()
             .filter(|x| preds.contains(&x.pred.as_str()))
-            .filter_map(|x| x.lit.as_deref().filter(|s| !s.is_empty()).map(|s| s.to_owned()))
+            .filter_map(|x| {
+                x.lit
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned())
+            })
             .collect()
     }
 
@@ -373,7 +411,12 @@ impl<'a> RdfGraph<'a> {
             .props
             .iter()
             .filter(|x| preds.contains(&x.pred.as_str()))
-            .filter_map(|x| x.res_id.as_deref().filter(|s| !s.is_empty()).map(|s| s.to_owned()))
+            .filter_map(|x| {
+                x.res_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned())
+            })
             .collect()
     }
 
@@ -443,7 +486,9 @@ fn dc_type(name: &str) -> Option<&'static str> {
         "bookitem" | "booksection" | "bookchapter" => Some("bookSection"),
         "conferenceitem" | "conferencepaper" => Some("conferencePaper"),
         "dataset" => Some("dataset"),
-        "article" | "journalitem" | "journalarticle" | "scholarlytext" | "text" => Some("journalArticle"),
+        "article" | "journalitem" | "journalarticle" | "scholarlytext" | "text" => {
+            Some("journalArticle")
+        }
         "newsitem" => Some("newspaperArticle"),
         "homepage" | "webpage" => Some("webpage"),
         "illustration" | "stillimage" | "image" => Some("artwork"),
@@ -467,9 +512,11 @@ fn schema_type(name: &str) -> Option<&'static str> {
         "dataset" | "datacatalog" => Some("dataset"),
         "movie" => Some("film"),
         "musicrecording" | "musicalbum" | "audiobook" | "audioobject" => Some("audioRecording"),
-        "softwareapplication" | "mobileapplication" | "videogame" | "webapplication" | "softwaresourcecode" => {
-            Some("computerProgram")
-        }
+        "softwareapplication"
+        | "mobileapplication"
+        | "videogame"
+        | "webapplication"
+        | "softwaresourcecode" => Some("computerProgram"),
         "painting" | "photograph" | "visualartwork" | "sculpture" => Some("artwork"),
         "message" | "emailmessage" => Some("email"),
         "thesis" => Some("thesis"),
@@ -521,11 +568,22 @@ fn creator_of(val: &ContainerVal, g: &RdfGraph, ct: &str) -> Option<CreatorEntry
         ContainerVal::Res(idx) => {
             let last = g.lit(
                 Some(*idx),
-                &["foaf:familyName", "foaf:lastName", "foaf:surname", "foaf:family_name", "so:familyName"],
+                &[
+                    "foaf:familyName",
+                    "foaf:lastName",
+                    "foaf:surname",
+                    "foaf:family_name",
+                    "so:familyName",
+                ],
             );
             let first = g.lit(
                 Some(*idx),
-                &["foaf:givenName", "foaf:firstName", "foaf:givenname", "so:givenName"],
+                &[
+                    "foaf:givenName",
+                    "foaf:firstName",
+                    "foaf:givenname",
+                    "so:givenName",
+                ],
             );
             if !last.is_empty() || !first.is_empty() {
                 if !first.is_empty() {
@@ -732,11 +790,24 @@ fn item_from_resource(
         "title",
         &g.lit(
             Some(res_idx),
-            &["dc:title", "dc10:title", "dcterms:title", "eprints:title", "og:title", "so:headline", "so:name"],
+            &[
+                "dc:title",
+                "dc10:title",
+                "dcterms:title",
+                "eprints:title",
+                "og:title",
+                "so:headline",
+                "so:name",
+            ],
         ),
         false,
     );
-    data.set_base(schema, "shortTitle", &g.lit(Some(res_idx), &["bibo:shortTitle", "z:shortTitle"]), false);
+    data.set_base(
+        schema,
+        "shortTitle",
+        &g.lit(Some(res_idx), &["bibo:shortTitle", "z:shortTitle"]),
+        false,
+    );
 
     const CREATOR_TYPES: [&str; 25] = [
         "author",
@@ -775,7 +846,10 @@ fn item_from_resource(
             }
         }
     }
-    let direct_creator = g.lit(Some(res_idx), &["dc:creator", "dc10:creator", "dcterms:creator"]);
+    let direct_creator = g.lit(
+        Some(res_idx),
+        &["dc:creator", "dc10:creator", "dcterms:creator"],
+    );
     if !direct_creator.is_empty() && creators.is_empty() {
         for name in direct_creator.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let ct = creator_type_for(schema, &item_type, "author", &["contributor"]);
@@ -794,11 +868,24 @@ fn item_from_resource(
         data.set_base(
             schema,
             "publicationTitle",
-            &g.lit(Some(res_idx), &["prism:publicationName", "dc:source", "dcterms:source", "eprints:publication"]),
+            &g.lit(
+                Some(res_idx),
+                &[
+                    "prism:publicationName",
+                    "dc:source",
+                    "dcterms:source",
+                    "eprints:publication",
+                ],
+            ),
             false,
         );
     }
-    data.set_base(schema, "journalAbbreviation", &g.lit(container, &["dcterms:alternative"]), false);
+    data.set_base(
+        schema,
+        "journalAbbreviation",
+        &g.lit(container, &["dcterms:alternative"]),
+        false,
+    );
 
     let vol = {
         let cv = g.lit(container, &["prism:volume", "bibo:volume"]);
@@ -823,7 +910,15 @@ fn item_from_resource(
     let page_start = g.lit(Some(res_idx), &["prism:startingPage", "bibo:pageStart"]);
     let page_end = g.lit(Some(res_idx), &["prism:endingPage", "bibo:pageEnd"]);
     let pages = {
-        let p = g.lit(Some(res_idx), &["bib:pages", "bibo:pages", "prism:pageRange", "so:pagination"]);
+        let p = g.lit(
+            Some(res_idx),
+            &[
+                "bib:pages",
+                "bibo:pages",
+                "prism:pageRange",
+                "so:pagination",
+            ],
+        );
         if !p.is_empty() {
             p
         } else if !page_start.is_empty() {
@@ -840,9 +935,27 @@ fn item_from_resource(
     if !data.set_base(schema, "pages", &pages_dash, false) {
         data.set_base(schema, "numPages", &pages, false);
     }
-    data.set_base(schema, "numPages", &g.lit(Some(res_idx), &["bibo:numPages", "so:numberOfPages"]), false);
-    data.set_base(schema, "numberOfVolumes", &g.lit(Some(res_idx), &["bibo:numVolumes"]), false);
-    data.set_base(schema, "edition", &g.lit(Some(res_idx), &["prism:edition", "bibo:edition", "so:bookEdition"]), false);
+    data.set_base(
+        schema,
+        "numPages",
+        &g.lit(Some(res_idx), &["bibo:numPages", "so:numberOfPages"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "numberOfVolumes",
+        &g.lit(Some(res_idx), &["bibo:numVolumes"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "edition",
+        &g.lit(
+            Some(res_idx),
+            &["prism:edition", "bibo:edition", "so:bookEdition"],
+        ),
+        false,
+    );
 
     data.set_base(
         schema,
@@ -863,25 +976,69 @@ fn item_from_resource(
         false,
     );
     let acc_date: String = g
-        .lit(Some(res_idx), &["dcterms:dateSubmitted", "dcterms:dateCaptured"])
+        .lit(
+            Some(res_idx),
+            &["dcterms:dateSubmitted", "dcterms:dateCaptured"],
+        )
         .chars()
         .take(10)
         .collect();
     data.set_base(schema, "accessDate", &acc_date, false);
 
-    data.set_base(schema, "abstractNote", &g.lit(Some(res_idx), &["dcterms:abstract", "so:description"]), false);
-    let desc = g.lit(Some(res_idx), &["dc:description", "dc10:description", "dcterms:description"]);
+    data.set_base(
+        schema,
+        "abstractNote",
+        &g.lit(Some(res_idx), &["dcterms:abstract", "so:description"]),
+        false,
+    );
+    let desc = g.lit(
+        Some(res_idx),
+        &["dc:description", "dc10:description", "dcterms:description"],
+    );
     if !desc.is_empty() && !data.has_nonempty_str("abstractNote") {
         data.set_base(schema, "abstractNote", &desc, false);
     } else if !desc.is_empty() {
         data.set_raw_str("extra", desc);
     }
-    data.set_base(schema, "rights", &g.lit(Some(res_idx), &["dc:rights", "dcterms:rights", "so:license"]), false);
-    data.set_base(schema, "archiveLocation", &g.lit(Some(res_idx), &["dc:coverage"]), false);
-    data.set_base(schema, "language", &g.lit(Some(res_idx), &["dc:language", "dcterms:language"]), false);
-    data.set_base(schema, "medium", &g.lit(Some(res_idx), &["dcterms:medium"]), false);
-    data.set_base(schema, "programmingLanguage", &g.lit(Some(res_idx), &["so:programmingLanguage"]), false);
-    data.set_base(schema, "system", &g.lit(Some(res_idx), &["so:operatingSystem"]), false);
+    data.set_base(
+        schema,
+        "rights",
+        &g.lit(
+            Some(res_idx),
+            &["dc:rights", "dcterms:rights", "so:license"],
+        ),
+        false,
+    );
+    data.set_base(
+        schema,
+        "archiveLocation",
+        &g.lit(Some(res_idx), &["dc:coverage"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "language",
+        &g.lit(Some(res_idx), &["dc:language", "dcterms:language"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "medium",
+        &g.lit(Some(res_idx), &["dcterms:medium"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "programmingLanguage",
+        &g.lit(Some(res_idx), &["so:programmingLanguage"]),
+        false,
+    );
+    data.set_base(
+        schema,
+        "system",
+        &g.lit(Some(res_idx), &["so:operatingSystem"]),
+        false,
+    );
 
     let part = g
         .refs(Some(res_idx), &["dcterms:isPartOf", "so:isPartOf"])
@@ -899,10 +1056,19 @@ fn item_from_resource(
 
     let pub_res = g.ref_one(
         Some(res_idx),
-        &["dc:publisher", "dc10:publisher", "dcterms:publisher", "so:publisher", "so:publishedBy"],
+        &[
+            "dc:publisher",
+            "dc10:publisher",
+            "dcterms:publisher",
+            "so:publisher",
+            "so:publishedBy",
+        ],
     );
     let publisher = if let Some(pr) = pub_res {
-        let l = g.lit(Some(pr), &["foaf:name", "so:name", "vcard2:organization-name"]);
+        let l = g.lit(
+            Some(pr),
+            &["foaf:name", "so:name", "vcard2:organization-name"],
+        );
         if !l.is_empty() {
             l
         } else {
@@ -931,11 +1097,21 @@ fn item_from_resource(
 
     for id in g.lits(
         Some(res_idx),
-        &["dc:identifier", "dc10:identifier", "dcterms:identifier", "bibo:doi", "bibo:isbn", "bibo:issn"],
+        &[
+            "dc:identifier",
+            "dc10:identifier",
+            "dcterms:identifier",
+            "bibo:doi",
+            "bibo:isbn",
+            "bibo:issn",
+        ],
     ) {
         assign_identifier(&mut data, &id);
     }
-    for cid in g.lits(container, &["dc:identifier", "dc10:identifier", "dcterms:identifier"]) {
+    for cid in g.lits(
+        container,
+        &["dc:identifier", "dc10:identifier", "dcterms:identifier"],
+    ) {
         if let Some((field, val)) = parse_prefixed_id(&cid) {
             if !data.has_nonempty_str(field) {
                 data.set_raw_str(field, val.to_owned());
@@ -955,20 +1131,38 @@ fn item_from_resource(
             data.set_base(schema, "url", &v, false);
         }
     }
-    data.set_base(schema, "url", &g.lit(Some(res_idx), &["bibo:uri", "so:url"]), false);
+    data.set_base(
+        schema,
+        "url",
+        &g.lit(Some(res_idx), &["bibo:uri", "so:url"]),
+        false,
+    );
     let idb = res.id.as_bytes();
     if idb.len() >= 7 && (idb[..7].eq_ignore_ascii_case(b"http://") || (idb.len() >= 8 && idb[..8].eq_ignore_ascii_case(b"https://"))) {
         data.set_base(schema, "url", &res.id, false);
     }
 
     for subj in g.refs(Some(res_idx), &["dc:subject", "dcterms:subject"]) {
-        if matches!(g.resources[subj].res_type.as_str(), "dcterms:LCC" | "dcterms:DDC" | "dcterms:UDC") {
-            data.set_base(schema, "callNumber", &g.lit(Some(subj), &["rdf:value"]), false);
+        if matches!(
+            g.resources[subj].res_type.as_str(),
+            "dcterms:LCC" | "dcterms:DDC" | "dcterms:UDC"
+        ) {
+            data.set_base(
+                schema,
+                "callNumber",
+                &g.lit(Some(subj), &["rdf:value"]),
+                false,
+            );
         }
     }
 
     if let Some(pa) = g.ref_one(Some(res_idx), &["bib:presentedAt"]) {
-        data.set_base(schema, "conferenceName", &g.lit(Some(pa), &["dc:title"]), false);
+        data.set_base(
+            schema,
+            "conferenceName",
+            &g.lit(Some(pa), &["dc:title"]),
+            false,
+        );
     }
 
     let series_owner = container.unwrap_or(res_idx);
@@ -977,16 +1171,28 @@ fn item_from_resource(
         .into_iter()
         .find(|&r| g.resources[r].res_type.ends_with(":Series"))
     {
-        data.set_first(schema, &["series", "seriesTitle"], &g.lit(Some(series), &["dc:title"]));
-        data.set_base(schema, "seriesNumber", &g.lit(Some(series), &["dc:identifier"]), false);
+        data.set_first(
+            schema,
+            &["series", "seriesTitle"],
+            &g.lit(Some(series), &["dc:title"]),
+        );
+        data.set_base(
+            schema,
+            "seriesNumber",
+            &g.lit(Some(series), &["dc:identifier"]),
+            false,
+        );
     }
 
     let mut tags: Vec<(String, Option<u32>)> = Vec::new();
-    for t in g.lits(Some(res_idx), &["dc:subject", "dc10:subject", "dcterms:subject"]) {
+    for t in g.lits(
+        Some(res_idx),
+        &["dc:subject", "dc10:subject", "dcterms:subject"],
+    ) {
         if has_page_tag_pattern(&t)
-            && tags
-                .iter()
-                .any(|(x, _)| x.starts_with("LCC:") || x.starts_with("DDC:") || x.starts_with("UDC:"))
+            && tags.iter().any(|(x, _)| {
+                x.starts_with("LCC:") || x.starts_with("DDC:") || x.starts_with("UDC:")
+            })
         {
             continue;
         }
@@ -1004,7 +1210,10 @@ fn item_from_resource(
         data.entries.push(("tags".to_owned(), FieldVal::TypedTags(tags)));
     }
 
-    for note_res in g.refs(Some(res_idx), &["dcterms:isReferencedBy", "dcterms:references"]) {
+    for note_res in g.refs(
+        Some(res_idx),
+        &["dcterms:isReferencedBy", "dcterms:references"],
+    ) {
         let html = {
             let l = g.lit(Some(note_res), &["rdf:value", "dc:description"]);
             if !l.is_empty() {
@@ -1058,7 +1267,10 @@ fn item_from_resource(
     }
 
     let related: Vec<String> = g
-        .ref_ids(Some(res_idx), &["dc:relation", "dc10:relation", "dcterms:relation"])
+        .ref_ids(
+            Some(res_idx),
+            &["dc:relation", "dc10:relation", "dcterms:relation"],
+        )
         .into_iter()
         .filter(|id| is_relation_id(id))
         .collect();
@@ -1081,52 +1293,72 @@ fn is_collection(r: &RdfResource) -> bool {
     matches!(r.res_type.as_str(), "z:Collection" | "bib:Collection" | "bibo:Collection")
 }
 
-struct CollNode {
-    title: String,
-    children: Vec<CollNode>,
-    item_ids: Vec<String>,
-}
-
-fn build_collection(r_idx: usize, g: &RdfGraph, ancestors: &HashSet<String>) -> CollNode {
-    let r = &g.resources[r_idx];
-    let mut here = ancestors.clone();
-    here.insert(r.id.clone());
-    let title = {
-        let l = g.lit(Some(r_idx), &["dc:title", "dcterms:title"]);
-        if !l.is_empty() {
-            l
+/// Records, for every item below the root collection `root`, the collection paths that hold it, in
+/// tree order (a collection's own items first, then its sub-collections). Iterative: a hostile file
+/// can chain thousands of collections, which must not overflow the stack. A collection already on
+/// the current path is skipped, so cycles end.
+fn collect_collection_paths(
+    root: usize,
+    g: &RdfGraph,
+    paths: &mut HashMap<String, Vec<Vec<String>>>,
+) {
+    // Enter one collection: mark it as an ancestor, extend the path, record its direct items and
+    // return its sub-collections.
+    fn enter(
+        r_idx: usize,
+        g: &RdfGraph,
+        here: &mut HashSet<String>,
+        path: &mut Vec<String>,
+        paths: &mut HashMap<String, Vec<Vec<String>>>,
+    ) -> Vec<usize> {
+        let r = &g.resources[r_idx];
+        here.insert(r.id.clone());
+        let title = {
+            let l = g.lit(Some(r_idx), &["dc:title", "dcterms:title"]);
+            if !l.is_empty() {
+                l
+            } else {
+                g.doc.text_of_id(r.node)
+            }
+        };
+        path.push(if title.is_empty() {
+            "Collection".to_owned()
         } else {
-            g.doc.text_of_id(r.node)
+            title
+        });
+        let mut subs = Vec::new();
+        for part in g.refs(
+            Some(r_idx),
+            &["dcterms:hasPart", "dc:hasPart", "bib:hasPart"],
+        ) {
+            if is_collection(&g.resources[part]) {
+                subs.push(part);
+            } else {
+                paths
+                    .entry(g.resources[part].id.clone())
+                    .or_default()
+                    .push(path.clone());
+            }
         }
-    };
-    let mut children = Vec::new();
-    let mut item_ids = Vec::new();
-    for part in g.refs(Some(r_idx), &["dcterms:hasPart", "dc:hasPart", "bib:hasPart"]) {
-        if !is_collection(&g.resources[part]) {
-            item_ids.push(g.resources[part].id.clone());
-        } else if !here.contains(&g.resources[part].id) {
-            children.push(build_collection(part, g, &here));
-        }
+        subs
     }
-    CollNode {
-        title,
-        children,
-        item_ids,
-    }
-}
 
-fn walk_collection(node: &CollNode, prefix: &[String], paths: &mut HashMap<String, Vec<Vec<String>>>) {
-    let mut path = prefix.to_vec();
-    path.push(if node.title.is_empty() {
-        "Collection".to_owned()
-    } else {
-        node.title.clone()
-    });
-    for id in &node.item_ids {
-        paths.entry(id.clone()).or_default().push(path.clone());
-    }
-    for c in &node.children {
-        walk_collection(c, &path, paths);
+    let mut here: HashSet<String> = HashSet::new();
+    let mut path: Vec<String> = Vec::new();
+    let subs = enter(root, g, &mut here, &mut path, paths);
+    let mut stack: Vec<(usize, Vec<usize>, usize)> = vec![(root, subs, 0)];
+    while let Some((r_idx, subs, next)) = stack.last_mut() {
+        if let Some(&part) = subs.get(*next) {
+            *next += 1;
+            if !here.contains(&g.resources[part].id) {
+                let sub_subs = enter(part, g, &mut here, &mut path, paths);
+                stack.push((part, sub_subs, 0));
+            }
+        } else {
+            here.remove(&g.resources[*r_idx].id);
+            path.pop();
+            stack.pop();
+        }
     }
 }
 
@@ -1178,18 +1410,13 @@ pub fn parse_zotero_rdf_json(xml: &str) -> String {
             }
         }
     }
-    let empty_set = HashSet::new();
-    let roots: Vec<CollNode> = graph
-        .by_id_order
-        .iter()
-        .copied()
-        .filter(|&idx| is_collection(&graph.resources[idx]) && !child_coll_ids.contains(&graph.resources[idx].id))
-        .map(|idx| build_collection(idx, &graph, &empty_set))
-        .collect();
-
     let mut paths: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    for r in &roots {
-        walk_collection(r, &[], &mut paths);
+    for &idx in &graph.by_id_order {
+        if is_collection(&graph.resources[idx])
+            && !child_coll_ids.contains(&graph.resources[idx].id)
+        {
+            collect_collection_paths(idx, &graph, &mut paths);
+        }
     }
 
     let mut containers: HashMap<String, usize> = HashMap::new();
@@ -1245,5 +1472,50 @@ mod utf8_safety_tests {
         assert!(!has_page_tag_pattern("Zürich"));
         assert!(!has_page_tag_pattern("医学"));
         assert!(has_page_tag_pattern("医学 p. 12"));
+    }
+}
+
+#[cfg(test)]
+mod hostile_depth_tests {
+    use super::*;
+
+    const HEAD: &str = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+        xmlns:bib=\"http://purl.org/net/biblio#\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+        xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+        xmlns:z=\"http://www.zotero.org/namespaces/export#\">";
+
+    #[test]
+    fn deeply_nested_resources_do_not_overflow_the_stack() {
+        let n = 50_000;
+        let xml = format!(
+            "{HEAD}{}<dc:title>T</dc:title>{}</rdf:RDF>",
+            "<bib:Book><dcterms:isPartOf>".repeat(n),
+            "</dcterms:isPartOf></bib:Book>".repeat(n)
+        );
+        let out = parse_zotero_rdf_json(&xml);
+        serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
+    }
+
+    #[test]
+    fn long_collection_chain_does_not_overflow_the_stack() {
+        let n = 3_000;
+        let mut xml = String::from(HEAD);
+        for i in 0..n {
+            let part = if i + 1 < n {
+                format!("#c{}", i + 1)
+            } else {
+                "#item".to_owned()
+            };
+            xml.push_str(&format!(
+                "<z:Collection rdf:about=\"#c{i}\"><dc:title>C{i}</dc:title>\
+                 <dcterms:hasPart rdf:resource=\"{part}\"/></z:Collection>"
+            ));
+        }
+        xml.push_str(
+            "<bib:Book rdf:about=\"#item\"><dc:title>The item</dc:title></bib:Book></rdf:RDF>",
+        );
+        let out = parse_zotero_rdf_json(&xml);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(v["items"].as_array().map(Vec::len), Some(1), "{out:.200}");
     }
 }

@@ -1707,6 +1707,16 @@ mod tests {
             PluginHostRuntime::discover_with_options(&[(tmp_root.clone(), false)], cache_dir, None)
                 .expect("discover host");
 
+        // A plugin nobody approved yet stays off: approve everything it asks for.
+        let pending = host
+            .get_plugin("demo-ui@zinc.test")
+            .expect("plugin")
+            .pending_approval;
+        assert!(host
+            .approve_pending_plugin_permissions("demo-ui@zinc.test", &pending)
+            .expect("approve")
+            .is_empty());
+
         // 1. Enumerate MCP tools from enabled plugin
         let tools = host.list_mcp_tools();
         assert_eq!(tools.len(), 1);

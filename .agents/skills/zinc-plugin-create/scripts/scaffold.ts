@@ -12,7 +12,7 @@
 //         mcp       a read-only tool for AI agents (count items by tag), declared in manifest.json; needs mcp.expose
 // The script picks the smallest world and the fewest permissions the parts need and prints what it chose.
 // After scaffolding:  bun <zinc>/plugin-api/sdk/js/scripts/build.ts <dir>        (JS)
-//                     bun <zinc>/plugin-host/scripts/build-plugin.ts <dir>       (Rust)
+//                     bun <zinc>/tools/plugin-kit/scripts/build-plugin.ts <dir>  (Rust)
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
@@ -186,8 +186,8 @@ function genJs(): string {
 		menuEntries.push(noL10n ? `ext.entry(${Q(slug + ".hello")}, "Say hello")` : `ext.entry(${Q(slug + ".hello")}, ext.localized("hello-label", undefined, "Say hello"))`);
 		menuCmd.push(
 			`if (entryId === ${Q(slug + ".hello")}) {\n\tlog.write("info", \`hello from the menu (\${ctx.itemCount} item(s) selected)\`);` +
-				(needsUiImport ? `\n\tzui.showToast(ui.toastSpec(${Q(displayName!)}, "Hello!", "success"));` : "") +
-				`\n\treturn;\n}`,
+			(needsUiImport ? `\n\tzui.showToast(ui.toastSpec(${Q(displayName!)}, "Hello!", "success"));` : "") +
+			`\n\treturn;\n}`,
 		);
 	}
 	if (has("column")) {
@@ -318,8 +318,8 @@ function genRust(): string {
 		);
 		menuCmd.push(
 			`${Q(slug + ".hello")} => {\n                log::info(format!("hello from the menu ({} item(s) selected)", ctx.item_count));` +
-				(needsUiImport ? `\n                ui::toast(${Q(displayName!)}, "Hello!", Tone::Success);` : "") +
-				`\n            }`,
+			(needsUiImport ? `\n                ui::toast(${Q(displayName!)}, "Hello!", Tone::Success);` : "") +
+			`\n            }`,
 		);
 	}
 	if (has("column")) {
@@ -434,7 +434,7 @@ function genRust(): string {
 	const hostImport = hostSet.length ? `use zinc_plugin::host::{${hostSet.join(", ")}};` : "";
 	const L: string[] = [];
 	L.push(`//! ${displayName} (${id}). Built against the \`${world}\` world (cargo features: ${rustFeatures.length ? rustFeatures.join(", ") : "none"}).`);
-	L.push(`//! Build: bun ${zinc}/plugin-host/scripts/build-plugin.ts .`);
+	L.push(`//! Build: bun ${zinc}/tools/plugin-kit/scripts/build-plugin.ts .`);
 	L.push("");
 	L.push([...new Set(uses)].join("\n"));
 	if (uses.length) L.push("");
@@ -495,4 +495,4 @@ if (lang === "js") {
 }
 console.log(`world: ${world}${lang === "rust" ? `  (cargo features: ${rustFeatures.join(", ") || "none"})` : ""}`);
 console.log(`permissions: ${[...caps].join(", ") || "none"}${netHosts.length ? `; net.hosts: ${netHosts.join(", ")}` : ""}`);
-console.log(lang === "js" ? `next: bun ${zinc}/plugin-api/sdk/js/scripts/build.ts ${fwd(dir)}` : `next: bun ${zinc}/plugin-host/scripts/build-plugin.ts ${fwd(dir)}`);
+console.log(lang === "js" ? `next: bun ${zinc}/plugin-api/sdk/js/scripts/build.ts ${fwd(dir)}` : `next: bun ${zinc}/tools/plugin-kit/scripts/build-plugin.ts ${fwd(dir)}`);

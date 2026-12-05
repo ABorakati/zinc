@@ -71,7 +71,6 @@ pub fn find_repo_demo_pdf() -> Option<PathBuf> {
     let gpui_rs_root = manifest_dir.parent()?.parent()?;
     let mut candidates = vec![gpui_rs_root.join("assets").join("demo-article.pdf")];
     if let Some(repo_root) = gpui_rs_root.parent() {
-        candidates.push(repo_root.join("gpui-ui").join("web").join("demo-article.pdf"));
         candidates.push(
             repo_root
                 .join("vendor")
@@ -79,13 +78,6 @@ pub fn find_repo_demo_pdf() -> Option<PathBuf> {
                 .join("demo")
                 .join("pdf")
                 .join("demo.pdf"),
-        );
-        candidates.push(
-            repo_root
-                .join("core")
-                .join("test")
-                .join("fixtures")
-                .join("sample.pdf"),
         );
     }
     candidates.into_iter().find(|p| p.is_file())

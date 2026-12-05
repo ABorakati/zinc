@@ -1,6 +1,6 @@
 # Recipes, JavaScript (QuickJS)
 
-All snippets were built with `plugin-api/sdk/js/scripts/build.ts` and run through the supervisor (stub imports) unless marked "built only". Contents: skeleton; menus and commands; columns; item pane sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
+All snippets were built with `plugin-api/sdk/js/scripts/build.ts` and run in the plugin runtime (stub imports) unless marked "built only". Contents: skeleton; menus and commands; columns; item pane sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
 
 ## Skeleton
 
@@ -254,7 +254,7 @@ const plugin = definePlugin({
 export const { lifecycle, events, mcpHandler } = plugin;   // mcpHandler must be exported, or calls never reach the tools
 ```
 
-From `plugin-api/samples/mcp-tools` (run through the supervisor by `plugin-api/samples/test.ts`) and `scaffold.ts --with mcp` (run with `smoke.ts --call mcp-handler.on-mcp-call '["count_tagged", "{\"tag\":\"x\"}"]'`). Arguments arrive already checked against `input`. `fill()` does not default variant fields: pass `scope: { tag: "all" }`. `mcpManifest([countTagged])` prints the manifest block. Hand-over note for the user: the tools stay hidden until they turn on "Offer <plugin>'s tools to AI agents" in Settings > Plugins, and agents reach them only on the running app's HTTP MCP endpoint.
+From `plugin-api/samples/mcp-tools` (run in the plugin runtime by `plugin-api/samples/test.ts`) and `scaffold.ts --with mcp` (run with `smoke.ts --call mcp-handler.on-mcp-call '["count_tagged", "{\"tag\":\"x\"}"]'`). Arguments arrive already checked against `input`. `fill()` does not default variant fields: pass `scope: { tag: "all" }`. `mcpManifest([countTagged])` prints the manifest block. Hand-over note for the user: the tools stay hidden until they turn on "Offer <plugin>'s tools to AI agents" in Settings > Plugins, and agents reach them only on the running app's HTTP MCP endpoint.
 
 ## l10n
 

@@ -36,6 +36,34 @@ const INVALID_PARAMETERS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const PARSE_ERROR: i64 = -32700;
 const LIBRARY_NAME: &str = "My Library";
+const PROTECTED_EXPORT_DIRS: &[&str] = &[
+    "c:/windows",
+    "c:/program files",
+    "c:/program files (x86)",
+    "c:/programdata",
+    "c:/system volume information",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/boot",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/system",
+    "/library",
+    "/private/etc",
+];
+const PROTECTED_EXPORT_FRAGMENTS: &[&str] = &[
+    "/start menu/",
+    "/startup/",
+    "/appdata/roaming/microsoft/",
+    "/.ssh/",
+    "/.gnupg/",
+    "/.config/autostart/",
+];
 
 // -----------------------------------------------------------------------------
 // Host hooks (selection, interactive CAYW picker, clipboard, CSL formatting)
@@ -134,7 +162,7 @@ pub fn get_bbt_settings(db: &dyn SqlBackend) -> CoreResult<BbtSettings> {
     Ok(serde_json::from_value(Value::Object(map)).unwrap_or_default())
 }
 
-fn fnv1a_b36(s: &str) -> String {
+pub fn fnv1a_b36(s: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in s.as_bytes() {
         h ^= u64::from(b);
@@ -154,7 +182,7 @@ fn fnv1a_b36(s: &str) -> String {
     String::from_utf8(buf).unwrap_or_else(|_| "0".to_owned())
 }
 
-fn formula_version(s: &BbtSettings) -> String {
+pub fn formula_version(s: &BbtSettings) -> String {
     let arr = json!([
         s.citekey_format,
         s.citekey_fold,
@@ -515,7 +543,7 @@ fn collection_subtree_keys(db: &dyn SqlBackend, root: &str) -> CoreResult<Vec<St
         .collect())
 }
 
-fn gather_bbt_items(
+pub fn gather_bbt_items(
     db: &dyn SqlBackend,
     scope_keys: Option<&[String]>,
     collection_key: Option<&str>,
@@ -1564,7 +1592,7 @@ fn search_items_rpc(
     Ok(out)
 }
 
-fn check_export_target(path: &str) -> Result<(), (i64, String)> {
+pub fn check_export_target(path: &str) -> Result<(), (i64, String)> {
     if path.trim().is_empty() {
         return Err((INVALID_PARAMETERS, "path is required".to_owned()));
     }
@@ -1589,6 +1617,23 @@ fn check_export_target(path: &str) -> Result<(), (i64, String)> {
         return Err((
             INVALID_PARAMETERS,
             "export path must not contain \"..\" segments".to_owned(),
+        ));
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let protected_system_dir = PROTECTED_EXPORT_DIRS.iter().any(|dir| {
+        normalized.as_str() == *dir
+            || normalized
+                .strip_prefix(*dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    let normalized_with_separator = format!("{normalized}/");
+    let protected_sensitive_fragment = PROTECTED_EXPORT_FRAGMENTS
+        .iter()
+        .any(|fragment| normalized_with_separator.contains(fragment));
+    if protected_system_dir || protected_sensitive_fragment {
+        return Err((
+            INVALID_PARAMETERS,
+            "exports cannot be written into system or startup folders".to_owned(),
         ));
     }
     let ext = path
@@ -3009,6 +3054,17 @@ pub fn handle_bbt_request(
 // Tests
 // -----------------------------------------------------------------------------
 
+// Parity tests ported from `core/test/bbt/{keys,http,rpc-methods}.test.ts` (shared fixtures first).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "bbt_rpc_test_support.rs"]
+mod test_support;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "bbt_rpc_keys_tests.rs"]
+mod keys_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "bbt_rpc_http_tests.rs"]
+mod http_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -3367,5 +3423,25 @@ mod export_target_dotdot_tests {
         assert!(check_export_target("/tmp/../etc/out.bib").is_err());
         assert!(check_export_target(r"C:\a\..\b\out.bib").is_err());
         assert!(check_export_target("/tmp/out.bib").is_ok());
+    }
+    #[test]
+    fn refuses_system_startup_and_network_export_targets() {
+        for path in [
+            r"C:\Windows\System32\refs.bib",
+            r"C:\Program Files\Zinc\refs.bib",
+            "/etc/refs.bib",
+            "/usr/share/refs.bib",
+            "/home/me/.ssh/refs.bib",
+            "/home/me/.gnupg/refs.bib",
+            "/home/me/.config/autostart/refs.bib",
+        ] {
+            assert!(check_export_target(path).is_err(), "{path}");
+        }
+        assert!(check_export_target("/etcetera/refs.bib").is_ok());
+        assert!(check_export_target(
+            r"C:\Users\Ada\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\refs.bib"
+        )
+        .is_err());
+        assert!(check_export_target(r"\\server\share\refs.bib").is_err());
     }
 }

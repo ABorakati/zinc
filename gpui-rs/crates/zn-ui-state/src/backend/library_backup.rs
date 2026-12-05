@@ -1,0 +1,223 @@
+//! One backup before this app first writes to an existing library (`gpui-ui/src/packaged.ts`
+//! `backupOnce`), beside the per-upgrade backups the migrations already keep.
+//!
+//! The backup is a `VACUUM INTO` copy made next to the library, named
+//! `library.backup-gpui-<YYYYMMDD-HHMM>.sqlite` (the old app's `toISOString`, cut at the
+//! minute). It is made once per folder: when any such file is already there, the library is
+//! not copied again, so every later start only opens it. A library file that does not exist
+//! yet has nothing to copy (it is created and migrated), and an in-memory library is skipped.
+//!
+//! Opening stops when the copy cannot be made: a failed backup never costs the person their
+//! library, and `open_internal` returns the error instead of opening the file for writing.
+
+use std::path::{Path, PathBuf};
+
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+/// First part of a backup's file name; the rest is `<stamp>.sqlite`.
+pub const BACKUP_PREFIX: &str = "library.backup-gpui-";
+
+/// The backup file name for a fixed stamp.
+pub fn backup_file_name(stamp: &str) -> String {
+    format!("{BACKUP_PREFIX}{stamp}.sqlite")
+}
+
+/// Is `name` a first-write backup (`library.backup-gpui-*.sqlite`, any case)?
+fn is_backup_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(BACKUP_PREFIX) && lower.ends_with(".sqlite")
+}
+
+/// The folder the library file lives in (`"."` for a bare file name).
+fn library_dir(db_path: &str) -> &Path {
+    match Path::new(db_path).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Every first-write backup beside the library, by name; the app makes at most one.
+pub fn backups_in(db_path: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(library_dir(db_path))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_backup_name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// The backup already made for this library, if any.
+pub fn existing_backup(db_path: &str) -> Option<PathBuf> {
+    backups_in(db_path).into_iter().next()
+}
+
+/// The short UTC stamp of a backup's name: `YYYYMMDD-HHMM` (the old app took
+/// `toISOString()` and cut it at the minute).
+pub fn utc_stamp_now() -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    stamp_from_iso(&zn_ops::maintenance::format_iso_utc(now_ms))
+}
+
+/// `2024-12-03T12:00:00Z` -> `20241203-1200`.
+fn stamp_from_iso(iso: &str) -> String {
+    let digits: String = iso.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 12 {
+        return digits;
+    }
+    format!("{}-{}", &digits[0..8], &digits[8..12])
+}
+
+/// Is there a file at `db_path` to copy (a missing or in-memory library has nothing)?
+fn has_library_file(db_path: &str) -> bool {
+    !db_path.trim().is_empty() && db_path != ":memory:" && Path::new(db_path).is_file()
+}
+
+/// Make the one backup beside `db_path`, or return the backup already there.
+///
+/// `Ok(None)` means there was nothing to copy (an in-memory or not-yet-created library).
+/// `Err` means the copy could not be made, and the library must not be opened for writing.
+pub fn backup_once(db_path: &str) -> CoreResult<Option<PathBuf>> {
+    if !has_library_file(db_path) {
+        return Ok(None);
+    }
+    if let Some(existing) = existing_backup(db_path) {
+        return Ok(Some(existing));
+    }
+    backup_once_with(db_path, &utc_stamp_now())
+}
+
+/// `backup_once` with a fixed stamp, so a test can name the copy it expects.
+pub fn backup_once_with(db_path: &str, stamp: &str) -> CoreResult<Option<PathBuf>> {
+    if !has_library_file(db_path) {
+        return Ok(None);
+    }
+    if let Some(existing) = existing_backup(db_path) {
+        return Ok(Some(existing));
+    }
+    let out = library_dir(db_path).join(backup_file_name(stamp));
+    let out_str = out.to_string_lossy().into_owned();
+    let src = RusqliteBackend::open_readonly(db_path).map_err(|e| {
+        CoreError::Io(format!(
+            "could not back up the library before opening it: {e}. The library was not opened."
+        ))
+    })?;
+    if let Err(e) = src.execute("VACUUM INTO ?", &[SqlValue::Text(out_str.clone())]) {
+        drop(src);
+        let _ = std::fs::remove_file(&out);
+        return Err(CoreError::Io(format!(
+            "could not back up the library before opening it: {e}. The library was not opened."
+        )));
+    }
+    drop(src);
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "zn-library-backup-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn library(dir: &Path) -> String {
+        let path = dir.join("library.sqlite");
+        let db = RusqliteBackend::open_library(path.to_str().unwrap()).unwrap();
+        drop(db);
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_new_library_has_nothing_to_back_up() {
+        let tmp = TempDir::new("new");
+        let missing = tmp.0.join("library.sqlite");
+        assert_eq!(backup_once(missing.to_str().unwrap()).unwrap(), None);
+        assert_eq!(backup_once(":memory:").unwrap(), None);
+        assert!(backups_in(missing.to_str().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn the_stamp_is_the_iso_time_cut_at_the_minute() {
+        assert_eq!(stamp_from_iso("2024-12-03T12:34:56Z"), "20241203-1234");
+        assert_eq!(
+            backup_file_name("20241203-1234"),
+            "library.backup-gpui-20241203-1234.sqlite"
+        );
+    }
+
+    #[test]
+    fn one_backup_is_made_and_later_opens_reuse_it() {
+        let tmp = TempDir::new("once");
+        let db = library(&tmp.0);
+        let out = backup_once_with(&db, "20241203-1200").unwrap().unwrap();
+        assert_eq!(
+            out.file_name().and_then(|n| n.to_str()),
+            Some("library.backup-gpui-20241203-1200.sqlite")
+        );
+        assert!(out.is_file());
+        // A second attempt (another stamp included) finds the first backup and skips.
+        let again = backup_once_with(&db, "20250101-0900").unwrap().unwrap();
+        assert_eq!(again, out);
+        assert_eq!(backups_in(&db).len(), 1);
+        // The copy is a working library of its own.
+        let copy = RusqliteBackend::open_existing(out.to_str().unwrap()).unwrap();
+        assert!(
+            !copy
+                .query_rows(
+                    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+                    &[],
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_backup_returns_an_error_and_leaves_nothing_behind() {
+        let tmp = TempDir::new("failed");
+        let db = tmp.0.join("library.sqlite");
+        std::fs::write(&db, b"this is not a SQLite database").unwrap();
+        let db = db.to_string_lossy().into_owned();
+        let err = backup_once_with(&db, "20241203-1200").unwrap_err();
+        assert!(
+            err.to_string().contains("could not back up the library"),
+            "unexpected error: {err}"
+        );
+        assert!(backups_in(&db).is_empty());
+    }
+}

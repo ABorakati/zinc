@@ -3,6 +3,8 @@ use wasm_bindgen::prelude::*;
 use zn_core::error::{CoreError, CoreResult};
 use zn_core::traits::{SqlBackend, SqlRow, SqlValue};
 
+mod browser_library;
+
 // ---- JS SqlBackend bridge (no js-sys required) -------------------------------
 
 #[wasm_bindgen]
@@ -479,6 +481,241 @@ pub fn wasm_index_item(db_handle: u32, key: &str) -> Result<(), JsValue> {
 pub fn wasm_rebuild_search_index(db_handle: u32) -> Result<(), JsValue> {
     let db = JsSqlBackend::new(db_handle);
     zn_core::search::fts::rebuild_search_index(&db).map_err(to_js_error)
+}
+
+// ---- Browser library: connector saves, import, export, empty (CONTRACT.md) ---
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_open_image(handle: u32, fs_path: &str) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_open_memory(handle: u32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_close(handle: u32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_sql_serialize(handle: u32) -> Result<Vec<u8>, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_read(path: &str) -> Result<Vec<u8>, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_write(path: &str, data: &[u8]) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis)]
+    fn js_fs_exists(path: &str) -> bool;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_remove(path: &str) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_mkdir(path: &str) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_readdir(path: &str) -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = globalThis, catch)]
+    fn js_fs_size(path: &str) -> Result<f64, JsValue>;
+}
+
+/// `FsBackend` over the worker's durable file store (`globalThis.js_fs_*`, a SQLite table in OPFS).
+/// Paths are looked up case-insensitively and keep the case they were written with; `remove_file` removes a file or a whole folder;
+/// `read_dir` fails on a file.
+pub struct JsFsBackend;
+
+fn io_err(e: JsValue) -> CoreError {
+    CoreError::Io(js_err_string(e))
+}
+
+impl zn_core::traits::FsBackend for JsFsBackend {
+    fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+        js_fs_read(path).map_err(io_err)
+    }
+
+    fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+        js_fs_write(path, data).map_err(io_err)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        js_fs_exists(path)
+    }
+
+    fn remove_file(&self, path: &str) -> CoreResult<()> {
+        js_fs_remove(path).map_err(io_err)
+    }
+
+    fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+        js_fs_mkdir(path).map_err(io_err)
+    }
+
+    fn read_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+        let raw = js_fs_readdir(path).map_err(io_err)?;
+        serde_json::from_str(&raw).map_err(|e| CoreError::Io(e.to_string()))
+    }
+
+    fn file_size(&self, path: &str) -> CoreResult<u64> {
+        js_fs_size(path).map(|n| n as u64).map_err(io_err)
+    }
+}
+
+/// A second SQLite connection of the worker (handle 2 or 3), closed when dropped.
+struct JsScratch {
+    backend: JsSqlBackend,
+}
+
+impl Drop for JsScratch {
+    fn drop(&mut self) {
+        let _ = js_sql_close(self.backend.handle());
+    }
+}
+
+impl browser_library::ScratchDb for JsScratch {
+    fn sql(&self) -> &dyn SqlBackend {
+        &self.backend
+    }
+}
+
+/// What the import and export ask of the worker: other connections, and the library's bytes.
+struct JsDbHost {
+    library: u32,
+    next: std::cell::Cell<u32>,
+}
+
+impl JsDbHost {
+    fn new(library: u32) -> Self {
+        Self {
+            library,
+            next: std::cell::Cell::new(library + 1),
+        }
+    }
+
+    fn alloc(&self) -> u32 {
+        let h = self.next.get();
+        self.next.set(h + 1);
+        h
+    }
+}
+
+impl browser_library::DbHost for JsDbHost {
+    fn open_image(&self, fs_path: &str) -> CoreResult<Box<dyn browser_library::ScratchDb>> {
+        let handle = self.alloc();
+        js_sql_open_image(handle, fs_path).map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        Ok(Box::new(JsScratch {
+            backend: JsSqlBackend::new(handle),
+        }))
+    }
+
+    fn open_memory(&self) -> CoreResult<Box<dyn browser_library::ScratchDb>> {
+        let handle = self.alloc();
+        js_sql_open_memory(handle).map_err(|e| CoreError::Sql(js_err_string(e)))?;
+        Ok(Box::new(JsScratch {
+            backend: JsSqlBackend::new(handle),
+        }))
+    }
+
+    fn serialize_library(&self) -> CoreResult<Vec<u8>> {
+        js_sql_serialize(self.library).map_err(|e| CoreError::Sql(js_err_string(e)))
+    }
+}
+
+fn decode_request(meta_json: &str, body: &[u8]) -> Result<zn_core::types::ApiRequest, JsValue> {
+    let mut req: zn_core::types::ApiRequest = serde_json::from_str(meta_json).map_err(to_js_error)?;
+    if !body.is_empty() {
+        req.body = Some(body.to_vec());
+    }
+    Ok(req)
+}
+
+/// The connector's saves (`saveItems`, `saveSnapshot`, `saveSingleFile`, `saveAttachment`, `saveStandaloneAttachment`,
+/// `saveAttachmentFromResolver`, `getRecognizedItem`, `hasAttachmentResolvers`, `updateSession`, `getSelectedCollection`, `import`,
+/// `installStyle`, the save popup's `sessionItems` / `trashSession` / `cancelSession`) and `/api/ui/selection`, run over the library.
+/// `meta_json` is the request without its body (`{method, path, query, headers}`), `body` the body bytes, `now_ms` is `Date.now()`.
+/// `None` for a request this module does not serve. Attachment files go to the file store under `/opfs/zinc/storage/<KEY>/`.
+#[wasm_bindgen]
+pub fn wasm_connector_request(
+    db_handle: u32,
+    meta_json: &str,
+    body: &[u8],
+    now_ms: f64,
+) -> Result<Option<String>, JsValue> {
+    let req = decode_request(meta_json, body)?;
+    let db = JsSqlBackend::new(db_handle);
+    let env = browser_library::Env {
+        db: &db,
+        fs: &JsFsBackend,
+        now_ms: now_ms as i64,
+    };
+    match browser_library::connector_request(&env, &req) {
+        Some(res) => serde_json::to_string(&res).map(Some).map_err(to_js_error),
+        None => Ok(None),
+    }
+}
+
+/// `/api/browser/import/*` and `/api/browser/empty`, answered as `{status, headers, body}` (same arguments as `wasm_connector_request`).
+#[wasm_bindgen]
+pub fn wasm_browser_api(
+    db_handle: u32,
+    meta_json: &str,
+    body: &[u8],
+    now_ms: f64,
+) -> Result<String, JsValue> {
+    let req = decode_request(meta_json, body)?;
+    let db = JsSqlBackend::new(db_handle);
+    let env = browser_library::Env {
+        db: &db,
+        fs: &JsFsBackend,
+        now_ms: now_ms as i64,
+    };
+    let host = JsDbHost::new(db_handle);
+    let res = browser_library::browser_api(&env, &host, &req);
+    serde_json::to_string(&res).map_err(to_js_error)
+}
+
+static LAST_EXPORT_SUMMARY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// `GET /api/browser/export`: the library as one zip (`library.sqlite` plus `storage/<KEY>/<file>`). The summary JSON for the
+/// `X-Zinc-Export` header is read next with `wasm_browser_export_summary`.
+#[wasm_bindgen]
+pub fn wasm_browser_export(db_handle: u32, now_ms: f64) -> Result<Vec<u8>, JsValue> {
+    let db = JsSqlBackend::new(db_handle);
+    let env = browser_library::Env {
+        db: &db,
+        fs: &JsFsBackend,
+        now_ms: now_ms as i64,
+    };
+    let host = JsDbHost::new(db_handle);
+    let (zip, summary) = browser_library::export_library_zip(&env, &host).map_err(to_js_error)?;
+    *LAST_EXPORT_SUMMARY.lock().unwrap_or_else(|e| e.into_inner()) = summary;
+    Ok(zip)
+}
+
+#[wasm_bindgen]
+pub fn wasm_browser_export_summary() -> String {
+    LAST_EXPORT_SUMMARY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Index the next saved attachment for full-text search (the worker calls this after it has answered a save, until it returns 0).
+/// Answers how many attachments are still waiting.
+#[wasm_bindgen]
+pub fn wasm_extract_next(db_handle: u32, now_ms: f64) -> u32 {
+    let db = JsSqlBackend::new(db_handle);
+    let env = browser_library::Env {
+        db: &db,
+        fs: &JsFsBackend,
+        now_ms: now_ms as i64,
+    };
+    browser_library::extract_next(&env) as u32
+}
+
+#[wasm_bindgen]
+pub fn wasm_pending_extractions() -> u32 {
+    browser_library::pending_extractions() as u32
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use zn_cite_runtime::{CiteCluster, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey, ClusterRef};
 
-const APA: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
-const VANCOUVER: &str = include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
+const APA: &str = include_str!("fixtures/apa.csl");
+const VANCOUVER: &str = include_str!("fixtures/vancouver.csl");
 
 const N_ITEMS: usize = 120;
 const N_CITES: usize = 200;

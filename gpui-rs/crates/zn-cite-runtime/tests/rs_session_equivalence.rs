@@ -13,8 +13,8 @@ use zn_cite_runtime::{
     session_error_kind,
 };
 
-const APA: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
-const VANCOUVER: &str = include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
+const APA: &str = include_str!("fixtures/apa.csl");
+const VANCOUVER: &str = include_str!("fixtures/vancouver.csl");
 const CHICAGO_NOTE: &str = include_str!("fixtures/chicago-note.csl");
 
 const STYLES: [(&str, &str, bool); 3] = [

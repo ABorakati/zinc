@@ -19,24 +19,24 @@ use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
-use hayro::{RenderCache, RenderSettings, render_into};
-use serde_json::{Map, Value, json};
+use hayro::{render_into, RenderCache, RenderSettings};
+use serde_json::{json, Map, Value};
 use zn_base::traits::SqlBackend;
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
-use zn_cite_runtime::{CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, zotero_item_to_csl_json};
-use zn_db::db::items::{CreateItemOptions, create_item};
+use zn_cite_runtime::{zotero_item_to_csl_json, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_notes::{
     batch_html_to_markdown_json, html_to_markdown, markdown_to_html, note_plain_text_and_title,
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
-use zn_services::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, ServicesManager};
-use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
+use zn_services::{ServicesManager, DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
+use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_ui_state::ActiveTab;
 use zn_ui_tests::{
-    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf,
-    run_headless_gpui_with_fixture, seed_keys,
+    find_repo_demo_pdf, run_headless_gpui_with_fixture, seed_keys, EnvIsolationGuard,
+    TempLibraryFixture, ZnTestHarness,
 };
 use zn_ui_webview::percent_encode_query_value;
 
@@ -57,9 +57,10 @@ fn repo_root() -> PathBuf {
 
 fn read_cite_fixture(name: &str) -> String {
     let path = repo_root()
-        .join("core")
-        .join("test")
-        .join("cite")
+        .join("gpui-rs")
+        .join("crates")
+        .join("zn-cite-runtime")
+        .join("tests")
         .join("fixtures")
         .join(name);
     fs::read_to_string(&path)
@@ -529,7 +530,11 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
     let bib_entries = doc_out["bibliography"]["entries"]
         .as_array()
         .expect("bibliography entries");
-    assert_eq!(bib_entries.len(), 6, "all 6 cited items must be in bibliography");
+    assert_eq!(
+        bib_entries.len(),
+        6,
+        "all 6 cited items must be in bibliography"
+    );
     let bib_joined: String = bib_entries
         .iter()
         .filter_map(|e| e["html"].as_str())
@@ -541,7 +546,11 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
     assert!(bib_joined.contains("Łukasz") && bib_joined.contains("Østergaard"));
 
     // 3. Same-author + same-year disambiguation across APA, Vancouver, and Chicago note styles via CiteRuntime
-    let disambig_items = vec![item_muller_a.clone(), item_muller_b.clone(), item_who.clone()];
+    let disambig_items = vec![
+        item_muller_a.clone(),
+        item_muller_b.clone(),
+        item_who.clone(),
+    ];
     let disambig_clusters = vec![
         vec!["MULL24A1".to_owned()],
         vec!["MULL24B2".to_owned()],
@@ -573,7 +582,9 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
                 CiteOutputFormat::Text,
             )
             .expect("Vancouver formatting");
-        assert!(van_cites[0].contains('1') && van_cites[1].contains('2') && van_cites[2].contains('3'));
+        assert!(
+            van_cites[0].contains('1') && van_cites[1].contains('2') && van_cites[2].contains('3')
+        );
         assert!(van_bib.contains("Müller") && van_bib.contains("World Health Organization"));
 
         let (chi_cites, chi_bib) = runtime
@@ -586,11 +597,14 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
             )
             .expect("Chicago note formatting");
         assert_eq!(chi_cites.len(), 3);
-        assert!(chi_cites[0].contains("Müller") && chi_cites[2].contains("World Health Organization"));
+        assert!(
+            chi_cites[0].contains("Müller") && chi_cites[2].contains("World Health Organization")
+        );
         // the official Chicago style title-cases titles ("Alpha Calibration")
         let chi_bib_lower = chi_bib.to_lowercase();
         assert!(
-            chi_bib_lower.contains("alpha calibration") && chi_bib_lower.contains("beta validation"),
+            chi_bib_lower.contains("alpha calibration")
+                && chi_bib_lower.contains("beta validation"),
             "both entries in the Chicago bibliography: {chi_bib}"
         );
     }
@@ -705,8 +719,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
         .expect("read by-uri");
     let by_uri: Value = serde_json::from_str(&by_uri_body).expect("by-uri json");
     assert_eq!(
-        by_uri["http://zotero.org/users/5106252/items/OLDMERGE"],
-        "CANON001",
+        by_uri["http://zotero.org/users/5106252/items/OLDMERGE"], "CANON001",
         "merged legacy URI must reconcile to CANON001"
     );
     assert!(
@@ -750,7 +763,8 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
     let van_lines: Vec<&str> = van_bib_after.lines().collect();
     assert_eq!(van_lines.len(), 3);
     assert!(
-        van_lines[0].contains("World Health Organization") && van_lines[1].contains("Alpha calibration"),
+        van_lines[0].contains("World Health Organization")
+            && van_lines[1].contains("Alpha calibration"),
         "Vancouver bibliography must reorder to match new first-appearance order: {van_bib_after}"
     );
 
@@ -993,18 +1007,35 @@ fn test_1b_word_footnote_endnote_workflows_and_style_roundtrip() {
 
     // Step 1: Format initially in APA (in-text, story="main", noteIndex=0)
     let apa_initial = format_doc_fields(&apa_xml, &doc_fields);
-    assert!(apa_initial["citations"]["fn_c1"].as_str().unwrap().contains("see e.g. "));
+    assert!(apa_initial["citations"]["fn_c1"]
+        .as_str()
+        .unwrap()
+        .contains("see e.g. "));
     assert!(apa_initial["citations"]["fn_c1"]
         .as_str()
         .unwrap()
         .contains(", especially Fig. 2"));
-    assert!(apa_initial["citations"]["fn_c3"].as_str().unwrap().contains("29"));
-    assert!(!apa_initial["citations"]["fn_c6"].as_str().unwrap().contains("Müller"));
-    assert_eq!(apa_initial["bibliography"]["entries"].as_array().unwrap().len(), 2);
+    assert!(apa_initial["citations"]["fn_c3"]
+        .as_str()
+        .unwrap()
+        .contains("29"));
+    assert!(!apa_initial["citations"]["fn_c6"]
+        .as_str()
+        .unwrap()
+        .contains("Müller"));
+    assert_eq!(
+        apa_initial["bibliography"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // Step 2: Switch to Chicago Note style -> convert inline fields to Footnotes (`story="fn"`, `noteIndex=1..6`)
     convert_document_story(&mut doc_fields, "fn");
-    assert!(doc_fields.iter().all(|f| f.story == "fn" && f.note_index > 0));
+    assert!(doc_fields
+        .iter()
+        .all(|f| f.story == "fn" && f.note_index > 0));
     let chicago_fn = format_doc_fields(CHICAGO_NOTE_TEST_CSL, &doc_fields);
 
     let n1 = chicago_fn["citations"]["fn_c1"].as_str().unwrap();
@@ -1045,19 +1076,42 @@ fn test_1b_word_footnote_endnote_workflows_and_style_roundtrip() {
             && n5.contains("4"),
         "expected short subsequent form for non-immediate repeat: {n5}"
     );
-    assert_eq!(chicago_fn["bibliography"]["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        chicago_fn["bibliography"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // Step 3: Switch back to in-text Vancouver (`story="main"`, `noteIndex=0`)
     convert_document_story(&mut doc_fields, "main");
     let van_roundtrip = format_doc_fields(&vancouver_xml, &doc_fields);
-    assert!(van_roundtrip["citations"]["fn_c1"].as_str().unwrap().contains("see e.g. "));
-    assert!(van_roundtrip["citations"]["fn_c1"].as_str().unwrap().contains('1'));
-    assert!(van_roundtrip["citations"]["fn_c4"].as_str().unwrap().contains('2'));
-    assert_eq!(van_roundtrip["bibliography"]["entries"].as_array().unwrap().len(), 2);
+    assert!(van_roundtrip["citations"]["fn_c1"]
+        .as_str()
+        .unwrap()
+        .contains("see e.g. "));
+    assert!(van_roundtrip["citations"]["fn_c1"]
+        .as_str()
+        .unwrap()
+        .contains('1'));
+    assert!(van_roundtrip["citations"]["fn_c4"]
+        .as_str()
+        .unwrap()
+        .contains('2'));
+    assert_eq!(
+        van_roundtrip["bibliography"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // Step 4: Switch to Endnotes (`story="en"`, `noteIndex=1..6`) in Chicago Note style
     convert_document_story(&mut doc_fields, "en");
-    assert!(doc_fields.iter().all(|f| f.story == "en" && f.note_index > 0));
+    assert!(doc_fields
+        .iter()
+        .all(|f| f.story == "en" && f.note_index > 0));
     let chicago_en = format_doc_fields(CHICAGO_NOTE_TEST_CSL, &doc_fields);
     assert_eq!(chicago_en["citations"], chicago_fn["citations"]);
 
@@ -1068,7 +1122,10 @@ fn test_1b_word_footnote_endnote_workflows_and_style_roundtrip() {
         apa_final["citations"], apa_initial["citations"],
         "round-tripping APA -> Chicago footnote -> Vancouver -> Chicago endnote -> APA must be lossless"
     );
-    assert_eq!(apa_final["bibliography"]["entries"], apa_initial["bibliography"]["entries"]);
+    assert_eq!(
+        apa_final["bibliography"]["entries"],
+        apa_initial["bibliography"]["entries"]
+    );
 }
 
 // =================================================================================================
@@ -1225,7 +1282,8 @@ fn test_1c_word_large_manuscript_160_references_stress_and_renumbering() {
             .expect("CiteprocJs 160-ref format_document");
         assert_eq!(js_cites.len(), clusters.len());
         assert!(
-            js_bib.contains("160.") || js_bib.lines().filter(|l| !l.trim().is_empty()).count() == TOTAL_ITEMS,
+            js_bib.contains("160.")
+                || js_bib.lines().filter(|l| !l.trim().is_empty()).count() == TOTAL_ITEMS,
             "CiteprocJs bibliography must contain all 160 references"
         );
         assert!(
@@ -1277,8 +1335,7 @@ fn test_1c_word_large_manuscript_160_references_stress_and_renumbering() {
         .expect("POST /api/cite/format (160 keys)");
     assert_eq!(resp.status().as_u16(), 200);
     let body: Value =
-        serde_json::from_str(&resp.into_body().read_to_string().expect("read body"))
-            .expect("json");
+        serde_json::from_str(&resp.into_body().read_to_string().expect("read body")).expect("json");
     assert_eq!(body["keys"].as_array().unwrap().len(), TOTAL_ITEMS);
     let http_bib = body["bibliography"].as_str().unwrap();
     let http_bib_lines: Vec<&str> = http_bib.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1371,12 +1428,11 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
             resp.headers()
-                .get("access-control-allow-private-network")
+                .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("true")
+            Some("https://localhost:44321")
         );
-        let sel: Value =
-            serde_json::from_str(&resp.into_body().read_to_string().unwrap()).unwrap();
+        let sel: Value = serde_json::from_str(&resp.into_body().read_to_string().unwrap()).unwrap();
         assert_eq!(sel["kind"], "collection");
         assert_eq!(sel["key"], seed_keys::ITEM_LANCET);
         assert_eq!(sel["collectionKey"], seed_keys::COL_CLINICAL);
@@ -1491,9 +1547,15 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(by_uri["http://zotero.org/users/9001234/items/MERGED01"], "ALIAS001");
     assert_eq!(
-        by_uri[format!("http://zotero.org/users/9001234/items/{}", seed_keys::ITEM_NEJM)],
+        by_uri["http://zotero.org/users/9001234/items/MERGED01"],
+        "ALIAS001"
+    );
+    assert_eq!(
+        by_uri[format!(
+            "http://zotero.org/users/9001234/items/{}",
+            seed_keys::ITEM_NEJM
+        )],
         seed_keys::ITEM_NEJM
     );
     assert!(by_uri
@@ -1630,8 +1692,10 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(websync["mode"], "zotero-org");
-    assert_eq!(websync["account"]["userId"], 9001234);
+    // Offline, no key stored: the status is still answered (default route, no account).
+    assert_eq!(websync["mode"], "zotero-local");
+    assert_eq!(websync["account"]["keySet"], false);
+    assert!(websync["account"]["userId"].is_null());
 
     // 8. GET /api/references/lookup (400 without params, clean 503 under ZN_OFFLINE=1)
     let ref_400 = agent
@@ -1689,7 +1753,16 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
         .body(())
         .unwrap();
     let bad_resp = agent.run(preflight_bad).expect("OPTIONS disallowed origin");
-    assert_eq!(bad_resp.status().as_u16(), 403);
+    // Like the old server (`taskpane-cors.ts`), another origin gets no preflight answer and no
+    // CORS headers, so the browser refuses the request; the status itself is not the guard.
+    assert_ne!(bad_resp.status().as_u16(), 204);
+    assert!(
+        bad_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "a disallowed origin gets no CORS access"
+    );
 
     mgr.stop_connector();
 }
@@ -1699,7 +1772,10 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
 // (`POST /connector/saveItems`, `/api/ui/reveal`, `/reader/snapshot`, `/reader/epub`, BBT, MCP)
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
     let fixture = TempLibraryFixture::seeded("t3-connector-gpui").expect("seed fixture");
@@ -1714,7 +1790,10 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
                 st.items.len(),
             )
         };
-        assert!(running, "AppState background connector service must be running");
+        assert!(
+            running,
+            "AppState background connector service must be running"
+        );
         assert!(port > 0, "connector port must be bound");
         assert_eq!(initial_count, 8);
 
@@ -1775,7 +1854,10 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
         let save_json: Value =
             serde_json::from_str(&save_resp.into_body().read_to_string().unwrap()).unwrap();
         assert_eq!(save_json["count"], 1);
-        let saved_key = save_json["saved"][0].as_str().expect("saved key").to_owned();
+        let saved_key = save_json["saved"][0]
+            .as_str()
+            .expect("saved key")
+            .to_owned();
 
         // Drain into headless GPUI AppState
         h.state.update(cx, |st, cx| st.poll_service_events(cx));
@@ -1827,7 +1909,8 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
             assert!(
                 st.reader_tabs
                     .iter()
-                    .any(|t| t.id == seed_keys::ATT_LANCET_PDF && t.item_key == seed_keys::ITEM_LANCET),
+                    .any(|t| t.id == seed_keys::ATT_LANCET_PDF
+                        && t.item_key == seed_keys::ITEM_LANCET),
                 "reader_tabs must contain the opened PDF attachment tab"
             );
         }
@@ -1856,11 +1939,17 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
 
         let enc_base = percent_encode_query_value(&snap_dir.to_string_lossy());
         let asset_resp = agent
-            .get(&format!("{base}/reader/asset?base={enc_base}&rel=paper.css"))
+            .get(&format!(
+                "{base}/reader/asset?base={enc_base}&rel=paper.css"
+            ))
             .call()
             .expect("GET /reader/asset");
         assert_eq!(asset_resp.status().as_u16(), 200);
-        assert!(asset_resp.into_body().read_to_string().unwrap().contains("#2B5FA8"));
+        assert!(asset_resp
+            .into_body()
+            .read_to_string()
+            .unwrap()
+            .contains("#2B5FA8"));
 
         let trav_resp = agent
             .get(&format!(
@@ -1902,7 +1991,10 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
         assert!(epub_html.contains("Clinical Monograph EPUB"));
         assert!(epub_html.contains("Elena Vance"));
         assert!(epub_html.contains("Quiet Paper EPUB rendering."));
-        assert!(!epub_html.contains("evil()"), "EPUB script tags must be stripped");
+        assert!(
+            !epub_html.contains("evil()"),
+            "EPUB script tags must be stripped"
+        );
 
         // 6. POST /api/bbt/rpc (`item.search`)
         let bbt_resp: Value = serde_json::from_str(
@@ -2018,7 +2110,10 @@ fn test_4_wasm_shared_core_parity_and_alignment() {
         r#"</div>"#
     );
     let md = html_to_markdown(rtl_table_html);
-    assert!(md.contains("# ملخص سريري — מחקר קליני"), "RTL heading preserved: {md}");
+    assert!(
+        md.contains("# ملخص سريري — מחקר קליני"),
+        "RTL heading preserved: {md}"
+    );
     assert!(md.contains("**sensitivity**"));
     assert!(md.contains("| Metric | Cohort | Value |"));
     assert!(md.contains("| --- | :---: | ---: |"));
@@ -2171,7 +2266,10 @@ fn test_4_wasm_shared_core_parity_and_alignment() {
     };
 
     let (sw, sh, s_ink) = rasterize_first_page(updated_pdf);
-    assert!(sw > 100 && sh > 100 && s_ink > 500, "expected rasterized vector ink pixels: {sw}x{sh}, ink={s_ink}");
+    assert!(
+        sw > 100 && sh > 100 && s_ink > 500,
+        "expected rasterized vector ink pixels: {sw}x{sh}, ink={s_ink}"
+    );
 
     if let Some(demo_pdf_path) = find_repo_demo_pdf() {
         let demo_bytes = fs::read(&demo_pdf_path).expect("read demo pdf");
@@ -2194,8 +2292,16 @@ fn test_4_wasm_shared_core_parity_and_alignment() {
         .join("src")
         .join("lib.rs");
 
-    assert!(check_wasm_path.is_file(), "missing {}", check_wasm_path.display());
-    assert!(wasm_lib_path.is_file(), "missing {}", wasm_lib_path.display());
+    assert!(
+        check_wasm_path.is_file(),
+        "missing {}",
+        check_wasm_path.display()
+    );
+    assert!(
+        wasm_lib_path.is_file(),
+        "missing {}",
+        wasm_lib_path.display()
+    );
 
     let check_wasm_src = fs::read_to_string(&check_wasm_path).expect("read check-wasm.ps1");
     for required_crate in [
@@ -2437,139 +2543,158 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
 
     // Helper simulating the Word add-in scan (`WordDoc.cs`: filters out `wdRevisionDelete` fields
     // before formatting document citations and refreshing the bibliography).
-    let format_word_pass = |fields: &[WordTrackedField]| -> (Vec<(String, String)>, Vec<String>, String) {
-        let active: Vec<&WordTrackedField> = fields
-            .iter()
-            .filter(|f| f.revision != WD_REVISION_DELETE)
-            .collect();
+    let format_word_pass =
+        |fields: &[WordTrackedField]| -> (Vec<(String, String)>, Vec<String>, String) {
+            let active: Vec<&WordTrackedField> = fields
+                .iter()
+                .filter(|f| f.revision != WD_REVISION_DELETE)
+                .collect();
 
-        // 1. Format full document (preserving footnote `noteIndex` and repeated citations)
-        let citations_json: Vec<Value> = active
-            .iter()
-            .map(|f| {
-                json!({
-                    "citationID": f.citation_id,
-                    "noteIndex": f.note_index,
-                    "items": [{ "id": f.item_key }]
+            // 1. Format full document (preserving footnote `noteIndex` and repeated citations)
+            let citations_json: Vec<Value> = active
+                .iter()
+                .map(|f| {
+                    json!({
+                        "citationID": f.citation_id,
+                        "noteIndex": f.note_index,
+                        "items": [{ "id": f.item_key }]
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        let mut cited_items_obj = Map::new();
-        let mut unique_order: Vec<String> = Vec::new();
-        for f in &active {
-            if !cited_items_obj.contains_key(f.item_key) {
-                cited_items_obj.insert(
-                    f.item_key.to_owned(),
-                    csl_items_map[f.item_key].clone(),
-                );
-                unique_order.push(f.item_key.to_owned());
+            let mut cited_items_obj = Map::new();
+            let mut unique_order: Vec<String> = Vec::new();
+            for f in &active {
+                if !cited_items_obj.contains_key(f.item_key) {
+                    cited_items_obj
+                        .insert(f.item_key.to_owned(), csl_items_map[f.item_key].clone());
+                    unique_order.push(f.item_key.to_owned());
+                }
             }
-        }
 
-        let doc_req = json!({
-            "styleXml": ieee_xml,
-            "locales": locales,
-            "lang": "en-US",
-            "citations": citations_json,
-            "items": Value::Object(cited_items_obj),
-            "uncited": [],
-            "wantBibliography": true
-        });
-        let doc_out: Value = serde_json::from_str(
-            &hayagriva_format_doc_json(&doc_req.to_string()).expect("format_doc"),
-        )
-        .expect("format_doc json");
-
-        let rendered_cites: Vec<(String, String)> = active
-            .iter()
-            .map(|f| {
-                let text = doc_out["citations"][f.citation_id]
-                    .as_str()
-                    .expect("formatted citation text")
-                    .to_owned();
-                (f.citation_id.to_owned(), text)
-            })
-            .collect();
-
-        let bib_entries: Vec<String> = doc_out["bibliography"]["entries"]
-            .as_array()
-            .expect("bibliography entries")
-            .iter()
-            .map(|e| e["html"].as_str().unwrap_or_default().to_owned())
-            .collect();
-
-        // 2. Also cross-check `CiteRuntime::format_document` and live HTTP `POST /api/cite/format`
-        let rt_items: Vec<Value> = unique_order
-            .iter()
-            .map(|k| live_items_by_key[k].clone())
-            .collect();
-        let rt_clusters: Vec<Vec<String>> = active
-            .iter()
-            .map(|f| vec![f.item_key.to_owned()])
-            .collect();
-        let (rt_cites, _rt_bib) = runtime
-            .format_document(
-                CiteRuntimeEngine::Hayagriva,
-                "ieee",
-                &rt_items,
-                &rt_clusters,
-                CiteOutputFormat::Text,
+            let doc_req = json!({
+                "styleXml": ieee_xml,
+                "locales": locales,
+                "lang": "en-US",
+                "citations": citations_json,
+                "items": Value::Object(cited_items_obj),
+                "uncited": [],
+                "wantBibliography": true
+            });
+            let doc_out: Value = serde_json::from_str(
+                &hayagriva_format_doc_json(&doc_req.to_string()).expect("format_doc"),
             )
-            .expect("CiteRuntime IEEE document");
-        assert_eq!(rt_cites.len(), rendered_cites.len());
-        for (i, (_, doc_text)) in rendered_cites.iter().enumerate() {
-            assert_eq!(
-                rt_cites[i], *doc_text,
-                "CiteRuntime and hayagriva_format_doc must agree on citation #{i}"
-            );
-        }
+            .expect("format_doc json");
 
-        let http_resp = agent
-            .post(&format!("{api_base}/api/cite/format"))
-            .header("Content-Type", "application/json")
-            .send(
-                json!({
-                    "itemKeys": unique_order,
-                    "style": "ieee",
-                    "engine": "hayagriva",
-                    "format": "text"
+            let rendered_cites: Vec<(String, String)> = active
+                .iter()
+                .map(|f| {
+                    let text = doc_out["citations"][f.citation_id]
+                        .as_str()
+                        .expect("formatted citation text")
+                        .to_owned();
+                    (f.citation_id.to_owned(), text)
                 })
-                .to_string(),
-            )
-            .expect("POST /api/cite/format");
-        assert_eq!(http_resp.status().as_u16(), 200);
-        let http_body: Value = serde_json::from_str(
-            &http_resp.into_body().read_to_string().unwrap(),
-        )
-        .expect("format json");
-        let http_bib = http_body["bibliography"]
-            .as_str()
-            .expect("http bibliography")
-            .to_owned();
-        let http_bib_lines: Vec<&str> = http_bib
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        assert_eq!(
-            http_bib_lines.len(),
-            bib_entries.len(),
-            "live HTTP /api/cite/format bibliography count must match document bibliography"
-        );
+                .collect();
 
-        (rendered_cites, bib_entries, http_bib)
-    };
+            let bib_entries: Vec<String> = doc_out["bibliography"]["entries"]
+                .as_array()
+                .expect("bibliography entries")
+                .iter()
+                .map(|e| e["html"].as_str().unwrap_or_default().to_owned())
+                .collect();
+
+            // 2. Also cross-check `CiteRuntime::format_document` and live HTTP `POST /api/cite/format`
+            let rt_items: Vec<Value> = unique_order
+                .iter()
+                .map(|k| live_items_by_key[k].clone())
+                .collect();
+            let rt_clusters: Vec<Vec<String>> =
+                active.iter().map(|f| vec![f.item_key.to_owned()]).collect();
+            let (rt_cites, _rt_bib) = runtime
+                .format_document(
+                    CiteRuntimeEngine::Hayagriva,
+                    "ieee",
+                    &rt_items,
+                    &rt_clusters,
+                    CiteOutputFormat::Text,
+                )
+                .expect("CiteRuntime IEEE document");
+            assert_eq!(rt_cites.len(), rendered_cites.len());
+            for (i, (_, doc_text)) in rendered_cites.iter().enumerate() {
+                assert_eq!(
+                    rt_cites[i], *doc_text,
+                    "CiteRuntime and hayagriva_format_doc must agree on citation #{i}"
+                );
+            }
+
+            let http_resp = agent
+                .post(&format!("{api_base}/api/cite/format"))
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({
+                        "itemKeys": unique_order,
+                        "style": "ieee",
+                        "engine": "hayagriva",
+                        "format": "text"
+                    })
+                    .to_string(),
+                )
+                .expect("POST /api/cite/format");
+            assert_eq!(http_resp.status().as_u16(), 200);
+            let http_body: Value =
+                serde_json::from_str(&http_resp.into_body().read_to_string().unwrap())
+                    .expect("format json");
+            let http_bib = http_body["bibliography"]
+                .as_str()
+                .expect("http bibliography")
+                .to_owned();
+            let http_bib_lines: Vec<&str> =
+                http_bib.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(
+                http_bib_lines.len(),
+                bib_entries.len(),
+                "live HTTP /api/cite/format bibliography count must match document bibliography"
+            );
+
+            (rendered_cites, bib_entries, http_bib)
+        };
 
     // -------------------------------------------------------------------------
     // Pass 1 (initial manuscript): 5 citations across 4 distinct papers
     // (including 1 repeated citation + 1 footnote citation `noteIndex: 1`).
     // -------------------------------------------------------------------------
     let pass1_fields = vec![
-        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
+        WordTrackedField {
+            citation_id: "c1",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c2",
+            item_key: "TC000002",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c3",
+            item_key: "TC000003",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c4_repeat",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c5_footnote",
+            item_key: "TC000004",
+            note_index: 1,
+            revision: WD_REVISION_NONE,
+        },
     ];
     let (p1_cites, p1_bib, p1_http_bib) = format_word_pass(&pass1_fields);
     assert_eq!(
@@ -2583,7 +2708,11 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
         ],
         "Pass 1 must format 5 citations across 4 distinct papers (repeated c4=[1], footnote c5=[4])"
     );
-    assert_eq!(p1_bib.len(), 4, "Pass 1 bibliography must contain 4 distinct entries");
+    assert_eq!(
+        p1_bib.len(),
+        4,
+        "Pass 1 bibliography must contain 4 distinct entries"
+    );
     let p1_bib_joined = p1_bib.join("\n");
     assert!(p1_bib_joined.contains("Alpha prospective calibration"));
     assert!(p1_bib_joined.contains("Beta hepatobiliary enhanced recovery"));
@@ -2598,12 +2727,42 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
     // from the bibliography, and no stale/doubled citation text appears.
     // -------------------------------------------------------------------------
     let pass2_fields = vec![
-        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_DELETE },
-        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c6_inserted", item_key: "TC000005", note_index: 0, revision: WD_REVISION_INSERT },
+        WordTrackedField {
+            citation_id: "c1",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c2",
+            item_key: "TC000002",
+            note_index: 0,
+            revision: WD_REVISION_DELETE,
+        },
+        WordTrackedField {
+            citation_id: "c3",
+            item_key: "TC000003",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c4_repeat",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c5_footnote",
+            item_key: "TC000004",
+            note_index: 1,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c6_inserted",
+            item_key: "TC000005",
+            note_index: 0,
+            revision: WD_REVISION_INSERT,
+        },
     ];
     let (p2_cites, p2_bib, p2_http_bib) = format_word_pass(&pass2_fields);
     assert_eq!(
@@ -2643,12 +2802,42 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
     // 3b: Rejecting both tracked edits restores Pass 1 numbering & bibliography identically!
     // -------------------------------------------------------------------------
     let pass3_keep_insert = vec![
-        WordTrackedField { citation_id: "c1", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c2", item_key: "TC000002", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c3", item_key: "TC000003", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c4_repeat", item_key: "TC000001", note_index: 0, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c5_footnote", item_key: "TC000004", note_index: 1, revision: WD_REVISION_NONE },
-        WordTrackedField { citation_id: "c6_inserted", item_key: "TC000005", note_index: 0, revision: WD_REVISION_NONE },
+        WordTrackedField {
+            citation_id: "c1",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c2",
+            item_key: "TC000002",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c3",
+            item_key: "TC000003",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c4_repeat",
+            item_key: "TC000001",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c5_footnote",
+            item_key: "TC000004",
+            note_index: 1,
+            revision: WD_REVISION_NONE,
+        },
+        WordTrackedField {
+            citation_id: "c6_inserted",
+            item_key: "TC000005",
+            note_index: 0,
+            revision: WD_REVISION_NONE,
+        },
     ];
     let (p3a_cites, p3a_bib, _) = format_word_pass(&pass3_keep_insert);
     assert_eq!(
@@ -2663,7 +2852,9 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
         ]
     );
     assert_eq!(p3a_bib.len(), 5);
-    assert!(p3a_bib.join("\n").contains("Beta hepatobiliary enhanced recovery"));
+    assert!(p3a_bib
+        .join("\n")
+        .contains("Beta hepatobiliary enhanced recovery"));
 
     let (p3b_cites, p3b_bib, p3b_http_bib) = format_word_pass(&pass1_fields);
     assert_eq!(
@@ -2732,12 +2923,10 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
     assert_eq!(recovery_resp.status().as_u16(), 200);
     let recovery_json: Value =
         serde_json::from_str(&recovery_resp.into_body().read_to_string().unwrap()).unwrap();
-    assert!(
-        recovery_json["bibliography"]
-            .as_str()
-            .unwrap()
-            .contains("Alpha prospective calibration")
-    );
+    assert!(recovery_json["bibliography"]
+        .as_str()
+        .unwrap()
+        .contains("Alpha prospective calibration"));
 
     mgr.stop_connector();
 }

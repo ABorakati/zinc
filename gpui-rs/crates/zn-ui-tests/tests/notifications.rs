@@ -5,11 +5,12 @@
 
 use std::time::Duration;
 
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{
+    AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
+};
 use zn_ui_chrome::OverlayHostView;
 use zn_ui_state::{
-    AppState, TOAST_AUTO_HIDE_SECS, TOAST_HISTORY_LIMIT, TOAST_PROGRESS_AUTO_HIDE_SECS,
-    TOAST_VISIBLE_LIMIT, ToastKind,
+    AppState, TOAST_AUTO_HIDE_SECS, TOAST_HISTORY_LIMIT, TOAST_PROGRESS_AUTO_HIDE_SECS, ToastKind,
 };
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
@@ -92,6 +93,8 @@ impl Rig<'_> {
             size(px(1100.), px(760.)),
             move |_, _| overlay.into_element(),
         );
+        // The window's own frame promotes the selectors into `rendered_frame`.
+        self.cx.run_until_parked();
     }
 }
 
@@ -150,7 +153,6 @@ fn fifth_toast_does_not_grow_the_screen_stack_beyond_three(cx: &mut TestAppConte
         ["Toast 2", "Toast 3", "Toast 4"],
         "the newest three, oldest above"
     );
-    assert_eq!(TOAST_VISIBLE_LIMIT, 3);
     assert_eq!(r.tray().len(), 5, "all five stay in the tray");
 
     // Render-level proof: the overlay lays out a row per drawn toast, no more.
@@ -226,6 +228,7 @@ fn clear_all_empties_the_tray(cx: &mut TestAppContext) {
 
     r.state.update(r.cx, |st, cx| st.clear_notifications(cx));
     assert!(r.tray().is_empty(), "Clear all empties the history");
+    assert!(r.drawn().is_empty(), "Clear all hides the toasts on screen");
     assert_eq!(r.unread(), 0);
 }
 
@@ -236,7 +239,7 @@ fn upsert_updates_one_entry_and_restarts_its_timer(cx: &mut TestAppContext) {
         st.upsert_toast(
             None,
             "Retrieving metadata",
-            Some("0 of 3"),
+            Some("0 of 3".to_owned()),
             ToastKind::Info,
             cx,
         )
@@ -250,7 +253,7 @@ fn upsert_updates_one_entry_and_restarts_its_timer(cx: &mut TestAppContext) {
         st.upsert_toast(
             Some(id),
             "Retrieving metadata",
-            Some("2 of 3"),
+            Some("2 of 3".to_owned()),
             ToastKind::Info,
             cx,
         );

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:bib="http://purl.org/net/biblio#"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:dcterms="http://purl.org/dc/terms/"
+         xmlns:prism="http://prismstandard.org/namespaces/1.2/basic/"
+         xmlns:foaf="http://xmlns.com/foaf/0.1/"
+         xmlns:vcard="http://nwalsh.com/rdf/vCard#"
+         xmlns:link="http://purl.org/rss/1.0/modules/link/"
+         xmlns:z="http://www.zotero.org/namespaces/export#">
+  <bib:Article rdf:about="#item_1">
+    <z:itemType>journalArticle</z:itemType>
+    <dcterms:isPartOf rdf:resource="urn:issn:0140-6736"/>
+    <dc:title>Outcomes after liver transplantation</dc:title>
+    <bib:authors><rdf:Seq>
+      <rdf:li><foaf:Person><foaf:surname>Smith</foaf:surname><foaf:givenName>Jane</foaf:givenName></foaf:Person></rdf:li>
+      <rdf:li><foaf:Person><foaf:surname>Müller-García</foaf:surname><foaf:givenName>José</foaf:givenName></foaf:Person></rdf:li>
+    </rdf:Seq></bib:authors>
+    <bib:editors><rdf:Seq>
+      <rdf:li><foaf:Person><foaf:surname>Patel</foaf:surname><foaf:givenName>Dev</foaf:givenName></foaf:Person></rdf:li>
+    </rdf:Seq></bib:editors>
+    <dc:date>2023-11-02</dc:date>
+    <bib:pages>100-110</bib:pages>
+    <dcterms:abstract>We studied 100% of patients.</dcterms:abstract>
+    <dc:identifier>DOI 10.1016/s0140-6736(23)00001-1</dc:identifier>
+    <dc:identifier><dcterms:URI><rdf:value>https://example.org/a</rdf:value></dcterms:URI></dc:identifier>
+    <dc:subject>transplant</dc:subject>
+    <dc:subject><z:AutomaticTag><rdf:value>liver</rdf:value></z:AutomaticTag></dc:subject>
+    <dc:description>Citation Key: smith2023outcomes</dc:description>
+    <dcterms:isReferencedBy rdf:resource="#item_1_note"/>
+    <link:link><z:Attachment>
+      <z:path>files/1/paper.pdf</z:path>
+      <dc:title>PDF</dc:title>
+      <link:type>application/pdf</link:type>
+    </z:Attachment></link:link>
+    <link:link rdf:resource="https://example.org/supplement"/>
+  </bib:Article>
+  <bib:Memo rdf:about="#item_1_note"><rdf:value>&lt;p&gt;Remember this&lt;/p&gt;</rdf:value></bib:Memo>
+  <bib:Journal rdf:about="urn:issn:0140-6736">
+    <dc:title>The Lancet</dc:title>
+    <dcterms:alternative>Lancet</dcterms:alternative>
+    <dc:identifier>ISSN 0140-6736</dc:identifier>
+  </bib:Journal>
+  <bib:Book rdf:about="#item_2">
+    <z:itemType>book</z:itemType>
+    <dc:title>Surgical Anatomy</dc:title>
+    <dc:date>2018</dc:date>
+    <bib:authors><rdf:Seq>
+      <rdf:li><foaf:Person><foaf:surname>Brown</foaf:surname><foaf:givenName>Cara</foaf:givenName></foaf:Person></rdf:li>
+    </rdf:Seq></bib:authors>
+    <dc:publisher><foaf:Organization>
+      <foaf:name>Oxford University Press</foaf:name>
+      <vcard:adr><vcard:Address><vcard:locality>Oxford</vcard:locality></vcard:Address></vcard:adr>
+    </foaf:Organization></dc:publisher>
+    <dc:identifier>ISBN 9780198000000</dc:identifier>
+  </bib:Book>
+  <z:Collection rdf:about="#collection_ROOT">
+    <dc:title>Imported</dc:title>
+    <dcterms:hasPart rdf:resource="#collection_SUB"/>
+    <dcterms:hasPart rdf:resource="#item_1"/>
+  </z:Collection>
+  <z:Collection rdf:about="#collection_SUB">
+    <dc:title>Trials</dc:title>
+    <dcterms:hasPart rdf:resource="#item_2"/>
+  </z:Collection>
+</rdf:RDF>

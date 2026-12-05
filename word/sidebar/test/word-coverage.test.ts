@@ -9,7 +9,7 @@ import { App } from "../src/app";
 import { buildItemCode, parseFieldCode, parsePrefsXml, uriToKey } from "../src/fields";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");
 
 const IBID_NOTE = `<?xml version="1.0" encoding="utf-8"?>

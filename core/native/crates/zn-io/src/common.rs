@@ -791,3 +791,9 @@ pub(crate) fn write_parsed_item_full_json(
     }
     out.push('}');
 }
+
+#[cfg(test)]
+mod parity_names_tests {
+    use super::*;
+    include!("parity_names_tests.rs");
+}

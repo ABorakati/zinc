@@ -17,7 +17,7 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 - **Windows installer (`package-windows.ps1`)**: PowerShell 7 (`pwsh`) and Inno Setup 7 (`ISCC.exe`, found via `ZN_ISCC`, standard install folders, or `PATH`).
 - **Windows Word add-in (`word/`)**: .NET SDK (`dotnet`) with .NET Framework 4.8 targeting assemblies (pulled automatically from NuGet) and Bun 1.4.5 for `word/sidebar`.
 - **Linux AppImage (`package-linux.sh`)**: `appimagetool` (optional; skipped gracefully if absent, still produces the `.tar.gz` archive).
-- **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.4.5 (only needed if running `core/scripts/fetch-zotero-vendor.ts`, legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`).
+- **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.4.5 (only needed for legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`; fetching the vendored Zotero code needs only Rust, see below).
 
 ## Building and testing the pure-Rust workspace
 
@@ -179,6 +179,8 @@ bash gpui-rs/scripts/build-wasm-app.sh --target extension --release
 
 Serve `gpui-rs/dist/web/` over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080` in Chrome, Edge, Firefox or Safari.
 
+The extension bundle also builds `zn-core-wasm` from `core/native` (the browser library's database worker runs it) and copies the Zotero reader from `reader-host/dist` when that exists (`ZN_READER_DIST` picks another folder). It needs nothing from `gpui-ui/`. Pack it into the extension with the connector's `scripts/package.ts --library gpui-rs/dist/extension` ([Releasing the browser extension](extension-release.md)).
+
 ## Windows companion components
 
 ### Pure-Rust browser connector host (`zn-connector-host`)
@@ -204,7 +206,7 @@ pwsh word/build.ps1 -OutDir <dir>    # build into <dir>/addin instead (used by t
 `core/vendor/` is git-ignored. To refresh Zotero's pinned translators, schema and CSL assets for packaging or translator testing:
 
 ```bash
-bun core/scripts/fetch-zotero-vendor.ts
+cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch
 ```
 
 Settings, state files and the default library live in per-OS directories:

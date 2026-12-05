@@ -6,7 +6,7 @@ import { App, plainReference, stripNumberLabel, tidyLabel } from "../src/app";
 import { escapeHtml, metaLine, noteChips, popupHeight, runsToHtml, targetFromCursor } from "../src/cited";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");
 
 async function citationCode(host: ReturnType<typeof createMockHost>, app: App, keys: string[]) {

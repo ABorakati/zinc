@@ -43,31 +43,14 @@ fn discover_icon_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Workspace `gpui-rs/assets/icons` (self-contained) before `gpui-ui/` fallback
+    // 2. Workspace `gpui-rs/assets/icons` (self-contained)
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
         push_unique_dir(&mut dirs, gpui_rs_root.join("assets").join("icons"));
-        if let Some(repo_root) = gpui_rs_root.parent() {
-            push_unique_dir(
-                &mut dirs,
-                repo_root
-                    .join("gpui-ui")
-                    .join("node_modules")
-                    .join("lucide-static")
-                    .join("icons"),
-            );
-        }
     }
     if let Ok(cwd) = std::env::current_dir() {
         push_unique_dir(&mut dirs, cwd.join("gpui-rs").join("assets").join("icons"));
         push_unique_dir(&mut dirs, cwd.join("assets").join("icons"));
-        push_unique_dir(
-            &mut dirs,
-            cwd.join("gpui-ui")
-                .join("node_modules")
-                .join("lucide-static")
-                .join("icons"),
-        );
         push_unique_dir(
             &mut dirs,
             cwd.join("node_modules").join("lucide-static").join("icons"),
@@ -99,21 +82,14 @@ fn discover_font_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Workspace `gpui-rs/assets/fonts` (self-contained) before `gpui-ui/` fallback
+    // 2. Workspace `gpui-rs/assets/fonts` (self-contained)
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
         push_unique_dir(&mut dirs, gpui_rs_root.join("assets").join("fonts"));
-        if let Some(repo_root) = gpui_rs_root.parent() {
-            push_unique_dir(
-                &mut dirs,
-                repo_root.join("gpui-ui").join("assets").join("fonts"),
-            );
-        }
     }
     if let Ok(cwd) = std::env::current_dir() {
         push_unique_dir(&mut dirs, cwd.join("gpui-rs").join("assets").join("fonts"));
         push_unique_dir(&mut dirs, cwd.join("assets").join("fonts"));
-        push_unique_dir(&mut dirs, cwd.join("gpui-ui").join("assets").join("fonts"));
     }
     dirs
 }
@@ -341,7 +317,7 @@ mod tests {
             .position(|p| p.ends_with(PathBuf::from("vendor").join("fonts")));
         let workspace_assets_idx = dirs
             .iter()
-            .position(|p| p.ends_with(PathBuf::from("gpui-ui").join("assets").join("fonts")));
+            .position(|p| p.ends_with(PathBuf::from("gpui-rs").join("assets").join("fonts")));
 
         assert!(
             vendor_idx.is_some(),

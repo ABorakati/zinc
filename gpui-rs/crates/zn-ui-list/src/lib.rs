@@ -5,6 +5,7 @@ mod groups;
 mod menus;
 mod scrollbar;
 mod table;
+mod trash_keys;
 
 pub use crate::menus::item_context_menu;
 pub use crate::scrollbar::ScrollbarGeometry;
@@ -19,7 +20,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, px,
 };
 use zn_ui_state::{
-    AppState, CitationCopy, GroupBy, LibraryView, QuickSearchMode, ToastKind, ViewMode,
+    AppState, CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, ToastKind, ViewMode,
 };
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
@@ -198,6 +199,18 @@ impl ItemsPaneView {
         }
     }
 
+    /// Put the keyboard in the quick search box (Ctrl+F or Ctrl+Shift+K).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Does the quick search box have the keyboard? (Tests use it to see that Ctrl+F worked.)
+    pub fn search_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     fn on_col_resize_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -258,6 +271,19 @@ impl ItemsPaneView {
                 shortcuts.matches("library.copy_bibliography", &ev.keystroke),
             )
         };
+
+        // Open the Advanced Search window (Ctrl+Shift+F / Cmd+Shift+F unless changed in Settings)
+        if self
+            .state
+            .read(cx)
+            .shortcuts
+            .matches("library.advanced_search", &ev.keystroke)
+        {
+            cx.stop_propagation();
+            self.state
+                .update(cx, |st, cx| st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx));
+            return;
+        }
 
         // Select all visible items (Ctrl+A / Cmd+A unless changed in Settings)
         if select_all {
@@ -366,9 +392,9 @@ impl ItemsPaneView {
                 cx.stop_propagation();
                 self.open_selected_primary(cx);
             }
-            "delete" | "backspace" if !mods.shift => {
+            "delete" | "backspace" => {
                 cx.stop_propagation();
-                self.trash_or_restore_selected(cx);
+                self.delete_selected(mods.shift, cx);
             }
             "escape" => {
                 cx.stop_propagation();
@@ -446,28 +472,15 @@ impl ItemsPaneView {
                 return;
             };
 
-            let all_read = keys.iter().all(|k| st.read_keys.contains(k));
-            if all_read {
-                for k in &keys {
-                    st.read_keys.remove(k);
-                }
-                st.toast(
-                    "Marked unread",
-                    Some(format!("{} item(s)", keys.len())),
-                    ToastKind::Info,
-                    cx,
-                );
-            } else {
-                for k in &keys {
-                    st.read_keys.insert(k.clone());
-                }
-                st.toast(
-                    "Marked read",
-                    Some(format!("{} item(s)", keys.len())),
-                    ToastKind::Info,
-                    cx,
-                );
-            }
+            // The toggle saves the read marks as well, so Space and M survive a restart.
+            let all_read = keys.iter().all(|k| !st.is_key_unread_in_list(k));
+            st.toggle_read(&keys, cx);
+            st.toast(
+                if all_read { "Marked unread" } else { "Marked read" },
+                Some(format!("{} item(s)", keys.len())),
+                ToastKind::Info,
+                cx,
+            );
             cx.notify();
         });
     }
@@ -679,19 +692,6 @@ impl ItemsPaneView {
         }
     }
 
-    fn trash_or_restore_selected(&mut self, cx: &mut Context<Self>) {
-        self.state.update(cx, |st, cx| {
-            let keys: Vec<String> = if !st.selected_keys.is_empty() {
-                st.selected_keys.clone()
-            } else if let Some(ref pk) = st.primary_selected {
-                vec![pk.clone()]
-            } else {
-                return;
-            };
-            let restore = st.view == LibraryView::Trash;
-            st.set_items_deleted(&keys, !restore, cx);
-        });
-    }
 
     fn render_inner(
         &mut self,

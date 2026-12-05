@@ -2584,4 +2584,494 @@ mod tests {
         assert_eq!(format_name("Élodie Müller-Kahn"), "Müller-Kahn É");
         assert_eq!(strip_markup("<jats:p>Hi &amp; bye</jats:p>"), "Hi & bye");
     }
+
+    // -------------------------------------------------------------------------
+    // core/test/references/doi-urls.test.ts and the remaining references.test.ts rows
+    // -------------------------------------------------------------------------
+
+    fn pct_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%'
+                && let Some(Ok(v)) = s.get(i + 1..i + 3).map(|h| u8::from_str_radix(h, 16))
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The query of `url` (after the first `?`) as decoded key/value pairs.
+    fn query_pairs(url: &str) -> Vec<(String, String)> {
+        let Some((_, q)) = url.split_once('?') else {
+            return Vec::new();
+        };
+        q.split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) => (pct_decode(k), pct_decode(v)),
+                None => (pct_decode(p), String::new()),
+            })
+            .collect()
+    }
+
+    fn query_get(url: &str, key: &str) -> Option<String> {
+        query_pairs(url)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    fn quiet_net() -> NetOptions {
+        NetOptions {
+            retries: 0,
+            backoff_ms: 0,
+            ..Default::default()
+        }
+    }
+
+    fn fast_opts(retries: usize) -> ResolveOptions {
+        ResolveOptions {
+            net: NetOptions {
+                backoff_ms: 0,
+                retries,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn http_status(e: &CoreError) -> Option<u16> {
+        match e {
+            CoreError::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    fn openalex_refs_http() -> MockHttp {
+        MockHttp::new(|url| {
+            if url.contains("works/doi:10.1234/citing.1") {
+                Ok(json_resp(
+                    200,
+                    &json!({
+                        "id": "https://openalex.org/W9",
+                        "referenced_works": [
+                            "https://openalex.org/W3",
+                            "https://openalex.org/W1",
+                            "https://openalex.org/W2"
+                        ]
+                    }),
+                ))
+            } else if url.contains("filter=openalex_id") {
+                Ok(json_resp(200, &json!({ "results": [oa_w1(), oa_w2(), oa_w3()] })))
+            } else {
+                Ok(not_found_resp())
+            }
+        })
+    }
+
+    #[test]
+    fn doi_in_path_apis_escape_query_characters_and_keep_the_slash() {
+        let http = MockHttp::new(|_| Ok(not_found_resp()));
+        let net = quiet_net();
+        let doi = "10.1002/abc#def?x&y+z";
+        let me = Some("me@example.org");
+        assert!(open_alex_references(&http, doi, me, &net).unwrap().is_none());
+        assert!(open_alex_lookup(&http, Some(doi), None, me, &net).unwrap().is_none());
+        assert!(crossref_work(&http, doi, me, &net).unwrap().is_none());
+        assert!(semantic_scholar_references(&http, doi, &net).unwrap().is_none());
+
+        let calls = http.calls.borrow().clone();
+        assert_eq!(calls.len(), 4);
+        for c in &calls {
+            assert!(!c.contains('#'), "no fragment: {c}");
+            let path = c.split('?').next().unwrap();
+            assert!(path.contains("10.1002/abc%23def%3Fx&y+z"), "{c}");
+        }
+        // OpenAlex and Crossref keep the e-mail as a query parameter and add nothing else.
+        for c in &calls[..3] {
+            assert_eq!(query_get(c, "mailto").as_deref(), Some("me@example.org"), "{c}");
+            let extra: Vec<String> = query_pairs(c)
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(|k| k != "mailto" && k != "select")
+                .collect();
+            assert!(extra.is_empty(), "{c}: {extra:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_doi_is_requested_unchanged() {
+        let http = MockHttp::new(|_| Ok(not_found_resp()));
+        crossref_work(&http, "10.1371/journal.pmed.1000097", None, &quiet_net()).unwrap();
+        assert_eq!(
+            *http.calls.borrow(),
+            vec!["https://api.crossref.org/works/10.1371/journal.pmed.1000097".to_owned()]
+        );
+    }
+
+    #[test]
+    fn openalex_filter_keeps_each_doi_as_one_value() {
+        let http = MockHttp::new(|_| Ok(not_found_resp()));
+        let dois: Vec<String> = [
+            "10.1/a#b",
+            "10.1/c&d=e",
+            "10.1/plain",
+            "10.1/has,comma",
+            "10.1/has|bar",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let found = open_alex_by_dois(&http, &dois, Some("me@example.org"), &quiet_net());
+        assert!(found.is_empty());
+
+        let calls = http.calls.borrow().clone();
+        assert_eq!(calls.len(), 1, "one request for all usable DOIs");
+        assert!(!calls[0].contains('#'), "{}", calls[0]);
+        assert_eq!(
+            query_get(&calls[0], "filter").as_deref(),
+            Some("doi:https://doi.org/10.1/a#b|https://doi.org/10.1/c&d=e|https://doi.org/10.1/plain"),
+            "DOIs with a comma or a pipe are dropped, the rest stay whole"
+        );
+        assert_eq!(query_get(&calls[0], "per-page").as_deref(), Some("50"));
+        assert_eq!(query_get(&calls[0], "mailto").as_deref(), Some("me@example.org"));
+    }
+
+    #[test]
+    fn references_are_numbered_and_an_attachment_key_maps_to_its_parent() {
+        let db = setup_db();
+        let http = openalex_refs_http();
+        let opts = fast_opts(1);
+        let list = get_references(&db, &http, None, "PAPER001", &opts, None).unwrap();
+        let indexes: Vec<usize> = list.references.iter().map(|r| r.index).collect();
+        assert_eq!(indexes, vec![1, 2, 3]);
+
+        create_item(
+            &db,
+            json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "parentItem": "PAPER001",
+                "title": "pdf"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("ATTPDF01".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let via_attachment = get_references(&db, &http, None, "ATTPDF01", &opts, None).unwrap();
+        assert_eq!(via_attachment.item_key, "PAPER001");
+        assert_eq!(via_attachment.references.len(), 3);
+
+        let err = get_references(&db, &http, None, "NOPE0000", &opts, None).unwrap_err();
+        assert_eq!(http_status(&err), Some(404), "unknown item: {err}");
+    }
+
+    #[test]
+    fn references_retry_on_429_and_then_succeed() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let db = setup_db();
+        let hits = Rc::new(Cell::new(0usize));
+        let seen = hits.clone();
+        let http = MockHttp::new(move |url| {
+            if url.contains("works/doi:10.1234") {
+                seen.set(seen.get() + 1);
+                if seen.get() <= 2 {
+                    return Ok(HttpResponse {
+                        status: 429,
+                        headers: BTreeMap::new(),
+                        body: b"slow down".to_vec(),
+                    });
+                }
+                return Ok(json_resp(
+                    200,
+                    &json!({
+                        "id": "https://openalex.org/W9",
+                        "referenced_works": ["https://openalex.org/W3", "https://openalex.org/W1"]
+                    }),
+                ));
+            }
+            if url.contains("filter=openalex_id") {
+                return Ok(json_resp(200, &json!({ "results": [oa_w1(), oa_w3()] })));
+            }
+            Ok(not_found_resp())
+        });
+        let list = get_references(&db, &http, None, "PAPER001", &fast_opts(3), None).unwrap();
+        assert_eq!(list.source, "openalex");
+        assert_eq!(hits.get(), 3, "two 429 answers, then the real one");
+        assert_eq!(list.references.len(), 2);
+    }
+
+    #[test]
+    fn crossref_and_semantic_scholar_fallbacks_fill_every_field() {
+        let db = setup_db();
+        let http = MockHttp::new(|url| {
+            if url.contains("openalex.org/works/doi:") {
+                Ok(not_found_resp())
+            } else if url.contains("crossref.org/works/10.1234/citing.1") {
+                Ok(json_resp(
+                    200,
+                    &json!({
+                        "message": {
+                            "reference": [
+                                { "key": "r1", "DOI": "10.1000/ccc" },
+                                { "key": "r2", "unstructured": "Doe J. A study of livers. J Hepatol. 2017;66:1-9." }
+                            ]
+                        }
+                    }),
+                ))
+            } else if url.contains("filter=doi:") {
+                Ok(json_resp(200, &json!({ "results": [oa_w3()] })))
+            } else {
+                Ok(not_found_resp())
+            }
+        });
+        let list = get_references(&db, &http, None, "PAPER001", &fast_opts(1), None).unwrap();
+        assert_eq!(list.source, "crossref");
+        assert_eq!(list.references[0].doi.as_deref(), Some("10.1000/ccc"));
+        assert_eq!(list.references[0].title.as_deref(), Some("Gamma paper"));
+        assert_eq!(list.references[0].cited_by_count, Some(0));
+        assert_eq!(list.references[1].year, Some(2017));
+        assert_eq!(
+            list.references[1].raw.as_deref(),
+            Some("Doe J. A study of livers. J Hepatol. 2017;66:1-9.")
+        );
+
+        let s2 = MockHttp::new(|url| {
+            if url.contains("openalex.org/works/doi:") {
+                Ok(not_found_resp())
+            } else if url.contains("crossref.org/works/") {
+                Ok(json_resp(200, &json!({ "message": {} })))
+            } else if url.contains("semanticscholar.org") {
+                Ok(json_resp(
+                    200,
+                    &json!({
+                        "data": [{
+                            "citedPaper": {
+                                "title": "S2 paper",
+                                "year": 2015,
+                                "externalIds": { "DOI": "10.5555/X" },
+                                "authors": [{ "name": "Bo Li" }],
+                                "citationCount": 7,
+                                "openAccessPdf": { "url": "https://pdf" }
+                            }
+                        }]
+                    }),
+                ))
+            } else {
+                Ok(not_found_resp())
+            }
+        });
+        let opts = ResolveOptions {
+            refresh: true,
+            ..fast_opts(1)
+        };
+        let list2 = get_references(&db, &s2, None, "PAPER001", &opts, None).unwrap();
+        assert_eq!(list2.source, "semanticscholar");
+        let r = &list2.references[0];
+        assert_eq!(r.doi.as_deref(), Some("10.5555/x"));
+        assert_eq!(r.authors.as_deref(), Some(&["Li B".to_owned()][..]));
+        assert_eq!(r.cited_by_count, Some(7));
+        assert_eq!(r.open_access_url.as_deref(), Some("https://pdf"));
+    }
+
+    #[test]
+    fn lookup_reports_counts_type_and_the_open_access_link() {
+        let db = setup_db();
+        let http = MockHttp::new(|url| {
+            if url.contains("works/doi:10.1000/aaa") {
+                let mut w = oa_w1();
+                w["referenced_works_count"] = json!(40);
+                w["type"] = json!("article");
+                w["abstract_inverted_index"] =
+                    json!({ "We": [0], "study": [1], "livers": [2], "livers.": [3] });
+                Ok(json_resp(200, &w))
+            } else {
+                Ok(not_found_resp())
+            }
+        });
+        let det = lookup_reference(&db, &http, Some("10.1000/AAA"), None, &ResolveOptions::default())
+            .unwrap();
+        assert_eq!(det.doi.as_deref(), Some("10.1000/aaa"));
+        assert_eq!(det.r#abstract.as_deref(), Some("We study livers livers."));
+        assert_eq!(det.cited_by_count, Some(12));
+        assert_eq!(det.reference_count, Some(40));
+        assert_eq!(det.open_access_url.as_deref(), Some("https://oa.example/alpha.pdf"));
+        assert_eq!(det.work_type.as_deref(), Some("article"));
+        assert_eq!(det.in_library_key.as_deref(), Some("LIBDOI01"));
+    }
+
+    #[test]
+    fn lookup_results_and_misses_are_cached_so_a_second_hover_needs_no_network() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let db = setup_db();
+        let hits = Rc::new(Cell::new(0usize));
+        let seen = hits.clone();
+        let http = MockHttp::new(move |url| {
+            if url.contains("works/doi:10.1000/cache1") {
+                seen.set(seen.get() + 1);
+                let mut w = oa_w1();
+                w["doi"] = json!("https://doi.org/10.1000/cache1");
+                w["abstract_inverted_index"] = json!({ "Cached": [0] });
+                Ok(json_resp(200, &w))
+            } else {
+                Ok(not_found_resp())
+            }
+        });
+        let opts = ResolveOptions::default();
+        let first = lookup_reference(&db, &http, Some("10.1000/cache1"), None, &opts).unwrap();
+        assert_eq!(first.r#abstract.as_deref(), Some("Cached"));
+
+        // The network is gone: the cached copy still answers.
+        let gone = MockHttp::new(|_| Ok(not_found_resp()));
+        let again = lookup_reference(&db, &gone, Some("10.1000/cache1"), None, &opts).unwrap();
+        assert_eq!(again.r#abstract.as_deref(), Some("Cached"));
+        assert!(gone.calls.borrow().is_empty());
+        assert_eq!(hits.get(), 1);
+
+        // A miss is cached too.
+        let miss = lookup_reference(&db, &gone, Some("10.1000/nothing-here"), None, &opts).unwrap_err();
+        assert_eq!(http_status(&miss), Some(404));
+        let after_first_miss = gone.calls.borrow().len();
+        assert!(after_first_miss > 0, "the first miss asked the network");
+        let miss_again =
+            lookup_reference(&db, &gone, Some("10.1000/nothing-here"), None, &opts).unwrap_err();
+        assert_eq!(http_status(&miss_again), Some(404));
+        assert_eq!(gone.calls.borrow().len(), after_first_miss, "the second miss did not");
+    }
+
+    #[test]
+    fn add_reference_maps_crossref_fields_creators_and_indexes_the_item() {
+        let db = setup_db();
+        let http = MockHttp::new(|url| {
+            if url.contains("crossref.org/works/10.1000/new.1") {
+                Ok(json_resp(
+                    200,
+                    &json!({
+                        "message": {
+                            "DOI": "10.1000/new.1",
+                            "type": "journal-article",
+                            "title": ["A <i>new</i> study of things"],
+                            "author": [{ "given": "Ada", "family": "Lovelace" }, { "name": "The Consortium" }],
+                            "container-title": ["Journal of Things"],
+                            "volume": "12",
+                            "issue": "3",
+                            "page": "45-67",
+                            "ISSN": ["1234-5678"],
+                            "issued": { "date-parts": [[2021, 5]] },
+                            "abstract": "<jats:p>An abstract.</jats:p>",
+                            "URL": "https://doi.org/10.1000/new.1"
+                        }
+                    }),
+                ))
+            } else {
+                Ok(not_found_resp())
+            }
+        });
+        let added = add_reference(
+            &db,
+            &http,
+            &AddReferenceRequest {
+                doi: Some("https://doi.org/10.1000/NEW.1".into()),
+                ..Default::default()
+            },
+            &ResolveOptions::default(),
+            None,
+        )
+        .unwrap();
+        let d = &added.data;
+        assert_eq!(d["itemType"], "journalArticle");
+        assert_eq!(d["publicationTitle"], "Journal of Things");
+        assert_eq!(d["volume"], "12");
+        assert_eq!(d["issue"], "3");
+        assert_eq!(d["pages"], "45-67");
+        assert_eq!(d["DOI"], "10.1000/new.1");
+        assert_eq!(d["ISSN"], "1234-5678");
+        assert_eq!(
+            d["creators"][0],
+            json!({ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" })
+        );
+        assert_eq!(
+            d["creators"][1],
+            json!({ "creatorType": "author", "name": "The Consortium" })
+        );
+        let key = d["key"].as_str().unwrap().to_owned();
+
+        let hit = zn_search::search::fts::search_items(
+            &db,
+            "lovelace",
+            zn_search::search::fts::SearchOpts::default(),
+        )
+        .unwrap();
+        assert!(hit.hits.iter().any(|h| h.key == key), "the new item is searchable");
+
+        let dup = add_reference(
+            &db,
+            &http,
+            &AddReferenceRequest {
+                doi: Some("10.1000/new.1".into()),
+                ..Default::default()
+            },
+            &ResolveOptions::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&dup, CoreError::Http { status: 409, code: Some(c), .. } if *c == key),
+            "{dup}"
+        );
+    }
+
+    #[test]
+    fn add_reference_from_a_reference_object_and_an_empty_request_is_400() {
+        let db = setup_db();
+        let http = MockHttp::new(|_| Ok(not_found_resp()));
+        let added = add_reference(
+            &db,
+            &http,
+            &AddReferenceRequest {
+                reference: Some(Reference {
+                    index: 1,
+                    title: Some("A reference only paper".into()),
+                    authors: Some(vec!["Smith JQ".into()]),
+                    year: Some(2012),
+                    venue: Some("Old Journal".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &ResolveOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(added.data["title"], "A reference only paper");
+        assert_eq!(added.data["date"], "2012");
+        assert_eq!(added.data["publicationTitle"], "Old Journal");
+        assert_eq!(added.data["creators"][0]["lastName"], "Smith");
+        assert_eq!(added.data["creators"][0]["firstName"], "JQ");
+
+        let err = add_reference(
+            &db,
+            &http,
+            &AddReferenceRequest::default(),
+            &ResolveOptions::default(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(http_status(&err), Some(400), "{err}");
+    }
 }

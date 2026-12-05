@@ -6,9 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::connector::attachments::{store_web_attachment_with, StoreOpts};
-use crate::connector::items::{
-    convert_tags, resolve_iso_now, save_translated_item_at, val_to_str,
-};
+use crate::connector::items::{convert_tags, resolve_iso_now, save_translated_item_at, val_to_str};
 use crate::connector::proxy::{proxy_from, to_proper};
 use crate::connector::session::{SaveSession, SessionAction, SessionManager};
 use crate::connector::state::{current_epoch_ms, ConnectorState};
@@ -16,23 +14,23 @@ use crate::connector::targets::{
     resolve_target, selected_collection, selected_collection_response, target_id_for,
     ResolvedTarget,
 };
-use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions};
+use crate::references::ids::item_doi;
 use zn_base::error::{CoreError, CoreResult};
+use zn_base::http::header;
+use zn_base::traits::{Clock, FsBackend, HttpBackend, HttpRequest, SqlBackend, SqlValue};
+use zn_base::types::{ApiRequest, ApiResponse};
+use zn_base::util::netguard::ParsedUrl;
+use zn_base::util::platform_dirs::join_path;
+use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions};
 use zn_db::files::replace::decode_base64;
 use zn_db::files::storage::{path_dirname, FilesConfig, StorageView};
-use zn_base::util::platform_dirs::join_path;
-use zn_base::http::header;
 use zn_io::bibtex::parse_bibtex_json;
 use zn_io::csljson::parse_csl_json;
 use zn_io::detect::detect_format;
 use zn_io::endnote::parse_endnote_xml_json;
 use zn_io::pubmed::parse_nbib_json;
 use zn_io::ris::parse_ris_json;
-use crate::references::ids::item_doi;
 use zn_search::search::fts::index_item;
-use zn_base::traits::{Clock, FsBackend, HttpBackend, HttpRequest, SqlBackend, SqlValue};
-use zn_base::types::{ApiRequest, ApiResponse};
-use zn_base::util::netguard::ParsedUrl;
 
 pub const CONNECTOR_API_VERSION: u32 = 3;
 
@@ -374,10 +372,15 @@ pub fn is_integration_origin_with(origin: Option<&str>, extra_origins: Option<&s
     if ob.len() > 8 && ob[..8].eq_ignore_ascii_case(b"https://") {
         let host = &ob[8..];
         let suffix = b"-script.googleusercontent.com";
-        if host.len() > suffix.len() && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        if host.len() > suffix.len()
+            && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
         {
             let prefix = &host[..host.len() - suffix.len()];
-            if !prefix.is_empty() && prefix.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            if !prefix.is_empty()
+                && prefix
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            {
                 return true;
             }
         }
@@ -397,7 +400,9 @@ pub fn is_web_request(req: &ApiRequest) -> bool {
     if let Some(origin) = header(req, "origin") {
         return !is_extension_origin(Some(origin));
     }
-    let site = header(req, "sec-fetch-site").unwrap_or("").to_ascii_lowercase();
+    let site = header(req, "sec-fetch-site")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     site == "cross-site" || site == "same-site"
 }
 
@@ -411,7 +416,8 @@ pub fn browser_guard_with(
     if is_web_request(req) {
         let sec_mode = header(req, "sec-fetch-mode").unwrap_or("");
         if pathname == "/connector/ping"
-            && (sec_mode == "navigate" || is_integration_origin_with(origin, extra_integration_origins))
+            && (sec_mode == "navigate"
+                || is_integration_origin_with(origin, extra_integration_origins))
         {
             return None;
         }
@@ -481,7 +487,9 @@ fn find_session(
         .and_then(|m| m.get("sessionID"))
         .map(val_to_str)
         .filter(|s| !s.is_empty());
-    let query_sid = req.and_then(|r| query_param(r, "sessionID")).filter(|s| !s.is_empty());
+    let query_sid = req
+        .and_then(|r| query_param(r, "sessionID"))
+        .filter(|s| !s.is_empty());
     let id = meta_session
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -668,7 +676,10 @@ pub fn save_items(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
     let Some(items_arr) = data.get("items").and_then(Value::as_array) else {
         return reply(400, Some("text/plain"), Some("items must be an array\n"));
     };
-    let sid_owned = data.get("sessionID").map(val_to_str).filter(|s| !s.is_empty());
+    let sid_owned = data
+        .get("sessionID")
+        .map(val_to_str)
+        .filter(|s| !s.is_empty());
     let session_arc = match new_session(ctx, sid_owned.as_deref(), SessionAction::SaveItems) {
         Ok(s) => s,
         Err(r) => return r,
@@ -739,7 +750,10 @@ pub fn save_snapshot(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         Ok(m) => m,
         Err(r) => return r,
     };
-    let sid_owned = data.get("sessionID").map(val_to_str).filter(|s| !s.is_empty());
+    let sid_owned = data
+        .get("sessionID")
+        .map(val_to_str)
+        .filter(|s| !s.is_empty());
     let session_arc = match new_session(ctx, sid_owned.as_deref(), SessionAction::SaveSnapshot) {
         Ok(s) => s,
         Err(r) => return r,
@@ -860,7 +874,10 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
     };
 
     let Some(parent_key) = parent_key else {
-        return if matches!(action, SessionAction::SaveSnapshot | SessionAction::SaveItems) {
+        return if matches!(
+            action,
+            SessionAction::SaveSnapshot | SessionAction::SaveItems
+        ) {
             error_reply(400, "PARENT_ITEM_NOT_FOUND")
         } else {
             reply(201, None, None)
@@ -873,7 +890,8 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
         .unwrap_or("")
         .to_owned();
     let url_str = data.get("url").map(val_to_str).unwrap_or_default();
-    if html.trim().is_empty() && is_page_url(ctx.db, &parent_key, data.get("url").and_then(Value::as_str))
+    if html.trim().is_empty()
+        && is_page_url(ctx.db, &parent_key, data.get("url").and_then(Value::as_str))
     {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_owned(), "zinc".to_owned());
@@ -1020,8 +1038,11 @@ pub fn save_standalone_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> A
         return error_reply(400, "SESSION_ID_NOT_PROVIDED");
     };
 
-    let session_arc = match new_session(ctx, Some(&session_id), SessionAction::SaveStandaloneAttachment)
-    {
+    let session_arc = match new_session(
+        ctx,
+        Some(&session_id),
+        SessionAction::SaveStandaloneAttachment,
+    ) {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -1034,14 +1055,18 @@ pub fn save_standalone_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> A
         }
     };
     let now = resolve_iso_now(ctx.db, ctx.clock);
-    if let Err(e) = session_arc.lock().unwrap_or_else(|e| e.into_inner()).update_at(
-        ctx.db,
-        ctx.state,
-        &target_id_for(collection_key.as_deref()),
-        None,
-        None,
-        &now,
-    ) {
+    if let Err(e) = session_arc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_at(
+            ctx.db,
+            ctx.state,
+            &target_id_for(collection_key.as_deref()),
+            None,
+            None,
+            &now,
+        )
+    {
         ctx.sessions.remove(&session_id);
         return failure(&e);
     }
@@ -1120,7 +1145,11 @@ pub fn get_recognized_item(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiRespo
         Ok(m) => m,
         Err(r) => return r,
     };
-    let Some(sid) = data.get("sessionID").map(val_to_str).filter(|s| !s.is_empty()) else {
+    let Some(sid) = data
+        .get("sessionID")
+        .map(val_to_str)
+        .filter(|s| !s.is_empty())
+    else {
         return error_reply(400, "SESSION_ID_NOT_PROVIDED");
     };
     let Some(s_arc) = ctx.sessions.get(&sid) else {
@@ -1159,11 +1188,7 @@ pub fn get_recognized_item(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiRespo
         return reply(204, None, None);
     };
     let title = d.data.get("title").map(val_to_str).unwrap_or_default();
-    let item_type = d
-        .data
-        .get("itemType")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let item_type = d.data.get("itemType").and_then(Value::as_str).unwrap_or("");
     json_reply(200, &json!({ "title": title, "itemType": item_type }))
 }
 
@@ -1209,7 +1234,11 @@ pub fn save_attachment_from_resolver(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -
         .get_item(&item_id)
         .map(str::to_owned);
     let Some(key) = key else {
-        return reply(500, Some("text/plain"), Some("Failed to save an attachment"));
+        return reply(
+            500,
+            Some("text/plain"),
+            Some("Failed to save an attachment"),
+        );
     };
 
     if let Some(fft) = ctx.find_full_text {
@@ -1224,7 +1253,11 @@ pub fn save_attachment_from_resolver(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -
             return reply(201, Some("text/plain"), Some(&title));
         }
     }
-    reply(500, Some("text/plain"), Some("Failed to save an attachment"))
+    reply(
+        500,
+        Some("text/plain"),
+        Some("Failed to save an attachment"),
+    )
 }
 
 pub fn update_session(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
@@ -1232,7 +1265,11 @@ pub fn update_session(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         Ok(m) => m,
         Err(r) => return r,
     };
-    let Some(sid) = data.get("sessionID").map(val_to_str).filter(|s| !s.is_empty()) else {
+    let Some(sid) = data
+        .get("sessionID")
+        .map(val_to_str)
+        .filter(|s| !s.is_empty())
+    else {
         return error_reply(400, "SESSION_ID_NOT_PROVIDED");
     };
     let Some(s_arc) = ctx.sessions.get(&sid) else {
@@ -1250,10 +1287,7 @@ pub fn update_session(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         Some(Value::Array(arr)) => arr.iter().map(val_to_str).collect(),
         _ => Vec::new(),
     };
-    let note = data
-        .get("note")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let note = data.get("note").and_then(Value::as_str).unwrap_or("");
     let now = resolve_iso_now(ctx.db, ctx.clock);
 
     match s_arc.lock().unwrap_or_else(|e| e.into_inner()).update_at(
@@ -1297,9 +1331,8 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         "pubmed-nbib" => parse_nbib_json(&text),
         _ => parse_endnote_xml_json(&text),
     };
-    let parsed: ParsedOutput = serde_json::from_str(&parsed_json).unwrap_or(ParsedOutput {
-        items: Vec::new(),
-    });
+    let parsed: ParsedOutput =
+        serde_json::from_str(&parsed_json).unwrap_or(ParsedOutput { items: Vec::new() });
     if parsed.items.is_empty() {
         return reply(400, None, None);
     }
@@ -1318,14 +1351,17 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
     let res = (|| -> CoreResult<Vec<Value>> {
         let collection_key = current_collection(ctx)?;
         let now = resolve_iso_now(ctx.db, ctx.clock);
-        session_arc.lock().unwrap_or_else(|e| e.into_inner()).update_at(
-            ctx.db,
-            ctx.state,
-            &target_id_for(collection_key.as_deref()),
-            None,
-            None,
-            &now,
-        )?;
+        session_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_at(
+                ctx.db,
+                ctx.state,
+                &target_id_for(collection_key.as_deref()),
+                None,
+                None,
+                &now,
+            )?;
 
         let mut out = Vec::with_capacity(parsed.items.len());
         let mut keys = Vec::with_capacity(parsed.items.len());
@@ -1485,7 +1521,11 @@ pub fn install_style(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
 
     let dir = resolve_styles_dir(ctx);
     let file_path = join_path(&dir, &[&format!("{style_id}.csl")]);
-    if let Err(e) = ctx.fs.create_dir_all(&dir).and_then(|()| ctx.fs.write_bytes(&file_path, xml.as_bytes())) {
+    if let Err(e) = ctx
+        .fs
+        .create_dir_all(&dir)
+        .and_then(|()| ctx.fs.write_bytes(&file_path, xml.as_bytes()))
+    {
         return failure(&e);
     }
     let name = title
@@ -1529,6 +1569,14 @@ pub fn route_connector_api(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> Option<A
         Proxies,
     }
 
+    // CORS preflight from the extension: answered like Zotero (the HTTP layer adds the CORS headers).
+    if method == "OPTIONS" && pathname.starts_with("/connector/") {
+        if let Some(refused) = browser_guard_with(req, pathname, ctx.extra_integration_origins) {
+            return Some(refused);
+        }
+        return Some(reply(200, None, None));
+    }
+
     let route = match pathname {
         "/connector/ping" if method == "GET" || method == "HEAD" || method == "POST" => Route::Ping,
         "/connector/getSelectedCollection" if method == "POST" => Route::GetSelectedCollection,
@@ -1536,10 +1584,14 @@ pub fn route_connector_api(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> Option<A
         "/connector/saveSnapshot" if method == "POST" => Route::SaveSnapshot,
         "/connector/saveSingleFile" if method == "POST" => Route::SaveSingleFile,
         "/connector/saveAttachment" if method == "POST" => Route::SaveAttachment,
-        "/connector/saveStandaloneAttachment" if method == "POST" => Route::SaveStandaloneAttachment,
+        "/connector/saveStandaloneAttachment" if method == "POST" => {
+            Route::SaveStandaloneAttachment
+        }
         "/connector/getRecognizedItem" if method == "POST" => Route::GetRecognizedItem,
         "/connector/hasAttachmentResolvers" if method == "POST" => Route::HasAttachmentResolvers,
-        "/connector/saveAttachmentFromResolver" if method == "POST" => Route::SaveAttachmentFromResolver,
+        "/connector/saveAttachmentFromResolver" if method == "POST" => {
+            Route::SaveAttachmentFromResolver
+        }
         "/connector/updateSession" if method == "POST" => Route::UpdateSession,
         "/connector/delaySync" if method == "POST" => Route::DelaySync,
         "/connector/import" if method == "POST" => Route::Import,
@@ -1575,25 +1627,40 @@ pub fn route_connector_api(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> Option<A
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
     #[test]
     fn integration_origin_non_ascii_does_not_panic() {
-        assert!(!is_integration_origin_with(Some("a\u{20ac}\u{20ac}\u{20ac}"), None));
-        assert!(!is_integration_origin_with(Some("https:/\u{20ac}\u{20ac}x"), None));
-        assert!(!is_integration_origin_with(Some("https://\u{20ac}-script.googleusercontent.com"), None));
-        assert!(is_integration_origin_with(Some("HTTPS://abc-1-script.googleusercontent.com"), None));
+        assert!(!is_integration_origin_with(
+            Some("a\u{20ac}\u{20ac}\u{20ac}"),
+            None
+        ));
+        assert!(!is_integration_origin_with(
+            Some("https:/\u{20ac}\u{20ac}x"),
+            None
+        ));
+        assert!(!is_integration_origin_with(
+            Some("https://\u{20ac}-script.googleusercontent.com"),
+            None
+        ));
+        assert!(is_integration_origin_with(
+            Some("HTTPS://abc-1-script.googleusercontent.com"),
+            None
+        ));
     }
 
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zn_base::traits::HttpResponse;
     use zn_db::db::collections::{create_collection, CreateCollectionOptions};
     use zn_db::db::items::{get_item_detail, patch_item_at};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::NativeFs;
-    use zn_base::traits::HttpResponse;
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1639,7 +1706,12 @@ mod tests {
         }
     }
 
-    fn make_req(method: &str, path: &str, json_body: Option<Value>, extra_headers: &[(&str, &str)]) -> ApiRequest {
+    fn make_req(
+        method: &str,
+        path: &str,
+        json_body: Option<Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> ApiRequest {
         let mut headers = BTreeMap::new();
         headers.insert("X-Zotero-Connector-API-Version".into(), "3".into());
         headers.insert("X-Zotero-Version".into(), "5.0.0".into());
@@ -1731,7 +1803,11 @@ mod tests {
         assert_eq!(g.status, 200);
         assert!(String::from_utf8_lossy(&g.body).contains("Zotero is running"));
 
-        let p = route_connector_api(&ctx, &make_req("POST", "/connector/ping", Some(json!({})), &[])).unwrap();
+        let p = route_connector_api(
+            &ctx,
+            &make_req("POST", "/connector/ping", Some(json!({})), &[]),
+        )
+        .unwrap();
         assert_eq!(p.status, 200);
         let pj: Value = serde_json::from_slice(&p.body).unwrap();
         assert_eq!(pj["prefs"]["automaticSnapshots"], true);
@@ -1746,7 +1822,10 @@ mod tests {
                 ("Content-Type".into(), "application/json".into()),
                 ("Origin".into(), "https://evil.example".into()),
             ]),
-            body: Some(serde_json::to_vec(&json!({ "sessionID": "S1", "items": [article_json()] })).unwrap()),
+            body: Some(
+                serde_json::to_vec(&json!({ "sessionID": "S1", "items": [article_json()] }))
+                    .unwrap(),
+            ),
         };
         assert_eq!(route_connector_api(&ctx, &evil).unwrap().status, 403);
     }
@@ -1846,10 +1925,15 @@ mod tests {
             "title": "=?UTF-8?Q?Full_Text_PDF_=E2=80=93_caf=C3=A9?="
         });
         let pdf = b"%PDF-1.4\n% fake\n%%EOF\n";
-        let mut att_req = make_req("POST", "/connector/saveAttachment?sessionID=S1", None, &[
-            ("Content-Type", "application/pdf"),
-            ("X-Metadata", &meta.to_string()),
-        ]);
+        let mut att_req = make_req(
+            "POST",
+            "/connector/saveAttachment?sessionID=S1",
+            None,
+            &[
+                ("Content-Type", "application/pdf"),
+                ("X-Metadata", &meta.to_string()),
+            ],
+        );
         att_req.body = Some(pdf.to_vec());
         let att_res = route_connector_api(&ctx, &att_req).unwrap();
         assert_eq!(att_res.status, 201);
@@ -1996,7 +2080,10 @@ mod tests {
             let pk = p.data["key"].as_str().unwrap();
             d.execute(
                 "UPDATE items SET parent_key = ? WHERE key = ?",
-                &[SqlValue::Text(pk.to_owned()), SqlValue::Text(att_key.to_owned())],
+                &[
+                    SqlValue::Text(pk.to_owned()),
+                    SqlValue::Text(att_key.to_owned()),
+                ],
             )?;
             let mut patch = Map::new();
             patch.insert("parentItem".into(), Value::String(pk.to_owned()));
@@ -2053,9 +2140,12 @@ mod tests {
 
         // Import RIS
         let ris = "TY  - JOUR\nTI  - Imported via RIS\nAU  - Doe, John\nPY  - 2021\nJO  - Journal of Tests\nKW  - imported\nER  - \n";
-        let mut imp_req = make_req("POST", "/connector/import?session=I1", None, &[
-            ("Content-Type", "application/x-research-info-systems"),
-        ]);
+        let mut imp_req = make_req(
+            "POST",
+            "/connector/import?session=I1",
+            None,
+            &[("Content-Type", "application/x-research-info-systems")],
+        );
         imp_req.body = Some(ris.as_bytes().to_vec());
         let imp = route_connector_api(&ctx, &imp_req).unwrap();
         assert_eq!(imp.status, 201);
@@ -2064,9 +2154,12 @@ mod tests {
 
         // Install style
         let csl = r#"<?xml version="1.0" encoding="utf-8"?><style xmlns="http://purl.org/net/xbiblio/csl" version="1.0"><info><title>Test &amp; Style</title><id>http://www.zotero.org/styles/test-style</id></info><citation><layout><text variable="title"/></layout></citation></style>"#;
-        let mut sty_req = make_req("POST", "/connector/installStyle", None, &[
-            ("Content-Type", "application/vnd.citationstyles.style+xml"),
-        ]);
+        let mut sty_req = make_req(
+            "POST",
+            "/connector/installStyle",
+            None,
+            &[("Content-Type", "application/vnd.citationstyles.style+xml")],
+        );
         sty_req.body = Some(csl.as_bytes().to_vec());
         let sty = route_connector_api(&ctx, &sty_req).unwrap();
         assert_eq!(sty.status, 201);
@@ -2076,12 +2169,19 @@ mod tests {
 
         // delaySync & unknown route
         assert_eq!(
-            route_connector_api(&ctx, &make_req("POST", "/connector/delaySync", Some(json!({})), &[]))
-                .unwrap()
-                .status,
+            route_connector_api(
+                &ctx,
+                &make_req("POST", "/connector/delaySync", Some(json!({})), &[])
+            )
+            .unwrap()
+            .status,
             204
         );
-        assert!(route_connector_api(&ctx, &make_req("POST", "/connector/nothing", Some(json!({})), &[])).is_none());
+        assert!(route_connector_api(
+            &ctx,
+            &make_req("POST", "/connector/nothing", Some(json!({})), &[])
+        )
+        .is_none());
     }
 
     #[test]
@@ -2090,12 +2190,15 @@ mod tests {
             decode_rfc2047("=?UTF-8?Q?Full_Text_PDF_=E2=80=93_caf=C3=A9?="),
             "Full Text PDF \u{2013} caf\u{e9}"
         );
-        assert_eq!(
-            decode_rfc2047("=?UTF-8?B?Y2Fmw6k=?="),
-            "caf\u{e9}"
-        );
+        assert_eq!(decode_rfc2047("=?UTF-8?B?Y2Fmw6k=?="), "caf\u{e9}");
         // Malformed / UTF-8 edge cases must not panic
-        for s in ["=?", "=?UTF-8?Q?=ZZ?=", "=?UTF-8?Q?🦀?=", "=?bad?X?abc?=", "\0=?UTF-8?B?bad!?="] {
+        for s in [
+            "=?",
+            "=?UTF-8?Q?=ZZ?=",
+            "=?UTF-8?Q?🦀?=",
+            "=?bad?X?abc?=",
+            "\0=?UTF-8?B?bad!?=",
+        ] {
             let _ = decode_rfc2047(s);
         }
     }
@@ -2227,7 +2330,10 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&has_yes.body).unwrap(), json!(true));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&has_yes.body).unwrap(),
+            json!(true)
+        );
         let has_no = route_connector_api(
             &ctx,
             &make_req(
@@ -2238,7 +2344,10 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&has_no.body).unwrap(), json!(false));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&has_no.body).unwrap(),
+            json!(false)
+        );
 
         // saveAttachmentFromResolver
         let res_oa = route_connector_api(
@@ -2264,9 +2373,15 @@ mod tests {
              --{b}--\r\n",
             b = boundary
         );
-        let mut mp_req = make_req("POST", "/connector/saveSingleFile", None, &[
-            ("Content-Type", "multipart/form-data; boundary=----ZnBoundary123"),
-        ]);
+        let mut mp_req = make_req(
+            "POST",
+            "/connector/saveSingleFile",
+            None,
+            &[(
+                "Content-Type",
+                "multipart/form-data; boundary=----ZnBoundary123",
+            )],
+        );
         mp_req.body = Some(mp_body.into_bytes());
         let mp_res = route_connector_api(&ctx, &mp_req).unwrap();
         assert_eq!(mp_res.status, 201);
@@ -2288,7 +2403,12 @@ mod tests {
 
         let missing_sid = route_connector_api(
             &ctx,
-            &make_req("POST", "/connector/updateSession", Some(json!({ "target": "L1" })), &[]),
+            &make_req(
+                "POST",
+                "/connector/updateSession",
+                Some(json!({ "target": "L1" })),
+                &[],
+            ),
         )
         .unwrap();
         assert_eq!(
@@ -2313,10 +2433,15 @@ mod tests {
 
         // Non-PDF standalone -> canRecognize: false, getRecognizedItem -> 204
         let png_meta = json!({ "url": "https://example.org/pic.png", "contentType": "image/png", "title": "pic" });
-        let mut png_req = make_req("POST", "/connector/saveStandaloneAttachment?sessionID=P2", None, &[
-            ("Content-Type", "image/png"),
-            ("X-Metadata", &png_meta.to_string()),
-        ]);
+        let mut png_req = make_req(
+            "POST",
+            "/connector/saveStandaloneAttachment?sessionID=P2",
+            None,
+            &[
+                ("Content-Type", "image/png"),
+                ("X-Metadata", &png_meta.to_string()),
+            ],
+        );
         png_req.body = Some(vec![137, 80, 78, 71, 1, 2, 3]);
         let png_res = route_connector_api(&ctx, &png_req).unwrap();
         assert_eq!(png_res.status, 201);
@@ -2326,7 +2451,12 @@ mod tests {
         );
         let rec204 = route_connector_api(
             &ctx,
-            &make_req("POST", "/connector/getRecognizedItem", Some(json!({ "sessionID": "P2" })), &[]),
+            &make_req(
+                "POST",
+                "/connector/getRecognizedItem",
+                Some(json!({ "sessionID": "P2" })),
+                &[],
+            ),
         )
         .unwrap();
         assert_eq!(rec204.status, 204);
@@ -2334,29 +2464,55 @@ mod tests {
         // getClientHostnames, proxies, bad JSON, invalid import/style
         assert_eq!(
             serde_json::from_slice::<Value>(
-                &route_connector_api(&ctx, &make_req("POST", "/connector/getClientHostnames", Some(json!({})), &[]))
-                    .unwrap()
-                    .body
+                &route_connector_api(
+                    &ctx,
+                    &make_req(
+                        "POST",
+                        "/connector/getClientHostnames",
+                        Some(json!({})),
+                        &[]
+                    )
+                )
+                .unwrap()
+                .body
             )
             .unwrap(),
             json!([])
         );
         assert_eq!(
             serde_json::from_slice::<Value>(
-                &route_connector_api(&ctx, &make_req("POST", "/connector/proxies", Some(json!({})), &[]))
-                    .unwrap()
-                    .body
+                &route_connector_api(
+                    &ctx,
+                    &make_req("POST", "/connector/proxies", Some(json!({})), &[])
+                )
+                .unwrap()
+                .body
             )
             .unwrap(),
             json!([])
         );
-        let mut bad_json = make_req("POST", "/connector/updateSession", None, &[("Content-Type", "application/json")]);
+        let mut bad_json = make_req(
+            "POST",
+            "/connector/updateSession",
+            None,
+            &[("Content-Type", "application/json")],
+        );
         bad_json.body = Some(b"{nope".to_vec());
         assert_eq!(route_connector_api(&ctx, &bad_json).unwrap().status, 400);
-        let mut bad_imp = make_req("POST", "/connector/import?session=I2", None, &[("Content-Type", "text/plain")]);
+        let mut bad_imp = make_req(
+            "POST",
+            "/connector/import?session=I2",
+            None,
+            &[("Content-Type", "text/plain")],
+        );
         bad_imp.body = Some(b"not a bibliography".to_vec());
         assert_eq!(route_connector_api(&ctx, &bad_imp).unwrap().status, 400);
-        let mut bad_sty = make_req("POST", "/connector/installStyle", None, &[("Content-Type", "text/xml")]);
+        let mut bad_sty = make_req(
+            "POST",
+            "/connector/installStyle",
+            None,
+            &[("Content-Type", "text/xml")],
+        );
         bad_sty.body = Some(b"<html/>".to_vec());
         assert_eq!(route_connector_api(&ctx, &bad_sty).unwrap().status, 400);
     }
@@ -2381,7 +2537,12 @@ mod tests {
             headers: BTreeMap::from([("User-Agent".into(), "Mozilla/5.0".into())]),
             body: None,
         };
-        assert_eq!(browser_guard(&mozilla_req, "/connector/saveItems").unwrap().status, 403);
+        assert_eq!(
+            browser_guard(&mozilla_req, "/connector/saveItems")
+                .unwrap()
+                .status,
+            403
+        );
 
         // Integration origin allowed on /connector/ping
         let docs_ping = ApiRequest {
@@ -2392,6 +2553,11 @@ mod tests {
             body: None,
         };
         assert!(browser_guard(&docs_ping, "/connector/ping").is_none());
-        assert_eq!(browser_guard(&docs_ping, "/connector/saveItems").unwrap().status, 403);
+        assert_eq!(
+            browser_guard(&docs_ping, "/connector/saveItems")
+                .unwrap()
+                .status,
+            403
+        );
     }
 }

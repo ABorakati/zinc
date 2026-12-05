@@ -830,6 +830,9 @@ pub fn run_plugin_tool(
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

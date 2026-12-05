@@ -44,7 +44,7 @@ pub struct SearchOpts {
     pub library: Option<i64>,
 }
 
-fn with_tx<T>(db: &dyn SqlBackend, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
+pub(crate) fn with_tx<T>(db: &dyn SqlBackend, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
     db.begin_transaction()?;
     match f() {
         Ok(val) => {
@@ -132,11 +132,24 @@ fn insert_row(
         let ndata: Value = serde_json::from_str(ndata_str)?;
         note_texts.push(strip_html(&val_to_string(ndata.get("note"))));
     }
+    let annotation_rows = db.query_rows(
+        "SELECT n.data FROM annotations n JOIN items a ON a.key = n.attachment_key
+         WHERE (a.key = ?1 OR a.parent_key = ?1) AND a.deleted = 0",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    for row in annotation_rows {
+        if let Some(raw) = row.get_str("data") {
+            let data: Value = serde_json::from_str(raw)?;
+            for field in ["text", "comment"] {
+                note_texts.push(strip_html(&val_to_string(data.get(field))));
+            }
+        }
+    }
     let notes = note_texts.join(" ");
 
     let fulltext = db
         .query_rows(
-            "SELECT group_concat(f.content, ' ') AS t FROM items a JOIN fulltext f ON f.attachment_key = a.key WHERE a.parent_key = ? AND a.deleted = 0",
+            "SELECT group_concat(f.content, ' ') AS t FROM items a JOIN fulltext f ON f.attachment_key = a.key WHERE (a.parent_key = ?1 OR a.key = ?1) AND (a.deleted = 0 OR a.key = ?1)",
             &[SqlValue::Text(key.to_owned())],
         )?
         .into_iter()
@@ -183,7 +196,10 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
         }
         db.execute("DELETE FROM search", &[])?;
         let sql = format!(
-            "SELECT rowid, key, title, publication, data FROM items WHERE parent_key IS NULL AND item_type NOT IN {NON_INDEXED}"
+            "SELECT rowid, key, title, publication, data FROM items
+             WHERE parent_key IS NULL AND (item_type NOT IN {NON_INDEXED}
+                 OR (item_type = 'attachment' AND EXISTS (
+                     SELECT 1 FROM fulltext f WHERE f.attachment_key = items.key)))"
         );
         let rows = db.query_rows(&sql, &[])?;
         for r in rows {
@@ -202,7 +218,7 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
     })
 }
 
-fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+pub(crate) fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
     let mut rows = db.query_rows(
         "SELECT rowid, key, title, publication, data, parent_key, item_type FROM items WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],
@@ -210,7 +226,14 @@ fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
     let Some(mut row) = rows.pop() else {
         return Ok(());
     };
-    if let Some(parent_key) = row.get_str("parent_key").map(str::to_owned) {
+    let mut ancestors = HashSet::new();
+    while let Some(parent_key) = row.get_str("parent_key").filter(|key| !key.is_empty()).map(str::to_owned) {
+        if !ancestors.insert(parent_key.clone()) {
+            return Ok(());
+        }
+        if let Some(rowid) = row.get_i64("rowid") {
+            db.execute("DELETE FROM search WHERE rowid = ?", &[SqlValue::Integer(rowid)])?;
+        }
         let mut parent_rows = db.query_rows(
             "SELECT rowid, key, title, publication, data, parent_key, item_type FROM items WHERE key = ?",
             &[SqlValue::Text(parent_key)],
@@ -227,14 +250,25 @@ fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
     db.execute("DELETE FROM search WHERE rowid = ?", &[SqlValue::Integer(rowid)])?;
 
     let item_type = row.get_str("item_type").unwrap_or("");
-    if is_non_indexed(item_type) {
+    let resolved_key = row.get_str("key").unwrap_or("");
+    if is_non_indexed(item_type)
+        && (item_type != "attachment"
+            || db.query_rows(
+                "SELECT 1 FROM fulltext WHERE attachment_key = ?",
+                &[SqlValue::Text(resolved_key.to_owned())],
+            )?.is_empty())
+    {
         return Ok(());
     }
-    let resolved_key = row.get_str("key").unwrap_or("");
     let title = row.get_str("title");
     let publication = row.get_str("publication");
     let data = row.get_str("data").unwrap_or("{}");
     insert_row(db, rowid, resolved_key, title, publication, data)
+}
+
+/// Refresh an item within a transaction already opened by the caller.
+pub fn index_item_in_transaction(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    index_item_inner(db, key)
 }
 
 /// Re-index one item. A child (attachment / note) re-indexes its parent.

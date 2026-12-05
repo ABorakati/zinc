@@ -4,7 +4,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONNECTOR_EXTENSION_ID } from "../../core/src/integrations/api";
+// the id the app pins, read from the Rust source of truth (the old TypeScript core is not needed)
+const CONNECTOR_EXTENSION_ID = /CONNECTOR_EXTENSION_ID: &str = "([a-p]{32})"/.exec(
+	readFileSync(join(import.meta.dir, "..", "..", "core", "native", "crates", "zn-mcp", "src", "integrations", "mod.rs"), "utf8"),
+)![1]!;
 
 const script = join(import.meta.dir, "..", "install.ps1");
 const ROOT = mkdtempSync(join(tmpdir(), "znh-install-"));

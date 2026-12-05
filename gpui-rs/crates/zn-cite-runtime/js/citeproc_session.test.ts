@@ -10,9 +10,9 @@ import { join, resolve } from "node:path";
 
 const here = import.meta.dir;
 const repo = resolve(here, "../../../..");
-const fixtures = join(repo, "core/test/cite/fixtures");
+const fixtures = join(here, "../tests/fixtures");
 const extra = join(here, "../tests/fixtures");
-const citeprocPath = [process.env.ZN_CITEPROC_JS, join(repo, "core/node_modules/citeproc/citeproc_commonjs.js")].find(
+const citeprocPath = [process.env.ZN_CITEPROC_JS, join(repo, "gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js")].find(
 	(p): p is string => !!p && existsSync(p),
 );
 const read = (p: string) => readFileSync(p, "utf8");

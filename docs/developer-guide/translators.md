@@ -17,7 +17,7 @@ Items are saved with `saveTranslatedItem` in `core/src/connector/items.ts`, so a
 | --- | --- |
 | `core/src/translate/api.ts`, `service.ts` | Routes and use cases (saving, sessions for choice lists, native-first import) |
 | `core/src/translate/translators.ts` | Which folder is used, the translator index, format lists |
-| `core/src/translate/update.ts`, `core/scripts/update-translators.ts` | Refresh a translators folder from GitHub, a folder or a tarball |
+| `core/src/translate/update.ts`, `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs` (`update-translators`) | Refresh a translators folder from GitHub, a folder or a tarball (`core/scripts/update-translators.ts` is the earlier Bun version) |
 | `core/src/translate/pool.ts`, `worker.ts` | The worker pool |
 | `core/src/translate/runtime/` | The `Zotero` global the framework needs (`zotero.ts`), HTTP with limits (`http.ts`), jsdom and XPath (`dom.ts`), the `vm` sandbox (`sandbox.ts`), the three jobs (`jobs.ts`) |
 | `core/vendor/zotero/` | The vendored upstream code (git-ignored) |
@@ -28,10 +28,10 @@ Items are saved with `saveTranslatedItem` in `core/src/connector/items.ts`, so a
 Everything in `core/vendor/zotero/` is Zotero's open-source translation code, pinned to commits. The folder is git-ignored. A fresh checkout fetches it with:
 
 ```
-bun core/scripts/fetch-zotero-vendor.ts [--out <dir>] [--force]
+cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch [--out <dir>] [--force]
 ```
 
-The script downloads each upstream repository as a GitHub tarball at the commit in its `PINS` table, keeps only the files the runtime reads, and writes `core/vendor/zotero/README.md` with the notice. It does nothing if `translators/` already exists, unless you pass `--force`. CI caches the folder on the hash of the script, so changing a pin refreshes the cache.
+CI runs the same tool through `bash scripts/zinc-vendor.sh fetch`, which installs the Linux development libraries on a runner when needed. (`core/scripts/fetch-zotero-vendor.ts` is the earlier Bun version and is no longer called.) `zinc-vendor` downloads each upstream repository as a GitHub tarball at the commit in its `PINS` table (`gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs`), keeps only the files the runtime reads, and writes `core/vendor/zotero/README.md` with the notice. It does nothing if `translators/` already exists, unless you pass `--force`. CI caches the folder on the hash of that source file, so changing a pin refreshes the cache.
 
 | Folder | Upstream | Used for |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ The script downloads each upstream repository as a GitHub tarball at the commit 
 | `zotero-schema/` | `zotero/zotero-schema` | `schema.json` (item types and fields) |
 | `translation-server/` | `zotero/translation-server` | Reference only: `core/src/translate/runtime/` re-implements its wiring; only `COPYING` is kept |
 
-The pinned commit hashes are in `PINS` in `core/scripts/fetch-zotero-vendor.ts`. To move the baseline, change them there and re-run the script with `--force`. `jsdom` and `wicked-good-xpath` (Zotero's fork, pinned in `core/package.json`) provide the DOM and XPath that translators expect.
+The pinned commit hashes are in `PINS` in `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs` (the earlier `core/scripts/fetch-zotero-vendor.ts` keeps its own copy, which nothing uses any more). To move the baseline, change them there and re-run the tool with `--force`. `jsdom` and `wicked-good-xpath` (Zotero's fork, pinned in `core/package.json`) provide the DOM and XPath that translators expect.
 
 ## Choosing the translators folder
 
@@ -54,10 +54,10 @@ The pinned commit hashes are in `PINS` in `core/scripts/fetch-zotero-vendor.ts`.
 Translators change often. To refresh the data-dir copy without moving the pinned baseline:
 
 ```
-bun core/scripts/update-translators.ts [--data <data dir>] [--from <folder | tarball URL>]
+cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- update-translators [--data <data dir>] [--from <folder | tarball URL>]
 ```
 
-It writes `<data dir>/translators` (default `$ZN_DATA_DIR`, else `<repo>/data`) from the `zotero/translators` tarball on GitHub, or from a local folder or another tarball for offline use, and refuses a source with fewer than 300 translators. It never touches `library.sqlite`. Pass an explicit `--data` pointing at a scratch folder when developing. Nothing in the app calls this at run time: translators come from the vendored copy or from this folder, never from the network while translating.
+The Rust app reads `<ZN_DATA_DIR>/translators` before the translators that ship with it. `zinc-vendor update-translators` writes `<data dir>/translators` (default `$ZN_DATA_DIR`, else `<repo>/data`) from the `zotero/translators` tarball on GitHub, or from a local folder or another tarball for offline use, and refuses a source with fewer than 300 translators. It never touches `library.sqlite`. Pass an explicit `--data` pointing at a scratch folder when developing. Nothing in the app calls this at run time: translators come from the vendored copy or from this folder, never from the network while translating.
 
 ## Sandbox and limits
 
@@ -81,7 +81,7 @@ In the packaged app the worker cannot ride inside the executable like the rest o
 | `ZN_TRANSLATORS_DIR` | Use this translators folder instead of the data-dir and vendored copies |
 | `ZN_ZOTERO_VENDOR` | Replaces the repo's `core/vendor/zotero` (set by the packaged app) |
 | `ZN_TRANSLATE_WORKER` | Use a pre-bundled worker file (set by the packaged app) |
-| `ZN_DATA_DIR` | Default data dir of `update-translators.ts` |
+| `ZN_DATA_DIR` | Default data dir of `update-translators` (the Rust app also reads `<ZN_DATA_DIR>/translators`) |
 
 ## Testing
 

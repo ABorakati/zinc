@@ -1,18 +1,21 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AsyncApp, ClipboardItem, Context, CursorStyle, Div, ElementId, Focusable,
+    AnyElement, AsyncApp, Context, CursorStyle, Div, ElementId, Focusable,
     FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render,
     SharedString, Stateful, WeakEntity, Window, div, point, prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
 use zn_db::db::items::get_item_detail;
+use zn_db::db::tags::TagCount;
 use zn_ui_state::{
     ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView, MenuAction,
     PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove, ToastKind,
 };
-use zn_ui_theme::bidi::{Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars};
+use zn_ui_theme::bidi::{
+    Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
+};
 use zn_ui_theme::{
     ThemeTokens, collection_folder_color, count_badge, icon, icon_button, item_type_icon,
     item_type_label, parse_hex_color, with_alpha,
@@ -21,28 +24,16 @@ use zn_ui_theme::{
 use crate::plugin_view::render_plugin_section;
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
-    attachment_icon_and_color, canonical_attachment_filename, citation_key_of, collection_path,
+    attachment_icon_and_color, canonical_attachment_filename, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
     open_external_url, parse_css_color, reveal_in_file_manager,
 };
+use crate::schema_fields::{
+    FieldEditor, InfoField, TypeChangePlan, date_parts_hint, field_link, info_fields,
+    item_type_changeable, item_type_display, item_type_options,
+};
 use crate::views::render_note_editor_box;
 use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
-
-const INFO_FIELDS: &[(&str, &str, Option<&str>)] = &[
-    ("title", "Title", Some("type")),
-    ("publicationTitle", "Publication", Some("book-open")),
-    ("volume", "Volume", Some("list-ordered")),
-    ("issue", "Issue", Some("list-ordered")),
-    ("pages", "Pages", Some("file-text")),
-    ("date", "Date", Some("calendar")),
-    ("DOI", "DOI", Some("link-2")),
-    ("url", "URL", Some("globe")),
-    ("publisher", "Publisher", None),
-    ("ISBN", "ISBN", None),
-    ("language", "Language", None),
-    ("citationKey", "Citation Key", None),
-    ("extra", "Extra", None),
-];
 
 const COLLAPSE_CREATORS_AT: usize = 10;
 const SHOW_CREATORS_WHEN_COLLAPSED: usize = 5;
@@ -120,7 +111,9 @@ fn render_section_frame(
                         .whitespace_nowrap()
                         .child(title.to_uppercase()),
                 )
-                .when_some(count.filter(|&c| c > 0), |d, c| d.child(count_badge(c, theme))),
+                .when_some(count.filter(|&c| c > 0), |d, c| {
+                    d.child(count_badge(c, theme))
+                }),
         );
 
     if let Some(action) = right_action {
@@ -196,10 +189,7 @@ fn render_section_frame(
 
 /// Drop area at the end of the item pane's sections (shown while customising the layout), so a
 /// section can be dropped last.
-pub fn render_section_end_drop_zone(
-    theme: &ThemeTokens,
-    cx: &mut Context<ItemPaneView>,
-) -> Div {
+pub fn render_section_end_drop_zone(theme: &ThemeTokens, cx: &mut Context<ItemPaneView>) -> Div {
     let bar = theme.primary;
     div()
         .flex()
@@ -263,7 +253,10 @@ fn section_drag_handle(
         .cursor(CursorStyle::OpenHand)
         .hover(move |s| s.bg(hover))
         .on_drag(
-            DragSectionPayload { section: sec, label: sec.label().into() },
+            DragSectionPayload {
+                section: sec,
+                label: sec.label().into(),
+            },
             move |payload: &DragSectionPayload, _pos, _w, cx| {
                 let section = payload.section;
                 state.update(cx, |s, cx| {
@@ -297,66 +290,70 @@ fn section_move_controls(
             .hover(move |s| s.bg(hover))
             .child(icon(icon_name, 13., theme.foreground))
     };
-    let menu_item = move |label: &str, icon_name: Option<&str>, how: SectionMove, disabled: bool| {
-        PopupMenuItem::Action {
-            label: label.to_owned(),
-            icon: icon_name.map(str::to_owned),
-            shortcut: None,
-            checked: false,
-            danger: false,
-            disabled,
-            action: MenuAction::MoveItemSection { section: sec, how },
-        }
-    };
+    let menu_item =
+        move |label: &str, icon_name: Option<&str>, how: SectionMove, disabled: bool| {
+            PopupMenuItem::Action {
+                label: label.to_owned(),
+                icon: icon_name.map(str::to_owned),
+                shortcut: None,
+                checked: false,
+                danger: false,
+                disabled,
+                action: MenuAction::MoveItemSection { section: sec, how },
+            }
+        };
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(2.))
-        .child(btn("up", "arrow-up").on_click(cx.listener(move |this, _ev, _w, cx| {
-            this.state.update(cx, |s, cx| {
-                s.step_item_section(sec, -1, cx);
-            });
-        })))
-        .child(btn("down", "arrow-down").on_click(cx.listener(move |this, _ev, _w, cx| {
-            this.state.update(cx, |s, cx| {
-                s.step_item_section(sec, 1, cx);
-            });
-        })))
         .child(
-            btn("more", "more-horizontal").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                    let order = this.state.read(cx).item_pane_sections();
-                    let pos = order.iter().position(|s| *s == sec);
-                    let items = vec![
-                        menu_item("Move up", Some("arrow-up"), SectionMove::Up, pos == Some(0)),
-                        menu_item(
-                            "Move down",
-                            Some("arrow-down"),
-                            SectionMove::Down,
-                            pos.is_none_or(|p| p + 1 >= order.len()),
-                        ),
-                        PopupMenuItem::Separator,
-                        PopupMenuItem::Heading("Show in its own panel".to_owned()),
-                        menu_item(
-                            "Below the item list",
-                            Some("panel-bottom"),
-                            SectionMove::To(SectionDestination::BelowItemList),
-                            false,
-                        ),
-                        menu_item(
-                            "In a new column on the right",
-                            Some("panel-right"),
-                            SectionMove::To(SectionDestination::OwnColumn),
-                            false,
-                        ),
-                    ];
-                    let position = ev.position;
-                    this.state.update(cx, |s, cx| s.open_popup_menu(position, 230.0, items, cx));
-                }),
-            ),
+            btn("up", "arrow-up").on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.step_item_section(sec, -1, cx);
+                });
+            })),
         )
+        .child(
+            btn("down", "arrow-down").on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.step_item_section(sec, 1, cx);
+                });
+            })),
+        )
+        .child(btn("more", "more-horizontal").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                let order = this.state.read(cx).item_pane_sections();
+                let pos = order.iter().position(|s| *s == sec);
+                let items = vec![
+                    menu_item("Move up", Some("arrow-up"), SectionMove::Up, pos == Some(0)),
+                    menu_item(
+                        "Move down",
+                        Some("arrow-down"),
+                        SectionMove::Down,
+                        pos.is_none_or(|p| p + 1 >= order.len()),
+                    ),
+                    PopupMenuItem::Separator,
+                    PopupMenuItem::Heading("Show in its own panel".to_owned()),
+                    menu_item(
+                        "Below the item list",
+                        Some("panel-bottom"),
+                        SectionMove::To(SectionDestination::BelowItemList),
+                        false,
+                    ),
+                    menu_item(
+                        "In a new column on the right",
+                        Some("panel-right"),
+                        SectionMove::To(SectionDestination::OwnColumn),
+                        false,
+                    ),
+                ];
+                let position = ev.position;
+                this.state
+                    .update(cx, |s, cx| s.open_popup_menu(position, 230.0, items, cx));
+            }),
+        ))
 }
 
 fn render_small_action_btn(
@@ -421,6 +418,16 @@ fn citekey_button_width(label: &str, font_size: f32) -> f32 {
     (12.0 + 11.0 + 3.0 + label_w + 4.0).ceil()
 }
 
+/// Width of a citekey chip button drawn with its icon only (the label is dropped at very
+/// narrow panes so the row still fits).
+fn citekey_icon_button_width() -> f32 {
+    12.0 + 11.0 + 4.0
+}
+
+/// Key width below which the buttons drop their labels: about two characters, the least a key
+/// can show and still be a key.
+const CITEKEY_MIN_KEY_W: f32 = 16.0;
+
 /// Widths of the citekey row's parts at `pane_width`: the key chip (which shrinks with an
 /// ellipsis), the Copy and Pin buttons (which keep their size at the right of the row).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -428,6 +435,9 @@ pub struct CitekeyRowWidths {
     pub key: f32,
     pub copy: f32,
     pub pin: f32,
+    /// Whether the buttons keep their text labels; false at very narrow panes, where they show
+    /// only their icons so the buttons stay inside the pane.
+    pub labels: bool,
 }
 
 impl CitekeyRowWidths {
@@ -440,15 +450,30 @@ impl CitekeyRowWidths {
 /// Split the value cell of the Citekey row at `pane_width` into its key chip and its buttons.
 /// The key takes what is left after the buttons, so `total()` never exceeds the value cell.
 pub fn citekey_row_widths(pane_width: f32) -> CitekeyRowWidths {
+    let inner = (meta_value_width(pane_width) - CITEKEY_ROW_PAD_X * 2.0).max(0.0);
     let copy = citekey_button_width("Copy", 11.0);
     let pin = citekey_button_width("Pinned", 11.0);
-    let key = (meta_value_width(pane_width)
-        - CITEKEY_ROW_PAD_X * 2.0
-        - copy
-        - pin
-        - CITEKEY_BUTTON_GAP * 2.0)
-        .max(0.0);
-    CitekeyRowWidths { key, copy, pin }
+    let key = inner - copy - pin - CITEKEY_BUTTON_GAP * 2.0;
+    if key >= CITEKEY_MIN_KEY_W {
+        return CitekeyRowWidths {
+            key,
+            copy,
+            pin,
+            labels: true,
+        };
+    }
+
+    // Too narrow even for a short key beside the labels: keep the buttons as icons and give
+    // the key the rest.
+    let copy = citekey_icon_button_width();
+    let pin = citekey_icon_button_width();
+    let key = (inner - copy - pin - CITEKEY_BUTTON_GAP * 2.0).max(0.0);
+    CitekeyRowWidths {
+        key,
+        copy,
+        pin,
+        labels: false,
+    }
 }
 
 fn render_meta_row(
@@ -672,10 +697,7 @@ fn creator_fields_row(
     if editing {
         fields = fields.child(creator_input_box(view.field_input.clone(), theme));
         if two_field {
-            fields = fields.child(creator_input_box(
-                view.creator_first_input.clone(),
-                theme,
-            ));
+            fields = fields.child(creator_input_box(view.creator_first_input.clone(), theme));
         }
     } else if two_field {
         fields = fields
@@ -754,6 +776,228 @@ fn creator_fields_row(
 // 1. Details (Info)
 // ---------------------------------------------------------------------------
 
+/// Icon beside an Info row's name, for the fields that have one.
+fn info_field_icon(field: &str) -> Option<&'static str> {
+    match field {
+        "title" => Some("type"),
+        "publicationTitle" | "bookTitle" | "proceedingsTitle" => Some("book-open"),
+        "websiteTitle" | "url" => Some("globe"),
+        "date" => Some("calendar"),
+        "volume" | "issue" => Some("list-ordered"),
+        "pages" => Some("file-text"),
+        "DOI" => Some("link-2"),
+        _ => None,
+    }
+}
+
+/// The year, month and day found in a date, as a muted line under the date field.
+fn date_hint_line(hint: String, theme: &ThemeTokens) -> Div {
+    div()
+        .px(px(6.))
+        .text_size(px(10.5 * theme.scale))
+        .text_color(theme.muted_foreground)
+        .child(hint)
+}
+
+/// One schema field of the Info section: its name, its value (click to edit) and, for a DOI or a
+/// web address, a button that opens it. A date also shows the year, month and day found in it.
+fn render_info_field_row(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    def: &InfoField,
+    editing_field: Option<&str>,
+    item_lang: Option<&str>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let field_key = def.field.as_str();
+    let raw_val = data_str(detail, field_key).to_owned();
+    let is_editing = editing_field == Some(field_key);
+
+    let val_el: AnyElement = if is_editing {
+        let hint = (def.editor == FieldEditor::Date)
+            .then(|| date_parts_hint(view.field_input.read(cx).text()))
+            .flatten();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(3.))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.ring)
+                    .bg(theme.background)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .child(view.field_input.clone()),
+            )
+            .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
+            .into_any_element()
+    } else {
+        let is_empty = raw_val.is_empty();
+        let f_dir = field_direction(field_key, def.base_field.as_deref(), item_lang).resolve(&raw_val);
+        let f_rtl = !is_empty && f_dir == Dir::Rtl;
+        let strict_ltr = matches!(
+            field_key,
+            "DOI" | "ISBN" | "ISSN" | "url" | "pages" | "citationKey" | "volume" | "issue" | "language" | "extra"
+        );
+        let display = if is_empty {
+            "—".to_owned()
+        } else if f_rtl {
+            bidi_isolate(&raw_val, Dir::Rtl)
+        } else if strict_ltr {
+            bidi_isolate(&raw_val, Dir::Ltr)
+        } else {
+            raw_val.clone()
+        };
+        let text_color = if is_empty {
+            with_alpha(theme.muted_foreground, 0.55)
+        } else {
+            theme.foreground
+        };
+        let hover_bg = with_alpha(theme.muted, 0.6);
+        let edit_val = raw_val.clone();
+        let edit_key = def.field.clone();
+
+        let value_box = div()
+            .id(SharedString::from(format!("ip-field-{field_key}")))
+            .flex_1()
+            .min_w_0()
+            .min_h(px(24.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .border_b_1()
+            .border_color(theme.border_soft)
+            .cursor(CursorStyle::IBeam)
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.begin_field_edit(&edit_key, edit_val.clone(), 13.0, window, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(13. * theme.scale))
+                    .line_height(px(18. * theme.scale))
+                    .text_color(text_color)
+                    .when(f_rtl, |d| d.text_right())
+                    .child(display),
+            );
+
+        let link = field_link(field_key, &raw_val);
+        let hint = (def.editor == FieldEditor::Date)
+            .then(|| date_parts_hint(&raw_val))
+            .flatten();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(3.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(value_box)
+                    .when_some(link, |d, url| {
+                        d.child(
+                            icon_button(
+                                SharedString::from(format!("ip-field-open-{field_key}")),
+                                "external-link",
+                                24.,
+                                13.,
+                                false,
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.open_field_link(&url, cx);
+                            })),
+                        )
+                    }),
+            )
+            .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
+            .into_any_element()
+    };
+
+    render_meta_row(&def.label, info_field_icon(field_key), val_el, theme)
+}
+
+/// "Changing to X will remove these fields: ..." with Cancel and Change Item Type buttons.
+fn render_type_change_warning(
+    plan: &TypeChangePlan,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.warning_foreground)
+        .bg(theme.warning)
+        .p(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(icon("triangle-alert", 14., theme.warning_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.warning_foreground)
+                        .child(format!(
+                            "Changing to {} will remove these fields: {}.",
+                            plan.to_label,
+                            plan.lost.join(", ")
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(6.))
+                .child(
+                    render_small_action_btn("ip-type-change-cancel", "x", "Cancel", theme)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.cancel_item_type_change(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("ip-type-change-confirm")
+                        .flex()
+                        .h(px(24.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(theme.primary)
+                        .px(px(10.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.confirm_item_type_change(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_foreground)
+                                .whitespace_nowrap()
+                                .child("Change Item Type"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 pub fn render_info_section(
     view: &ItemPaneView,
     detail: &ItemDetail,
@@ -761,7 +1005,7 @@ pub fn render_info_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let item_key = data_str(detail, "key").to_owned();
-    let (editing_field, citekey, plugin_sections) = {
+    let (editing_field, citekey, plugin_sections, pane_width) = {
         let st = view.state.read(cx);
         let ck = st.compute_citekey(detail);
         let secs: Vec<PluginSectionDef> = st
@@ -777,11 +1021,11 @@ pub fn render_info_section(
             })
             .cloned()
             .collect();
-        (st.editing_field.clone(), ck, secs)
+        (st.editing_field.clone(), ck, secs, st.itempane_width)
     };
-    let is_citekey_pinned = data_str(detail, "extra")
-        .lines()
-        .any(|l| l.trim_start().starts_with("Citation Key:"));
+    let is_citekey_pinned = view.state.read(cx).bbt_is_pinned(&item_key);
+    // At very narrow panes the Copy and Pin buttons drop their labels, so they stay inside.
+    let show_citekey_labels = citekey_row_widths(pane_width).labels;
     let item_type_str = item_type_label(data_str(detail, "itemType"));
     let item_lang = {
         let l = data_str(detail, "language").trim();
@@ -803,6 +1047,12 @@ pub fn render_info_section(
         })
         .unwrap_or_default();
     let expanded_creators = view.expanded_creators;
+    let type_picker_open = view.type_picker_open;
+    let pending_type = view
+        .pending_type_change
+        .clone()
+        .filter(|p| p.item_key == item_key);
+    let info_defs = info_fields(&item_type_id);
 
     let plugin_header_badge = if !plugin_sections.is_empty() {
         let n = plugin_sections.len();
@@ -849,11 +1099,105 @@ pub fn render_info_section(
         cx,
         |cx| {
             let mut col = div().flex().flex_col().w_full().gap(px(2.));
+            *view.rendered_info_fields.borrow_mut() =
+                info_defs.iter().map(|f| f.field.clone()).collect();
 
-            // Item Type row
-            col = col.child(render_meta_row(
-                "Item Type",
-                None,
+            // Item Type row: the type's name and, unless the item is a note or an attachment, a
+            // list of every type to change it to.
+            let type_value: AnyElement = if item_type_changeable(&item_type_id) {
+                let shown_type = pending_type.as_ref().map_or_else(
+                    || item_type_display(&item_type_id),
+                    |p| p.plan.to_label.clone(),
+                );
+                let hover_bg = theme.accent;
+                let mut stack = div().flex().flex_col().w_full().gap(px(4.)).child(
+                    div()
+                        .id("ip-item-type-btn")
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if type_picker_open {
+                            theme.primary_line
+                        } else {
+                            theme.border_soft
+                        })
+                        .bg(theme.background)
+                        .px(px(6.))
+                        .py(px(3.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_type_picker(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13. * theme.scale))
+                                .line_height(px(18. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(shown_type),
+                        )
+                        .child(icon("chevrons-up-down", 11., theme.muted_foreground)),
+                );
+                if type_picker_open {
+                    let mut list = div()
+                        .id("ip-item-type-list")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .p(px(3.));
+                    for (type_id, label) in item_type_options(&item_type_id) {
+                        let is_current = type_id == item_type_id;
+                        let key = item_key.clone();
+                        let to = type_id.clone();
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("ip-item-type-opt-{type_id}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(4.))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .cursor_pointer()
+                                .when(is_current, |d| d.bg(theme.primary_soft))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.request_item_type_change(&key, &to, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .flex_none()
+                                        .when(is_current, |d| d.child(icon("check", 12., theme.primary))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .child(label),
+                                ),
+                        );
+                    }
+                    stack = stack.child(list);
+                }
+                stack.into_any_element()
+            } else {
                 div()
                     .px(px(6.))
                     .py(px(3.))
@@ -861,13 +1205,21 @@ pub fn render_info_section(
                     .line_height(px(18. * theme.scale))
                     .text_color(theme.foreground)
                     .child(item_type_str)
-                    .into_any_element(),
-                theme,
-            ));
+                    .into_any_element()
+            };
+            col = col.child(render_meta_row("Item Type", None, type_value, theme));
+            if let Some(pending) = pending_type.as_ref() {
+                col = col.child(render_meta_row(
+                    "",
+                    None,
+                    render_type_change_warning(&pending.plan, theme, cx),
+                    theme,
+                ));
+            }
 
             // Better BibTeX Citekey chip row (computed/pinned + Copy + Pin)
             {
-                let ck_copy = citekey.clone();
+                let ck_copy = item_key.clone();
                 let key_pin = item_key.clone();
                 let hover_bg = theme.accent;
                 let pin_bg = if is_citekey_pinned {
@@ -887,7 +1239,7 @@ pub fn render_info_section(
                 };
 
                 let pin_hint = if is_citekey_pinned {
-                    "Pinned: this citation key is saved in the item's Extra field and will not change when the title or authors change."
+                    "Pinned: this citation key is saved with the item and will not change when the title or authors change. Click to unpin."
                 } else {
                     "Pin this citation key so it stays the same when the title or authors change."
                 };
@@ -963,24 +1315,21 @@ pub fn render_info_section(
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(ck_copy.clone()));
+                                // Copy Citation Key: the Quick Copy text (\cite{key}, [@key], ...)
                                 this.state.update(cx, |s, cx| {
-                                    s.toast(
-                                        "Copied citekey",
-                                        Some(ck_copy.clone()),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
+                                    s.copy_citation_keys(std::slice::from_ref(&ck_copy), cx);
                                 });
                             }))
                             .child(icon("copy", 11., theme.muted_foreground))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .whitespace_nowrap()
-                                    .child("Copy"),
-                            ),
+                            .when(show_citekey_labels, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .child("Copy"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1004,18 +1353,20 @@ pub fn render_info_section(
                                 });
                             }))
                             .child(icon("pin", 11., pin_fg))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(if is_citekey_pinned {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(pin_fg)
-                                    .whitespace_nowrap()
-                                    .child(if is_citekey_pinned { "Pinned" } else { "Pin" }),
-                            ),
+                            .when(show_citekey_labels, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(if is_citekey_pinned {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(pin_fg)
+                                        .whitespace_nowrap()
+                                        .child(if is_citekey_pinned { "Pinned" } else { "Pin" }),
+                                )
+                            }),
                     );
 
                 col = col.child(render_meta_row(
@@ -1023,6 +1374,19 @@ pub fn render_info_section(
                     Some("key-round"),
                     chip_row.into_any_element(),
                     theme,
+                ));
+            }
+
+            // The title comes first, then the creators, then the item type's other fields.
+            if let Some(def) = info_defs.iter().find(|f| f.is_title()) {
+                col = col.child(render_info_field_row(
+                    view,
+                    detail,
+                    def,
+                    editing_field.as_deref(),
+                    item_lang,
+                    theme,
+                    cx,
                 ));
             }
 
@@ -1288,98 +1652,17 @@ pub fn render_info_section(
                 ));
             }
 
-            // Metadata fields (click-to-edit)
-            for &(field_key, label, field_icon) in INFO_FIELDS {
-                let raw_val = if field_key == "citationKey" {
-                    citation_key_of(detail)
-                } else if field_key == "publicationTitle" {
-                    let v = data_str(detail, "publicationTitle");
-                    if !v.is_empty() {
-                        v.to_owned()
-                    } else {
-                        let fallback = data_str(detail, "proceedingsTitle");
-                        if !fallback.is_empty() {
-                            fallback.to_owned()
-                        } else {
-                            data_str(detail, "bookTitle").to_owned()
-                        }
-                    }
-                } else {
-                    data_str(detail, field_key).to_owned()
-                };
-
-                let is_editing = editing_field.as_deref() == Some(field_key);
-                let val_el: AnyElement = if is_editing {
-                    div()
-                        .w_full()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(theme.ring)
-                        .bg(theme.background)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .child(view.field_input.clone())
-                        .into_any_element()
-                } else {
-                    let is_empty = raw_val.is_empty();
-                    let f_dir = field_direction(field_key, None, item_lang).resolve(&raw_val);
-                    let f_rtl = !is_empty && f_dir == Dir::Rtl;
-                    let strict_ltr = matches!(
-                        field_key,
-                        "DOI"
-                            | "ISBN"
-                            | "ISSN"
-                            | "url"
-                            | "pages"
-                            | "citationKey"
-                            | "volume"
-                            | "issue"
-                            | "language"
-                            | "extra"
-                    );
-                    let display = if is_empty {
-                        "—".to_owned()
-                    } else if f_rtl {
-                        bidi_isolate(&raw_val, Dir::Rtl)
-                    } else if strict_ltr {
-                        bidi_isolate(&raw_val, Dir::Ltr)
-                    } else {
-                        raw_val.clone()
-                    };
-                    let text_color = if is_empty {
-                        with_alpha(theme.muted_foreground, 0.55)
-                    } else {
-                        theme.foreground
-                    };
-                    let hover_bg = with_alpha(theme.muted, 0.6);
-                    let edit_val = raw_val.clone();
-
-                    div()
-                        .id(SharedString::from(format!("ip-field-{field_key}")))
-                        .w_full()
-                        .min_h(px(24.))
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .border_b_1()
-                        .border_color(theme.border_soft)
-                        .cursor(CursorStyle::IBeam)
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            this.begin_field_edit(field_key, edit_val.clone(), 13.0, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(13. * theme.scale))
-                                .line_height(px(18. * theme.scale))
-                                .text_color(text_color)
-                                .when(f_rtl, |d| d.text_right())
-                                .child(display),
-                        )
-                        .into_any_element()
-                };
-
-                col = col.child(render_meta_row(label, field_icon, val_el, theme));
+            // Every other field of the item type, in Zotero's order (click to edit)
+            for def in info_defs.iter().filter(|f| !f.is_title()) {
+                col = col.child(render_info_field_row(
+                    view,
+                    detail,
+                    def,
+                    editing_field.as_deref(),
+                    item_lang,
+                    theme,
+                    cx,
+                ));
             }
 
             // Read-only timestamps: Date Added & Date Modified (strictly LTR)
@@ -1519,7 +1802,8 @@ pub fn render_abstract_section(
                     )
             } else {
                 let is_empty = abstract_text.is_empty();
-                let abs_dir = field_direction("abstractNote", None, item_lang).resolve(&abstract_text);
+                let abs_dir =
+                    field_direction("abstractNote", None, item_lang).resolve(&abstract_text);
                 let abs_rtl = !is_empty && abs_dir == Dir::Rtl;
                 let display = if is_empty {
                     "Add abstract…".to_owned()
@@ -1991,7 +2275,8 @@ pub fn render_attachments_section(
                         theme,
                     )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.state.update(cx, |s, cx| s.find_pdf_via_library(&key, cx));
+                        this.state
+                            .update(cx, |s, cx| s.find_pdf_via_library(&key, cx));
                     })),
                 );
             }
@@ -2452,33 +2737,41 @@ pub fn render_attachments_section(
                                                 file_manager_button_label(),
                                                 theme,
                                             )
-                                            .on_click(cx.listener(
-                                                move |this, _ev, _window, cx| {
+                                            .on_click(
+                                                cx.listener(move |this, _ev, _window, cx| {
                                                     cx.stop_propagation();
                                                     let fm = file_manager_name();
                                                     match reveal_path.as_deref() {
-                                                        Some(p) => match reveal_in_file_manager(p) {
-                                                            Ok(()) => {
-                                                                this.state.update(cx, |s, cx| {
-                                                                    s.toast(
-                                                                        format!("Revealed in {fm}"),
-                                                                        Some(p.to_owned()),
-                                                                        ToastKind::Info,
+                                                        Some(p) => {
+                                                            match reveal_in_file_manager(p) {
+                                                                Ok(()) => {
+                                                                    this.state.update(
                                                                         cx,
+                                                                        |s, cx| {
+                                                                            s.toast(
+                                                                    format!("Revealed in {fm}"),
+                                                                    Some(p.to_owned()),
+                                                                    ToastKind::Info,
+                                                                    cx,
+                                                                );
+                                                                        },
                                                                     );
-                                                                });
-                                                            }
-                                                            Err(e) => {
-                                                                this.state.update(cx, |s, cx| {
-                                                                    s.toast(
-                                                                        format!("Could not open {fm}"),
-                                                                        Some(e),
-                                                                        ToastKind::Error,
+                                                                }
+                                                                Err(e) => {
+                                                                    this.state.update(
                                                                         cx,
+                                                                        |s, cx| {
+                                                                            s.toast(
+                                                                    format!("Could not open {fm}"),
+                                                                    Some(e),
+                                                                    ToastKind::Error,
+                                                                    cx,
+                                                                );
+                                                                        },
                                                                     );
-                                                                });
+                                                                }
                                                             }
-                                                        },
+                                                        }
                                                         None => {
                                                             this.state.update(cx, |s, cx| {
                                                                 s.toast(
@@ -2490,8 +2783,8 @@ pub fn render_attachments_section(
                                                             });
                                                         }
                                                     }
-                                                },
-                                            )),
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             render_compact_att_action(
@@ -2506,8 +2799,8 @@ pub fn render_attachments_section(
                                                 },
                                                 theme,
                                             )
-                                            .on_click(cx.listener(
-                                                move |this, _ev, _window, cx| {
+                                            .on_click(
+                                                cx.listener(move |this, _ev, _window, cx| {
                                                     cx.stop_propagation();
                                                     this.state.update(cx, |s, cx| {
                                                         let _ = update_attachment_fields(
@@ -2537,8 +2830,8 @@ pub fn render_attachments_section(
                                                             cx,
                                                         );
                                                     });
-                                                },
-                                            )),
+                                                }),
+                                            ),
                                         )
                                 }),
                         ),
@@ -2603,6 +2896,17 @@ pub fn render_collections_section(
     };
     let mine = detail.collections.clone();
     let count = mine.len() as i64;
+    let item_key = data_str(detail, "key").to_owned();
+    let adding = view.adding_collection;
+
+    let add_btn = render_small_action_btn("ip-col-add-btn", "plus", "Add", theme)
+        .when(adding, |d| {
+            d.bg(theme.primary_soft).border_color(theme.primary_line)
+        })
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.toggle_collection_picker(window, cx);
+        }))
+        .into_any_element();
 
     render_section_frame(
         view,
@@ -2611,7 +2915,7 @@ pub fn render_collections_section(
         "library",
         Some(count),
         false,
-        None,
+        Some(add_btn),
         theme,
         cx,
         |cx| {
@@ -2634,12 +2938,83 @@ pub fn render_collections_section(
                     ),
             );
 
+            // Inline picker: the collections the item is not in yet, filtered by what is typed
+            if adding {
+                let choices = view.collection_choices_now(cx);
+                *view.rendered_collection_choices.borrow_mut() =
+                    choices.iter().map(|c| c.key.clone()).collect();
+                let hover_bg = theme.accent;
+                let mut picker = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.card)
+                    .p(px(8.))
+                    .child(div().w_full().child(view.collection_search_input.clone()));
+                if choices.is_empty() {
+                    picker = picker.child(render_empty_hint("No matching collections", theme));
+                } else {
+                    let mut results = div()
+                        .id("ip-col-pick-list")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(2.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll();
+                    for choice in choices {
+                        let pick_item = item_key.clone();
+                        let pick_key = choice.key.clone();
+                        let folder_color = collection_folder_color(&choice.key, theme.dark);
+                        results = results.child(
+                            div()
+                                .id(SharedString::from(format!("ip-col-pick-{}", choice.key)))
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap(px(6.))
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.add_collection_choice(&pick_item, &pick_key, cx);
+                                }))
+                                .child(icon("folder-filled", 14., folder_color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.foreground)
+                                        .child(choice.label()),
+                                )
+                                .child(icon("plus", 12., theme.primary_deep)),
+                        );
+                    }
+                    picker = picker.child(results);
+                }
+                col = col.child(picker);
+            } else {
+                view.rendered_collection_choices.borrow_mut().clear();
+            }
+
             for ck in mine {
                 let path = collection_path(&ck, &all_cols);
                 let folder_color = collection_folder_color(&ck, theme.dark);
                 let hover_bg = theme.accent;
                 let path_len = path.len();
                 let ck_click = ck.clone();
+                let ck_remove = ck.clone();
+                let item_remove = item_key.clone();
 
                 col = col.child(
                     div()
@@ -2693,6 +3068,22 @@ pub fn render_collections_section(
                                                 .child(seg),
                                         )
                                 })),
+                        )
+                        .child(
+                            icon_button(
+                                SharedString::from(format!("ip-col-rm-{ck}")),
+                                "x",
+                                20.,
+                                11.,
+                                false,
+                                false,
+                                theme,
+                            )
+                            .tooltip(crate::header::text_tooltip("Remove from collection"))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_from_collection(&item_remove, &ck_remove, cx);
+                            })),
                         ),
                 );
             }
@@ -2786,6 +3177,72 @@ fn render_tag_chip(
         )
 }
 
+/// The library tags that match what is being typed, under the tag box: a color dot for tags that
+/// have a color, the tag, how many items carry it. `highlighted` is the row the arrow keys are on.
+fn render_tag_suggestions(
+    rows: Vec<(TagCount, Option<Hsla>)>,
+    highlighted: Option<usize>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let hover_bg = theme.accent;
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(1.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .p(px(4.));
+    for (i, (tag, color)) in rows.into_iter().enumerate() {
+        let pick = tag.tag.clone();
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("ip-tag-suggest-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(5.))
+                .px(px(8.))
+                .py(px(4.))
+                .cursor_pointer()
+                .when(highlighted == Some(i), |d| d.bg(hover_bg))
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.add_tag_to_open_item(&pick, cx);
+                }))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .flex_none()
+                        .rounded_full()
+                        .when_some(color, |d, c| d.bg(c)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(tag.tag),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(tag.count.to_string()),
+                ),
+        );
+    }
+    list
+}
+
 pub fn render_tags_section(
     view: &ItemPaneView,
     detail: &ItemDetail,
@@ -2819,6 +3276,24 @@ pub fn render_tags_section(
                 chips.push(render_tag_chip(&item_key, t, hex, item_lang, theme, cx));
             }
 
+            // Library tags that match what is typed, with their colors
+            let suggestions: Vec<(TagCount, Option<Hsla>)> = view
+                .tag_suggestions(cx)
+                .into_iter()
+                .map(|t| {
+                    let color = tag_colors
+                        .get(&t.tag)
+                        .and_then(|tc| parse_hex_color(&tc.color));
+                    (t, color)
+                })
+                .collect();
+            *view.rendered_tag_suggestions.borrow_mut() = suggestions
+                .iter()
+                .map(|(t, color)| (t.tag.clone(), color.is_some()))
+                .collect();
+            let suggest_list = (!suggestions.is_empty())
+                .then(|| render_tag_suggestions(suggestions, view.tag_suggest_index, theme, cx));
+
             div()
                 .flex()
                 .flex_col()
@@ -2834,7 +3309,30 @@ pub fn render_tags_section(
                             .children(chips),
                     )
                 })
-                .child(div().w_full().child(view.tag_input.clone()))
+                .child(
+                    div()
+                        .w_full()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "down" => {
+                                    cx.stop_propagation();
+                                    this.move_tag_suggestion(true, cx);
+                                }
+                                "up" => {
+                                    cx.stop_propagation();
+                                    this.move_tag_suggestion(false, cx);
+                                }
+                                "tab" => {
+                                    if this.accept_tag_suggestion(cx) {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }))
+                        .child(view.tag_input.clone()),
+                )
+                .when_some(suggest_list, |col, list| col.child(list))
         },
     )
 }
@@ -2842,6 +3340,29 @@ pub fn render_tags_section(
 // ---------------------------------------------------------------------------
 // 7. Related (Real Library Search Picker + Jump & Unlink)
 // ---------------------------------------------------------------------------
+
+/// A row of the "Add Related" picker: key, item type, title, "creators · year".
+fn related_candidate(
+    key: &str,
+    item_type: &str,
+    title: &str,
+    creators_summary: &str,
+    year: Option<i64>,
+) -> (String, String, String, String) {
+    let title = if title.trim().is_empty() {
+        "Untitled".to_owned()
+    } else {
+        title.to_owned()
+    };
+    let creators = creators_summary.trim();
+    let sub = match (creators.is_empty(), year) {
+        (false, Some(y)) => format!("{creators} · {y}"),
+        (false, None) => creators.to_owned(),
+        (true, Some(y)) => y.to_string(),
+        (true, None) => String::new(),
+    };
+    (key.to_owned(), item_type.to_owned(), title, sub)
+}
 
 pub fn render_related_section(
     view: &ItemPaneView,
@@ -2894,38 +3415,36 @@ pub fn render_related_section(
                 let mut exclude: HashSet<String> = related.iter().map(|r| r.key.clone()).collect();
                 exclude.insert(parent_key.clone());
 
-                let candidates: Vec<(String, String, String, String)> = {
+                // What is typed searches the whole library; before that, the list on screen.
+                let candidates: Vec<(String, String, String, String)> = if query.is_empty() {
                     let st = view.state.read(cx);
                     st.items
                         .iter()
                         .filter(|it| !exclude.contains(&it.key))
-                        .filter(|it| {
-                            if query.is_empty() {
-                                return true;
-                            }
-                            it.title.to_ascii_lowercase().contains(&query)
-                                || it.creators_summary.to_ascii_lowercase().contains(&query)
-                                || it
-                                    .year
-                                    .map(|y| y.to_string().contains(&query))
-                                    .unwrap_or(false)
-                        })
                         .take(8)
                         .map(|it| {
-                            let t = if it.title.trim().is_empty() {
-                                "Untitled".to_owned()
-                            } else {
-                                it.title.clone()
-                            };
-                            let sub = match (it.creators_summary.trim().is_empty(), it.year) {
-                                (false, Some(y)) => {
-                                    format!("{} · {y}", it.creators_summary.trim())
-                                }
-                                (false, None) => it.creators_summary.trim().to_owned(),
-                                (true, Some(y)) => y.to_string(),
-                                (true, None) => String::new(),
-                            };
-                            (it.key.clone(), it.item_type.clone(), t, sub)
+                            related_candidate(
+                                &it.key,
+                                &it.item_type,
+                                &it.title,
+                                &it.creators_summary,
+                                it.year,
+                            )
+                        })
+                        .collect()
+                } else {
+                    view.related_results_now()
+                        .iter()
+                        .filter(|r| !exclude.contains(&r.key))
+                        .take(8)
+                        .map(|r| {
+                            related_candidate(
+                                &r.key,
+                                &r.item_type,
+                                &r.title,
+                                &r.creators_summary,
+                                r.year,
+                            )
                         })
                         .collect()
                 };
@@ -3037,11 +3556,8 @@ pub fn render_related_section(
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.state.update(cx, |s, cx| {
-                                let idx = s
-                                    .items
-                                    .iter()
-                                    .position(|i| i.key == rel_key)
-                                    .unwrap_or(0);
+                                let idx =
+                                    s.items.iter().position(|i| i.key == rel_key).unwrap_or(0);
                                 s.select_item(rel_key.clone(), idx, false, false, cx);
                             });
                         }))
@@ -3082,10 +3598,12 @@ pub fn render_related_section(
                                 false,
                                 theme,
                             )
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.remove_related_item(&pk_rm, &rel_key_rm, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_related_item(&pk_rm, &rel_key_rm, cx);
+                                },
+                            )),
                         ),
                 );
             }

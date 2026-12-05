@@ -1417,4 +1417,133 @@ mod tests {
         assert_eq!(r.fake.borrow().batches.len(), 1);
         assert_eq!(pending_count(&r.db, 1).unwrap(), 0);
     }
+
+    #[test]
+    fn writing_into_zotero_starts_off_and_waits_for_the_opt_in() {
+        let r = make_rig();
+        let _key = new_article(&r.db, "Local only");
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert!(!st.enabled);
+        assert_eq!(st.pending, 1);
+        assert!(r.fake.borrow().batches.is_empty());
+
+        let st = r.svc.set_enabled(&r.db, true).unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.pending, 0);
+        assert_eq!(r.fake.borrow().batches.len(), 1);
+    }
+
+    #[test]
+    fn a_writer_that_cannot_write_or_finds_zotero_locked_keeps_the_queue_without_an_error() {
+        let r = make_rig();
+        r.svc.set_enabled(&r.db, true).unwrap();
+        let key = new_article(&r.db, "Waits");
+
+        r.fake.borrow_mut().can_write = false;
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 1);
+        assert!(st.last_error.is_none());
+        assert!(r.fake.borrow().batches.is_empty());
+
+        r.fake.borrow_mut().can_write = true;
+        r.fake.borrow_mut().writer_mode = "locked";
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 1);
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        assert_eq!(r.svc.get_state(&r.db, "paused").unwrap(), None, "Zotero opening again is not a failure");
+
+        r.fake.borrow_mut().writer_mode = "ok";
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 0);
+        assert!(r.fake.borrow().batches[0].iter().any(|w| w.key == key));
+    }
+
+    #[test]
+    fn an_unexpected_write_error_pauses_sync_until_sync_now_retries() {
+        let r = make_rig();
+        r.svc.set_enabled(&r.db, true).unwrap();
+        r.fake.borrow_mut().writer_mode = "throw";
+        let _key = new_article(&r.db, "Will fail");
+
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert!(st.last_error.as_deref().unwrap_or("").contains("disk full"), "{:?}", st.last_error);
+        assert_eq!(st.pending, 1);
+        assert_eq!(r.svc.get_state(&r.db, "paused").unwrap().as_deref(), Some("1"));
+
+        // automatic attempts stay quiet while paused, even when the cause is gone
+        r.fake.borrow_mut().writer_mode = "ok";
+        r.svc.push(&r.db).unwrap();
+        assert!(r.fake.borrow().batches.is_empty());
+
+        // "Sync now" is the retry
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 0);
+        assert!(st.last_error.is_none());
+        assert_eq!(r.fake.borrow().batches.len(), 1);
+    }
+
+    #[test]
+    fn objects_the_writer_refuses_stay_queued_while_the_rest_is_committed() {
+        let r = make_rig();
+        r.svc.set_enabled(&r.db, true).unwrap();
+        let good = new_article(&r.db, "Good");
+        let bad = new_article(&r.db, "Bad");
+        {
+            let mut st = r.fake.borrow_mut();
+            st.writer_mode = "partial";
+            st.fail_key = Some(bad.clone());
+        }
+
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 1);
+        assert!(st.last_error.as_deref().unwrap_or("").contains(&bad), "{:?}", st.last_error);
+        let queue = outbox(&r.db);
+        assert!(queue.contains(&format!("item:{bad}:upsert")), "{queue:?}");
+        assert!(!queue.contains(&format!("item:{good}:upsert")), "{queue:?}");
+
+        r.fake.borrow_mut().writer_mode = "ok";
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 0);
+        assert!(st.last_error.is_none());
+    }
+
+    #[test]
+    fn group_edits_never_reach_the_local_zotero_library() {
+        let r = make_rig();
+        let group = upsert_group_library(
+            &r.db,
+            &zn_db::db::libraries::GroupInfo {
+                group_id: 7,
+                name: "Read-only group".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap()
+        .id;
+        r.db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+             VALUES('GROUPIT1', 'journalArticle', 'Group item',
+                    '{\"key\":\"GROUPIT1\",\"itemType\":\"journalArticle\",\"title\":\"Group item\"}',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+            &[SqlValue::Integer(group)],
+        )
+        .unwrap();
+        let mine = new_article(&r.db, "Mine");
+
+        r.svc.set_enabled(&r.db, true).unwrap();
+        let st = r.svc.sync_now(&r.db).unwrap();
+        assert_eq!(st.pending, 0);
+        let sent: Vec<String> = r
+            .fake
+            .borrow()
+            .batches
+            .iter()
+            .flatten()
+            .map(|w| w.key.clone())
+            .collect();
+        assert_eq!(sent, vec![mine]);
+        assert_eq!(pending_count(&r.db, group).unwrap(), 1, "the group's change is still only here");
+    }
 }

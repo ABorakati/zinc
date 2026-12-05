@@ -1,0 +1,1153 @@
+//! The item right-click menu entries the old app had and the list menu lacked
+//! (`gpui-ui/src/cards/menus.ts`): Open, Locate, References…, Mark as Read / Unread, Show in
+//! collection…, Add to collection, My Publications, Create Bibliography from Items…,
+//! Export Item(s)… and Move to Storage Folder, plus the Locate engines the Locate menu reads.
+//!
+//! The popup menu has no nested lists, so a submenu replaces the open menu with its entries and
+//! starts with "Back" (see [`ExtraAction::Enter`]). Every entry runs through one
+//! [`MenuAction::Extra`] arm, so the shared action list stays small.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{Context, Keystroke};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
+use serde_json::{Map, Value};
+use zn_db::db::collections::Collection;
+use zn_db::db::items::{ItemDetail, ItemSummary, get_item_detail, patch_item};
+use zn_db::db::libraries::USER_LIBRARY;
+
+use super::{AppState, CitationCopy};
+use crate::locate::{
+    LocateEngine, LocateEntry, LocateItem, LocateTarget, default_engines, locate_entries,
+    merge_engines, move_engine, parse_open_search, parse_zotero_engines, upsert_engine,
+};
+use crate::types::{
+    ActiveDialog, ActiveTab, LibraryView, MenuAction, OpenMenu, PopupMenuItem, ToastKind,
+};
+
+/// Opens a web address instead of the browser (tests only).
+pub type UrlOpenHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// Replaces fetching an OpenSearch description: address in, document text out (tests only).
+pub type LocateFetchHook = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// What the item menu extras remember between menu clicks.
+#[derive(Default)]
+pub struct ExtraState {
+    /// The person's Locate engines, in menu order.
+    pub locate_engines: Vec<LocateEngine>,
+    locate_path: Option<PathBuf>,
+    /// A new engine is being fetched from its address.
+    pub locate_adding: bool,
+    /// A reader tab that should open on this sidebar tab: `(attachment key, tab id)`.
+    pub pending_reader_sidebar: Option<(String, String)>,
+    #[doc(hidden)]
+    pub url_open_hook: Option<UrlOpenHook>,
+    #[doc(hidden)]
+    pub locate_fetch_hook: Option<LocateFetchHook>,
+}
+
+impl ExtraState {
+    /// Load the engines the person saved, or Zotero's default set.
+    pub fn open(is_demo: bool) -> Self {
+        let path = if is_demo { None } else { locate_engines_path() };
+        let engines = path
+            .as_deref()
+            .and_then(load_engines)
+            .unwrap_or_else(default_engines);
+        Self {
+            locate_engines: engines,
+            locate_path: path,
+            ..Default::default()
+        }
+    }
+
+    /// Use another engines file (tests only).
+    #[doc(hidden)]
+    pub fn with_engines_file(path: PathBuf) -> Self {
+        let engines = load_engines(&path).unwrap_or_else(default_engines);
+        Self {
+            locate_engines: engines,
+            locate_path: Some(path),
+            ..Default::default()
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.locate_path else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&self.locate_engines) {
+                let _ = std::fs::write(path, text);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = path;
+    }
+}
+
+fn locate_engines_path() -> Option<PathBuf> {
+    super::platform_config_dir("zotero-next-gpui").map(|dir| dir.join("locate-engines.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_engines(path: &std::path::Path) -> Option<Vec<LocateEngine>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut engines: Vec<LocateEngine> = serde_json::from_str(&text).ok()?;
+    engines.retain(|e| !e.name.trim().is_empty() && !e.url_template.trim().is_empty());
+    Some(engines)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_engines(_path: &std::path::Path) -> Option<Vec<LocateEngine>> {
+    None
+}
+
+/// What an extra item menu entry does.
+#[derive(Debug, Clone)]
+pub enum ExtraAction {
+    /// Open a submenu: it replaces the menu and starts with "Back".
+    Enter(Vec<PopupMenuItem>),
+    /// Replace the menu with these entries ("Back" uses it).
+    Replace(Vec<PopupMenuItem>),
+    /// Open the item's best file, else its link, else its DOI.
+    OpenItem(String),
+    /// Open a web address in the browser.
+    OpenUrl(String),
+    AddToCollection {
+        keys: Vec<String>,
+        collection: String,
+    },
+    ShowInCollection(String),
+    MarkRead {
+        keys: Vec<String>,
+        read: bool,
+    },
+    SetInPublications {
+        keys: Vec<String>,
+        publish: bool,
+    },
+    CreateBibliography(Vec<String>),
+    ExportItems(Vec<String>),
+    /// Open the item's PDF with the References sidebar tab showing.
+    ShowReferences(String),
+    /// Move (or copy, as Settings says) the files into the storage folder.
+    MoveToStorage(Vec<String>),
+}
+
+fn act(
+    label: impl Into<String>,
+    icon: &str,
+    disabled: bool,
+    action: MenuAction,
+) -> PopupMenuItem {
+    PopupMenuItem::Action {
+        label: label.into(),
+        icon: Some(icon.to_owned()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled,
+        action,
+    }
+}
+
+fn extra(action: ExtraAction) -> MenuAction {
+    MenuAction::Extra(action)
+}
+
+fn is_regular_type(item_type: &str) -> bool {
+    !matches!(item_type, "attachment" | "note" | "annotation")
+}
+
+/// Compare names the way a person reads them: capitals ignored, numbers by value.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn chunks(s: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for c in s.chars() {
+            let digit = c.is_ascii_digit();
+            match out.last_mut() {
+                Some((d, text)) if *d == digit => text.extend(c.to_lowercase()),
+                _ => out.push((digit, c.to_lowercase().collect())),
+            }
+        }
+        out
+    }
+    let (ca, cb) = (chunks(a), chunks(b));
+    for (x, y) in ca.iter().zip(cb.iter()) {
+        let ord = if x.0 && y.0 {
+            let (nx, ny) = (x.1.trim_start_matches('0'), y.1.trim_start_matches('0'));
+            nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny))
+        } else {
+            x.1.cmp(&y.1)
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    ca.len().cmp(&cb.len())
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl AppState {
+    // ------------------------------------------------------------------ menu building
+
+    fn extra_detail(&self, key: &str) -> Option<ItemDetail> {
+        get_item_detail(&*self.db, key).ok().flatten()
+    }
+
+    /// Open, Locate and References… (the top of the menu).
+    pub fn item_menu_open_entries(&self, item: &ItemSummary, keys: &[String]) -> Vec<PopupMenuItem> {
+        let mut out = Vec::new();
+        // An item with a file already has the typed "Open PDF" row; the rest get a plain "Open".
+        if item.primary_attachment.is_none() {
+            out.push(act(
+                "Open",
+                "book-open",
+                false,
+                extra(ExtraAction::OpenItem(item.key.clone())),
+            ));
+        }
+        let detail = self.extra_detail(&item.key);
+        let locate = self.locate_menu_items(detail.as_ref());
+        out.push(act(
+            "Locate ›",
+            "globe",
+            false,
+            extra(ExtraAction::Enter(locate)),
+        ));
+        if keys.len() == 1
+            && is_regular_type(&item.item_type)
+            && self.view != LibraryView::Trash
+        {
+            out.push(act(
+                "References…",
+                "library",
+                false,
+                extra(ExtraAction::ShowReferences(item.key.clone())),
+            ));
+        }
+        out
+    }
+
+    /// Mark as Read / Unread, Show in collection…, Add to collection and My Publications.
+    pub fn item_menu_organize_entries(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> Vec<PopupMenuItem> {
+        let in_trash = self.view == LibraryView::Trash;
+        let read_only = self.is_active_library_readonly();
+        let detail = self.extra_detail(&item.key);
+        let mut out = vec![
+            act(
+                "Mark as Read",
+                "check",
+                false,
+                extra(ExtraAction::MarkRead {
+                    keys: keys.to_vec(),
+                    read: true,
+                }),
+            ),
+            act(
+                "Mark as Unread",
+                "circle-dot",
+                false,
+                extra(ExtraAction::MarkRead {
+                    keys: keys.to_vec(),
+                    read: false,
+                }),
+            ),
+            PopupMenuItem::Separator,
+        ];
+
+        let mine: HashSet<String> = detail
+            .as_ref()
+            .map(|d| d.collections.iter().cloned().collect())
+            .unwrap_or_default();
+        let shown = self.collections_in_item(&mine);
+        out.push(act(
+            "Show in collection… ›",
+            "folder-search",
+            shown.is_empty(),
+            if shown.is_empty() {
+                MenuAction::Noop
+            } else {
+                extra(ExtraAction::Enter(shown))
+            },
+        ));
+
+        // One item shows which collections it is already in (ticked); several can all be picked.
+        let already: HashSet<String> = if keys.len() == 1 { mine } else { HashSet::new() };
+        let tree = self.collection_tree_menu(keys, &already);
+        let disabled = in_trash || read_only;
+        out.push(act(
+            "Add to collection ›",
+            "folder-input",
+            disabled,
+            if disabled {
+                MenuAction::Noop
+            } else if tree.is_empty() {
+                MenuAction::Noop
+            } else {
+                extra(ExtraAction::Enter(tree))
+            },
+        ));
+
+        if !in_trash && is_regular_type(&item.item_type) && self.library_id == USER_LIBRARY {
+            let published = self.view == LibraryView::Publications
+                || detail
+                    .as_ref()
+                    .and_then(|d| d.data.get("inPublications"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            out.push(if published {
+                act(
+                    "Remove from My Publications",
+                    "book-x",
+                    read_only,
+                    extra(ExtraAction::SetInPublications {
+                        keys: keys.to_vec(),
+                        publish: false,
+                    }),
+                )
+            } else {
+                act(
+                    "Show in My Publications",
+                    "book-marked",
+                    read_only,
+                    extra(ExtraAction::SetInPublications {
+                        keys: keys.to_vec(),
+                        publish: true,
+                    }),
+                )
+            });
+        }
+        out
+    }
+
+    /// Create Bibliography from Items…, Export Item(s)… and Move to Storage Folder.
+    pub fn item_menu_output_entries(
+        &self,
+        item: &ItemSummary,
+        keys: &[String],
+    ) -> Vec<PopupMenuItem> {
+        let in_trash = self.view == LibraryView::Trash;
+        let n = keys.len();
+        let mut out = vec![act(
+            "Create Bibliography from Items…",
+            "book-marked",
+            false,
+            extra(ExtraAction::CreateBibliography(keys.to_vec())),
+        )];
+        out.push(act(
+            if n > 1 {
+                format!("Export {n} Items…")
+            } else {
+                "Export Item…".to_owned()
+            },
+            "download",
+            false,
+            extra(ExtraAction::ExportItems(keys.to_vec())),
+        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        if !in_trash && self.library_id == USER_LIBRARY && item.attachment_count > 0 {
+            let storage = self.attachment_storage();
+            if storage.dir.is_some() {
+                let copying = storage.behavior == "copy";
+                out.push(act(
+                    if copying {
+                        "Copy to Storage Folder"
+                    } else {
+                        "Move to Storage Folder"
+                    },
+                    "folder-input",
+                    false,
+                    extra(ExtraAction::MoveToStorage(keys.to_vec())),
+                ));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (item, in_trash);
+        out
+    }
+
+    fn collection_path(&self, key: &str) -> String {
+        let mut parts = Vec::new();
+        let mut at = Some(key.to_owned());
+        let mut guard = 0;
+        while let Some(k) = at.take() {
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+            let Some(c) = self.collections.iter().find(|c| c.key == k) else {
+                break;
+            };
+            parts.push(c.name.clone());
+            at = c.parent_key.clone();
+        }
+        parts.reverse();
+        parts.join(" › ")
+    }
+
+    /// The collections an item is in, by name; the parent path only when two share a name.
+    fn collections_in_item(&self, mine: &HashSet<String>) -> Vec<PopupMenuItem> {
+        let mut found: Vec<(&Collection, String)> = self
+            .collections
+            .iter()
+            .filter(|c| mine.contains(&c.key))
+            .map(|c| (c, self.collection_path(&c.key)))
+            .collect();
+        found.sort_by(|a, b| natural_cmp(&a.1, &b.1));
+        found
+            .iter()
+            .map(|(c, path)| {
+                let duplicate = found.iter().filter(|(o, _)| o.name == c.name).count() > 1;
+                act(
+                    if duplicate { path.clone() } else { c.name.clone() },
+                    "folder",
+                    false,
+                    extra(ExtraAction::ShowInCollection(c.key.clone())),
+                )
+            })
+            .collect()
+    }
+
+    /// The library's collections as a menu tree (Zotero's "Add to Collection"): a collection
+    /// with subcollections opens a list that starts with the collection itself. Pinned
+    /// collections come first. Collections in `has` are ticked and cannot be picked again.
+    fn collection_tree_menu(&self, keys: &[String], has: &HashSet<String>) -> Vec<PopupMenuItem> {
+        let mut children: HashMap<Option<&str>, Vec<&Collection>> = HashMap::new();
+        for c in &self.collections {
+            children.entry(c.parent_key.as_deref()).or_default().push(c);
+        }
+        for list in children.values_mut() {
+            list.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        }
+
+        fn own(c: &Collection, keys: &[String], has: &HashSet<String>) -> PopupMenuItem {
+            PopupMenuItem::Action {
+                label: c.name.clone(),
+                icon: Some("folder".to_owned()),
+                shortcut: None,
+                checked: has.contains(&c.key),
+                danger: false,
+                disabled: has.contains(&c.key),
+                action: MenuAction::Extra(ExtraAction::AddToCollection {
+                    keys: keys.to_vec(),
+                    collection: c.key.clone(),
+                }),
+            }
+        }
+
+        fn entry(
+            c: &Collection,
+            children: &HashMap<Option<&str>, Vec<&Collection>>,
+            keys: &[String],
+            has: &HashSet<String>,
+            depth: usize,
+        ) -> PopupMenuItem {
+            let kids = children.get(&Some(c.key.as_str()));
+            match kids {
+                Some(kids) if !kids.is_empty() && depth < 16 => {
+                    let mut list = vec![own(c, keys, has), PopupMenuItem::Separator];
+                    list.extend(kids.iter().map(|k| entry(k, children, keys, has, depth + 1)));
+                    act(
+                        format!("{} ›", c.name),
+                        "folder",
+                        false,
+                        MenuAction::Extra(ExtraAction::Enter(list)),
+                    )
+                }
+                _ => own(c, keys, has),
+            }
+        }
+
+        let mut out = Vec::new();
+        let pinned: Vec<&Collection> = self
+            .collection_styles
+            .pins
+            .iter()
+            .filter_map(|k| self.collections.iter().find(|c| &c.key == k))
+            .collect();
+        if !pinned.is_empty() {
+            out.push(PopupMenuItem::Heading("Pinned".to_owned()));
+            out.extend(pinned.iter().map(|c| own(c, keys, has)));
+            out.push(PopupMenuItem::Separator);
+        }
+        if let Some(roots) = children.get(&None) {
+            out.extend(roots.iter().map(|c| entry(c, &children, keys, has, 0)));
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------ Locate
+
+    /// The entries of the Locate menu for an item, and where the engines start (after a divider).
+    pub fn locate_entries_for(&self, detail: &ItemDetail) -> (Vec<LocateEntry>, usize) {
+        let item = LocateItem::from_data(&detail.data);
+        locate_entries(
+            &item,
+            locate_file_key(detail).as_deref(),
+            &self.openurl_resolver,
+            &self.extra.locate_engines,
+        )
+    }
+
+    fn locate_menu_items(&self, detail: Option<&ItemDetail>) -> Vec<PopupMenuItem> {
+        let Some(detail) = detail else {
+            return vec![act("Nothing to look up", "globe", true, MenuAction::Noop)];
+        };
+        let (entries, separator) = self.locate_entries_for(detail);
+        let mut out = Vec::with_capacity(entries.len() + 1);
+        for (i, entry) in entries.into_iter().enumerate() {
+            if i == separator && i > 0 {
+                out.push(PopupMenuItem::Separator);
+            }
+            let (disabled, action) = match entry.target {
+                Some(LocateTarget::Url(url)) => (false, extra(ExtraAction::OpenUrl(url))),
+                Some(LocateTarget::ShowFile(key)) => {
+                    (false, MenuAction::ShowAttachmentFile(vec![key]))
+                }
+                None => (true, MenuAction::Noop),
+            };
+            out.push(act(entry.label, entry.icon, disabled, action));
+        }
+        out
+    }
+
+    /// Show a Locate entry's address in the browser.
+    pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let result = match &self.extra.url_open_hook {
+            Some(hook) => hook(url),
+            None => zn_ui_theme::platform::open_external_url(url),
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.toast("Could not open the link", Some(error), ToastKind::Error, cx);
+                false
+            }
+        }
+    }
+
+    pub fn locate_set_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(engine) = self.extra.locate_engines.get_mut(index) {
+            engine.enabled = enabled;
+            self.extra.save();
+            cx.notify();
+        }
+    }
+
+    pub fn locate_move(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        move_engine(&mut self.extra.locate_engines, index, delta);
+        self.extra.save();
+        cx.notify();
+    }
+
+    pub fn locate_remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.extra.locate_engines.len() {
+            self.extra.locate_engines.remove(index);
+            self.extra.save();
+            cx.notify();
+        }
+    }
+
+    pub fn locate_restore_defaults(&mut self, cx: &mut Context<Self>) {
+        self.extra.locate_engines = default_engines();
+        self.extra.save();
+        self.toast("Default engines restored", None, ToastKind::Success, cx);
+    }
+
+    /// Add an engine from the address of its OpenSearch description (an XML file a search
+    /// site publishes). An engine with the same name is replaced where it stands.
+    pub fn locate_add_from_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = url.trim().to_owned();
+        let lower = url.to_ascii_lowercase();
+        let http = lower.starts_with("http://") || lower.starts_with("https://");
+        if !http || url.chars().any(char::is_whitespace) {
+            self.toast("Enter an http(s) address", None, ToastKind::Error, cx);
+            return;
+        }
+        if self.extra.locate_adding {
+            return;
+        }
+        if let Some(hook) = self.extra.locate_fetch_hook.clone() {
+            let fetched = hook(&url);
+            self.finish_locate_add(&url, fetched, cx);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.toast(
+            "Adding engines is not available in the browser version",
+            None,
+            ToastKind::Info,
+            cx,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.extra.locate_adding = true;
+            cx.notify();
+            let address = url.clone();
+            let job = cx.background_executor().spawn(async move {
+                use std::collections::BTreeMap;
+                use zn_base::traits::{HttpBackend, HttpRequest};
+                let fetch = move || -> Result<String, String> {
+                    let response = zn_services::UreqHttpBackend::web()
+                        .send(HttpRequest {
+                            method: "GET".to_owned(),
+                            url: address,
+                            headers: BTreeMap::new(),
+                            body: None,
+                            timeout_ms: Some(15_000),
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if !(200..300).contains(&response.status) {
+                        return Err(format!("The server answered {}", response.status));
+                    }
+                    Ok(String::from_utf8_lossy(&response.body).into_owned())
+                };
+                fetch()
+            });
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let fetched = job.await;
+                let _ = this.update(cx, |state, cx| state.finish_locate_add(&url, fetched, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn finish_locate_add(
+        &mut self,
+        url: &str,
+        fetched: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.extra.locate_adding = false;
+        let parsed = fetched.and_then(|text| parse_open_search(&text));
+        match parsed {
+            Ok(mut engine) => {
+                // A relative icon address is relative to the description.
+                if let Some(icon) = engine.icon_source_uri.clone() {
+                    if !icon.contains(':') {
+                        if let Some(base) = url.rsplit_once('/').map(|(head, _)| head) {
+                            engine.icon_source_uri =
+                                Some(format!("{base}/{}", icon.trim_start_matches('/')));
+                        }
+                    }
+                }
+                let name = engine.name.clone();
+                upsert_engine(&mut self.extra.locate_engines, engine);
+                self.extra.save();
+                self.toast(
+                    format!("Added {name}"),
+                    Some("It is in the Locate menu now.".to_owned()),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => self.toast(
+                "Could not add that engine",
+                Some(error),
+                ToastKind::Error,
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    /// Read (never write) Zotero's `locate/engines.json` and merge its engines into the list.
+    /// `data_dir` is Zotero's data folder; `None` uses the one Zinc is set to read.
+    pub fn locate_import_from_zotero(&mut self, data_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = data_dir;
+            self.toast(
+                "Importing engines is not available in the browser version",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = data_dir.unwrap_or_else(|| {
+                PathBuf::from(
+                    super::zotero_local_sync::zotero_local_dir_in_use(Some(self.db_path.as_str())).0,
+                )
+            });
+            let path = dir.join("locate").join("engines.json");
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(_) => {
+                    self.toast(
+                        "Could not import",
+                        Some(format!("No Zotero engines found at {}", path.display())),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return;
+                }
+            };
+            match parse_zotero_engines(&text) {
+                Ok(imported) if imported.is_empty() => self.toast(
+                    "Could not import",
+                    Some("That file holds no usable engines".to_owned()),
+                    ToastKind::Error,
+                    cx,
+                ),
+                Ok(imported) => {
+                    let (added, replaced) = merge_engines(&mut self.extra.locate_engines, imported);
+                    self.extra.save();
+                    self.toast(
+                        "Imported from Zotero",
+                        Some(format!("{added} added, {replaced} replaced.")),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
+                Err(error) => self.toast("Could not import", Some(error), ToastKind::Error, cx),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    pub(super) fn run_extra_action(
+        &mut self,
+        action: ExtraAction,
+        previous: Option<OpenMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ExtraAction::Enter(items) => {
+                if let Some(menu) = previous {
+                    let mut shown = vec![act(
+                        "‹ Back",
+                        "chevron-left",
+                        false,
+                        extra(ExtraAction::Replace(menu.items.clone())),
+                    )];
+                    shown.push(PopupMenuItem::Separator);
+                    shown.extend(items);
+                    self.open_menu = Some(OpenMenu {
+                        position: menu.position,
+                        width: menu.width,
+                        items: shown,
+                    });
+                    cx.notify();
+                }
+            }
+            ExtraAction::Replace(items) => {
+                if let Some(menu) = previous {
+                    self.open_menu = Some(OpenMenu {
+                        position: menu.position,
+                        width: menu.width,
+                        items,
+                    });
+                    cx.notify();
+                }
+            }
+            ExtraAction::OpenItem(key) => self.open_item_best(&key, cx),
+            ExtraAction::OpenUrl(url) => {
+                self.open_link(&url, cx);
+            }
+            ExtraAction::AddToCollection { keys, collection } => {
+                self.add_items_to_collection(&keys, &collection, cx);
+            }
+            ExtraAction::ShowInCollection(key) => {
+                self.set_view(LibraryView::Collection(key), cx);
+            }
+            ExtraAction::MarkRead { keys, read } => {
+                if self.set_keys_read(&keys, read) {
+                    self.save_read_state_now();
+                }
+                self.toast(
+                    format!(
+                        "Marked {} {}",
+                        plural(keys.len(), "item", "items"),
+                        if read { "read" } else { "unread" }
+                    ),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+                cx.notify();
+            }
+            ExtraAction::SetInPublications { keys, publish } => {
+                self.set_in_publications(&keys, publish, cx);
+            }
+            ExtraAction::CreateBibliography(keys) => {
+                let n = keys.len();
+                self.copy_citations(
+                    CitationCopy {
+                        keys,
+                        bibliography: true,
+                        toast_title: format!("Copied bibliography of {}", plural(n, "item", "items")),
+                        show_text: false,
+                        start_drag: false,
+                    },
+                    cx,
+                );
+            }
+            ExtraAction::ExportItems(keys) => {
+                self.export_collection_key = None;
+                if self.selected_keys != keys {
+                    self.selected_keys = keys.clone();
+                    self.primary_selected = keys.last().cloned();
+                }
+                self.open_dialog = Some(ActiveDialog::ExportLibrary {
+                    scope: format!("selected:{}", keys.len()),
+                });
+                cx.notify();
+            }
+            ExtraAction::ShowReferences(key) => self.show_item_references(&key, cx),
+            ExtraAction::MoveToStorage(keys) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let storage = self.attachment_storage();
+                    match storage.dir {
+                        Some(dir) => {
+                            self.move_attachment_files(keys, storage.behavior == "copy", Some(dir), cx)
+                        }
+                        None => self.toast(
+                            "Choose a storage folder first",
+                            Some("Files & Storage in Settings sets it.".to_owned()),
+                            ToastKind::Info,
+                            cx,
+                        ),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = keys;
+                    self.toast(
+                        "File actions are not available in the browser version",
+                        None,
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// "Show in My Publications" / "Remove from My Publications".
+    pub fn set_in_publications(&mut self, keys: &[String], publish: bool, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let mut changed = 0usize;
+        for key in keys {
+            let mut patch = Map::new();
+            patch.insert("inPublications".into(), Value::Bool(publish));
+            if patch_item(&*self.db, key, &patch).is_ok() {
+                changed += 1;
+            }
+        }
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.toast(
+            if publish {
+                format!("Added {} to My Publications", plural(changed, "item", "items"))
+            } else {
+                format!("Removed {} from My Publications", plural(changed, "item", "items"))
+            },
+            None,
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    /// "Open": the best file of the item (PDF, then EPUB, then a snapshot, then any file), else
+    /// its linked address, else its web address or DOI.
+    pub fn open_item_best(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(detail) = self.extra_detail(key) else {
+            return;
+        };
+        let text = |field: &str| {
+            detail
+                .data
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let title = {
+            let t = text("title");
+            if t.trim().is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                t
+            }
+        };
+        if text("itemType") == "attachment" {
+            let parent = text("parentItem");
+            let parent = if parent.is_empty() { key.to_owned() } else { parent };
+            if text("linkMode") == "linked_url" {
+                let url = text("url");
+                if url.is_empty() {
+                    self.toast("No attachment or link to open", None, ToastKind::Info, cx);
+                } else {
+                    self.open_link(&url, cx);
+                }
+            } else {
+                self.open_attachment_tab(key, &title, &parent, cx);
+            }
+            return;
+        }
+        let files: Vec<_> = detail
+            .children
+            .iter()
+            .filter(|c| c.item_type == "attachment" && c.has_file)
+            .collect();
+        let rank = |content_type: Option<&str>| -> usize {
+            let ct = content_type.unwrap_or("").to_ascii_lowercase();
+            if ct.contains("pdf") {
+                0
+            } else if ct.contains("epub") {
+                1
+            } else if ct.contains("html") {
+                2
+            } else {
+                3
+            }
+        };
+        let best = files
+            .iter()
+            .min_by_key(|c| rank(c.content_type.as_deref()))
+            .map(|c| c.key.clone());
+        if let Some(att) = best {
+            self.open_attachment_tab(&att, &title, key, cx);
+            return;
+        }
+        let linked = detail
+            .children
+            .iter()
+            .find(|c| c.item_type == "attachment" && c.link_mode.as_deref() == Some("linked_url"))
+            .map(|c| c.key.clone());
+        if let Some(att) = linked {
+            if let Some(url) = self
+                .extra_detail(&att)
+                .and_then(|d| d.data.get("url").and_then(Value::as_str).map(str::to_owned))
+                .filter(|u| !u.is_empty())
+            {
+                self.open_link(&url, cx);
+                return;
+            }
+        }
+        let item = LocateItem::from_data(&detail.data);
+        match crate::locate::view_online_url(&item) {
+            Some(url) => {
+                self.open_link(&url, cx);
+            }
+            None => self.toast("No attachment or link to open", None, ToastKind::Info, cx),
+        }
+    }
+
+    /// "References…": open the item's PDF with the References tab of the reader showing.
+    pub fn show_item_references(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(detail) = self.extra_detail(key) else {
+            return;
+        };
+        let pdf = detail
+            .children
+            .iter()
+            .find(|c| {
+                c.item_type == "attachment"
+                    && c.has_file
+                    && c.content_type
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("pdf"))
+            })
+            .map(|c| c.key.clone());
+        let Some(att) = pdf else {
+            self.toast(
+                "No PDF to read references from",
+                Some("Attach the paper's PDF first.".to_owned()),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        let title = detail
+            .data
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)")
+            .to_owned();
+        self.extra.pending_reader_sidebar = Some((att.clone(), "references".to_owned()));
+        self.open_attachment_tab(&att, &title, key, cx);
+        cx.notify();
+    }
+}
+
+/// What a key press meant at the window level (see [`AppState::handle_global_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalKey {
+    /// Not a window-level shortcut: let the key go on.
+    Ignored,
+    /// A shortcut ran.
+    Handled,
+    /// The quick search box should take the keyboard (the window does that).
+    FocusSearch,
+}
+
+impl AppState {
+    /// The tabs of the top bar, left to right: the library, the open documents, then Settings.
+    pub fn tab_order(&self) -> Vec<ActiveTab> {
+        let mut order = vec![ActiveTab::Library];
+        order.extend(
+            self.reader_tabs
+                .iter()
+                .map(|t| ActiveTab::Reader(t.id.clone())),
+        );
+        if self.settings_open {
+            order.push(ActiveTab::Settings);
+        }
+        order
+    }
+
+    /// Go `delta` tabs along, wrapping around (Ctrl+Tab and Ctrl+Shift+Tab).
+    pub fn step_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let order = self.tab_order();
+        let at = order
+            .iter()
+            .position(|t| *t == self.active_tab)
+            .unwrap_or(0) as isize;
+        let next = (at + delta).rem_euclid(order.len() as isize) as usize;
+        self.active_tab = order[next].clone();
+        cx.notify();
+    }
+
+    /// The n-th tab (1 to 9); 9 is always the last tab, as in browsers and Zotero.
+    pub fn go_to_tab(&mut self, n: usize, cx: &mut Context<Self>) {
+        let order = self.tab_order();
+        let index = if n >= 9 {
+            order.len() - 1
+        } else {
+            n.saturating_sub(1)
+        };
+        if let Some(tab) = order.get(index) {
+            self.active_tab = tab.clone();
+            cx.notify();
+        }
+    }
+
+    /// Close the tab on screen (Ctrl+W). The library tab stays.
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.active_tab.clone() {
+            ActiveTab::Library => false,
+            ActiveTab::Reader(id) => {
+                self.close_reader_tab(&id, cx);
+                true
+            }
+            ActiveTab::Settings => {
+                self.close_settings(cx);
+                true
+            }
+        }
+    }
+
+    /// Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+W, Ctrl+1 to 9), the quick search box,
+    /// and adding an item. Ignored while a menu or dialog is open.
+    pub fn handle_global_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> GlobalKey {
+        if self.open_dialog.is_some() || self.open_menu.is_some() {
+            return GlobalKey::Ignored;
+        }
+        let m = &ks.modifiers;
+        if (m.control || m.platform) && !m.alt && !m.shift && !m.function {
+            if let Some(n) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
+                if ks.key.len() == 1 && (1..=9).contains(&n) {
+                    self.go_to_tab(n as usize, cx);
+                    return GlobalKey::Handled;
+                }
+            }
+        }
+        let Some(command) = self.shortcuts.command_for(ks) else {
+            return GlobalKey::Ignored;
+        };
+        let on_library = self.active_tab == ActiveTab::Library;
+        match command.id {
+            "tabs.next" => self.step_tab(1, cx),
+            "tabs.previous" => self.step_tab(-1, cx),
+            "tabs.close" => {
+                if !self.close_active_tab(cx) {
+                    return GlobalKey::Ignored;
+                }
+            }
+            // Ctrl+F finds in a document; in the library it goes to the quick search box.
+            "reader.find" if on_library => return GlobalKey::FocusSearch,
+            "library.focus_search" => {
+                if on_library {
+                    return GlobalKey::FocusSearch;
+                }
+                self.active_tab = ActiveTab::Library;
+                cx.notify();
+            }
+            "library.new_item" => {
+                self.run_menu_action(MenuAction::OpenNewItemDialog("journalArticle".into()), cx)
+            }
+            "library.add_by_identifier" => {
+                self.run_menu_action(MenuAction::OpenAddByIdentifierDialog, cx)
+            }
+            "library.advanced_search" if on_library => {
+                self.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx)
+            }
+            _ => return GlobalKey::Ignored,
+        }
+        GlobalKey::Handled
+    }
+}
+
+/// The attachment "Show File" reveals: the best child file, else the item itself when it is
+/// a stored attachment, else none.
+fn locate_file_key(detail: &ItemDetail) -> Option<String> {
+    let files: Vec<_> = detail.children.iter().filter(|c| c.has_file).collect();
+    let best = files
+        .iter()
+        .find(|c| {
+            c.content_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("pdf"))
+        })
+        .or_else(|| files.first());
+    if let Some(c) = best {
+        return Some(c.key.clone());
+    }
+    let is_attachment = detail.data.get("itemType").and_then(Value::as_str) == Some("attachment");
+    let linked_url = detail.data.get("linkMode").and_then(Value::as_str) == Some("linked_url");
+    if is_attachment && !linked_url {
+        return detail
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order_reads_numbers_by_value() {
+        let mut names = vec!["Chapter 10", "chapter 2", "Chapter 1", "Appendix"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["Appendix", "Chapter 1", "chapter 2", "Chapter 10"]);
+    }
+}

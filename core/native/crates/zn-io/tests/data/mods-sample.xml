@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<modsCollection xmlns="http://www.loc.gov/mods/v3">
+  <mods>
+    <titleInfo><title>The spleen</title></titleInfo>
+    <titleInfo type="abbreviated"><title>Spleen</title></titleInfo>
+    <typeOfResource>text</typeOfResource>
+    <genre authority="local">journalArticle</genre>
+    <genre authority="marcgt">journal</genre>
+    <name type="personal">
+      <namePart type="family">Lee</namePart>
+      <namePart type="given">Ann</namePart>
+      <role><roleTerm type="code" authority="marcrelator">aut</roleTerm></role>
+    </name>
+    <name type="personal">
+      <namePart type="family">Kim</namePart>
+      <namePart type="given">Bo</namePart>
+      <role><roleTerm type="code" authority="marcrelator">edt</roleTerm></role>
+    </name>
+    <originInfo><dateIssued>2020-05</dateIssued><issuance>continuing</issuance></originInfo>
+    <part>
+      <detail type="volume"><number>4</number></detail>
+      <detail type="issue"><number>2</number></detail>
+      <extent unit="pages"><start>45</start><end>67</end></extent>
+    </part>
+    <identifier type="doi">10.5555/spleen.1</identifier>
+    <location><url usage="primary display" dateLastAccessed="2024-02-01">https://example.org/spleen</url></location>
+    <abstract>About the spleen.</abstract>
+    <subject><topic>anatomy</topic></subject>
+    <subject><topic>surgery</topic></subject>
+    <language><languageTerm type="text">en</languageTerm></language>
+    <note>Remember this</note>
+    <relatedItem type="host">
+      <titleInfo><title>Textbook of Surgery</title></titleInfo>
+      <titleInfo type="abbreviated"><title>Textbook Surg</title></titleInfo>
+      <identifier type="issn">1234-5678</identifier>
+      <originInfo>
+        <publisher>Elsevier</publisher>
+        <place><placeTerm type="text">London</placeTerm></place>
+      </originInfo>
+      <part><detail type="volume"><number>4</number></detail></part>
+    </relatedItem>
+  </mods>
+  <mods>
+    <titleInfo><title>Surgical Anatomy</title></titleInfo>
+    <genre authority="local">book</genre>
+    <name type="personal">
+      <namePart type="family">Brown</namePart>
+      <namePart type="given">Cara</namePart>
+      <role><roleTerm type="code" authority="marcrelator">aut</roleTerm></role>
+    </name>
+    <originInfo><publisher>Oxford University Press</publisher><copyrightDate>2018</copyrightDate></originInfo>
+    <identifier type="isbn">978-0-19-800000-1</identifier>
+  </mods>
+</modsCollection>

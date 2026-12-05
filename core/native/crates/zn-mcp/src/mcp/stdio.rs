@@ -5,9 +5,9 @@
 
 use std::io::{BufRead, Write};
 
-use zn_base::error::{CoreError, CoreResult};
 use crate::mcp::http::dispatch_jsonrpc_str;
 use crate::mcp::tools::{BibliographyFormatter, McpOptions};
+use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
 
 /// Process one newline-delimited JSON-RPC message.
@@ -85,13 +85,16 @@ pub fn run_stdio_db_with(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use serde_json::{json, Map, Value};
+    use std::io::Cursor;
     use zn_db::db::items::create_item;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_search::search::fts::rebuild_search_index;
-    use serde_json::{Map, Value, json};
-    use std::io::Cursor;
 
     #[test]
     fn stdio_loop_handles_init_notification_tools_and_malformed_lines() {
@@ -115,8 +118,13 @@ mod tests {
             + "\n";
 
         let mut out = Vec::new();
-        serve_reader_writer(&db, &McpOptions::default(), Cursor::new(input.as_bytes()), &mut out)
-            .unwrap();
+        serve_reader_writer(
+            &db,
+            &McpOptions::default(),
+            Cursor::new(input.as_bytes()),
+            &mut out,
+        )
+        .unwrap();
 
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
@@ -131,10 +139,9 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 18);
         assert_eq!(lines[3]["id"], 3);
-        let search_body: Value = serde_json::from_str(
-            lines[3]["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let search_body: Value =
+            serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(search_body["total"], 1);
     }
 

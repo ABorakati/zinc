@@ -886,6 +886,9 @@ mod tests {
     use std::collections::HashMap;
     use zn_base::error::CoreResult;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    mod parity;
+
     struct TestClock(i64);
     impl Clock for TestClock {
         fn now_ms(&self) -> i64 {

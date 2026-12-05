@@ -14,7 +14,7 @@ use gpui::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_ui_state::{AppState, ToastKind, ViewMode};
+use zn_ui_state::{ActiveDialog, AppState, ToastKind, ViewMode};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
@@ -111,6 +111,28 @@ fn resolve_default_db_path_in(
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
         }
+    }
+    // The library chosen in the first-run page or in Settings > Files: the shared setting
+    // (`<config>/zotero-next-gpui/library.json`, read by the Word add-in too) points at it.
+    // A relative path resolves against the config dir.
+    let shared_setting = config_dir.join("zotero-next-gpui").join("library.json");
+    if let Ok(text) = std::fs::read_to_string(&shared_setting)
+        && let Some(path) = zn_base::util::library_location::parse_library_setting(&text)
+    {
+        let path = std::path::PathBuf::from(&path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            config_dir.join(path)
+        };
+        if path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    // The default place a new library is created in (`fresh_library_path`).
+    let default_path = data_dir.join("zotero-next").join("library.sqlite");
+    if default_path.is_file() {
+        return Some(default_path.to_string_lossy().into_owned());
     }
     library_pointer_path(config_dir)
 }
@@ -231,9 +253,23 @@ fn main() {
             });
 
             let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
+            // No library configured (and no --demo): show the first-run page instead of
+            // silently opening the sample library (`zn_ui_state::backend::first_run`).
+            let first_run =
+                zn_ui_state::backend::first_run::needed(resolved_db_path.as_deref(), launch.demo);
             let app_state = cx.new(|_cx| {
-                let mut st = AppState::open_fast(resolved_db_path.clone(), launch.demo)
-                    .expect("failed to initialize Zinc library state");
+                let mut st = AppState::open_fast(
+                    if first_run {
+                        Some(":memory:".to_owned())
+                    } else {
+                        resolved_db_path.clone()
+                    },
+                    launch.demo,
+                )
+                .expect("failed to initialize Zinc library state");
+                if first_run {
+                    st.open_dialog = Some(ActiveDialog::FirstRun);
+                }
                 if let Some(m) = launch.mode {
                     st.theme_mode = m;
                 }
@@ -324,6 +360,21 @@ fn main() {
                     |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
                 )
                 .expect("failed to open Zinc GPUI window");
+
+            // The "System" theme follows the operating system's light or dark setting, now and
+            // whenever it changes while Zinc is open.
+            let _ = window.update(cx, |_view, window, cx| {
+                let appearance = window.appearance();
+                app_state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                let state = app_state.clone();
+                window
+                    .observe_window_appearance(move |window, cx| {
+                        let appearance = window.appearance();
+                        state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                    })
+                    .detach();
+            });
 
             // Closing the window saves a note edit still waiting for its save delay (quitting is
             // covered by the item pane itself).
@@ -574,6 +625,55 @@ mod tests {
                 &config_dir
             ),
             Some("env.sqlite".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_default_db_path_follows_the_shared_library_setting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-main-setting-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp.join("data");
+        let config_dir = tmp.join("config");
+        let elsewhere = tmp.join("elsewhere");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in [&data_dir, &config_dir, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let resolve = || resolve_default_db_path_in(None, false, None, &data_dir, &config_dir);
+
+        // The setting names a library that is not there yet: still no library.
+        let chosen = elsewhere.join("library.sqlite");
+        let setting_dir = config_dir.join("zotero-next-gpui");
+        std::fs::create_dir_all(&setting_dir).unwrap();
+        let setting = setting_dir.join("library.json");
+        let json =
+            zn_base::util::library_location::format_library_setting(None, &chosen.to_string_lossy())
+                .unwrap();
+        std::fs::write(&setting, &json).unwrap();
+        assert_eq!(resolve(), None);
+
+        // The next start opens the library the first-run page (or Settings) chose.
+        std::fs::write(&chosen, b"").unwrap();
+        assert_eq!(
+            resolve(),
+            Some(chosen.to_string_lossy().into_owned()),
+            "the saved library setting is followed on the next start"
+        );
+
+        // A new library in the default place is found without the setting too.
+        std::fs::remove_file(&setting).unwrap();
+        let default_dir = data_dir.join("zotero-next");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let default_db = default_dir.join("library.sqlite");
+        std::fs::write(&default_db, b"").unwrap();
+        assert_eq!(
+            resolve(),
+            Some(default_db.to_string_lossy().into_owned()),
+            "the default first-run library is found on the next start"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

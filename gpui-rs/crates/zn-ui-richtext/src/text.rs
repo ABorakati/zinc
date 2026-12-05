@@ -58,7 +58,9 @@
 #![allow(dead_code)]
 
 use crate::bidi;
+use crate::images::ImageStore;
 use gpui::*;
+use std::sync::Arc;
 use zn_richtext::editor::core::Pos;
 use zn_richtext::model::{AnnotationKind, BlockId, InlineKind, Marks, RichText, Script};
 use std::cell::RefCell;
@@ -141,7 +143,8 @@ impl BlockTextSpec {
             2 => 1.5,
             3 => 1.25,
             4 => 1.1,
-            _ => 1.0,
+            5 => 1.0,
+            _ => 0.9,
         };
         BlockTextSpec { size_scale: s, line_scale: if s > 1. { s } else { 1. }, weight: FontWeight::BOLD, ..Self::body() }
     }
@@ -455,6 +458,8 @@ pub struct RichTextElement {
     /// Unwrapped text as wide as its longest line (at least the parent), for a
     /// horizontal scroller around it (code blocks).
     pub fit_content: bool,
+    /// Decoded pictures of image atoms (shared by the editor's blocks).
+    pub images: ImageStore,
 }
 
 impl RichTextElement {
@@ -476,6 +481,7 @@ impl RichTextElement {
             citation_labels: Default::default(),
             show_caret: false,
             fit_content: false,
+            images: Default::default(),
         }
     }
 
@@ -536,13 +542,13 @@ enum AtomBody {
     /// Rounded chip with a centred label.
     Chip { line: ShapedLine, bg: Hsla, text_x: f32 },
     /// Placeholder box with the alt text in the corner.
-    Image { line: Option<ShapedLine>, bg: Hsla },
+    Image { line: Option<ShapedLine>, bg: Hsla, pic: Option<Arc<RenderImage>> },
 }
 
 enum AtomSrc {
     Citation(String),
     Math(String),
-    Image { w: Option<f32>, h: Option<f32>, alt: String },
+    Image { w: Option<f32>, h: Option<f32>, alt: String, pic: Option<Arc<RenderImage>> },
     Other,
 }
 
@@ -563,6 +569,7 @@ fn atom_src(kind: &InlineKind, labels: &HashMap<String, String>) -> AtomSrc {
             w: num(a, "width").filter(|w| *w > 0.),
             h: num(a, "height").filter(|h| *h > 0.),
             alt: a.get("alt").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+            pic: None,
         },
         InlineKind::Other(_) => AtomSrc::Other,
     }
@@ -607,15 +614,27 @@ fn atom_geom(ix: usize, src: &AtomSrc, spec: &RichTextElement, row_w: f32, windo
         AtomSrc::Citation(label) => AtomGeom { kind: AtomKind::Citation, ..chip(label.clone(), false, style.link_color, window) },
         AtomSrc::Math(latex) => AtomGeom { kind: AtomKind::Math, ..chip(latex.clone(), true, style.chip_fg, window) },
         AtomSrc::Other => AtomGeom { kind: AtomKind::Other, ..chip("?".into(), false, style.muted, window) },
-        AtomSrc::Image { w, h, alt } => {
+        AtomSrc::Image { w, h, alt, pic } => {
             let cap = (row_w - 2.).max(16.);
-            let mut bw = w.unwrap_or(120.);
-            let mut bh = h.unwrap_or(80.);
+            let natural = pic
+                .as_ref()
+                .map(|p| {
+                    let s = p.size(0);
+                    (s.width.0 as f32, s.height.0 as f32)
+                })
+                .filter(|(nw, nh)| *nw > 0. && *nh > 0.);
+            let (mut bw, mut bh) = match (*w, *h, natural) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some((nw, nh))) => (w, w * nh / nw),
+                (None, Some(h), Some((nw, nh))) => (h * nw / nh, h),
+                (None, None, Some((nw, nh))) => (nw, nh),
+                (w, h, None) => (w.unwrap_or(120.), h.unwrap_or(80.)),
+            };
             if bw > cap {
                 bh *= cap / bw;
                 bw = cap;
             }
-            let line = (!alt.is_empty()).then(|| shape(alt.clone(), fs * 0.85, false, style.muted, window));
+            let line = (!alt.is_empty() && pic.is_none()).then(|| shape(alt.clone(), fs * 0.85, false, style.muted, window));
             AtomGeom {
                 ix,
                 kind: AtomKind::Image,
@@ -623,7 +642,7 @@ fn atom_geom(ix: usize, src: &AtomSrc, spec: &RichTextElement, row_w: f32, windo
                 box_h: bh,
                 view: [1., -bh / 2., bw, bh],
                 ext: None,
-                body: AtomBody::Image { line, bg: style.chip_bg },
+                body: AtomBody::Image { line, bg: style.chip_bg, pic: pic.clone() },
             }
         }
     }
@@ -765,7 +784,7 @@ impl Element for RichTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state: Rc<RefCell<Option<Prepared>>> = Rc::new(RefCell::new(None));
         let font_size = px(self.font_size());
@@ -787,7 +806,11 @@ impl Element for RichTextElement {
             for (r, m) in self.text.spans() {
                 let Some(kind) = m.inline.as_ref() else { continue };
                 for (i, _) in self.text.text[r.clone()].char_indices() {
-                    atom_list.push((r.start + i, atom_src(kind, &self.citation_labels)));
+                    let mut src = atom_src(kind, &self.citation_labels);
+                    if let (AtomSrc::Image { pic, .. }, InlineKind::Image(attrs)) = (&mut src, kind) {
+                        *pic = self.images.borrow_mut().get(attrs, cx);
+                    }
+                    atom_list.push((r.start + i, src));
                 }
             }
             for (ix, _) in &atom_list {
@@ -825,6 +848,7 @@ impl Element for RichTextElement {
             citation_labels: Default::default(),
             show_caret: false,
             fit_content: false,
+            images: Default::default(),
         };
         let st = state.clone();
         let layout_id = window.request_measured_layout(style, move |known, available, window, _cx| {
@@ -1007,6 +1031,9 @@ impl Element for RichTextElement {
         for a in prepaint.placed.iter() {
             let hovered = a.hitbox.is_hovered(window);
             match &a.geom.body {
+                AtomBody::Image { pic: Some(pic), .. } => {
+                    let _ = window.paint_image(a.view, a.view, Corners::all(px(3.)), pic.clone(), 0, false);
+                }
                 AtomBody::Chip { bg, .. } | AtomBody::Image { bg, .. } => {
                     let bg = if hovered { bg.opacity((bg.a * 1.6).min(1.)) } else { *bg };
                     window.paint_quad(fill(a.view, bg).corner_radii(px(4.)));
@@ -1037,13 +1064,13 @@ impl Element for RichTextElement {
                         let _ = line.paint(point(v.left() + px(*text_x), top), line.ascent + line.descent, TextAlign::Left, None, window, cx);
                     });
                 }
-                AtomBody::Image { line: Some(line), .. } => {
+                AtomBody::Image { line: Some(line), pic: None, .. } => {
                     let clip = Bounds::new(v.origin, v.size);
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         let _ = line.paint(point(v.left() + px(6.), v.top() + px(4.)), line.ascent + line.descent, TextAlign::Left, None, window, cx);
                     });
                 }
-                AtomBody::Image { line: None, .. } => {}
+                AtomBody::Image { .. } => {}
             }
         }
         for (line, at) in &prepaint.scripts {

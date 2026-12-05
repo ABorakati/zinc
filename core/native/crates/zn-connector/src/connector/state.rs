@@ -93,6 +93,18 @@ pub fn is_valid_key_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// The wall clock on `wasm32` (which has no `SystemTime`): the host sets it before each request.
+#[cfg(target_arch = "wasm32")]
+static WASM_NOW_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Tell the connector what time it is (epoch milliseconds). Only `wasm32` builds read it; elsewhere the system clock is used.
+pub fn set_wasm_clock_ms(ms: i64) {
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOW_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = ms;
+}
+
 pub(crate) fn current_epoch_ms() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -104,7 +116,7 @@ pub(crate) fn current_epoch_ms() -> i64 {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        0
+        WASM_NOW_MS.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

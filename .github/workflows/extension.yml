@@ -2,10 +2,11 @@ name: Browser extension
 
 # Builds the Zinc Connector, the browser extension (a Zotero Connector fork, repo ABorakati/zinc-connector), with the Zinc app as
 # its library tab (WebAssembly). Not to be confused with web.yml, which builds the website's read-only demo of the app: that one has a
-# demo library and no extension. This one builds the library page for the extension (gpui-ui/web/build.ts --target extension) and
-# packs it into the connector (scripts/package.ts in the connector repo).
-# Note: for the pure-Rust `zn-gpui-web` extension library bundle (without gpui-ui), build with
-# `gpui-rs/scripts/build-wasm-app.ps1 -Target extension` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --target extension` (macOS/Linux).
+# demo library and no extension. This one builds the library page for the extension from gpui-rs
+# (gpui-rs/scripts/build-wasm-app.sh --target extension: the pure-Rust zn-gpui-web app, the browser library's database worker with
+# zn-core-wasm, and the Zotero reader from reader-host) and packs it into the connector (scripts/package.ts in the connector repo).
+# Nothing from gpui-ui is used. Locally: `gpui-rs/scripts/build-wasm-app.ps1 -Target extension` (Windows) or
+# `gpui-rs/scripts/build-wasm-app.sh --target extension` (macOS/Linux); both write gpui-rs/dist/extension.
 #   - every run: the unpacked zip as the artifact "zinc-connector-unpacked" (unzip it, then "Load unpacked" in chrome://extensions).
 #   - a published release (or release_tag by hand, for a release that exists): also Zinc-Connector-<version>.zip and
 #     Zinc-Connector-<version>-store.zip, attached to the release. The version comes from the tag: v0.2.0 -> 0.2.0, v0.2.0-beta.1 ->
@@ -14,15 +15,14 @@ name: Browser extension
 # ABorakati/zinc-connector is public, so no secret is needed. If it is made private again, add the secret CONNECTOR_REPO_TOKEN: a
 # fine-grained token with read-only "Contents" on it.
 # The runner is Windows: scripts/build-win.ts is the connector build without build.sh's Unix tools, and it is the one that has been run
-# (on Windows). It needs only Bun, and a checkout of both repositories side by side (zotero-next and zinc-connector).
+# (on Windows). It needs only Bun, and a checkout of both repositories side by side (zotero-next and zinc-connector). The library page
+# needs Rust with the wasm32-unknown-unknown target and wasm-bindgen-cli, as web.yml does.
 on:
   push:
     branches: [main]
     paths:
       - "gpui-rs/**"
       - "core/native/**"
-      - "gpui-ui/**"
-      - "core/**"
       - "connector-host/**"
       - "reader-host/**"
       - ".github/workflows/extension.yml"
@@ -45,6 +45,9 @@ permissions:
 
 env:
   BUN_VERSION: 1.4.5
+  CARGO_TERM_COLOR: always
+  # Pinned to match wasm-bindgen in gpui-rs/Cargo.toml
+  WASM_BINDGEN_VERSION: 0.2.127
   # The Zotero reader (vendor/reader) is not fetched by any script in this repository (reader-host/build.sh expects it to exist).
   # This is the commit the reader was built from; change it deliberately.
   READER_REPO: https://github.com/zotero/reader
@@ -57,7 +60,7 @@ defaults:
 jobs:
   extension:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     # Read-only token (the workflow's default): this job runs code from two repositories and from downloaded packages. Attaching the
     # zips to a release, which needs write access, is the job "release" below, and it only receives the finished zips.
     outputs:
@@ -93,14 +96,14 @@ jobs:
             [ -e "$f" ] || { echo "::error title=Connector checkout incomplete::$f is missing: branch zotero-next of ABorakati/zinc-connector has no scripts/package.ts yet, or its submodules did not come with it."; exit 1; }
           done
       # The update notice's public key. Without it the build (a release too, like the app's own builds) shows no update notice, with a
-      # warning; commit gpui-ui/update-pubkey.txt (gpui-ui/UPDATES.md) so releases get one.
+      # warning; commit gpui-rs/assets/update-pubkey.txt so releases get one.
       - name: Check the update public key
         run: |
-          if [ -s zotero-next/gpui-ui/update-pubkey.txt ]; then
-            echo "ZN_UPDATE_PUBKEY_FILE=$GITHUB_WORKSPACE/zotero-next/gpui-ui/update-pubkey.txt" >> "$GITHUB_ENV"
+          if [ -s zotero-next/gpui-rs/assets/update-pubkey.txt ]; then
+            echo "ZN_UPDATE_PUBKEY_FILE=$GITHUB_WORKSPACE/zotero-next/gpui-rs/assets/update-pubkey.txt" >> "$GITHUB_ENV"
             exit 0
           fi
-          echo "::warning title=No update public key::gpui-ui/update-pubkey.txt is missing: this build shows no update notice (gpui-ui/UPDATES.md)."
+          echo "::warning title=No update public key::gpui-rs/assets/update-pubkey.txt is missing: this build shows no update notice."
           echo "ZN_ALLOW_NO_UPDATE_KEY=1" >> "$GITHUB_ENV"
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -111,33 +114,46 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-ext-${{ runner.os }}-${{ hashFiles('zotero-next/core/bun.lock', 'zotero-next/gpui-ui/bun.lock', 'zinc-connector/bun.lock') }}
+          key: bun-ext-${{ runner.os }}-${{ hashFiles('zinc-connector/bun.lock') }}
           restore-keys: bun-ext-${{ runner.os }}-
 
-      - name: Install core, gpui-ui and the connector
-        run: |
-          (cd zotero-next/core && bun install --frozen-lockfile)
-          (cd zotero-next/gpui-ui && bun install --frozen-lockfile)
-          (cd zinc-connector && bun install --frozen-lockfile)
+      - name: Install the connector
+        run: (cd zinc-connector && bun install --frozen-lockfile)
 
-      # core/vendor is git-ignored; same pinned download as web.yml and ci.yml.
-      - name: Cache vendored Zotero translation code
-        id: vendor
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and wasm32 targets
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: zotero-next/core/vendor/zotero
-          key: zotero-vendor-${{ hashFiles('zotero-next/core/scripts/fetch-zotero-vendor.ts') }}
-      - name: Fetch vendored Zotero translation code
-        if: steps.vendor.outputs.cache-hit != 'true'
-        working-directory: zotero-next
-        run: bun core/scripts/fetch-zotero-vendor.ts
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            zotero-next/gpui-rs/target
+            zotero-next/core/native/target
+          key: cargo-extension-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('zotero-next/gpui-rs/Cargo.lock', 'zotero-next/core/native/Cargo.lock') }}
+          restore-keys: |
+            cargo-extension-${{ runner.os }}-${{ runner.arch }}-
 
-      # The full-text engine is built in a separate private repo (see ci.yml): a placeholder lets the build resolve.
-      - name: Placeholder for the fulltext wasm
-        working-directory: zotero-next
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen*
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Ensure pinned wasm-bindgen-cli
         run: |
-          mkdir -p core/vendor/fulltext-wasm
-          [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
+
+      # citeproc-js formats citations in the library page; fetch only citeproc_commonjs.js (the version core/package.json pins), as web.yml does.
+      - name: Fetch citeproc_commonjs.js
+        run: |
+          mkdir -p "$RUNNER_TEMP/citeproc"
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$RUNNER_TEMP/citeproc" --strip-components=1 package/citeproc_commonjs.js
+          echo "ZN_CITEPROC_JS=$RUNNER_TEMP/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
       # The reader tab (EPUBs and web snapshots) is the Zotero reader plus its host page: reader-host/dist, built by
       # reader-host/build.sh from vendor/reader and vendor/document-worker. Both are git-ignored upstream clones.
@@ -164,9 +180,10 @@ jobs:
         working-directory: zotero-next
         run: bash reader-host/build.sh --skip-reader
 
+      # gpui-rs/dist/extension: library.html, the app (pkg/, sqlite/), the database worker (offscreen.*, db-worker.js, core-wasm/) and reader/
       - name: Build the library page
-        working-directory: zotero-next/gpui-ui
-        run: bun web/build.ts --target extension --reader ../reader-host/dist
+        working-directory: zotero-next
+        run: bash gpui-rs/scripts/build-wasm-app.sh --target extension --release
 
       - name: Package the connector
         id: pkg
@@ -177,7 +194,7 @@ jobs:
           # no release: a throw-away pre-release version, so the artifact's manifest says which run built it
           [ -n "$TAG" ] || TAG="v0.0.0-ci.$GITHUB_RUN_NUMBER"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          bun scripts/package.ts --tag "$TAG" --library ../zotero-next/gpui-ui/dist-extension --out ../ext-out
+          bun scripts/package.ts --tag "$TAG" --library ../zotero-next/gpui-rs/dist/extension --out ../ext-out
           ls -l ../ext-out
 
       - name: Upload the unpacked zip

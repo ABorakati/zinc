@@ -3,6 +3,7 @@ pub mod handlers;
 pub mod items;
 pub mod proxy;
 pub mod session;
+pub mod sessions;
 pub mod state;
 pub mod targets;
 pub mod ui;

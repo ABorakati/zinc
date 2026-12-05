@@ -6,7 +6,7 @@ import {
 	buildPrefsXml,
 	parsePrefsXml,
 	type CitationData,
-} from "../../../../core/src/cite/docfields";
+} from "../../../shared/src/cite/docfields";
 import type { HostContext } from "../../src/contracts";
 import { SET_MANY_CHUNK_SIZE, TRACKING_LOCKED_MESSAGE, createDocMethods } from "../../src/host";
 import { FakeWordEnv, bodyPlainText, fieldPlainText } from "./fake-word";

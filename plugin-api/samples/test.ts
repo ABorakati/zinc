@@ -1,17 +1,23 @@
 #!/usr/bin/env bun
 // bun plugin-api/samples/test.ts [--only word-count|quick-tags|mcp-tools|highlight-export] [--keep]
 //
-// Builds the sample plugins with plugin-host/scripts/build-plugin.ts (the JS one through sdk/js/scripts/build.ts, which
-// bundles the SDK and then calls it), loads each through the supervisor (plugin-host/src) and checks that startup registers what
-// the plugin should and that its main exports do their job. Every import is answered by a stub `where: "zinc"` handler defined
-// here; nothing depends on the real handlers (the supervisor option `discoverHostHandlers: false` keeps the host process from loading
-// them). Output goes to %TEMP%\zn-wasm-samples and is deleted at the end (`--keep` keeps it).
+// Builds the sample plugins with tools/plugin-kit/scripts/build-plugin.ts (the JS ones through sdk/js/scripts/build.ts, which
+// bundles the SDK and then calls it), loads each into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same Wasmtime
+// host the app uses; see tools/plugin-kit/src/runner.ts) and checks that startup registers what the plugin should and that its
+// main exports do their job. The imports a test names (`answers`) are stubs defined here and every call is recorded; an import
+// without a stub runs Zinc's real handler against a throwaway in-memory library. Output goes to %TEMP%\zn-wasm-samples and is
+// deleted at the end (`--keep` keeps it).
+//
+// First build the runner once (debug profile; the script also works through `cargo run`, slower on the first start):
+//   cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run
+// The mcp-tools sample checks the plugin's own tool code; the server side (consent switch, tool list, argument checks, grants) is
+// covered by the runtime's tests: cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime
 //
 // Disk: a Rust build needs several GiB; this script refuses to run below 9216 MiB free on the drive of %TEMP%.
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { buildPlugin } from "../../plugin-host/scripts/build-plugin";
-import { createPluginSupervisor, defineHandler, type ImportHandler, type PluginSupervisor } from "../../plugin-host/src/index";
+import { buildPlugin } from "../../tools/plugin-kit/scripts/build-plugin";
+import { openPluginRun, type Answers, type PluginRun, type RecordedCall } from "../../tools/plugin-kit/src/runner";
 import { buildJsPlugin } from "../sdk/js/scripts/build";
 
 const here = import.meta.dir;
@@ -34,47 +40,13 @@ function check(cond: unknown, what: string, detail?: unknown) {
 const eq = (a: unknown, b: unknown, what: string) => check(JSON.stringify(a, repl) === JSON.stringify(b, repl), what, { got: a, want: b });
 const repl = (_: string, v: unknown) => (typeof v === "bigint" ? `${v}n` : v);
 
-// ---- stub imports ----------------------------------------------------------------------------------------------------
+// ---- plugin under test -----------------------------------------------------------------------------------------------
 
-interface Call {
-	iface: string;
-	fn: string;
-	args: unknown[];
-}
-type Answers = Record<string, (...args: any[]) => unknown>;
-
-/**
- * Zinc-side handlers for every `iface.fn` named in `answers`; each call is recorded. A function without an answer is not
- * handled at all (the plugin gets `error::unavailable`), which is also a result a test can assert on.
- */
-function stubs(calls: Call[], answers: Answers): ImportHandler[] {
-	const byIface = new Map<string, Record<string, (ctx: unknown, ...a: unknown[]) => unknown>>();
-	for (const [name, fn] of Object.entries(answers)) {
-		const [iface, f] = name.split(".");
-		const fns = byIface.get(iface) ?? {};
-		fns[f] = (_ctx, ...a) => {
-			calls.push({ iface, fn: f, args: a });
-			return fn(...a);
-		};
-		byIface.set(iface, fns);
-	}
-	return [...byIface].map(([iface, functions]) => defineHandler({ interface: `zinc:plugin/${iface}`, where: "zinc", functions: functions as any }));
-}
-const calledWith = (calls: Call[], name: string) => {
-	const [iface, fn] = name.split(".");
-	return calls.filter((c) => c.iface === iface && c.fn === fn);
-};
 const ok = () => undefined;
-
-function newSupervisor(calls: Call[], answers: Answers): PluginSupervisor {
-	return createPluginSupervisor({
-		importHandlers: stubs(calls, { "log.write": (_level: string, m: string) => void console.log(`    [plugin log] ${m}`), ...answers }),
-		discoverHostHandlers: false, // the host process loads no src/imports/*.host.ts: every import is answered by the stubs below
-		callTimeoutMs: 8000,
-		lifecycleTimeoutMs: 15000,
-		loadTimeoutMs: 60000,
-	});
-}
+const open = (out: string, answers: Answers): Promise<PluginRun> => openPluginRun(out, answers, { echoLog: true, openTimeoutMs: 900_000 });
+const calledWith = (p: PluginRun, name: string): RecordedCall[] => p.calledWith(name);
+/** A plugin that trapped is switched off and answers every call with an error: a harmless export still working proves it runs. */
+const stillRunning = async (p: PluginRun) => p.info.failure === null && (await p.call("events", "on-locale-changed", ["en-US"]).then(() => true, () => false));
 
 /** Records for a jco `item-summary`. All fields are required by the lowering; options may be undefined. */
 const summary = (key: string, over: Record<string, unknown> = {}) => ({
@@ -114,13 +86,13 @@ const viewContext = (view: string, params: unknown) => ({ view, surface: "item-p
 const uiEvent = (handler: string) => ({ handler, nodeKey: undefined, kind: "press", modifiers: { shift: false, ctrl: false, alt: false, meta: false }, payload: { tag: "none" }, rev: 0n });
 const NO_MODS = { shift: false, ctrl: false, alt: false, meta: false };
 
-async function sendDialogClose(sup: PluginSupervisor, id: string, instance: bigint, button: string | undefined, values: { name: string; value: { tag: string; val?: unknown } }[]) {
+async function sendDialogClose(p: PluginRun, instance: bigint, button: string | undefined, values: { name: string; value: { tag: string; val?: unknown } }[]) {
 	const base = { handler: button ?? "", nodeKey: undefined, kind: "close", modifiers: NO_MODS, rev: 0n };
-	await sup.call(id, "ui-events", "on-event", [instance, { ...base, payload: button === undefined ? { tag: "none" } : { tag: "button", val: button } }]);
-	await sup.call(id, "ui-events", "on-event", [instance, { ...base, payload: { tag: "form", val: values } }]);
+	await p.call("ui-events", "on-event", [instance, { ...base, payload: button === undefined ? { tag: "none" } : { tag: "button", val: button } }]);
+	await p.call("ui-events", "on-event", [instance, { ...base, payload: { tag: "form", val: values } }]);
 }
 
-// ---- the three samples -------------------------------------------------------------------------------------------------
+// ---- the samples -------------------------------------------------------------------------------------------------------
 
 type Sample = { name: string; build: (out: string) => Promise<unknown>; run: (out: string) => Promise<void> };
 
@@ -129,9 +101,8 @@ const samples: Sample[] = [
 		name: "word-count",
 		build: (out) => buildPlugin({ dir: join(here, "word-count"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			const calls: Call[] = [];
 			const texts_: Record<string, string> = { ATT00001: "The quick brown fox jumps", ATT00003: "page 12 of 40 and then some" };
-			const sup = newSupervisor(calls, {
+			const p = await open(out, {
 				"extend.register-column": ok,
 				"extend.register-section": ok,
 				"extend.register-pref-pane": ok,
@@ -144,46 +115,43 @@ const samples: Sample[] = [
 				"fulltext.get-content": (att: string) => (texts_[att] ? { text: texts_[att], source: "test", indexedAt: "2026-01-01" } : undefined),
 			});
 			try {
-				const info = await sup.load(out);
-				await sup.start(info.id);
-				const id = info.id;
 				// startup registers a column, a section and a preference pane, and watches its preference
-				eq(calledWith(calls, "extend.register-column").map((c) => (c.args[0] as any).dataKey), ["word-count"], "registers the word-count column");
-				eq(calledWith(calls, "extend.register-section").map((c) => (c.args[0] as any).paneId), ["word-count-section"], "registers the item pane section");
-				eq(calledWith(calls, "extend.register-pref-pane").map((c) => (c.args[0] as any).paneId), ["word-count-prefs"], "registers the preference pane");
-				const rows = (calledWith(calls, "extend.register-pref-pane")[0]?.args[0] as any)?.content?.val ?? [];
+				eq(calledWith(p, "extend.register-column").map((c) => (c.args[0] as any).dataKey), ["word-count"], "registers the word-count column");
+				eq(calledWith(p, "extend.register-section").map((c) => (c.args[0] as any).paneId), ["word-count-section"], "registers the item pane section");
+				eq(calledWith(p, "extend.register-pref-pane").map((c) => (c.args[0] as any).paneId), ["word-count-prefs"], "registers the preference pane");
+				const rows = (calledWith(p, "extend.register-pref-pane")[0]?.args[0] as any)?.content?.val ?? [];
 				eq(rows.map((r: any) => r.control.val), ["countNumbers"], "the pane has a toggle bound to the pref");
-				eq(calledWith(calls, "prefs.observe").map((c) => c.args[2 - 1]), ["countNumbers"], "observes the pref");
+				eq(calledWith(p, "prefs.observe").map((c) => c.args[2 - 1]), ["countNumbers"], "observes the pref");
 
 				// the column: counts from the full text, blank when there is none
-				const cells = (await sup.call(id, "extend-handlers", "on-column-values", ["word-count", ["AAAA1111", "BBBB2222", "CCCC3333"]])) as any[];
+				const cells = (await p.call("extend-handlers", "on-column-values", ["word-count", ["AAAA1111", "BBBB2222", "CCCC3333"]])) as any[];
 				eq(cells.map((c) => c.body.val), ["5", "", "5"], "column cells (5 words; no text; 'page 12 of 40 and then some' = 5 without numbers)");
 				eq(cells[0].sortKey, { tag: "number", val: 5 }, "numeric sort key");
-				const bad = await sup.call(id, "extend-handlers", "on-column-values", ["nope", ["AAAA1111"]]).then(() => "ok", (e) => e.payload?.tag ?? String(e));
+				const bad = await p.call("extend-handlers", "on-column-values", ["nope", ["AAAA1111"]]).then(() => "ok", (e) => e.payload?.tag ?? String(e));
 				eq(bad, "invalid-argument", "unknown column is an error");
 
 				// the item pane section: mount renders JSON tree with the word count; Recount button clears cache and re-reads
-				const mounted = (await sup.call(id, "ui-events", "mount", [1n, viewContext("word-count-section", { itemKey: "AAAA1111" })])) as any;
+				const mounted = (await p.call("ui-events", "mount", [1n, viewContext("word-count-section", { itemKey: "AAAA1111" })])) as any;
 				eq(mounted?.content?.tag, "json", "section mount returns a JSON tree");
 				check(String(mounted?.content?.val).includes("5 words"), "section shows 5 words", mounted?.content?.val);
 				texts_.ATT00001 = "The quick brown fox jumps over the lazy dog";
-				const recounted = (await sup.call(id, "ui-events", "on-event", [1n, uiEvent("recount")])) as any;
+				const recounted = (await p.call("ui-events", "on-event", [1n, uiEvent("recount")])) as any;
 				check(String(recounted?.content?.val).includes("9 words"), "recount button re-reads the text (9 words)", recounted?.content?.val);
 
 				// changing the pref clears the cache, invalidates the column and refreshes the mounted section
-				const before = calledWith(calls, "extend.invalidate-columns").length;
-				const refBefore = calledWith(calls, "ui.refresh").length;
-				await sup.call(id, "events", "on-pref-changed", [1, "plugin-own", "countNumbers", { tag: "flag", val: true }]);
-				check(calledWith(calls, "extend.invalidate-columns").length === before + 1, "pref change invalidates the column");
-				check(calledWith(calls, "ui.refresh").length === refBefore + 1, "pref change refreshes the mounted section");
-				await sup.call(id, "ui-events", "unmount", [1n]);
+				const before = calledWith(p, "extend.invalidate-columns").length;
+				const refBefore = calledWith(p, "ui.refresh").length;
+				await p.call("events", "on-pref-changed", [1, "plugin-own", "countNumbers", { tag: "flag", val: true }]);
+				check(calledWith(p, "extend.invalidate-columns").length === before + 1, "pref change invalidates the column");
+				check(calledWith(p, "ui.refresh").length === refBefore + 1, "pref change refreshes the mounted section");
+				await p.call("ui-events", "unmount", [1n]);
 
 				// an export the plugin does not implement is a no-op, not a trap
-				await sup.call(id, "events", "on-locale-changed", ["de"]);
-				await sup.call(id, "note-events", "on-note-event", [{ tag: "editor-closed", val: { id: "x", kind: "note", read_only: false } }]).catch(() => {});
-				eq(sup.get(id)?.status, "running", "plugin is still running");
+				await p.call("events", "on-locale-changed", ["de"]);
+				await p.call("note-events", "on-note-event", [{ tag: "editor-closed", val: { id: "x", kind: "note", read_only: false } }]).catch(() => { });
+				check(await stillRunning(p), "plugin is still running");
 			} finally {
-				await sup.shutdown();
+				await p.shutdown();
 			}
 		},
 	},
@@ -191,10 +159,9 @@ const samples: Sample[] = [
 		name: "quick-tags",
 		build: (out) => buildJsPlugin({ dir: join(here, "quick-tags"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			const calls: Call[] = [];
 			let nextDialogId = 10n;
 			let lastDialogId = 0n;
-			const sup = newSupervisor(calls, {
+			const p = await open(out, {
 				"extend.register-menu": ok,
 				"extend.list-selected-items": (_w: unknown, _o: number, limit: number) => Array.from({ length: Math.min(limit, 3) }, (_, i) => `KEY0000${i}`),
 				"ui.open-dialog": () => (lastDialogId = nextDialogId++),
@@ -202,18 +169,15 @@ const samples: Sample[] = [
 				"library.apply": () => ({ created: [], changed: 2 }),
 			});
 			try {
-				const info = await sup.load(out);
-				await sup.start(info.id);
-				const id = info.id;
-				const reg = calledWith(calls, "extend.register-menu")[0]?.args[0] as any;
+				const reg = calledWith(p, "extend.register-menu")[0]?.args[0] as any;
 				eq(reg?.menuId, "quick-tags-menu", "registers a menu");
 				eq(reg?.target, "library-item", "on the item context menu");
 				eq(reg?.entries?.map((e: any) => e.id), ["quick-tags.add"], "with the quick tags entry");
 
 				// command: opens a dialog via ui.open-dialog; close event resolves ui.dialog() -> library.apply + toast
 				const ctx = emptyCtx({ items: ["AAAA1111", "BBBB2222"], itemCount: 2 });
-				await sup.call(id, "extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, ctx]);
-				const dialog = calledWith(calls, "ui.open-dialog")[0]?.args[0] as any;
+				await p.call("extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, ctx]);
+				const dialog = calledWith(p, "ui.open-dialog")[0]?.args[0] as any;
 				check(dialog, "opens a dialog via ui.open-dialog");
 				const dialogTree = JSON.parse(dialog?.content ?? "{}");
 				check(dialogTree?.root?.type === "form", "the dialog JSON tree has a form root", dialogTree);
@@ -221,152 +185,77 @@ const samples: Sample[] = [
 				eq(input?.name, "tags", "with a named text input");
 				eq(dialog?.buttons?.map((b: any) => b.id), ["cancel", "ok"], "and Cancel / OK buttons");
 
-				await sendDialogClose(sup, id, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: " alpha, beta;gamma ,, alpha " } }]);
-				const applied = calledWith(calls, "library.apply");
+				await sendDialogClose(p, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: " alpha, beta;gamma ,, alpha " } }]);
+				const applied = calledWith(p, "library.apply");
 				eq(applied.length, 1, "one library.apply call");
 				const change = (applied[0]?.args[0] as any[])?.[0];
 				eq(change?.tag, "add-tags", "a add-tags change");
 				eq(change?.val?.items, ["AAAA1111", "BBBB2222"], "for the selected items");
 				eq(change?.val?.tags, [{ name: "alpha", kind: "manual" }, { name: "beta", kind: "manual" }, { name: "gamma", kind: "manual" }], "with the parsed, de-duplicated tags");
-				eq(calledWith(calls, "ui.show-toast").length, 1, "a toast confirms");
-				check(JSON.stringify(calledWith(calls, "ui.show-toast")[0]?.args[0], repl).includes("Added 3 tags to 2 items"), "toast text");
+				eq(calledWith(p, "ui.show-toast").length, 1, "a toast confirms");
+				check(JSON.stringify(calledWith(p, "ui.show-toast")[0]?.args[0], repl).includes("Added 3 tags to 2 items"), "toast text");
 
 				// cancel: nothing is written
-				await sup.call(id, "extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, ctx]);
-				await sendDialogClose(sup, id, lastDialogId, "cancel", []);
-				eq(calledWith(calls, "library.apply").length, 1, "cancel writes nothing");
+				await p.call("extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, ctx]);
+				await sendDialogClose(p, lastDialogId, "cancel", []);
+				eq(calledWith(p, "library.apply").length, 1, "cancel writes nothing");
 
 				// another menu or entry is ignored; a truncated selection is fetched through extend.list-selected-items
-				await sup.call(id, "extend-handlers", "on-menu-command", ["other-menu", "x", undefined, ctx]);
-				await sup.call(id, "extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, emptyCtx({ items: ["AAAA1111"], itemCount: 3, itemsTruncated: true })]);
-				await sendDialogClose(sup, id, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: "z" } }]);
-				const last = (calledWith(calls, "library.apply")[1]?.args[0] as any[])?.[0];
+				await p.call("extend-handlers", "on-menu-command", ["other-menu", "x", undefined, ctx]);
+				await p.call("extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, emptyCtx({ items: ["AAAA1111"], itemCount: 3, itemsTruncated: true })]);
+				await sendDialogClose(p, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: "z" } }]);
+				const last = (calledWith(p, "library.apply")[1]?.args[0] as any[])?.[0];
 				eq(last?.val?.items, ["KEY00000", "KEY00001", "KEY00002"], "truncated selection is completed");
 				// functions it does not implement answer with defaults
-				eq(await sup.call(id, "extend-handlers", "on-tab-closing", ["t"]), true, "defaults for the rest (on-tab-closing)");
-				eq(sup.get(id)?.status, "running", "plugin is still running");
+				eq(await p.call("extend-handlers", "on-tab-closing", ["t"]), true, "defaults for the rest (on-tab-closing)");
+				check(await stillRunning(p), "plugin is still running");
 			} finally {
-				await sup.shutdown();
+				await p.shutdown();
 			}
 		},
 	},
 	{
-		// End to end through the REAL chain: a throwaway core (a fresh fixture library, never the user's) with its MCP endpoint, the
-		// gpui-ui bridge (mcp handler + provider, no window), the supervisor and the built plugin, and the real `library` handlers that
-		// talk to that core. An MCP client (plain JSON-RPC over fetch) lists and calls the plugin's tools.
+		// The plugin's own tool code: startup registers the run-time tool with a valid definition, and `mcp-handler.on-mcp-call` runs
+		// both tools against a stubbed library. The server side (consent switch, tool list, argument checks, grants) belongs to the
+		// runtime and its tests, not to this plugin.
 		name: "mcp-tools",
 		build: (out) => buildJsPlugin({ dir: join(here, "mcp-tools"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			process.env.ZN_UI_STATE = "off"; // the bridge's switch store must not read or write the user's ui-state.json
-			const { buildFixture } = await import("../../core/test/fixture");
-			const { startServer } = await import("../../core/src/server");
-			const { installMcpBridge } = await import("../../gpui-ui/src/wasmplugins/mcp/provider");
-			const { mcpHandler } = await import("../../gpui-ui/src/wasmplugins/mcp/handler");
-			const { resetPluginRegistrations } = await import("../../gpui-ui/src/wasmplugins/host");
-			const { declaredGrants } = await import("../../plugin-host/src/manifest");
-
-			const fx = buildFixture();
-			fx.db.close(true);
-			const core = startServer({ dbPath: join(fx.dir, "lib.sqlite"), port: 0, hostname: "127.0.0.1" });
-			let rpcId = 0;
-			const rpc = async (method: string, params?: unknown) => {
-				const res = await fetch(`${core.url}/mcp`, {
-					method: "POST",
-					headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
-					body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-				});
-				return ((await res.json()) as any).result;
-			};
-			const listTools = async () => ((await rpc("tools/list")).tools as any[]).filter((t) => t.name.startsWith("mcp-tools__"));
-			const callTool = (name: string, args: unknown) => rpc("tools/call", { name, arguments: args }) as Promise<any>;
-			const itemTags = (key: string): string[] => {
-				const r = core.db.query("SELECT tag FROM item_tags WHERE item_key = ? ORDER BY tag").all(key) as { tag: string }[];
-				return r.map((x) => x.tag);
-			};
-
-			let on = false;
-			const calls: Call[] = [];
-			const sup = createPluginSupervisor({
-				importHandlers: [...stubs(calls, { "log.write": (_l: string, m: string) => void console.log(`    [plugin log] ${m}`) }), mcpHandler],
-				coreUrl: core.url, // the real `library` handlers (host process) talk to this throwaway core
-				callTimeoutMs: 8000,
-				lifecycleTimeoutMs: 15000,
-				loadTimeoutMs: 60000,
+			const tagged: Record<string, number> = { imaging: 2, ml: 1 };
+			const known = new Set(["BBBBBBB2"]);
+			const p = await open(out, {
+				"library.count-items": (query: { tags?: string[] }) => tagged[query.tags?.[0] ?? ""] ?? 0,
+				"library.get-summaries": (keys: string[]) => keys.map((k) => (known.has(k) ? summary(k) : undefined)),
+				"library.apply": () => ({ created: [], changed: 1 }),
 			});
-			const dispose = installMcpBridge(sup, { exposed: () => on });
 			try {
-				const info = await sup.load(out);
-				sup.setGrants(info.id, declaredGrants(info.manifest));
-				await sup.start(info.id);
-				const id = info.id;
-				eq(sup.get(id)?.status, "running", "plugin runs");
+				check(p.info.failure === null, "plugin runs");
+				const reg = calledWith(p, "mcp.register-tool")[0];
+				const tool = reg?.args[0] as any;
+				eq(tool?.name, "add_tag", "startup registers the run-time tool add_tag");
+				check(reg?.error === undefined, "the runtime accepts the tool definition", reg?.error);
+				const schema = typeof tool?.inputSchema === "string" ? JSON.parse(tool.inputSchema) : tool?.inputSchema;
+				eq(schema?.required, ["item", "tag"], "input schema comes from register-tool");
+				eq(tool?.annotations?.readOnly ?? tool?.annotations?.readOnlyHint ?? false, false, "add_tag is not read-only");
 
-				// consent: the manifest permission is there, the user's switch is off, so nothing is listed
-				eq((await listTools()).length, 0, "switch off: no plugin tools");
-				const refused = await callTool("mcp-tools__count_tagged", { tag: "imaging" });
-				check(refused.isError, "switch off: a call to the tool fails", refused);
+				const call = async (name: string, a: unknown) => JSON.parse(String(await p.call("mcp-handler", "on-mcp-call", [name, JSON.stringify(a)])));
+				eq(await call("count_tagged", { tag: "imaging" }), { tag: "imaging", count: 2 }, "count_tagged counts the items that have the tag");
+				eq((await call("count_tagged", { tag: "ml" })).count, 1, "another tag");
+				eq((await call("count_tagged", { tag: "nothing-has-this" })).count, 0, "an unused tag");
 
-				on = true;
-				const tools = await listTools();
-				eq(tools.map((t) => t.name).sort(), ["mcp-tools__add_tag", "mcp-tools__count_tagged"], "switch on: the static and the run-time tool are listed");
-				const count = tools.find((t) => t.name === "mcp-tools__count_tagged");
-				const add = tools.find((t) => t.name === "mcp-tools__add_tag");
-				check(String(count?.description).startsWith("[MCP Tools] Count the library items"), "description starts with the plugin name", count?.description);
-				eq(count?.annotations?.readOnlyHint, true, "count_tagged is read-only");
-				eq(add?.annotations?.readOnlyHint, false, "add_tag is not read-only");
-				eq(add?.annotations?.destructiveHint, false, "add_tag is not destructive");
-				eq(count?.inputSchema?.required, ["tag"], "input schema comes from the manifest");
-				eq(add?.inputSchema?.required, ["item", "tag"], "input schema comes from register-tool");
-				eq(count?.outputSchema?.required, ["tag", "count"], "output schema is passed on");
+				const added = await call("add_tag", { item: "BBBBBBB2", tag: "from-agent" });
+				eq(added, { item: "BBBBBBB2", tag: "from-agent", added: true }, "add_tag result");
+				const change = (calledWith(p, "library.apply").at(-1)?.args[0] as any[])?.[0];
+				eq(change?.tag, "add-tags", "add_tag writes an add-tags change");
+				eq([change?.val?.items, change?.val?.tags], [["BBBBBBB2"], [{ name: "from-agent", kind: "manual" }]], "for that item and tag");
 
-				// the call chain: tools/call -> supervisor.call(mcp-handler.on-mcp-call) -> plugin -> library.count-items -> core
-				const n = await callTool("mcp-tools__count_tagged", { tag: "imaging" });
-				check(!n.isError, "count_tagged succeeds", n);
-				eq(n.structuredContent, { tag: "imaging", count: 2 }, "counts the two items that have the tag in the throwaway library");
-				eq((await callTool("mcp-tools__count_tagged", { tag: "ml" })).structuredContent?.count, 1, "another tag");
-				eq((await callTool("mcp-tools__count_tagged", { tag: "nothing-has-this" })).structuredContent?.count, 0, "an unused tag");
-
-				// arguments are checked against the schema before the plugin runs
-				const bad = await callTool("mcp-tools__count_tagged", {});
-				check(bad.isError && String(bad.content?.[0]?.text).includes("Invalid arguments"), "missing argument is a tool error", bad);
-				const bad2 = await callTool("mcp-tools__add_tag", { item: "lower-case", tag: "x" });
-				check(bad2.isError, "item key that does not match the pattern is a tool error", bad2);
-
-				// the write tool really adds the tag in the core's library
-				eq(itemTags("BBBBBBB2"), ["imaging"], "before: the book has one tag");
-				const added = await callTool("mcp-tools__add_tag", { item: "BBBBBBB2", tag: "from-agent" });
-				check(!added.isError, "add_tag succeeds", added);
-				eq(JSON.parse(added.content[0].text), { item: "BBBBBBB2", tag: "from-agent", added: true }, "add_tag result");
-				eq(itemTags("BBBBBBB2"), ["from-agent", "imaging"], "after: the tag is in the library");
-				eq((await callTool("mcp-tools__count_tagged", { tag: "from-agent" })).structuredContent?.count, 1, "and count_tagged sees it");
-
-				// an error the plugin returns (not-found) is a tool error carrying its message
-				const missing = await callTool("mcp-tools__add_tag", { item: "ZZZZZZZZ", tag: "x" });
-				check(missing.isError && String(missing.content?.[0]?.text).includes("no item ZZZZZZZZ"), "plugin error becomes a tool error with its message", missing);
-				eq(sup.get(id)?.status, "running", "plugin is still running after errors");
-
-				// the user turns the switch off again: gone at the next request
-				on = false;
-				eq((await listTools()).length, 0, "switch off again: no plugin tools");
-				on = true;
-
-				// a stopped plugin lists nothing; after a restart both tools are back (startup registers the run-time one again)
-				await sup.stop(id);
-				resetPluginRegistrations(id); // what the app does when a plugin stops
-				eq((await listTools()).length, 0, "stopped plugin: no tools");
-				await sup.start(id);
-				eq((await listTools()).map((t) => t.name).sort(), ["mcp-tools__add_tag", "mcp-tools__count_tagged"], "restarted: both tools are back");
-
-				// the user denies the permission: the grant goes, the tools go
-				sup.setGrants(id, { capabilities: ["library.read", "library.write"], netHosts: [] });
-				eq((await listTools()).length, 0, "mcp.expose revoked: no tools");
-				sup.setGrants(id, declaredGrants(sup.get(id)!.manifest));
-				eq((await listTools()).length, 2, "granted again: tools are back");
+				// an error the plugin returns (not-found) carries its message
+				const missing = await p.call("mcp-handler", "on-mcp-call", ["add_tag", JSON.stringify({ item: "ZZZZZZZZ", tag: "x" })]).then(() => undefined, (e) => e.payload);
+				eq(missing?.tag, "not-found", "unknown item: not-found");
+				check(String(missing?.val).includes("no item ZZZZZZZZ"), "with the plugin's message", missing);
+				check(await stillRunning(p), "plugin is still running after errors");
 			} finally {
-				dispose();
-				await sup.shutdown();
-				core.stop();
-				await rm(fx.dir, { recursive: true, force: true }).catch(() => {});
+				await p.shutdown();
 			}
 		},
 	},
@@ -374,7 +263,6 @@ const samples: Sample[] = [
 		name: "highlight-export",
 		build: (out) => buildPlugin({ dir: join(here, "highlight-export"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			const calls: Call[] = [];
 			const annotation = (key: string, kind: string, text: string | undefined, comment: string, sortIndex: string, page: string) => ({
 				key,
 				library: 1,
@@ -399,7 +287,7 @@ const samples: Sample[] = [
 				annotation("ANN00001", "highlight", "First highlight", "", "00001|000000|00000", "1"),
 				annotation("ANN00003", "note", undefined, "a sticky note", "00003|000000|00000", "3"),
 			];
-			const sup = newSupervisor(calls, {
+			const p = await open(out, {
 				"reader.register-listener": ok,
 				"reader.unregister": ok,
 				"annotations.list-annotations": () => all,
@@ -407,10 +295,7 @@ const samples: Sample[] = [
 				"ui.show-toast": () => 1n,
 			});
 			try {
-				const info = await sup.load(out);
-				await sup.start(info.id);
-				const id = info.id;
-				const regs = calledWith(calls, "reader.register-listener").map((c) => c.args[0] as any);
+				const regs = calledWith(p, "reader.register-listener").map((c) => c.args[0] as any);
 				eq(regs.map((r) => r.id), ["highlight-export.toolbar", "highlight-export.annotation"], "registers two reader listeners");
 				eq(regs[0]?.target, { tag: "slot", val: "toolbar" }, "the first is a toolbar button");
 				eq(regs[1]?.target, { tag: "menu", val: "annotation" }, "the second is the annotation context menu");
@@ -418,8 +303,8 @@ const samples: Sample[] = [
 
 				const reader = { id: "reader-1", kind: "pdf", attachment: { library: 1, key: "ATT00001" }, parentItem: "PARENT01", tabId: "tab-1", window: 1, title: "A <Paper>", readOnly: false, selected: true };
 				// toolbar: all highlights/underlines of the attachment become one note under the parent
-				await sup.call(id, "reader-events", "on-menu-command", ["highlight-export.toolbar", "export-all", { reader, params: { tag: "view" } }]);
-				const first = (calledWith(calls, "library.apply")[0]?.args[0] as any[])?.[0];
+				await p.call("reader-events", "on-menu-command", ["highlight-export.toolbar", "export-all", { reader, params: { tag: "view" } }]);
+				const first = (calledWith(p, "library.apply")[0]?.args[0] as any[])?.[0];
 				eq(first?.tag, "create-item", "toolbar creates an item");
 				const data = JSON.parse(first?.val?.data ?? "{}");
 				eq([data.itemType, data.parentItem], ["note", "PARENT01"], "a note under the parent");
@@ -427,26 +312,26 @@ const samples: Sample[] = [
 				check(data.note?.indexOf("First highlight") < data.note?.indexOf("Second &lt;highlight&gt; &amp; more"), "annotations are in reading order", data.note);
 				check(!data.note?.includes("sticky"), "toolbar export is highlights only", data.note);
 				check(data.note?.includes("my comment (p. 2)"), "comment with page label", data.note);
-				check(calledWith(calls, "log.write").some((c) => String(c.args[1]).includes("2 annotation(s)")), "the log counts them");
-				const toasts = calledWith(calls, "ui.show-toast");
+				check(calledWith(p, "log.write").some((c) => String(c.args[1]).includes("2 annotation(s)")), "the log counts them");
+				const toasts = calledWith(p, "ui.show-toast");
 				eq(toasts.length, 1, "shows a toast after toolbar export");
 				check(JSON.stringify(toasts[0]?.args[0], repl).includes("Exported 2 annotation(s) to a new note."), "toast text counts exported annotations");
 
 				// context menu: exactly the annotations the menu was opened on (here the note one too)
-				await sup.call(id, "reader-events", "on-menu-command", [
+				await p.call("reader-events", "on-menu-command", [
 					"highlight-export.annotation",
 					"export-selected",
 					{ reader, params: { tag: "annotation", val: { annotations: [all[2]], current: "ANN00003", fromView: true, popup: false } } },
 				]);
-				const second = (calledWith(calls, "library.apply")[1]?.args[0] as any[])?.[0];
+				const second = (calledWith(p, "library.apply")[1]?.args[0] as any[])?.[0];
 				check(JSON.parse(second?.val?.data ?? "{}").note?.includes("a sticky note"), "context menu exports the chosen annotations");
-				eq(calledWith(calls, "ui.show-toast").length, 2, "shows a second toast after context menu export");
+				eq(calledWith(p, "ui.show-toast").length, 2, "shows a second toast after context menu export");
 				// other listener ids and commands do nothing
-				await sup.call(id, "reader-events", "on-menu-command", ["someone-else", "export-all", { reader, params: { tag: "view" } }]);
-				eq(calledWith(calls, "library.apply").length, 2, "unknown listener is ignored");
-				eq(sup.get(id)?.status, "running", "plugin is still running");
+				await p.call("reader-events", "on-menu-command", ["someone-else", "export-all", { reader, params: { tag: "view" } }]);
+				eq(calledWith(p, "library.apply").length, 2, "unknown listener is ignored");
+				check(await stillRunning(p), "plugin is still running");
 			} finally {
-				await sup.shutdown();
+				await p.shutdown();
 			}
 		},
 	},

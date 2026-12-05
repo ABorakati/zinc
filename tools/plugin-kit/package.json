@@ -1,0 +1,22 @@
+{
+	"name": "@zinc/plugin-kit",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Tools for Zinc plugin authors: build a plugin (Rust or QuickJS), validate a manifest, describe its permissions, pack a .zplugin, and run a built plugin in the Rust runtime (zn-wasm-runtime) for smoke tests.",
+	"main": "src/index.ts",
+	"types": "src/index.ts",
+	"scripts": {
+		"build-plugin": "bun scripts/build-plugin.ts",
+		"test": "bun test",
+		"check": "bun check"
+	},
+	"dependencies": {
+		"componentize-qjs": "^0.6.0"
+	},
+	"devDependencies": {
+		"@bytecodealliance/jco": "^1.42.0",
+		"@types/bun": "latest",
+		"typescript": "^6"
+	}
+}

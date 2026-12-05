@@ -2,7 +2,7 @@
 
 Zinc's primary pure-Rust workspaces (`gpui-rs/` and `core/native/`) run under `cargo test`. The TypeScript core compatibility suite, Word sidebar/Office.js suites, and legacy `gpui-ui` frontend run under Bun's test runner (never Node). Typecheck TypeScript packages with `bun check`, not `tsc`.
 
-The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `bun core/scripts/fetch-zotero-vendor.ts`, and the fulltext placeholder file.
+The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch`, and the fulltext placeholder file.
 
 ## The checks
 
@@ -174,7 +174,8 @@ The real-Word tests drive the real add-in in a private invisible Word (Windows o
 
 1. Build the harness: `pwsh word/build.ps1 -Harness`. Rebuild it when harness methods change.
 2. Build the test Zinc: `cargo build --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api`.
-3. Run every suite: `cd word/sidebar && bun test/run-word-e2e.ts`. It takes about 4 minutes and starts one hidden Word for each suite.
+3. Build the library maker: `cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-test-library` (debug is enough). The suites that need a library file (`word-track`, `word-e2e-coverage`, `word-e2e-identical`, `word-e2e-timing`, `libreoffice-pane` and the default `library-search.test.ts`) make a small one with it, written through Zinc's own migrations and item code. It is found like `zinc-cite-api`, or at `ZN_TEST_LIBRARY_EXE`. `library-search.test.ts` skips, with a warning, until it is built.
+4. Run every suite: `cd word/sidebar && bun test/run-word-e2e.ts`. It takes about 4 minutes and starts one hidden Word for each suite.
 
 The runner starts `zinc-cite-api` itself from `release/` under `$CARGO_TARGET_DIR` or `gpui-rs/target`, or uses the server at `ZN_CITE_API=<url>`. It runs one suite at a time (`ZN_WORD_PARALLEL=<n>` runs n at once, but suites on one machine slow each other down), keeps each suite's log in `ZN_WORD_LOG_DIR` (default a temp folder) and prints one summary. It stops while another Word is running unless `ZN_HARNESS_ALLOW_OTHER_WORD=1` is set, and each harness closes only the Word it started. The header of `run-word-e2e.ts` lists the options.
 
@@ -219,7 +220,7 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core`; fetch the vendored Zotero code (cached on the hash of `fetch-zotero-vendor.ts`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`; on Windows, build and test the browser connector's native host (`connector-host`) |
+| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 20 min timeout | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of `zinc_vendor.rs`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`; on Windows, build and test the browser connector's native host (`connector-host`) |
 | `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
 | `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 

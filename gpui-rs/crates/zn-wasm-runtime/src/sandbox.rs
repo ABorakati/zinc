@@ -28,6 +28,8 @@ use zn_plugin_sup::{
 use crate::io_bridge::import_text_auto;
 use crate::translators::TranslatorMeta;
 
+mod deadline;
+
 /// Default hard linear-memory limit per sandboxed Wasm store (64 MiB).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// Default fuel budget per untrusted translator / plugin invocation.

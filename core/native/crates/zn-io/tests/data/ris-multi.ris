@@ -1,0 +1,38 @@
+TY  - JOUR
+AU  - Smith, Jane
+AU  - Patel, Raj
+TI  - First paper
+T2  - BMJ
+PY  - 2023///
+DA  - 2023/11/02/
+VL  - 383
+IS  - 7
+SP  - e078378
+KW  - surgery
+KW  - outcomes
+AB  - An abstract
+ spanning lines.
+N1  - A note about it
+DO  - 10.1136/bmj-2023-078378
+UR  - https://doi.org/10.1136/bmj-2023-078378
+SN  - 1756-1833
+ER  -
+
+TY  - BOOK
+A1  - Brown, Cara
+T1  - Surgical anatomy
+PY  - 2018
+PB  - OUP
+CY  - Oxford
+SN  - 978-0-19-800000-0
+ER  -
+
+TY  - CHAP
+AU  - Lee, Ann
+TI  - The spleen
+T2  - Textbook of Surgery
+A2  - Kim, Bo
+PY  - 2020
+SP  - 45
+EP  - 67
+ER  -

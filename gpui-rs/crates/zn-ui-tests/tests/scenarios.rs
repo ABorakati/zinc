@@ -12,50 +12,54 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, parse_zotero_styles_index,
-    search_repo_styles, search_styles,
+    parse_zotero_styles_index, search_repo_styles, search_styles, CiteOutputFormat, CiteRuntime,
+    CiteRuntimeEngine,
 };
 use zn_db::db::items::{
-    ListOptions, add_related, get_item_detail, list_item_groups, list_items, remove_related,
+    add_related, get_item_detail, list_item_groups, list_items, remove_related, ListOptions,
 };
 use zn_services::detect_duplicate_sets;
 use zn_ui_itempane::rich_note::{
-    NoteBlock, NoteInline, is_rich_zotero_html, parse_zotero_note_html, serialize_zotero_note_html,
+    is_rich_zotero_html, parse_zotero_note_html, serialize_zotero_note_html, NoteBlock, NoteInline,
 };
 use zn_ui_reader::{
-    DocumentIntelligence, NormalizedRect, PdfDocumentData, ReflowBlock, TextWord,
     ink_and_area::{default_area_export_filename, sanitize_export_filename},
     place_floating_card,
     reading_view::{build_structured_blocks, extract_inline_citations},
     references_engine::{extract_figures_from_pdf, extract_references_from_pdf},
+    DocumentIntelligence, NormalizedRect, PdfDocumentData, ReflowBlock, TextWord,
 };
 use zn_ui_state::{
-    COLLECTION_ICONS, COLLECTION_PALETTE, CollectionGroupKey, CollectionListRow,
-    CollectionSortKey, CollectionStyleStore, GroupBy, LibraryView, QuickSearchMode,
-    SavedSearchCondition, SavedSearchDef, SortDir, SortLevel,
     backend::{load_read_keys_from, save_read_keys_atomic},
-    build_collection_rows, evaluate_saved_search,
+    build_collection_rows, evaluate_saved_search, CollectionGroupKey, CollectionListRow,
+    CollectionSortKey, CollectionStyleStore, GroupBy, LibraryView, QuickSearchMode,
+    SavedSearchCondition, SavedSearchDef, SortDir, SortLevel, COLLECTION_ICONS, COLLECTION_PALETTE,
 };
 use zn_ui_tests::{
-    TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, run_headless_gpui_with_fixture,
-    seed_keys, seed_large_library,
+    find_repo_demo_pdf, run_headless_gpui_with_fixture, seed_keys, seed_large_library,
+    TempLibraryFixture, ZnTestHarness,
 };
 use zn_ui_theme::bidi::{
-    BlockAlign, Dir, FieldDir, base_dir, bidi_isolate, block_align, block_dir, field_direction,
-    is_rtl, safe_truncate_chars,
+    base_dir, bidi_isolate, block_align, block_dir, field_direction, is_rtl, safe_truncate_chars,
+    BlockAlign, Dir, FieldDir,
 };
-use zn_ui_webview::{WebTabKind, build_web_tab_url, is_web_tab_content_type, percent_encode_query_value};
+use zn_ui_webview::{
+    build_web_tab_url, is_web_tab_content_type, percent_encode_query_value, WebTabKind,
+};
 use zn_wasm_runtime::{
-    PluginUiNode, PluginUiTree, TranslatorCatalog, is_safe_public_url, run_web_translator_source,
+    is_safe_public_url, run_web_translator_source, PluginUiNode, PluginUiTree, TranslatorCatalog,
 };
 
 // =================================================================================================
 // 1. Library, Filtering, Sorting & Grouping
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
     let fixture = TempLibraryFixture::seeded("s1-lib").expect("seed fixture");
@@ -153,13 +157,12 @@ fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
             st.set_qmode(QuickSearchMode::Everything, cx);
             st.set_filter_query("hepatobiliary".into(), cx);
         });
-        assert!(
-            h.state
-                .read(cx)
-                .items
-                .iter()
-                .any(|it| it.key == seed_keys::ITEM_NEJM)
-        );
+        assert!(h
+            .state
+            .read(cx)
+            .items
+            .iter()
+            .any(|it| it.key == seed_keys::ITEM_NEJM));
 
         // `Fulltext` runs FTS5 search and populates `fulltext_hits`
         h.state.update(cx, |st, cx| {
@@ -183,7 +186,10 @@ fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
     let fixture = TempLibraryFixture::seeded("s1-star-trash").expect("seed fixture");
@@ -207,14 +213,20 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
         h.state.update(cx, |st, cx| st.toggle_star(&target, cx));
         assert!(has_star(cx), "toggle_star should add Starred tag");
         h.state.update(cx, |st, cx| st.toggle_star(&target, cx));
-        assert!(!has_star(cx), "second toggle_star should remove Starred tag");
+        assert!(
+            !has_star(cx),
+            "second toggle_star should remove Starred tag"
+        );
 
         // Mark read / unread + verify atomic `read-state.json` persistence on disk
         h.state.update(cx, |st, cx| {
             st.mark_read(seed_keys::ITEM_LANCET, true, cx);
             st.mark_read(seed_keys::ITEM_NEJM, true, cx);
         });
-        assert!(read_state_file.is_file(), "read-state.json should be written atomically");
+        assert!(
+            read_state_file.is_file(),
+            "read-state.json should be written atomically"
+        );
         let loaded = load_read_keys_from(&read_state_file);
         assert!(loaded.contains(seed_keys::ITEM_LANCET));
         assert!(loaded.contains(seed_keys::ITEM_NEJM));
@@ -243,7 +255,8 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
         });
         assert_eq!(h.state.read(cx).items.len(), before_count - 1);
 
-        h.state.update(cx, |st, cx| st.set_view(LibraryView::Trash, cx));
+        h.state
+            .update(cx, |st, cx| st.set_view(LibraryView::Trash, cx));
         assert_eq!(h.state.read(cx).items.len(), 1);
         assert_eq!(h.state.read(cx).items[0].key, trash_key);
 
@@ -252,7 +265,8 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
             st.set_items_deleted(&[trash_key.clone()], false, cx);
         });
         assert!(h.state.read(cx).items.is_empty());
-        h.state.update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
+        h.state
+            .update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
         assert_eq!(h.state.read(cx).items.len(), before_count);
 
         // Move back to trash and Empty Trash permanently
@@ -275,7 +289,10 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
 // 2. Collections Customization, Saved Searches & Tags
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_guard() {
     let fixture = TempLibraryFixture::seeded("s2-cols").expect("seed fixture");
@@ -303,7 +320,10 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
         });
 
         // Verify collection-style.json persisted to disk and round-trips identically
-        assert!(style_path.is_file(), "collection-style.json should exist on disk");
+        assert!(
+            style_path.is_file(),
+            "collection-style.json should exist on disk"
+        );
         let reloaded = CollectionStyleStore::load(Some(style_path.clone()));
         assert_eq!(
             reloaded.pins,
@@ -321,7 +341,10 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
             Some("microscope")
         );
         assert_eq!(
-            reloaded.style_of(seed_keys::COL_CLINICAL).section.as_deref(),
+            reloaded
+                .style_of(seed_keys::COL_CLINICAL)
+                .section
+                .as_deref(),
             Some("Active Projects")
         );
         assert_eq!(reloaded.sort, CollectionSortKey::NameDesc);
@@ -338,9 +361,9 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
             let has_pinned = rows.iter().any(|r| {
                 matches!(r, CollectionListRow::Header(hdr) if hdr.label == "Pinned" && hdr.count == 2)
             });
-            let has_section = rows.iter().any(|r| {
-                matches!(r, CollectionListRow::Header(hdr) if hdr.label == "Active Projects")
-            });
+            let has_section = rows.iter().any(
+                |r| matches!(r, CollectionListRow::Header(hdr) if hdr.label == "Active Projects"),
+            );
             assert!(has_pinned, "expected Pinned subsection header with 2 items");
             assert!(has_section, "expected Active Projects section header");
         }
@@ -355,7 +378,10 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
         let reloaded2 = CollectionStyleStore::load(Some(style_path.clone()));
         assert_eq!(reloaded2.pins, vec![seed_keys::COL_CLINICAL.to_owned()]);
         assert_eq!(
-            reloaded2.style_of(seed_keys::COL_CLINICAL).section.as_deref(),
+            reloaded2
+                .style_of(seed_keys::COL_CLINICAL)
+                .section
+                .as_deref(),
             Some("Manuscripts 2026")
         );
         assert!(reloaded2.style_of(seed_keys::COL_SYSTEMS).section.is_none());
@@ -395,19 +421,21 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
         h.state.update(cx, |st, cx| {
             st.reparent_collection(seed_keys::COL_RTL, None, cx);
         });
-        assert!(
-            h.state
-                .read(cx)
-                .collections
-                .iter()
-                .find(|c| c.key == seed_keys::COL_RTL)
-                .and_then(|c| c.parent_key.as_deref())
-                .is_none()
-        );
+        assert!(h
+            .state
+            .read(cx)
+            .collections
+            .iter()
+            .find(|c| c.key == seed_keys::COL_RTL)
+            .and_then(|c| c.parent_key.as_deref())
+            .is_none());
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
     let fixture = TempLibraryFixture::seeded("s2-search-tags").expect("seed fixture");
@@ -422,6 +450,7 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
             key: "TESTALL".into(),
             name: "All Ops".into(),
             match_all: true,
+            options: zn_ui_state::SavedSearchOptions::default(),
             conditions: vec![
                 SavedSearchCondition {
                     field: "title".into(),
@@ -467,6 +496,7 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
             key: "TESTANY".into(),
             name: "Any Ops".into(),
             match_all: false,
+            options: zn_ui_state::SavedSearchOptions::default(),
             conditions: vec![
                 SavedSearchCondition {
                     field: "tag".into(),
@@ -481,7 +511,11 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
             ],
         };
         let matched_any = evaluate_saved_search(&any_def, &all_items);
-        assert_eq!(matched_any.len(), 3, "Arabic + Hebrew + GPU conference paper");
+        assert_eq!(
+            matched_any.len(),
+            3,
+            "Arabic + Hebrew + GPU conference paper"
+        );
 
         // Create a live Saved Search, activate it, then edit it while active -> items refresh immediately!
         h.state.update(cx, |st, cx| {
@@ -510,7 +544,11 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
         h.state.update(cx, |st, cx| {
             st.set_view(LibraryView::SavedSearch(ss_key.clone()), cx);
         });
-        assert_eq!(h.state.read(cx).items.len(), 2, "initially matches 2 RTL items");
+        assert_eq!(
+            h.state.read(cx).items.len(),
+            2,
+            "initially matches 2 RTL items"
+        );
 
         // Edit the active Saved Search to match books only -> active view updates immediately
         h.state.update(cx, |st, cx| {
@@ -529,7 +567,11 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
         {
             let st = h.state.read(cx);
             assert_eq!(st.view, LibraryView::SavedSearch(ss_key.clone()));
-            assert_eq!(st.items.len(), 3, "edited active saved search refreshes immediately to 3 books");
+            assert_eq!(
+                st.items.len(),
+                3,
+                "edited active saved search refreshes immediately to 3 books"
+            );
             assert!(st.items.iter().all(|it| it.item_type == "book"));
         }
 
@@ -547,13 +589,16 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
         }
 
         // `reveal_item` for an item excluded by active tag filter MUST clear the conflicting tag filter!
-        let revealed = h.state.update(cx, |st, cx| {
-            st.reveal_item(seed_keys::ITEM_HEBREW, cx)
-        });
+        let revealed = h
+            .state
+            .update(cx, |st, cx| st.reveal_item(seed_keys::ITEM_HEBREW, cx));
         assert!(revealed, "reveal_item must locate ITEM_HEBREW");
         {
             let st = h.state.read(cx);
-            assert!(st.tag_filter.is_empty(), "reveal_item must clear conflicting tag_filter");
+            assert!(
+                st.tag_filter.is_empty(),
+                "reveal_item must clear conflicting tag_filter"
+            );
             assert_eq!(st.primary_selected.as_deref(), Some(seed_keys::ITEM_HEBREW));
         }
 
@@ -564,7 +609,11 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
         {
             let st = h.state.read(cx);
             assert!(!st.tags.iter().any(|t| t.tag == "LegacyTag"));
-            let curated = st.tags.iter().find(|t| t.tag == "CuratedTag").expect("renamed tag exists");
+            let curated = st
+                .tags
+                .iter()
+                .find(|t| t.tag == "CuratedTag")
+                .expect("renamed tag exists");
             assert_eq!(curated.count, 2, "both items should now carry CuratedTag");
         }
 
@@ -575,7 +624,11 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
         {
             let st = h.state.read(cx);
             assert!(!st.tags.iter().any(|t| t.tag == "CuratedTag"));
-            let rev = st.tags.iter().find(|t| t.tag == "Review").expect("Review tag exists");
+            let rev = st
+                .tags
+                .iter()
+                .find(|t| t.tag == "Review")
+                .expect("Review tag exists");
             assert!(rev.count >= 4, "merged items should inherit Review tag");
         }
 
@@ -591,7 +644,10 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
 // 3. ItemPane, Creators, Fuzzy Dates & Zotero v9 Rich Notes
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
     let fixture = TempLibraryFixture::seeded("s3-itempane").expect("seed fixture");
@@ -624,8 +680,16 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
             );
         });
         {
-            let det = h.state.read(cx).selected_detail.as_ref().expect("detail loaded");
-            assert_eq!(det.data.get("date").and_then(Value::as_str), Some("c. 1890"));
+            let det = h
+                .state
+                .read(cx)
+                .selected_detail
+                .as_ref()
+                .expect("detail loaded");
+            assert_eq!(
+                det.data.get("date").and_then(Value::as_str),
+                Some("c. 1890")
+            );
             assert_eq!(
                 det.data.get("shortTitle").and_then(Value::as_str),
                 Some("Foundation Models in Radiology")
@@ -692,7 +756,12 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
         // Remove creator
         creators.pop();
         h.state.update(cx, |st, cx| {
-            st.patch_item_field(seed_keys::ITEM_LANCET, "creators", Value::Array(creators), cx);
+            st.patch_item_field(
+                seed_keys::ITEM_LANCET,
+                "creators",
+                Value::Array(creators),
+                cx,
+            );
         });
         assert_eq!(
             h.state
@@ -708,8 +777,12 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
         // 3. Related items link & unlink
         {
             let db = h.state.read(cx).db();
-            let linked = add_related(db, seed_keys::ITEM_LANCET, &[seed_keys::ITEM_GPU.to_owned()])
-                .expect("add_related succeeds");
+            let linked = add_related(
+                db,
+                seed_keys::ITEM_LANCET,
+                &[seed_keys::ITEM_GPU.to_owned()],
+            )
+            .expect("add_related succeeds");
             assert!(
                 linked
                     .related
@@ -719,9 +792,12 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
                     .any(|r| r.key == seed_keys::ITEM_GPU),
                 "ITEM_GPU should be linked as related"
             );
-            let unlinked =
-                remove_related(db, seed_keys::ITEM_LANCET, &[seed_keys::ITEM_GPU.to_owned()])
-                    .expect("remove_related succeeds");
+            let unlinked = remove_related(
+                db,
+                seed_keys::ITEM_LANCET,
+                &[seed_keys::ITEM_GPU.to_owned()],
+            )
+            .expect("remove_related succeeds");
             assert!(
                 !unlinked
                     .related
@@ -756,34 +832,48 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
         );
         // Verify inline bold, highlight color, and text color
         let has_styled_runs = blocks.iter().any(|b| match b {
-            NoteBlock::Paragraph { runs, .. } => {
-                runs.iter().any(|r| matches!(r, NoteInline::Text { bold: true, .. }))
-                    && runs.iter().any(|r| matches!(r, NoteInline::Text { highlight: Some(c), .. } if c == "#ffd400"))
-                    && runs.iter().any(|r| matches!(r, NoteInline::Text { color: Some(c), .. } if c == "#2b5fa8"))
-            }
+            NoteBlock::Paragraph { runs, .. } => runs
+                .iter()
+                .any(|r| matches!(r, NoteInline::Text { bold: true, .. }))
+                && runs.iter().any(
+                    |r| matches!(r, NoteInline::Text { highlight: Some(c), .. } if c == "#ffd400"),
+                )
+                && runs.iter().any(
+                    |r| matches!(r, NoteInline::Text { color: Some(c), .. } if c == "#2b5fa8"),
+                ),
             _ => false,
         });
-        assert!(has_styled_runs, "expected bold, highlight, and text color runs");
+        assert!(
+            has_styled_runs,
+            "expected bold, highlight, and text color runs"
+        );
 
         // Verify clickable PDF annotation back-link & blue citation
         let has_backlink_and_citation = blocks.iter().any(|b| match b {
             NoteBlock::Paragraph { runs, .. } => {
-                runs.iter().any(|r| matches!(
-                    r,
-                    NoteInline::AnnotationBackLink {
-                        attachment_key: Some(ak),
-                        page_index: Some(1),
-                        ..
-                    } if ak == seed_keys::ATT_LANCET_PDF
-                )) && runs.iter().any(|r| matches!(
-                    r,
-                    NoteInline::Citation { text, data_citation: Some(_) }
-                    if text.contains("Borakati, 2026")
-                ))
+                runs.iter().any(|r| {
+                    matches!(
+                        r,
+                        NoteInline::AnnotationBackLink {
+                            attachment_key: Some(ak),
+                            page_index: Some(1),
+                            ..
+                        } if ak == seed_keys::ATT_LANCET_PDF
+                    )
+                }) && runs.iter().any(|r| {
+                    matches!(
+                        r,
+                        NoteInline::Citation { text, data_citation: Some(_) }
+                        if text.contains("Borakati, 2026")
+                    )
+                })
             }
             _ => false,
         });
-        assert!(has_backlink_and_citation, "expected PDF annotation back-link and citation");
+        assert!(
+            has_backlink_and_citation,
+            "expected PDF annotation back-link and citation"
+        );
 
         // Verify table, inline math, and RTL Hebrew blockquote
         assert!(blocks.iter().any(|b| matches!(
@@ -843,11 +933,17 @@ fn mk_line(line: u32, start_x: f32, y: f32, tokens: &[&str]) -> Vec<TextWord> {
 fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
     // 1. Built-in demo PDF open (and checked-in repo demo PDF if available)
     let demo_doc = PdfDocumentData::load(None, "Enhanced Recovery Clinical Consensus");
-    assert!(demo_doc.page_count() >= 2, "demo PDF should have multiple pages");
+    assert!(
+        demo_doc.page_count() >= 2,
+        "demo PDF should have multiple pages"
+    );
 
     if let Some(repo_pdf) = find_repo_demo_pdf() {
         let real_doc = PdfDocumentData::load(repo_pdf.to_str(), "Repo Demo Article");
-        assert!(real_doc.page_count() >= 1, "checked-in demo-article.pdf should open");
+        assert!(
+            real_doc.page_count() >= 1,
+            "checked-in demo-article.pdf should open"
+        );
     }
 
     // 2. Single-word, multi-word, and case-insensitive search (`search_document`)
@@ -858,7 +954,9 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
 
     let multi = demo_doc.search_document("Enhanced Recovery");
     assert!(!multi.is_empty(), "expected multi-word phrase matches");
-    assert!(multi.iter().all(|m| !m.rects.is_empty() && !m.snippet.is_empty()));
+    assert!(multi
+        .iter()
+        .all(|m| !m.rects.is_empty() && !m.snippet.is_empty()));
 
     // 3. Cropped figure `RenderImage` bitmap generation on demo PDF
     let crop = demo_doc.crop_region_image(
@@ -871,21 +969,34 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         },
         1.5,
     );
-    assert!(crop.is_some(), "crop_region_image must return a valid RenderImage bitmap");
+    assert!(
+        crop.is_some(),
+        "crop_region_image must return a valid RenderImage bitmap"
+    );
 
     // 4. Area PNG filename sanitization
     let sanitized = sanitize_export_filename("Figure 1: A/B*C? <crop>.png");
     assert_eq!(sanitized, "Figure_1_A_BC_crop.png");
-    assert!(!sanitized.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '<' | '>' | ' ')));
+    assert!(!sanitized
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '<' | '>' | ' ')));
     assert_eq!(sanitize_export_filename("   "), "area_crop");
     assert_eq!(sanitize_export_filename("../../secret.png"), "secret.png");
     let default_name = default_area_export_filename(2, "ann:1/2");
-    assert!(default_name.starts_with("zinc_area_p3_"), "got {default_name}");
+    assert!(
+        default_name.starts_with("zinc_area_p3_"),
+        "got {default_name}"
+    );
     assert!(default_name.ends_with(".png"), "got {default_name}");
 
     // 5. `place_floating_card` clamping (above, flip-below, left clamp, right clamp)
     let p_above = place_floating_card(
-        NormalizedRect { x: 0.45, y: 0.55, w: 0.10, h: 0.02 },
+        NormalizedRect {
+            x: 0.45,
+            y: 0.55,
+            w: 0.10,
+            h: 0.02,
+        },
         800.0,
         1000.0,
         360.0,
@@ -893,7 +1004,12 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
     );
     assert!(p_above.placed_above);
     let p_below = place_floating_card(
-        NormalizedRect { x: 0.45, y: 0.03, w: 0.10, h: 0.02 },
+        NormalizedRect {
+            x: 0.45,
+            y: 0.03,
+            w: 0.10,
+            h: 0.02,
+        },
         800.0,
         1000.0,
         360.0,
@@ -901,7 +1017,12 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
     );
     assert!(!p_below.placed_above);
     let p_left = place_floating_card(
-        NormalizedRect { x: 0.0, y: 0.50, w: 0.04, h: 0.02 },
+        NormalizedRect {
+            x: 0.0,
+            y: 0.50,
+            w: 0.04,
+            h: 0.02,
+        },
         800.0,
         1000.0,
         360.0,
@@ -909,7 +1030,12 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
     );
     assert!((p_left.left - 8.0).abs() < 1e-3);
     let p_right = place_floating_card(
-        NormalizedRect { x: 0.95, y: 0.50, w: 0.04, h: 0.02 },
+        NormalizedRect {
+            x: 0.95,
+            y: 0.50,
+            w: 0.04,
+            h: 0.02,
+        },
         800.0,
         1000.0,
         360.0,
@@ -932,8 +1058,16 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         0.10,
         0.24,
         &[
-            "confirms", "(Smith,", "2020)", "with", "Supplementary", "Fig.", "S1", "and",
-            "Appendix", "A.",
+            "confirms",
+            "(Smith,",
+            "2020)",
+            "with",
+            "Supplementary",
+            "Fig.",
+            "S1",
+            "and",
+            "Appendix",
+            "A.",
         ],
     ));
     let mut p1 = mk_line(1, 0.10, 0.15, &["References"]);
@@ -941,28 +1075,52 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         2,
         0.10,
         0.20,
-        &["[1]", "Smith,", "J.", "(2020).", "Perioperative", "pathways."],
+        &[
+            "[1]",
+            "Smith,",
+            "J.",
+            "(2020).",
+            "Perioperative",
+            "pathways.",
+        ],
     ));
     p1.extend(mk_line(
         3,
         0.10,
         0.25,
-        &["[2]", "Vance,", "E.", "(2025).", "Radiology", "calibration."],
+        &[
+            "[2]",
+            "Vance,",
+            "E.",
+            "(2025).",
+            "Radiology",
+            "calibration.",
+        ],
     ));
     let synth_doc = PdfDocumentData {
         bytes: Arc::new(Vec::new()),
         is_demo: true,
         page_dims: vec![(612.0, 792.0); 2],
         page_texts: vec![
-            p0.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
-            p1.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
+            p0.iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            p1.iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
         ],
         page_words: vec![p0, p1],
         outline: Vec::new(),
         annotations: Vec::new(),
     };
     let refs = extract_references_from_pdf(&synth_doc);
-    assert!(refs.len() >= 2, "expected at least 2 extracted references, got {}", refs.len());
+    assert!(
+        refs.len() >= 2,
+        "expected at least 2 extracted references, got {}",
+        refs.len()
+    );
     let author_year_index = vec![
         (1usize, "smith".to_owned(), Some("2020".to_owned())),
         (2usize, "vance".to_owned(), Some("2025".to_owned())),
@@ -971,7 +1129,9 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
 
     let cites = intel.citations_on_page(0);
     assert!(
-        cites.iter().any(|c| c.ref_indices.contains(&1) && c.ref_indices.contains(&2)),
+        cites
+            .iter()
+            .any(|c| c.ref_indices.contains(&1) && c.ref_indices.contains(&2)),
         "expected numeric citation [1, 2], got {cites:?}"
     );
     assert!(
@@ -1013,8 +1173,16 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         is_demo: true,
         page_dims: vec![(612.0, 792.0); 2],
         page_texts: vec![
-            stitch_p0.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
-            stitch_p1.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
+            stitch_p0
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            stitch_p1
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
         ],
         page_words: vec![stitch_p0, stitch_p1],
         outline: Vec::new(),
@@ -1032,12 +1200,18 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         }),
         "expected cross-page stitched paragraph with inline citation [1], got {stitched:?}"
     );
-    assert_eq!(extract_inline_citations("Matches [1, 3] and [4–5]."), vec![1, 3, 4, 5]);
+    assert_eq!(
+        extract_inline_citations("Matches [1, 3] and [4–5]."),
+        vec![1, 3, 4, 5]
+    );
 
     // Verify demo PDF produces inline Figure 1 & structured 4x4 Table 1 in Reading View
     let demo_blocks = build_structured_blocks(&demo_doc);
     let demo_figs = extract_figures_from_pdf(&demo_doc);
-    assert!(!demo_figs.is_empty(), "expected extracted figures from demo PDF");
+    assert!(
+        !demo_figs.is_empty(),
+        "expected extracted figures from demo PDF"
+    );
     assert!(
         demo_blocks.iter().any(|b| matches!(
             b,
@@ -1058,9 +1232,18 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
     assert!(is_web_tab_content_type("text/html; charset=utf-8", None));
     assert!(is_web_tab_content_type("application/epub+zip", None));
     assert!(is_web_tab_content_type("", Some("/papers/snapshot.html")));
-    assert!(is_web_tab_content_type("", Some("C:\\Books\\monograph.epub")));
-    assert!(!is_web_tab_content_type("application/pdf", Some("paper.pdf")));
-    assert_eq!(percent_encode_query_value("a+b & c/d"), "a%2Bb%20%26%20c%2Fd");
+    assert!(is_web_tab_content_type(
+        "",
+        Some("C:\\Books\\monograph.epub")
+    ));
+    assert!(!is_web_tab_content_type(
+        "application/pdf",
+        Some("paper.pdf")
+    ));
+    assert_eq!(
+        percent_encode_query_value("a+b & c/d"),
+        "a%2Bb%20%26%20c%2Fd"
+    );
 
     let snap_url = build_web_tab_url(
         &WebTabKind::Snapshot {
@@ -1103,7 +1286,12 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
 
     for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
         let out = runtime
-            .format_items(engine, "apa", &[sample_article.clone()], CiteOutputFormat::Text)
+            .format_items(
+                engine,
+                "apa",
+                &[sample_article.clone()],
+                CiteOutputFormat::Text,
+            )
             .expect("APA formatting should succeed");
         assert!(out.citation.contains("Smith") && out.citation.contains("2020"));
         assert!(out.bibliography.contains("Enhanced recovery after surgery"));
@@ -1124,7 +1312,13 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
     let installed: HashSet<String> = ["apa".to_owned()].into_iter().collect();
     let repo_entries = parse_zotero_styles_index(repo_json, &installed).expect("parse repo index");
     assert_eq!(repo_entries.len(), 3);
-    assert!(repo_entries.iter().find(|e| e.id == "apa").unwrap().installed);
+    assert!(
+        repo_entries
+            .iter()
+            .find(|e| e.id == "apa")
+            .unwrap()
+            .installed
+    );
     let numeric_hits = search_repo_styles(&repo_entries, "nat", Some("numeric"), 10);
     assert_eq!(numeric_hits.len(), 1);
     assert_eq!(numeric_hits[0].id, "nature");
@@ -1132,7 +1326,9 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
     // 5c. Translators + SSRF Guard + Declarative WASM Plugin UI Tree Dispatch
     assert!(is_safe_public_url("https://arxiv.org/abs/2401.00001"));
     assert!(!is_safe_public_url("http://127.0.0.1:23119/connector"));
-    assert!(!is_safe_public_url("http://169.254.169.254/latest/meta-data/"));
+    assert!(!is_safe_public_url(
+        "http://169.254.169.254/latest/meta-data/"
+    ));
     assert!(!is_safe_public_url("file:///etc/passwd"));
     assert!(!is_safe_public_url("http://[::1]:8080/"));
 
@@ -1201,11 +1397,18 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
         },
     };
     assert!(ui_tree.root.apply_control_update("auto-sync", &json!(true)));
-    assert!(ui_tree.root.apply_control_update("api-tag", &json!("clinical")));
+    assert!(ui_tree
+        .root
+        .apply_control_update("api-tag", &json!("clinical")));
     assert!(ui_tree.root.apply_control_update("run-now", &json!({})));
-    assert!(!ui_tree.root.apply_control_update("nonexistent", &json!(true)));
+    assert!(!ui_tree
+        .root
+        .apply_control_update("nonexistent", &json!(true)));
     if let PluginUiNode::Stack { children, .. } = &ui_tree.root {
-        assert!(matches!(children[0], PluginUiNode::Toggle { checked: true, .. }));
+        assert!(matches!(
+            children[0],
+            PluginUiNode::Toggle { checked: true, .. }
+        ));
         assert!(matches!(&children[1], PluginUiNode::Input { value, .. } if value == "clinical"));
     }
 
@@ -1215,7 +1418,10 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
     assert!(is_rtl("پژوهش پزشکی"));
     assert_eq!(base_dir("Hello العربية", Dir::Ltr), Dir::Ltr);
     assert_eq!(field_direction("DOI", None, Some("ar")), FieldDir::Ltr);
-    assert_eq!(field_direction("citationKey", None, Some("he")), FieldDir::Ltr);
+    assert_eq!(
+        field_direction("citationKey", None, Some("he")),
+        FieldDir::Ltr
+    );
     assert_eq!(field_direction("title", None, Some("ar")), FieldDir::Rtl);
     assert_eq!(field_direction("title", None, Some("fa-IR")), FieldDir::Rtl);
     assert_eq!(field_direction("title", None, None), FieldDir::Auto);
@@ -1269,7 +1475,10 @@ fn scenario_6_large_library_stress_test_2000_items() {
     let list_ms = t_list.elapsed().as_millis();
     assert_eq!(page1.total, 2_000);
     assert_eq!(page1.items.len() + page2.items.len(), 2_000);
-    assert!(list_ms < 3_000, "full list of 2,000 items exceeded budget: {list_ms} ms");
+    assert!(
+        list_ms < 3_000,
+        "full list of 2,000 items exceeded budget: {list_ms} ms"
+    );
 
     // 2. Year grouping
     let t_group = Instant::now();
@@ -1284,10 +1493,17 @@ fn scenario_6_large_library_stress_test_2000_items() {
     )
     .expect("list_item_groups year");
     let group_ms = t_group.elapsed().as_millis();
-    assert_eq!(grouped.groups.len(), 21, "expected 21 year buckets (2006..=2026)");
+    assert_eq!(
+        grouped.groups.len(),
+        21,
+        "expected 21 year buckets (2006..=2026)"
+    );
     let summed: i64 = grouped.groups.iter().map(|g| g.count).sum();
     assert_eq!(summed, 2_000);
-    assert!(group_ms < 2_000, "year grouping exceeded budget: {group_ms} ms");
+    assert!(
+        group_ms < 2_000,
+        "year grouping exceeded budget: {group_ms} ms"
+    );
 
     // 3. Title quick search
     let t_search = Instant::now();
@@ -1308,7 +1524,10 @@ fn scenario_6_large_library_stress_test_2000_items() {
         "expected >= 200 matching GPU layout items, got {}",
         found.total
     );
-    assert!(search_ms < 2_000, "title search exceeded budget: {search_ms} ms");
+    assert!(
+        search_ms < 2_000,
+        "title search exceeded budget: {search_ms} ms"
+    );
 
     // 4. Duplicate detection
     let t_dups = Instant::now();
@@ -1319,5 +1538,8 @@ fn scenario_6_large_library_stress_test_2000_items() {
         "expected >= 10 duplicate sets from seeded DOI/title pairs, got {}",
         dups.len()
     );
-    assert!(dup_ms < 5_000, "duplicate detection exceeded budget: {dup_ms} ms");
+    assert!(
+        dup_ms < 5_000,
+        "duplicate detection exceeded budget: {dup_ms} ms"
+    );
 }

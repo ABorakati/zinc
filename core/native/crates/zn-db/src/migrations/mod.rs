@@ -7,12 +7,12 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::venue::venue_of_value;
 
-pub const SCHEMA_SQL: &str = include_str!("../../../../../schema.sql");
-pub const SYNC_SCHEMA_SQL: &str = include_str!("../../../../../src/sync/schema.sql");
-pub const WEBSYNC_SCHEMA_SQL: &str = include_str!("../../../../../src/websync/schema.sql");
-pub const BBT_SCHEMA_SQL: &str = include_str!("../../../../../src/bbt/schema.sql");
-pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../../../src/searches/schema.sql");
-pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../../../../src/duplicates/schema.sql");
+pub const SCHEMA_SQL: &str = include_str!("../../schema/schema.sql");
+pub const SYNC_SCHEMA_SQL: &str = include_str!("../../schema/sync.sql");
+pub const WEBSYNC_SCHEMA_SQL: &str = include_str!("../../schema/websync.sql");
+pub const BBT_SCHEMA_SQL: &str = include_str!("../../schema/bbt.sql");
+pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../schema/searches.sql");
+pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../schema/duplicates.sql");
 
 pub const SCHEMA_HEAD: u32 = 8;
 #[cfg(not(target_arch = "wasm32"))]

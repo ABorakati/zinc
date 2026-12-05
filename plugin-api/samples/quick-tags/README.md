@@ -11,4 +11,4 @@ Right-click items, choose **Quick tags...**, type tags separated by commas, and 
 | `ui.show-toast` | `.then(...)` continuation of `ui.dialog()` |
 
 Permissions: `library.read`, `library.write`. Build: `bun plugin-api/sdk/js/scripts/build.ts plugin-api/samples/quick-tags` (it bundles the SDK
-into one file, then calls `plugin-host/scripts/build-plugin.ts`). `definePlugin` supplies the 40-odd exports this plugin does not write.
+into one file, then calls `tools/plugin-kit/scripts/build-plugin.ts`). `definePlugin` supplies the 40-odd exports this plugin does not write.

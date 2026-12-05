@@ -854,6 +854,8 @@ mod tests {
     use zn_base::error::CoreError;
     use crate::fulltext::wasm::{EngineBridgeError, FulltextEngineBackend};
 
+    mod parity;
+
     #[derive(Clone)]
     struct TestClock(std::rc::Rc<std::cell::Cell<i64>>);
     impl TestClock {

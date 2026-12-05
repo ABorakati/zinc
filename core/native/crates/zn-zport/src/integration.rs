@@ -1561,6 +1561,7 @@ enum AfterAction {
     BibAfterReplaceAlert { at: WireField },
     BibAfterInsert,
     BibEditorAfterUpdate { bf_id: String },
+    BibEditorAfterFields,
     WaitAlertThenFinish,
 }
 
@@ -1656,6 +1657,8 @@ pub struct IntegrationState {
     tx: Option<ActiveTransaction>,
     // Holds `bf.wire.id` during bibliography editor flow
     bib_editor_field_id: String,
+    // Ids of the works the document cites, kept while the bibliography editor is open
+    bib_editor_cited: BTreeSet<String>,
 }
 
 impl Default for IntegrationState {
@@ -1672,6 +1675,7 @@ impl IntegrationState {
             pending_dialog: None,
             tx: None,
             bib_editor_field_id: String::new(),
+            bib_editor_cited: BTreeSet::new(),
         }
     }
 
@@ -1690,7 +1694,9 @@ impl IntegrationState {
         if let Some(ref dlg) = self.pending_dialog
             && now_ms - dlg.created_at_ms > self.options.dialog_timeout_ms
         {
+            // Nobody answered: the command ends, or the next command would be refused with 503 for good.
             self.pending_dialog = None;
+            self.tx = None;
         }
         if let Some(ref tx) = self.tx
             && tx.wait_kind == WaitKind::Client
@@ -2347,15 +2353,35 @@ impl IntegrationState {
                     now_ms,
                 )
             }
-            AfterAction::UpdateLoop => self.start_update(
-                db,
-                fmt,
-                UpdateMode::Reset,
-                true,
-                true,
-                UpdateReturnTarget::SaveAndFinish,
-                now_ms,
-            ),
+            AfterAction::UpdateLoop => {
+                // After a citation was written the document updates normally. After Document.convert
+                // (setDocPrefs) the whole document is formatted again from scratch.
+                let after_cite = matches!(
+                    self.tx.as_ref().unwrap().command.as_str(),
+                    "addCitation" | "editCitation" | "addEditCitation"
+                );
+                if after_cite {
+                    self.start_update(
+                        db,
+                        fmt,
+                        UpdateMode::Normal,
+                        false,
+                        true,
+                        UpdateReturnTarget::SaveAndFinish,
+                        now_ms,
+                    )
+                } else {
+                    self.start_update(
+                        db,
+                        fmt,
+                        UpdateMode::Reset,
+                        true,
+                        true,
+                        UpdateReturnTarget::SaveAndFinish,
+                        now_ms,
+                    )
+                }
+            }
             AfterAction::AfterRemoveCodesConfirm => {
                 let tx = self.tx.as_mut().unwrap();
                 if tx.queue.is_empty() && data.is_array() {
@@ -2674,6 +2700,136 @@ impl IntegrationState {
                     ],
                 })
             }
+            AfterAction::BibEditorAfterFields => {
+                let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
+                let fields = parse_wire_fields(wires);
+                let wanted = self.bib_editor_field_id.clone();
+                let bib_idx = fields
+                    .iter()
+                    .position(|f| f.kind == FieldKind::Bibl && f.wire.id == wanted)
+                    .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Bibl));
+                let Some(bib_idx) = bib_idx else {
+                    return self.save_and_finish(now_ms);
+                };
+                let item_indices: Vec<usize> = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.kind == FieldKind::Item)
+                    .map(|(i, _)| i)
+                    .collect();
+                let (style_id, locale, doc_id) = {
+                    let tx = self.tx.as_ref().unwrap();
+                    (
+                        style_url_to_id(&tx.prefs.style_id),
+                        tx.prefs.locale.clone(),
+                        tx.info.document_id.clone(),
+                    )
+                };
+                let lib = IntegrationLibrary::new(db);
+                let bd = fields[bib_idx].bibl.as_ref();
+                let out = match prepare_and_format(
+                    db,
+                    fmt,
+                    &lib,
+                    &doc_id,
+                    &style_id,
+                    &locale,
+                    &fields,
+                    &item_indices,
+                    bd,
+                ) {
+                    Ok((_, _, out)) => out,
+                    Err(e) => {
+                        return self.trigger_alert_or_finish(
+                            format!("Zinc could not complete the command. {e}"),
+                            now_ms,
+                        );
+                    }
+                };
+                let mut cited: BTreeSet<String> = BTreeSet::new();
+                for &fi in &item_indices {
+                    if let Some(c) = fields[fi].cite.as_ref() {
+                        for ci in &c.citation_items {
+                            if let Ok(Some(r)) = lib.resolve(db, ci) {
+                                cited.insert(r.csl_id);
+                            }
+                        }
+                    }
+                }
+                let mut uncited: BTreeSet<String> = BTreeSet::new();
+                if let Some(b) = bd {
+                    for u in &b.uncited {
+                        let ci = CitationItem {
+                            id: Value::String(String::new()),
+                            uris: uri_list(u),
+                            item_data: None,
+                            locator: None,
+                            label: None,
+                            prefix: None,
+                            suffix: None,
+                            suppress_author: None,
+                            author_only: None,
+                            extra: Map::new(),
+                        };
+                        if let Ok(Some(r)) = lib.resolve(db, &ci) {
+                            uncited.insert(r.csl_id);
+                        }
+                    }
+                }
+                let mut entries: Vec<BibliographyDialogEntry> = Vec::new();
+                if let Some(bib) = out.bibliography.as_ref() {
+                    for e in &bib.all {
+                        let id = e.ids.first().cloned().unwrap_or_default();
+                        let key = if id.is_empty() {
+                            None
+                        } else {
+                            lib.get(db, &id).ok().flatten().map(|_| id.clone())
+                        };
+                        entries.push(BibliographyDialogEntry {
+                            id,
+                            key,
+                            text: runs_to_plain(&e.runs),
+                            default_text: runs_to_plain(&e.default_runs),
+                            cited: e.ids.iter().any(|i| cited.contains(i)),
+                            uncited: e.ids.iter().any(|i| uncited.contains(i)),
+                            omitted: e.omitted,
+                            custom: e.custom,
+                        });
+                    }
+                }
+                self.bib_editor_field_id = fields[bib_idx].wire.id.clone();
+                self.bib_editor_cited = cited;
+                let req = BibliographyDialog { entries };
+                if let Some(u) = ui {
+                    let choice = u.bibliography(&req);
+                    return self.apply_bibliography_choice(db, choice, now_ms);
+                }
+                if self.ui_available(false, now_ms) {
+                    let dlg = PendingDialogInfo {
+                        id: new_citation_id(),
+                        kind: DialogKind::Bibliography,
+                        payload: serde_json::to_value(&req).unwrap_or(Value::Null),
+                        secret: random_id(24),
+                        created_at_ms: now_ms,
+                    };
+                    self.pending_dialog = Some(dlg.clone());
+                    self.tx.as_mut().unwrap().wait_kind = WaitKind::Dialog;
+                    return StepOutput::WaitingForDialog(dlg);
+                }
+                // A cancelled command still writes the document data (see UserCancelled in the TypeScript core)
+                let tx = self.tx.as_mut().unwrap();
+                tx.pending_after = AfterAction::SaveAndFinish;
+                tx.last_command_sent_ms = now_ms;
+                StepOutput::ClientCommand(ClientCommand {
+                    command: "Document.displayAlert".to_owned(),
+                    arguments: vec![
+                        Value::String(doc_id),
+                        Value::String("Zinc is not showing its bibliography editor. Open Zinc and try again.".to_owned()),
+                        Value::from(ICON_STOP),
+                        Value::from(BTN_OK),
+                    ],
+                })
+            }
             AfterAction::BibEditorAfterUpdate { bf_id } => {
                 if bf_id.is_empty() {
                     // Creating new bibl finished Field.setCode -> update!
@@ -2763,16 +2919,19 @@ impl IntegrationState {
             return StepOutput::WaitingForDialog(dlg);
         }
         let tx = self.tx.as_mut().unwrap();
+        // A cancelled command still writes the document data, like Zotero does
         if is_new {
             tx.queue.push((
                 ClientCommand {
                     command: "Field.delete".to_owned(),
                     arguments: vec![Value::String(doc_id.clone()), Value::String(field.id)],
                 },
-                AfterAction::Finish,
+                AfterAction::SaveAndFinish,
             ));
+            tx.pending_after = AfterAction::Finish;
+        } else {
+            tx.pending_after = AfterAction::SaveAndFinish;
         }
-        tx.pending_after = AfterAction::Finish;
         tx.last_command_sent_ms = now_ms;
         StepOutput::ClientCommand(ClientCommand {
             command: "Document.displayAlert".to_owned(),
@@ -3511,33 +3670,76 @@ impl IntegrationState {
 
     fn open_bibliography_editor(
         &mut self,
-        db: &dyn SqlBackend,
-        fmt: &dyn IntegrationFormatter,
-        ui: Option<&mut dyn IntegrationUi>,
+        _db: &dyn SqlBackend,
+        _fmt: &dyn IntegrationFormatter,
+        _ui: Option<&mut dyn IntegrationUi>,
         now_ms: i64,
     ) -> StepOutput {
-        // Re-read fields? Wait: in update_state we just formatted! If we need `readFields` after update,
-        // let's use the already-updated fields by sending `Document.getFields` or using stored bib_editor_field_id.
-        // Actually, let's send `Document.getFields` -> wait, we can format right from `update_state`? We cleared `update_state`, so let's store `fields` or send `Document.getFields`!
-        //Wait: sending `Document.getFields`? No, we haven't added a state for `BibEditorAfterGetFields`, OR we can simply save the `fields` snapshot before clearing `update_state`!Wait: in `editBibliography`, `s.update` ran first, so the document's `bib` and `items` ARE up to date. Wait: `prepare(items, bib.bibl, [])` needs the latest `items` and `bib.bibl`. Let's check: `open_bibliography_editor` can simply query `Document.getFields`? Or since `update` just wrote the exact codes we already have in `fields` (plus updated `citationItems`), wait: in `editBibliography`, `bib.bibl` hasn't changed yet!
-        // Let's make sure `open_bibliography_editor` gets the latest fields via `Document.getFields` OR uses `ActiveTransaction::bib_editor_fields`! Using `Document.getFields` is 1 round-trip, OR even simpler: keep `last_fields` on `ActiveTransaction`?
-        // Wait: when `addEditBibliography` calls `editBibliography`, `s.update("normal")` didn't change `bib.bibl` or `cited` keys, it only formatted! So `last_fields` has the exact `bib` and `items`! Let's check `integration.test.ts` line 294: `expect(lastBibRequest.entries.length).toBe(2);` — it doesn't assert on extra `getFields` calls, and even better, `open_bibliography_editor` will prepare from `last_fields`! Wait: what if `update` wasn't needed or we DO keep `last_fields`? Let's check `update`: right before `tx.update_state = None`, we can save `tx.cite_old`? No, let's just do `prepare_and_format` right inside `UpdateStage::Done` when `ret == BibEditor`! Look how clean that is: when `ret == BibEditor`, we ALREADY have `st.fields`, `st.active_indices`, `st.live_bibl_indices`, `st.bibliography` right there!
-        // Wait: in `UpdateStage::Done`, `st.bibliography` is ALREADY computed! Let's build `BibliographyDialog` directly!
-        let _ = (db, fmt);
+        // The update just rewrote the document: read the fields again so the editor sees the final codes.
         let tx = self.tx.as_mut().unwrap();
         let doc_id = tx.info.document_id.clone();
-        let _ = ui;
-        // Fallback if reached without `bib_dialog_entries`:
-        tx.pending_after = AfterAction::WaitAlertThenFinish;
+        let ft = if tx.prefs.field_type.is_empty() {
+            "Field".to_owned()
+        } else {
+            tx.prefs.field_type.clone()
+        };
+        tx.pending_after = AfterAction::BibEditorAfterFields;
         tx.last_command_sent_ms = now_ms;
         StepOutput::ClientCommand(ClientCommand {
-            command: "Document.displayAlert".to_owned(),
-            arguments: vec![
-                Value::String(doc_id),
-                Value::String("Zinc is not showing its bibliography editor. Open Zinc and try again.".to_owned()),
-                Value::from(ICON_STOP),
-                Value::from(BTN_OK),
-            ],
+            command: "Document.getFields".to_owned(),
+            arguments: vec![Value::String(doc_id), Value::String(ft)],
+        })
+    }
+
+    /// The bibliography editor answered: write the new exclusions, custom texts and uncited items into
+    /// the bibliography field, then format the document again.
+    fn apply_bibliography_choice(
+        &mut self,
+        db: &dyn SqlBackend,
+        choice: Option<BibliographyChoice>,
+        now_ms: i64,
+    ) -> StepOutput {
+        let Some(ch) = choice else {
+            return self.save_and_finish(now_ms);
+        };
+        let lib = IntegrationLibrary::new(db);
+        let uri_of = |key: &str| -> Option<String> {
+            lib.get(db, key)
+                .ok()
+                .flatten()
+                .map(|_| item_uri(&lib.uri_base, key))
+        };
+        let mut next = BibliographyData::default();
+        for k in &ch.uncited {
+            if !self.bib_editor_cited.contains(k)
+                && let Some(u) = uri_of(k.as_str())
+            {
+                next.uncited.push(json!([u]));
+            }
+        }
+        for k in &ch.omitted {
+            if let Some(u) = uri_of(k.as_str()) {
+                next.omitted.push(json!([u]));
+            }
+        }
+        for (k, text) in &ch.custom {
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(u) = uri_of(k.as_str()) {
+                next.custom
+                    .push(json!([[u], runs_to_rtf(&rich_to_runs(text))]));
+            }
+        }
+        let fid = self.bib_editor_field_id.clone();
+        let code = build_bibl_code(&next).replacen(FIELD_PREFIX, "", 1);
+        let tx = self.tx.as_mut().unwrap();
+        let doc_id = tx.info.document_id.clone();
+        tx.pending_after = AfterAction::BibEditorAfterUpdate { bf_id: fid.clone() };
+        tx.last_command_sent_ms = now_ms;
+        StepOutput::ClientCommand(ClientCommand {
+            command: "Field.setCode".to_owned(),
+            arguments: vec![Value::String(doc_id), Value::String(fid), Value::String(code)],
         })
     }
 
@@ -3647,7 +3849,11 @@ impl IntegrationState {
                     result.and_then(|v| serde_json::from_value(v).ok());
                 self.apply_citation_choice(db, fmt, choice, now_ms)
             }
-            DialogKind::Bibliography => self.save_and_finish(now_ms),
+            DialogKind::Bibliography => {
+                let choice: Option<BibliographyChoice> =
+                    result.and_then(|v| serde_json::from_value(v).ok());
+                self.apply_bibliography_choice(db, choice, now_ms)
+            }
         };
         match step {
             StepOutput::ClientCommand(cmd) => {
@@ -4108,6 +4314,9 @@ pub fn handle_integration_request(
 // Tests
 // -----------------------------------------------------------------------------
 
+#[cfg(test)]
+mod docfields_parity_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -4538,4 +4747,6 @@ mod tests {
         assert_eq!(word.fields.len(), 1);
         assert_eq!(word.fields[0].text, "(1)");
     }
+
+    include!("integration_parity_tests.rs");
 }

@@ -9,16 +9,16 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use zn_base::error::{CoreError, CoreResult};
-use zn_base::schema::canonical_field;
 use crate::search::query::sanitize_query;
 use crate::searches::types::{
-    DEFAULT_OPTIONS, MAX_CONDITIONS, MAX_VALUE_LEN, MatchMode, Operator, SearchCondition,
-    SearchDefinition, SearchOptions,
+    MatchMode, Operator, SearchCondition, SearchDefinition, SearchOptions, DEFAULT_OPTIONS,
+    MAX_CONDITIONS, MAX_VALUE_LEN,
 };
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::schema::canonical_field;
 use zn_base::traits::{SqlBackend, SqlValue};
 
-const RAW_SCHEMA_JSON: &str = include_str!("../../../../../src/schema-data/schema.json");
+const RAW_SCHEMA_JSON: &str = include_str!("../../../zn-base/schema/schema.json");
 
 const ESC: &str = "ESCAPE '\\'";
 const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
@@ -148,6 +148,11 @@ fn ops_for_kind(kind: FieldKind) -> &'static [Operator] {
         FieldKind::FileType => FILE_TYPE_OPS,
         FieldKind::Fulltext => FULLTEXT_OPS,
     }
+}
+
+/// Operators the editor offers for a field kind (the accepted set, not the text-on-date extras).
+pub fn operators_for_kind(kind: FieldKind) -> &'static [Operator] {
+    ops_for_kind(kind)
 }
 
 fn allowed(kind: FieldKind, op: Operator) -> bool {
@@ -397,19 +402,16 @@ pub fn normalize_conditions(input: &Value) -> CoreResult<Vec<SearchCondition>> {
                 ));
             }
         };
-        let op_str = obj
-            .get("operator")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                let disp = obj
-                    .get("operator")
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_else(|| "undefined".to_owned());
-                CoreError::http(400, format!("condition {num}: invalid operator {disp}"))
-            })?;
+        let op_str = obj.get("operator").and_then(Value::as_str).ok_or_else(|| {
+            let disp = obj
+                .get("operator")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "undefined".to_owned());
+            CoreError::http(400, format!("condition {num}: invalid operator {disp}"))
+        })?;
         let op = Operator::parse(op_str).ok_or_else(|| {
             CoreError::http(400, format!("condition {num}: invalid operator {op_str}"))
         })?;
@@ -426,7 +428,10 @@ pub fn normalize_conditions(input: &Value) -> CoreResult<Vec<SearchCondition>> {
         };
         let v = js_trim(&raw_val).to_owned();
         if v.chars().count() > MAX_VALUE_LEN {
-            return Err(CoreError::http(400, format!("condition {num}: value too long")));
+            return Err(CoreError::http(
+                400,
+                format!("condition {num}: value too long"),
+            ));
         }
         let spec = resolve_field(field)?;
         if !allowed(spec.kind, op) {
@@ -568,10 +573,7 @@ pub fn parse_date_value(v: &str) -> CoreResult<String> {
                 if !d_str.is_empty() && !rest3.is_empty() {
                     let rest4 = rest3.strip_prefix(',').unwrap_or(rest3);
                     let (ws2, rest5) = skip_js_ws(rest4);
-                    if ws2 > 0
-                        && rest5.len() == 4
-                        && rest5.bytes().all(|b| b.is_ascii_digit())
-                    {
+                    if ws2 > 0 && rest5.len() == 4 && rest5.bytes().all(|b| b.is_ascii_digit()) {
                         m = Some(lookup_month(alpha).ok_or_else(bad)?);
                         d = Some(d_str.parse().map_err(|_| bad())?);
                         y = Some(rest5.parse().map_err(|_| bad())?);
@@ -582,10 +584,7 @@ pub fn parse_date_value(v: &str) -> CoreResult<String> {
                 let rest1 = rest0.strip_prefix('.').unwrap_or(rest0);
                 let rest1b = rest1.strip_prefix(',').unwrap_or(rest1);
                 let (ws1, rest2) = skip_js_ws(rest1b);
-                if ws1 > 0
-                    && rest2.len() == 4
-                    && rest2.bytes().all(|b| b.is_ascii_digit())
-                {
+                if ws1 > 0 && rest2.len() == 4 && rest2.bytes().all(|b| b.is_ascii_digit()) {
                     m = Some(lookup_month(alpha).ok_or_else(bad)?);
                     d = None;
                     y = Some(rest2.parse().map_err(|_| bad())?);
@@ -602,9 +601,7 @@ pub fn parse_date_value(v: &str) -> CoreResult<String> {
                         let rest3 = rest2.strip_prefix('.').unwrap_or(rest2);
                         let rest4 = rest3.strip_prefix(',').unwrap_or(rest3);
                         let (ws2, rest5) = skip_js_ws(rest4);
-                        if ws2 > 0
-                            && rest5.len() == 4
-                            && rest5.bytes().all(|b| b.is_ascii_digit())
+                        if ws2 > 0 && rest5.len() == 4 && rest5.bytes().all(|b| b.is_ascii_digit())
                         {
                             d = Some(d_str.parse().map_err(|_| bad())?);
                             m = Some(lookup_month(alpha).ok_or_else(bad)?);
@@ -675,7 +672,12 @@ pub fn format_iso_utc_secs(ms: i64) -> String {
 
 /// `"<n> <unit>"` -> ISO UTC timestamp `n` units before `now_ms`.
 pub fn parse_in_the_last(v: &str, now_ms: i64) -> CoreResult<String> {
-    let bad = || CoreError::http(400, format!("invalid period (expected e.g. \"3 months\"): {v}"));
+    let bad = || {
+        CoreError::http(
+            400,
+            format!("invalid period (expected e.g. \"3 months\"): {v}"),
+        )
+    };
     let s = js_trim(v);
     let (num_str, rest) = take_digits(s, 4);
     if num_str.is_empty() {
@@ -710,7 +712,9 @@ pub fn parse_in_the_last(v: &str, now_ms: i64) -> CoreResult<String> {
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
-    Ok(format!("{y2:04}-{m2:02}-{d2:02}T{hour:02}:{min:02}:{sec:02}Z"))
+    Ok(format!(
+        "{y2:04}-{m2:02}-{d2:02}T{hour:02}:{min:02}:{sec:02}Z"
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1295,7 +1299,10 @@ pub fn convert_conditions(name: &str, rows: &[ZoteroRawCondition]) -> ZoteroSave
             continue;
         }
         let Some(op) = map_zotero_operator(&r.operator) else {
-            skipped.push(format!("{c} {} {}: unsupported operator", r.operator, r.value));
+            skipped.push(format!(
+                "{c} {} {}: unsupported operator",
+                r.operator, r.value
+            ));
             continue;
         };
         if c == "quicksearch-titleAndCreator" {
@@ -1373,10 +1380,10 @@ pub fn read_zotero_saved_searches(zdb: &dyn SqlBackend) -> CoreResult<Vec<Zotero
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_db::db::rusqlite_backend::RusqliteBackend;
     use crate::search::fts::rebuild_search_index;
-    use zn_base::util::venue::venue_of_value;
     use serde_json::json;
+    use zn_base::util::venue::venue_of_value;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     const NOW_MS: i64 = 1_775_000_000_000; // 2026-03-31T23:33:20Z
 
@@ -1443,7 +1450,11 @@ mod tests {
     fn insert_item(db: &dyn SqlBackend, mut data: Value, parent: Option<&str>, deleted: i64) {
         let key = data["key"].as_str().unwrap().to_owned();
         let item_type = data["itemType"].as_str().unwrap().to_owned();
-        let mut title = data.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+        let mut title = data
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         if title.is_empty() && item_type == "note" {
             if let Some(note) = data.get("note").and_then(Value::as_str) {
                 title = strip_html_basic(note).chars().take(120).collect();
@@ -1462,8 +1473,12 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or(&now)
             .to_owned();
-        data.as_object_mut().unwrap().insert("dateAdded".to_owned(), json!(now));
-        data.as_object_mut().unwrap().insert("dateModified".to_owned(), json!(dm));
+        data.as_object_mut()
+            .unwrap()
+            .insert("dateAdded".to_owned(), json!(now));
+        data.as_object_mut()
+            .unwrap()
+            .insert("dateModified".to_owned(), json!(dm));
 
         db.execute(
             "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted) \
@@ -1649,17 +1664,26 @@ mod tests {
             Some("GGGGGGG7"),
             0,
         );
-        db.execute("INSERT INTO collections(key, name) VALUES('COLLAAA1', 'Radiology')", &[])
-            .unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name) VALUES('COLLAAA1', 'Radiology')",
+            &[],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO collections(key, name, parent_key) VALUES('COLLAAA2', 'Sub', 'COLLAAA1')",
             &[],
         )
         .unwrap();
-        db.execute("INSERT INTO collection_items VALUES('COLLAAA1', 'AAAAAAA1')", &[])
-            .unwrap();
-        db.execute("INSERT INTO collection_items VALUES('COLLAAA2', 'BBBBBBB2')", &[])
-            .unwrap();
+        db.execute(
+            "INSERT INTO collection_items VALUES('COLLAAA1', 'AAAAAAA1')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO collection_items VALUES('COLLAAA2', 'BBBBBBB2')",
+            &[],
+        )
+        .unwrap();
         rebuild_search_index(&db).unwrap();
         db
     }
@@ -1684,10 +1708,21 @@ mod tests {
         out
     }
 
-    fn run_eval(db: &dyn SqlBackend, conditions: Vec<SearchCondition>, options: SearchOptions) -> Vec<String> {
-        let def = SearchDefinition { conditions, options };
+    fn run_eval(
+        db: &dyn SqlBackend,
+        conditions: Vec<SearchCondition>,
+        options: SearchOptions,
+    ) -> Vec<String> {
+        let def = SearchDefinition {
+            conditions,
+            options,
+        };
         let compiled = compile_search(db, &def, NOW_MS).unwrap();
-        let trash_sql = if compiled.include_trash { "1" } else { "i.deleted = 0" };
+        let trash_sql = if compiled.include_trash {
+            "1"
+        } else {
+            "i.deleted = 0"
+        };
         let sql = format!(
             "SELECT i.key FROM items i WHERE i.parent_key IS NULL AND i.item_type <> 'annotation' AND {trash_sql} AND i.library_id = 1 AND ({}) ORDER BY i.key",
             compiled.sql
@@ -1702,147 +1737,753 @@ mod tests {
     #[test]
     fn title_and_creator_operators() {
         let db = build_search_fixture();
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "radiology")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Is, "SURGICAL ANATOMY")], DEFAULT_OPTIONS), k(&[2]));
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::BeginsWith, "zebra")], DEFAULT_OPTIONS), k(&[4]));
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::DoesNotContain, "zebra")], DEFAULT_OPTIONS), k(&[1, 2, 5, 7]));
-        assert!(run_eval(&db, vec![cond("title", Operator::IsNot, "Zebra genetics")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "100%")], DEFAULT_OPTIONS).is_empty());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Contains, "radiology")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Is, "SURGICAL ANATOMY")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::BeginsWith, "zebra")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::DoesNotContain, "zebra")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1, 2, 5, 7])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::IsNot, "Zebra genetics")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, "100%")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
 
-        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Contains, "smith")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Jones")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Ann Smith")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("creator", Operator::Is, "Smith, Ann")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("creator", Operator::BeginsWith, "Kim")], DEFAULT_OPTIONS), k(&[4]));
-        assert!(!run_eval(&db, vec![cond("creator", Operator::DoesNotContain, "Smith")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("creator", Operator::Contains, "smith")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("creator", Operator::Is, "Jones")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("creator", Operator::Is, "Ann Smith")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("creator", Operator::Is, "Smith, Ann")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("creator", Operator::BeginsWith, "Kim")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4])
+        );
+        assert!(!run_eval(
+            &db,
+            vec![cond("creator", Operator::DoesNotContain, "Smith")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
     }
 
     #[test]
     fn year_date_and_datetime_operators() {
         let db = build_search_fixture();
-        assert_eq!(run_eval(&db, vec![cond("year", Operator::Is, "2018")], DEFAULT_OPTIONS), k(&[2]));
-        assert_eq!(run_eval(&db, vec![cond("year", Operator::IsBefore, "2020")], DEFAULT_OPTIONS), k(&[2, 7]));
-        assert_eq!(run_eval(&db, vec![cond("year", Operator::IsAfter, "2020")], DEFAULT_OPTIONS), k(&[4, 5]));
-        assert_eq!(run_eval(&db, vec![cond("date", Operator::Is, "2020-05-01")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("date", Operator::Is, "2020")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsBefore, "2020-01-01")], DEFAULT_OPTIONS), k(&[2, 7]));
-        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsAfter, "2021-06")], DEFAULT_OPTIONS), k(&[4, 5]));
-        assert_eq!(run_eval(&db, vec![cond("date", Operator::IsAfter, "May 2020")], DEFAULT_OPTIONS), k(&[4, 5]));
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("date", Operator::Is, "someday")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("year", Operator::Is, "abc")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("year", Operator::Is, "2018")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("year", Operator::IsBefore, "2020")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2, 7])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("year", Operator::IsAfter, "2020")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4, 5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("date", Operator::Is, "2020-05-01")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("date", Operator::Is, "2020")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("date", Operator::IsBefore, "2020-01-01")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2, 7])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("date", Operator::IsAfter, "2021-06")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4, 5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("date", Operator::IsAfter, "May 2020")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4, 5])
+        );
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("date", Operator::Is, "someday")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("year", Operator::Is, "abc")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
 
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsAfter, "2024-02-15")], DEFAULT_OPTIONS), k(&[1, 4, 5]));
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsBefore, "2024-02-15")], DEFAULT_OPTIONS), k(&[2, 6, 7]));
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::Is, "2024-03-01")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::Is, "2024-03")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsInTheLast, "7 days")], DEFAULT_OPTIONS), k(&[5]));
-        assert_eq!(run_eval(&db, vec![cond("dateModified", Operator::IsInTheLast, "1 year")], DEFAULT_OPTIONS), k(&[5]));
-        assert_eq!(run_eval(&db, vec![cond("dateAdded", Operator::IsInTheLast, "10 years")], DEFAULT_OPTIONS).len(), 6);
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("dateAdded", Operator::IsInTheLast, "soon")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::IsAfter, "2024-02-15")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1, 4, 5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::IsBefore, "2024-02-15")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2, 6, 7])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::Is, "2024-03-01")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::Is, "2024-03")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::IsInTheLast, "7 days")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateModified", Operator::IsInTheLast, "1 year")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("dateAdded", Operator::IsInTheLast, "10 years")],
+                DEFAULT_OPTIONS
+            )
+            .len(),
+            6
+        );
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("dateAdded", Operator::IsInTheLast, "soon")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
 
         assert_eq!(parse_date_value("1 May 2020").unwrap(), "2020-05-01");
         assert_eq!(parse_date_value("2020/5/3").unwrap(), "2020-05-03");
         assert_eq!(parse_date_value("May 2020").unwrap(), "2020-05");
-        assert_eq!(parse_in_the_last("1 week", 1_704_672_000_000).unwrap(), "2024-01-01T00:00:00Z"); // 2024-01-08T00:00:00Z
-        assert_eq!(parse_in_the_last("2 months", 1_710_460_800_000).unwrap(), "2024-01-15T00:00:00Z"); // 2024-03-15T00:00:00Z
+        assert_eq!(
+            parse_in_the_last("1 week", 1_704_672_000_000).unwrap(),
+            "2024-01-01T00:00:00Z"
+        ); // 2024-01-08T00:00:00Z
+        assert_eq!(
+            parse_in_the_last("2 months", 1_710_460_800_000).unwrap(),
+            "2024-01-15T00:00:00Z"
+        ); // 2024-03-15T00:00:00Z
     }
 
     #[test]
-    fn schema_fields_tags_match_collections_notes_attachments_fulltext_anyfield_trash_and_lifting() {
+    fn schema_fields_tags_match_collections_notes_attachments_fulltext_anyfield_trash_and_lifting()
+    {
         let db = build_search_fixture();
 
         // schema fields & base-field mapping
-        assert_eq!(run_eval(&db, vec![cond("publicationTitle", Operator::Contains, "kidney")], DEFAULT_OPTIONS), k(&[5]));
-        assert_eq!(run_eval(&db, vec![cond("publicationTitle", Operator::BeginsWith, "Journal of")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("DOI", Operator::Is, "10.1/xyz")], DEFAULT_OPTIONS), k(&[5]));
-        assert_eq!(run_eval(&db, vec![cond("doi", Operator::Contains, "xyz")], DEFAULT_OPTIONS), k(&[5]));
-        assert_eq!(run_eval(&db, vec![cond("abstractNote", Operator::Contains, "chest")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("itemType", Operator::Is, "book")], DEFAULT_OPTIONS), k(&[2]));
-        assert_eq!(run_eval(&db, vec![cond("itemType", Operator::IsNot, "journalArticle")], DEFAULT_OPTIONS), k(&[2, 5, 6]));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("publicationTitle", Operator::Contains, "kidney")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("publicationTitle", Operator::BeginsWith, "Journal of")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("DOI", Operator::Is, "10.1/xyz")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("doi", Operator::Contains, "xyz")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("abstractNote", Operator::Contains, "chest")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("itemType", Operator::Is, "book")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("itemType", Operator::IsNot, "journalArticle")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2, 5, 6])
+        );
 
         // tags
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Is, "ML")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Is, "imaging")], DEFAULT_OPTIONS), k(&[1, 2]));
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::IsNot, "imaging")], DEFAULT_OPTIONS), k(&[4, 5, 6, 7]));
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::Contains, "mag")], DEFAULT_OPTIONS), k(&[1, 2]));
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::BeginsWith, "m")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("tag", Operator::DoesNotContain, "mag")], DEFAULT_OPTIONS), k(&[4, 5, 6, 7]));
+        assert_eq!(
+            run_eval(&db, vec![cond("tag", Operator::Is, "ML")], DEFAULT_OPTIONS),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("tag", Operator::Is, "imaging")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1, 2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("tag", Operator::IsNot, "imaging")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4, 5, 6, 7])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("tag", Operator::Contains, "mag")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1, 2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("tag", Operator::BeginsWith, "m")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("tag", Operator::DoesNotContain, "mag")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[4, 5, 6, 7])
+        );
 
         // match all vs any
-        let cs = vec![cond("tag", Operator::Is, "imaging"), cond("year", Operator::Is, "2018")];
+        let cs = vec![
+            cond("tag", Operator::Is, "imaging"),
+            cond("year", Operator::Is, "2018"),
+        ];
         assert_eq!(run_eval(&db, cs.clone(), DEFAULT_OPTIONS), k(&[2]));
-        let any_opts = SearchOptions { match_mode: MatchMode::Any, ..DEFAULT_OPTIONS };
+        let any_opts = SearchOptions {
+            match_mode: MatchMode::Any,
+            ..DEFAULT_OPTIONS
+        };
         assert_eq!(run_eval(&db, cs, any_opts), k(&[1, 2]));
         assert_eq!(
-            run_eval(&db, vec![cond("tag", Operator::Is, "imaging"), cond("creator", Operator::Contains, "kim")], any_opts),
+            run_eval(
+                &db,
+                vec![
+                    cond("tag", Operator::Is, "imaging"),
+                    cond("creator", Operator::Contains, "kim")
+                ],
+                any_opts
+            ),
             k(&[1, 2, 4])
         );
 
         // collections & subcollections
-        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], DEFAULT_OPTIONS), k(&[1]));
-        let sub_opts = SearchOptions { search_subcollections: true, ..DEFAULT_OPTIONS };
-        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], sub_opts), k(&[1, 2]));
-        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "Radiology")], sub_opts), k(&[1, 2]));
-        assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "0_COLLAAA2")], DEFAULT_OPTIONS), k(&[2]));
-        assert_eq!(run_eval(&db, vec![cond("collection", Operator::IsNot, "COLLAAA1")], sub_opts), k(&[4, 5, 6, 7]));
-        assert!(run_eval(&db, vec![cond("collection", Operator::Is, "NOPE")], DEFAULT_OPTIONS).is_empty());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("collection", Operator::Is, "COLLAAA1")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        let sub_opts = SearchOptions {
+            search_subcollections: true,
+            ..DEFAULT_OPTIONS
+        };
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("collection", Operator::Is, "COLLAAA1")],
+                sub_opts
+            ),
+            k(&[1, 2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("collection", Operator::Is, "Radiology")],
+                sub_opts
+            ),
+            k(&[1, 2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("collection", Operator::Is, "0_COLLAAA2")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[2])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("collection", Operator::IsNot, "COLLAAA1")],
+                sub_opts
+            ),
+            k(&[4, 5, 6, 7])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("collection", Operator::Is, "NOPE")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
 
         // notes, attachments, fulltext
-        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "transformer")], DEFAULT_OPTIONS), k(&[1]));
-        let top_opts = SearchOptions { top_level_only: true, ..DEFAULT_OPTIONS };
-        assert!(run_eval(&db, vec![cond("note", Operator::Contains, "transformer")], top_opts).is_empty());
-        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "quokka")], DEFAULT_OPTIONS), k(&[7]));
-        assert_eq!(run_eval(&db, vec![cond("note", Operator::Contains, "standalone")], DEFAULT_OPTIONS), k(&[6]));
-        assert!(!run_eval(&db, vec![cond("note", Operator::DoesNotContain, "transformer")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
-        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "pdf")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "snapshot")], DEFAULT_OPTIONS), k(&[1]));
-        assert!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "audio")], DEFAULT_OPTIONS).is_empty());
-        assert!(!run_eval(&db, vec![cond("attachmentFileType", Operator::IsNot, "pdf")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
-        assert_eq!(run_eval(&db, vec![cond("attachmentFileType", Operator::Is, "application/pdf")], DEFAULT_OPTIONS), k(&[1]));
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("attachmentFileType", Operator::Is, "bogus")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
-        assert_eq!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "pulmonary nodules")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "pulmon*")], DEFAULT_OPTIONS), k(&[1]));
-        assert!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "quokka")], DEFAULT_OPTIONS).is_empty());
-        assert!(!run_eval(&db, vec![cond("fulltextContent", Operator::DoesNotContain, "pulmonary")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("note", Operator::Contains, "transformer")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        let top_opts = SearchOptions {
+            top_level_only: true,
+            ..DEFAULT_OPTIONS
+        };
+        assert!(run_eval(
+            &db,
+            vec![cond("note", Operator::Contains, "transformer")],
+            top_opts
+        )
+        .is_empty());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("note", Operator::Contains, "quokka")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[7])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("note", Operator::Contains, "standalone")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[6])
+        );
+        assert!(!run_eval(
+            &db,
+            vec![cond("note", Operator::DoesNotContain, "transformer")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("attachmentFileType", Operator::Is, "pdf")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("attachmentFileType", Operator::Is, "snapshot")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("attachmentFileType", Operator::Is, "audio")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(!run_eval(
+            &db,
+            vec![cond("attachmentFileType", Operator::IsNot, "pdf")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("attachmentFileType", Operator::Is, "application/pdf")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("attachmentFileType", Operator::Is, "bogus")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond(
+                    "fulltextContent",
+                    Operator::Contains,
+                    "pulmonary nodules"
+                )],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("fulltextContent", Operator::Contains, "pulmon*")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("fulltextContent", Operator::Contains, "quokka")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(!run_eval(
+            &db,
+            vec![cond(
+                "fulltextContent",
+                Operator::DoesNotContain,
+                "pulmonary"
+            )],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
 
         // anyField
-        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Contains, "chest imaging")], DEFAULT_OPTIONS), k(&[1]));
-        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, "ml")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
-        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Contains, "jones")], DEFAULT_OPTIONS), k(&[1]));
-        assert_eq!(run_eval(&db, vec![cond("anyField", Operator::Is, "10.1/xyz")], DEFAULT_OPTIONS), k(&[5]));
-        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, "journalArticle")], DEFAULT_OPTIONS).is_empty());
-        assert!(!run_eval(&db, vec![cond("anyField", Operator::DoesNotContain, "chest")], DEFAULT_OPTIONS).contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("anyField", Operator::Contains, "chest imaging")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("anyField", Operator::Contains, "ml")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("anyField", Operator::Contains, "jones")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("anyField", Operator::Is, "10.1/xyz")],
+                DEFAULT_OPTIONS
+            ),
+            k(&[5])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("anyField", Operator::Contains, "journalArticle")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(!run_eval(
+            &db,
+            vec![cond("anyField", Operator::DoesNotContain, "chest")],
+            DEFAULT_OPTIONS
+        )
+        .contains(&"AAAAAAA1".to_owned()));
 
         // trash
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "zebras")], DEFAULT_OPTIONS).is_empty());
-        let trash_opts = SearchOptions { include_trash: true, ..DEFAULT_OPTIONS };
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "zebras")], trash_opts), k(&[3]));
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "zebra")], trash_opts), k(&[3, 4, 6]));
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, "zebras")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        let trash_opts = SearchOptions {
+            include_trash: true,
+            ..DEFAULT_OPTIONS
+        };
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Contains, "zebras")],
+                trash_opts
+            ),
+            k(&[3])
+        );
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Contains, "zebra")],
+                trash_opts
+            ),
+            k(&[3, 4, 6])
+        );
 
         // includeParentsAndChildren
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], DEFAULT_OPTIONS).is_empty());
-        let lift_opts = SearchOptions { include_parents_and_children: true, ..DEFAULT_OPTIONS };
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], lift_opts), k(&[1]));
-        let lift_top = SearchOptions { include_parents_and_children: true, top_level_only: true, ..DEFAULT_OPTIONS };
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "att ATT00002")], lift_top).is_empty());
-        let split = vec![cond("title", Operator::Contains, "att ATT00002"), cond("tag", Operator::Is, "ml")];
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, "att ATT00002")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        let lift_opts = SearchOptions {
+            include_parents_and_children: true,
+            ..DEFAULT_OPTIONS
+        };
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Contains, "att ATT00002")],
+                lift_opts
+            ),
+            k(&[1])
+        );
+        let lift_top = SearchOptions {
+            include_parents_and_children: true,
+            top_level_only: true,
+            ..DEFAULT_OPTIONS
+        };
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, "att ATT00002")],
+            lift_top
+        )
+        .is_empty());
+        let split = vec![
+            cond("title", Operator::Contains, "att ATT00002"),
+            cond("tag", Operator::Is, "ml"),
+        ];
         assert_eq!(run_eval(&db, split.clone(), lift_opts), k(&[1]));
         assert!(run_eval(&db, split, DEFAULT_OPTIONS).is_empty());
 
         // blank conditions & empty
-        assert_eq!(run_eval(&db, vec![cond("title", Operator::Contains, "radiology"), cond("tag", Operator::Is, "   ")], DEFAULT_OPTIONS), k(&[1]));
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, "")], DEFAULT_OPTIONS).is_empty());
-        assert!(compile_search(&db, &SearchDefinition::default(), NOW_MS).unwrap().empty);
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![
+                    cond("title", Operator::Contains, "radiology"),
+                    cond("tag", Operator::Is, "   ")
+                ],
+                DEFAULT_OPTIONS
+            ),
+            k(&[1])
+        );
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, "")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(
+            compile_search(&db, &SearchDefinition::default(), NOW_MS)
+                .unwrap()
+                .empty
+        );
 
         // hostile input
         let evil = "'); DROP TABLE items; --";
-        assert!(run_eval(&db, vec![cond("title", Operator::Contains, evil)], DEFAULT_OPTIONS).is_empty());
+        assert!(run_eval(
+            &db,
+            vec![cond("title", Operator::Contains, evil)],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
         assert!(run_eval(&db, vec![cond("tag", Operator::Is, evil)], DEFAULT_OPTIONS).is_empty());
-        assert!(run_eval(&db, vec![cond("anyField", Operator::Contains, evil)], DEFAULT_OPTIONS).is_empty());
-        assert!(run_eval(&db, vec![cond("fulltextContent", Operator::Contains, "\" OR \"\"=\"")], DEFAULT_OPTIONS).is_empty());
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("title') OR 1=1 --", Operator::Is, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("tag", Operator::IsBefore, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
-        assert!(compile_search(&db, &SearchDefinition { conditions: vec![cond("creator", Operator::IsBefore, "x")], options: DEFAULT_OPTIONS }, NOW_MS).is_err());
+        assert!(run_eval(
+            &db,
+            vec![cond("anyField", Operator::Contains, evil)],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(run_eval(
+            &db,
+            vec![cond("fulltextContent", Operator::Contains, "\" OR \"\"=\"")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("title') OR 1=1 --", Operator::Is, "x")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("tag", Operator::IsBefore, "x")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
+        assert!(compile_search(
+            &db,
+            &SearchDefinition {
+                conditions: vec![cond("creator", Operator::IsBefore, "x")],
+                options: DEFAULT_OPTIONS
+            },
+            NOW_MS
+        )
+        .is_err());
     }
 
     #[test]
@@ -1908,5 +2549,305 @@ mod tests {
         assert_eq!(names, vec!["Empty", "Zebras"]);
         assert_eq!(found[1].conditions.len(), 2);
     }
-}
 
+    include!("eval_parity_tests.rs");
+
+    fn ids(keys: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = keys.iter().map(|s| (*s).to_owned()).collect();
+        v.sort();
+        v
+    }
+
+    fn item_count(db: &dyn SqlBackend) -> Option<i64> {
+        db.query_rows("SELECT count(*) AS n FROM items", &[])
+            .unwrap()[0]
+            .get_i64("n")
+    }
+
+    /// `core/test/searches/search.test.ts` "hostile input": the parts the fixture test above does not reach.
+    #[test]
+    fn hostile_input_changes_nothing_and_bad_operators_or_fields_are_rejected() {
+        let db = build_search_fixture();
+        assert_eq!(item_count(&db), Some(11));
+
+        let evil = "'); DROP TABLE items; --";
+        for c in [
+            cond("title", Operator::Contains, evil),
+            cond("tag", Operator::Is, evil),
+            cond("anyField", Operator::Contains, evil),
+            cond("fulltextContent", Operator::Contains, "\" OR \"\"=\""),
+        ] {
+            assert!(
+                run_eval(&db, vec![c.clone()], DEFAULT_OPTIONS).is_empty(),
+                "{c:?}"
+            );
+        }
+        assert_eq!(
+            item_count(&db),
+            Some(11),
+            "no statement ran from a condition value"
+        );
+
+        // `year contains` is a text match on the year column, so a non-number matches nothing
+        // (it does not throw); the second condition of the pair is what makes it fail.
+        assert!(run_eval(
+            &db,
+            vec![cond("year", Operator::Contains, "x")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        let pair = SearchDefinition {
+            conditions: vec![
+                cond("year", Operator::Contains, "x"),
+                cond("tag", Operator::IsBefore, "x"),
+            ],
+            options: DEFAULT_OPTIONS,
+        };
+        assert!(compile_search(&db, &pair, NOW_MS).is_err());
+
+        // An operator or a field that is not on the lists is refused before any SQL is built.
+        let bad_operator = normalize_conditions(
+            &json!([{ "field": "title", "operator": "is; DROP", "value": "x" }]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bad_operator, CoreError::Http { status: 400, .. }),
+            "{bad_operator}"
+        );
+        let bad_field = normalize_conditions(
+            &json!([{ "field": "title') OR 1=1 --", "operator": "is", "value": "x" }]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bad_field, CoreError::Http { status: 400, .. }),
+            "{bad_field}"
+        );
+        assert_eq!(item_count(&db), Some(11));
+    }
+
+    /// `core/test/zotero-compat/search.test.ts`: collections (empty, unknown key with subcollections),
+    /// date-type item fields with date and text operators, base-mapped `publisher`, and non-ASCII terms.
+    #[test]
+    fn zotero_compat_search_collections_date_fields_base_fields_and_non_ascii() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let add = |key: &str, mut data: Value| {
+            data["key"] = json!(key);
+            if data.get("itemType").is_none() {
+                data["itemType"] = json!("journalArticle");
+            }
+            insert_item(&db, data, None, 0);
+        };
+        add(
+            "ZCREVIEW",
+            json!({ "title": "T1", "publicationTitle": "Review of Finance" }),
+        );
+        add(
+            "ZCREVUE1",
+            json!({ "title": "T2", "publicationTitle": "Revue de Séance" }),
+        );
+        add(
+            "ZCTAGGED",
+            json!({ "title": "T4", "tags": [{ "tag": "résumézdia" }] }),
+        );
+        add("ZCGREEK1", json!({ "title": "zdiaΘΕΜΑ" }));
+        add("ZCKANA01", json!({ "title": "zdiaがん" }));
+        add(
+            "ZCPAT001",
+            json!({ "itemType": "patent", "title": "P1", "filingDate": "2019-06-08" }),
+        );
+        add(
+            "ZCPAT002",
+            json!({ "itemType": "patent", "title": "P2", "filingDate": "2021-01-15" }),
+        );
+        add(
+            "ZCPAT003",
+            json!({ "itemType": "patent", "title": "P3", "filingDate": "Foo" }),
+        );
+        add("ZCBYTITL", json!({ "title": "a ztcyabc b" }));
+        add(
+            "ZCBYCREA",
+            json!({
+                "title": "T5",
+                "creators": [{ "creatorType": "author", "lastName": "ztcyabc", "firstName": "X" }]
+            }),
+        );
+        add(
+            "ZCBYOTHR",
+            json!({ "title": "T6", "abstractNote": "a ztcyabc b" }),
+        );
+        add("ZCINCOLL", json!({ "title": "In collection" }));
+        add("ZCINSUB1", json!({ "title": "In subcollection" }));
+        add("ZCLOOSE1", json!({ "title": "Not in a collection" }));
+        add(
+            "ZCAUDIO1",
+            json!({ "itemType": "audioRecording", "title": "A1", "label": "Some Label" }),
+        );
+        add(
+            "ZCBOOK01",
+            json!({ "itemType": "book", "title": "B1", "publisher": "Some Label" }),
+        );
+        db.execute(
+            "INSERT INTO collections(key, name) VALUES('COLLAAA1', 'Parent')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name, parent_key) VALUES('COLLAAA2', 'Child', 'COLLAAA1')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO collections(key, name) VALUES('COLLAAA3', 'Empty')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO collection_items VALUES('COLLAAA1', 'ZCINCOLL')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO collection_items VALUES('COLLAAA2', 'ZCINSUB1')",
+            &[],
+        )
+        .unwrap();
+        insert_attachment(&db, "ATTZC001", "ZCINCOLL", "text/html");
+        rebuild_search_index(&db).unwrap();
+
+        let run = |conds: Vec<SearchCondition>, opts: SearchOptions| run_eval(&db, conds, opts);
+        let recursive = SearchOptions {
+            search_subcollections: true,
+            ..DEFAULT_OPTIONS
+        };
+
+        // collections
+        assert_eq!(
+            run(
+                vec![cond("collection", Operator::Is, "COLLAAA1")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCINCOLL"])
+        );
+        let not_in = run(
+            vec![cond("collection", Operator::IsNot, "COLLAAA1")],
+            DEFAULT_OPTIONS,
+        );
+        assert!(!not_in.contains(&"ZCINCOLL".to_owned()));
+        assert!(not_in.contains(&"ZCLOOSE1".to_owned()));
+        assert!(not_in.contains(&"ZCINSUB1".to_owned()));
+        assert!(run(
+            vec![cond("collection", Operator::Is, "COLLAAA3")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+        assert_eq!(
+            run(
+                vec![cond("collection", Operator::Is, "COLLAAA1")],
+                recursive
+            ),
+            ids(&["ZCINCOLL", "ZCINSUB1"])
+        );
+        assert!(
+            run(
+                vec![cond("collection", Operator::Is, "NOSUCHKY")],
+                recursive
+            )
+            .is_empty(),
+            "an unknown collection matches nothing, also with subcollections"
+        );
+
+        // tag, `is` in a different case, snapshot attachment
+        assert_eq!(
+            run(
+                vec![cond("tag", Operator::Is, "résumézdia")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCTAGGED"])
+        );
+        assert_eq!(
+            run(
+                vec![cond("publicationTitle", Operator::Is, "review of finance")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCREVIEW"])
+        );
+        assert_eq!(
+            run(
+                vec![cond("attachmentFileType", Operator::Is, "snapshot")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCINCOLL"])
+        );
+
+        // a date-type item field compares as a date and still takes text operators
+        let before = run(
+            vec![cond("filingDate", Operator::IsBefore, "2020")],
+            DEFAULT_OPTIONS,
+        );
+        assert!(before.contains(&"ZCPAT001".to_owned()), "{before:?}");
+        assert!(!before.contains(&"ZCPAT002".to_owned()));
+        assert!(
+            !before.contains(&"ZCPAT003".to_owned()),
+            "an unreadable date is never before"
+        );
+        let contains = run(
+            vec![cond("filingDate", Operator::Contains, "2021")],
+            DEFAULT_OPTIONS,
+        );
+        assert!(contains.contains(&"ZCPAT002".to_owned()), "{contains:?}");
+        assert!(!contains.contains(&"ZCPAT001".to_owned()));
+
+        // title OR creator, and doesNotContain
+        let any_opts = SearchOptions {
+            match_mode: MatchMode::Any,
+            ..DEFAULT_OPTIONS
+        };
+        assert_eq!(
+            run(
+                vec![
+                    cond("title", Operator::Contains, "ztcyabc"),
+                    cond("creator", Operator::Contains, "ztcyabc")
+                ],
+                any_opts
+            ),
+            ids(&["ZCBYCREA", "ZCBYTITL"]),
+            "the abstract match (ZCBYOTHR) is not a title or creator match"
+        );
+        let without = run(
+            vec![cond("title", Operator::DoesNotContain, "ztcyabc")],
+            DEFAULT_OPTIONS,
+        );
+        assert!(without.contains(&"ZCLOOSE1".to_owned()));
+        assert!(!without.contains(&"ZCBYTITL".to_owned()));
+
+        // a base field searches every type that maps a field onto it (audioRecording.label -> publisher)
+        assert_eq!(
+            run(
+                vec![cond("publisher", Operator::Is, "Some Label")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCAUDIO1", "ZCBOOK01"])
+        );
+
+        // non-ASCII terms: the stored case matches, voiced and unvoiced kana differ
+        assert_eq!(
+            run(
+                vec![cond("title", Operator::Contains, "zdiaΘΕΜΑ")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCGREEK1"])
+        );
+        assert_eq!(
+            run(
+                vec![cond("title", Operator::Contains, "zdiaがん")],
+                DEFAULT_OPTIONS
+            ),
+            ids(&["ZCKANA01"])
+        );
+        assert!(run(
+            vec![cond("title", Operator::Contains, "zdiaかん")],
+            DEFAULT_OPTIONS
+        )
+        .is_empty());
+    }
+}

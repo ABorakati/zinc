@@ -682,3 +682,603 @@ pub fn complete_push(
 
     Ok(out)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+    use zn_db::db::libraries::{GroupInfo, assert_writable, upsert_group_library};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::files::storage::NativeFs;
+
+    use super::*;
+
+    const T1: &str = "2026-06-01T10:00:00Z";
+    const T2: &str = "2026-06-02T10:00:00Z";
+    const NOW: &str = "2026-06-10T00:00:00Z";
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// A throwaway Zotero data folder (with `storage/`) that also holds Zinc's own folders for the test.
+    struct Zdir(PathBuf);
+
+    impl Zdir {
+        fn new() -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("zn-build-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("storage")).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+
+        fn at(&self, rel: &str) -> String {
+            self.0.join(rel).to_string_lossy().into_owned()
+        }
+
+        /// Writes a file below the folder and returns its full path.
+        fn write(&self, rel: &str, bytes: &[u8]) -> String {
+            let file = self.0.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            file.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Zdir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn library() -> RusqliteBackend {
+        RusqliteBackend::open_library(":memory:").unwrap()
+    }
+
+    fn group(db: &dyn SqlBackend, group_id: i64, editable: bool) -> i64 {
+        upsert_group_library(
+            db,
+            &GroupInfo {
+                group_id,
+                name: format!("Group {group_id}"),
+                editable,
+                files_editable: editable,
+                version: 1,
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    fn count(db: &dyn SqlBackend, sql: &str) -> i64 {
+        db.query_rows(sql, &[]).unwrap()[0].get_i64("n").unwrap()
+    }
+
+    fn text(db: &dyn SqlBackend, sql: &str) -> Option<String> {
+        db.query_rows(sql, &[])
+            .unwrap()
+            .first()
+            .and_then(|r| r.at(0))
+            .and_then(SqlValue::as_str)
+            .map(str::to_owned)
+    }
+
+    fn insert_item(
+        db: &dyn SqlBackend,
+        key: &str,
+        item_type: &str,
+        parent: Option<&str>,
+        extra: Value,
+        deleted: bool,
+        library_id: i64,
+    ) {
+        let mut data = extra;
+        data["key"] = json!(key);
+        data["itemType"] = json!(item_type);
+        data["dateAdded"] = json!(T1);
+        data["dateModified"] = json!(T1);
+        let title = data["title"].as_str().unwrap_or("").to_owned();
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(item_type.to_owned()),
+                parent.map(|p| SqlValue::Text(p.to_owned())).unwrap_or(SqlValue::Null),
+                SqlValue::Text(title),
+                SqlValue::Text(data.to_string()),
+                SqlValue::Text(T1.to_owned()),
+                SqlValue::Text(T1.to_owned()),
+                SqlValue::Integer(i64::from(deleted)),
+                SqlValue::Integer(library_id),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn article(db: &dyn SqlBackend, key: &str, title: &str) {
+        insert_item(db, key, "journalArticle", None, json!({ "title": title }), false, 1);
+    }
+
+    fn insert_attachment(db: &dyn SqlBackend, key: &str, parent: &str, link_mode: &str, path: &str) {
+        insert_item(
+            db,
+            key,
+            "attachment",
+            Some(parent),
+            json!({ "linkMode": link_mode, "contentType": "application/pdf", "title": path_basename(path) }),
+            false,
+            1,
+        );
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, ?, 'application/pdf', ?)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(link_mode.to_owned()),
+                SqlValue::Text(path.to_owned()),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_collection(db: &dyn SqlBackend, key: &str, name: &str, parent: Option<&str>, library_id: i64) {
+        db.execute(
+            "INSERT INTO collections(key, name, parent_key, library_id) VALUES(?, ?, ?, ?)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(name.to_owned()),
+                parent.map(|p| SqlValue::Text(p.to_owned())).unwrap_or(SqlValue::Null),
+                SqlValue::Integer(library_id),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn set_base_row(db: &dyn SqlBackend, kind: &str, key: &str, dm: &str) {
+        db.execute(
+            "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
+            &[
+                SqlValue::Text(kind.to_owned()),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(dm.to_owned()),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn build(db: &dyn SqlBackend, z: &Zdir, library_id: i64) -> PushPlan {
+        build_push_with(
+            db,
+            &z.path(),
+            library_id,
+            Some(&NativeFs),
+            &FilesConfig::default(),
+            None,
+            NOW,
+        )
+        .unwrap()
+    }
+
+    fn write_of<'a>(plan: &'a PushPlan, key: &str, op: WriteOp) -> &'a ZoteroWrite {
+        plan.writes
+            .iter()
+            .find(|w| w.key == key && w.op == op)
+            .unwrap_or_else(|| panic!("no {op:?} write for {key} in {:?}", plan.writes))
+    }
+
+    fn position(plan: &PushPlan, key: &str) -> usize {
+        plan.writes.iter().position(|w| w.key == key).unwrap()
+    }
+
+    fn ok_result(key: &str, path: Option<String>) -> ZoteroWriteResult {
+        ZoteroWriteResult {
+            key: key.to_owned(),
+            ok: true,
+            error: None,
+            path,
+            changed: Some(true),
+            date_modified: None,
+        }
+    }
+
+    fn failed_result(key: &str, error: &str) -> ZoteroWriteResult {
+        ZoteroWriteResult {
+            key: key.to_owned(),
+            ok: false,
+            error: Some(error.to_owned()),
+            path: None,
+            changed: None,
+            date_modified: None,
+        }
+    }
+
+    #[test]
+    fn every_change_kind_becomes_a_write_in_dependency_order() {
+        let db = library();
+        let z = Zdir::new();
+        let inbox_pdf = z.write("inbox/paper.pdf", b"%PDF-1.4 imported");
+        let linked_pdf = z.write("linked/notes.pdf", b"%PDF-1.4 linked");
+
+        insert_collection(&db, "COLLTOP1", "Top", None, 1);
+        insert_collection(&db, "COLLSUB1", "Sub", Some("COLLTOP1"), 1);
+        article(&db, "PAPER001", "A paper");
+        db.execute("INSERT INTO item_tags(item_key, tag, type) VALUES('PAPER001', 'red', 0)", &[]).unwrap();
+        db.execute("INSERT INTO item_tags(item_key, tag, type) VALUES('PAPER001', 'auto', 1)", &[]).unwrap();
+        db.execute("INSERT INTO collection_items(collection_key, item_key) VALUES('COLLSUB1', 'PAPER001')", &[]).unwrap();
+        insert_item(&db, "NOTE0001", "note", Some("PAPER001"), json!({ "note": "<p>n</p>" }), false, 1);
+        insert_attachment(&db, "ATTIMP01", "PAPER001", "imported_file", &inbox_pdf);
+        insert_attachment(&db, "ATTLNK01", "PAPER001", "linked_file", &linked_pdf);
+        db.execute(
+            "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES('ANNO0001', 'ATTIMP01', '{\"id\":\"ANNO0001\",\"type\":\"highlight\",\"comment\":\"c\"}', ?)",
+            &[SqlValue::Text(T1.to_owned())],
+        )
+        .unwrap();
+        // trashed here, restored here, erased here (Zotero knows it), created and erased before any push
+        insert_item(&db, "TRASHED1", "journalArticle", None, json!({ "title": "Trashed" }), true, 1);
+        insert_item(&db, "RESTOR01", "journalArticle", None, json!({ "title": "Restored" }), true, 1);
+        db.execute("DELETE FROM sync_outbox WHERE key = 'RESTOR01'", &[]).unwrap();
+        db.execute("UPDATE items SET deleted = 0 WHERE key = 'RESTOR01'", &[]).unwrap();
+        set_base_row(&db, "item", "ERASED01", T1);
+        set_base_row(&db, "collection", "COLLGONE", T1);
+        for (kind, key) in [("item", "ERASED01"), ("collection", "COLLGONE"), ("item", "NEVER001")] {
+            db.execute(
+                "INSERT INTO sync_outbox(type, key, op, library_id) VALUES(?, ?, 'delete', 1)",
+                &[SqlValue::Text(kind.to_owned()), SqlValue::Text(key.to_owned())],
+            )
+            .unwrap();
+        }
+
+        let plan = build(&db, &z, 1);
+
+        // order: collections (parent first), items (parents before children), annotations, then erases
+        assert!(position(&plan, "COLLTOP1") < position(&plan, "COLLSUB1"));
+        assert!(position(&plan, "COLLSUB1") < position(&plan, "PAPER001"));
+        assert!(position(&plan, "PAPER001") < position(&plan, "NOTE0001"));
+        assert!(position(&plan, "PAPER001") < position(&plan, "ATTIMP01"));
+        assert!(position(&plan, "ATTIMP01") < position(&plan, "ANNO0001"));
+        assert!(position(&plan, "ANNO0001") < position(&plan, "ERASED01"));
+        assert!(position(&plan, "ERASED01") < position(&plan, "COLLGONE"));
+
+        // collections
+        let top = write_of(&plan, "COLLTOP1", WriteOp::Upsert);
+        assert_eq!(top.entity_type, EntityType::Collection);
+        assert_eq!(top.data.as_ref().unwrap()["name"], "Top");
+        assert_eq!(top.data.as_ref().unwrap()["parentCollection"], json!(false));
+        let sub = write_of(&plan, "COLLSUB1", WriteOp::Upsert);
+        assert_eq!(sub.data.as_ref().unwrap()["parentCollection"], "COLLTOP1");
+
+        // an item carries its tags (type only when not manual) and its collections, but no parent
+        let paper = write_of(&plan, "PAPER001", WriteOp::Upsert).data.clone().unwrap();
+        assert_eq!(paper["tags"], json!([{ "tag": "auto", "type": 1 }, { "tag": "red" }]));
+        assert_eq!(paper["collections"], json!(["COLLSUB1"]));
+        assert!(paper.get("parentItem").is_none());
+        assert_eq!(paper["key"], "PAPER001");
+        assert_eq!(paper["dateModified"], T1);
+        assert!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.is_none(), "never synced: no baseline");
+
+        // a child names its parent and leaves collections to the parent
+        let note = write_of(&plan, "NOTE0001", WriteOp::Upsert).data.clone().unwrap();
+        assert_eq!(note["parentItem"], "PAPER001");
+        assert!(note.get("collections").is_none());
+
+        // an imported file outside Zotero's storage is handed over; a linked file only gives its path
+        let imported = write_of(&plan, "ATTIMP01", WriteOp::Upsert);
+        let file = imported.file.as_ref().expect("the file travels with the write");
+        assert_eq!(file.path, inbox_pdf);
+        assert_eq!(file.filename, "paper.pdf");
+        assert_eq!(file.content_type, "application/pdf");
+        assert_eq!(imported.data.as_ref().unwrap()["filename"], "paper.pdf");
+        assert_eq!(plan.files.get("ATTIMP01"), Some(&inbox_pdf));
+        let linked = write_of(&plan, "ATTLNK01", WriteOp::Upsert);
+        assert!(linked.file.is_none());
+        assert_eq!(linked.data.as_ref().unwrap()["path"], linked_pdf);
+
+        // annotation names its attachment as parent
+        let anno = write_of(&plan, "ANNO0001", WriteOp::Upsert);
+        assert_eq!(anno.entity_type, EntityType::Annotation);
+        assert_eq!(anno.data.as_ref().unwrap()["parentItem"], "ATTIMP01");
+
+        // trash and restore travel as their own writes next to the upsert
+        assert_eq!(write_of(&plan, "TRASHED1", WriteOp::Upsert).data.as_ref().unwrap()["deleted"], 1);
+        write_of(&plan, "TRASHED1", WriteOp::Trash);
+        assert!(write_of(&plan, "RESTOR01", WriteOp::Upsert).data.as_ref().unwrap().get("deleted").is_none());
+        write_of(&plan, "RESTOR01", WriteOp::Restore);
+
+        // erases carry nothing but the key; an object Zotero never saw is dropped without a write
+        let erased = write_of(&plan, "ERASED01", WriteOp::Erase);
+        assert!(erased.data.is_none() && erased.file.is_none());
+        assert_eq!(write_of(&plan, "COLLGONE", WriteOp::Erase).entity_type, EntityType::Collection);
+        assert!(plan.writes.iter().all(|w| w.key != "NEVER001"));
+        assert_eq!(plan.dropped.len(), 1);
+        assert_eq!(plan.dropped[0].key, "NEVER001");
+        assert!(plan.base_remove.contains(&(EntityType::Item, "ERASED01".to_owned())));
+        assert!(plan.base_remove.contains(&(EntityType::Collection, "COLLGONE".to_owned())));
+
+        // what to remember about Zotero after the write: the item's own time, the push time for collections
+        assert_eq!(plan.base.get(&(EntityType::Item, "PAPER001".to_owned())).map(String::as_str), Some(T1));
+        assert_eq!(plan.base.get(&(EntityType::Collection, "COLLTOP1".to_owned())).map(String::as_str), Some(NOW));
+
+        // the queue is counted per object, not per change
+        assert_eq!(
+            pending_count(&db, 1).unwrap(),
+            plan.groups.len() as i64 + plan.dropped.len() as i64
+        );
+    }
+
+    #[test]
+    fn an_empty_queue_builds_nothing() {
+        let db = library();
+        let z = Zdir::new();
+        let plan = build(&db, &z, 1);
+        assert!(plan.writes.is_empty() && plan.groups.is_empty() && plan.dropped.is_empty());
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+        // completing an empty plan is fine and changes nothing
+        let done = complete_push(&db, &plan, &[], None).unwrap();
+        assert_eq!(done.done, 0);
+        assert!(done.failed.is_empty());
+    }
+
+    #[test]
+    fn an_object_created_and_erased_before_the_first_push_is_dropped_from_the_queue() {
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "FLEETING", "Gone again");
+        db.execute("DELETE FROM items WHERE key = 'FLEETING'", &[]).unwrap();
+        assert_eq!(pending_count(&db, 1).unwrap(), 1);
+
+        let plan = build(&db, &z, 1);
+        assert!(plan.writes.is_empty());
+        assert_eq!(plan.dropped.len(), 1);
+        complete_push(&db, &plan, &[], None).unwrap();
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn writes_carry_zotero_baseline_and_completion_moves_it_forward() {
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "PAPER001", "Synced before");
+        set_base_row(&db, "item", "PAPER001", T1);
+
+        let plan = build(&db, &z, 1);
+        assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T1));
+        db.execute("UPDATE items SET date_modified = ? WHERE key = 'PAPER001'", &[SqlValue::Text(T2.to_owned())]).unwrap();
+        // completion records the time the item had when the plan was built
+        complete_push(&db, &plan, &[ok_result("PAPER001", None)], None).unwrap();
+        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'PAPER001'").as_deref(), Some(T1));
+        assert_eq!(pending_count(&db, 1).unwrap(), 1, "the edit made after the plan stays queued");
+
+        let plan = build(&db, &z, 1);
+        assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T1));
+        assert_eq!(plan.base.get(&(EntityType::Item, "PAPER001".to_owned())).map(String::as_str), Some(T2));
+    }
+
+    #[test]
+    fn edits_made_while_a_push_is_in_flight_are_not_lost() {
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "PAPER001", "First");
+        let plan = build(&db, &z, 1);
+        // another edit arrives before the writer is done
+        db.execute("UPDATE items SET title = 'Second' WHERE key = 'PAPER001'", &[]).unwrap();
+        let done = complete_push(&db, &plan, &[ok_result("PAPER001", None)], None).unwrap();
+        assert_eq!(done.done, 1);
+        assert_eq!(pending_count(&db, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn completion_hands_files_over_and_removes_only_zinc_own_copies() {
+        let db = library();
+        let z = Zdir::new();
+        let own = z.at("own-storage");
+        let mine = z.write("own-storage/ATTIMP01/paper.pdf", b"%PDF mine");
+        let outside = z.write("inbox/keep.pdf", b"%PDF inbox");
+        article(&db, "PAPER001", "A paper");
+        insert_attachment(&db, "ATTIMP01", "PAPER001", "imported_file", &mine);
+        insert_attachment(&db, "ATTOUT01", "PAPER001", "imported_file", &outside);
+
+        let plan = build(&db, &z, 1);
+        assert_eq!(plan.files.len(), 2);
+
+        // Zotero's writer copies both files into its storage and reports where they went
+        let new_mine = z.write("storage/ATTIMP01/paper.pdf", b"%PDF mine");
+        let new_outside = z.write("storage/ATTOUT01/keep.pdf", b"%PDF inbox");
+        let results = vec![
+            ok_result("PAPER001", None),
+            ok_result("ATTIMP01", Some(new_mine.clone())),
+            ok_result("ATTOUT01", Some(new_outside.clone())),
+        ];
+        let done = complete_push(&db, &plan, &results, Some(own.as_str())).unwrap();
+        assert_eq!(done.done, 3);
+        assert!(done.failed.is_empty());
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+        assert_eq!(text(&db, "SELECT path FROM attachments WHERE item_key = 'ATTIMP01'"), Some(new_mine));
+        assert_eq!(text(&db, "SELECT path FROM attachments WHERE item_key = 'ATTOUT01'"), Some(new_outside));
+        assert!(!Path::new(&mine).exists(), "Zinc's own copy goes once Zotero has the file");
+        assert!(!Path::new(&own).join("ATTIMP01").exists(), "its emptied folder goes too");
+        assert!(Path::new(&outside).exists(), "a file outside Zinc's own folder is never removed");
+
+        // the attachments now sit in Zotero's storage: a later push carries no file
+        db.execute("UPDATE attachments SET content_type = 'application/pdf' WHERE item_key = 'ATTIMP01'", &[]).unwrap();
+        let later = build(&db, &z, 1);
+        assert!(later.files.is_empty());
+        assert!(write_of(&later, "ATTIMP01", WriteOp::Upsert).file.is_none());
+    }
+
+    #[test]
+    fn a_failed_push_keeps_zinc_own_file_copy() {
+        let db = library();
+        let z = Zdir::new();
+        let own = z.at("own-storage");
+        let mine = z.write("own-storage/ATTIMP01/paper.pdf", b"%PDF mine");
+        article(&db, "PAPER001", "A paper");
+        insert_attachment(&db, "ATTIMP01", "PAPER001", "imported_file", &mine);
+        let plan = build(&db, &z, 1);
+        let results = vec![ok_result("PAPER001", None), failed_result("ATTIMP01", "disk full")];
+        let done = complete_push(&db, &plan, &results, Some(own.as_str())).unwrap();
+        assert_eq!(done.failed.len(), 1);
+        assert!(Path::new(&mine).exists());
+        assert_eq!(text(&db, "SELECT path FROM attachments WHERE item_key = 'ATTIMP01'"), Some(mine));
+        assert_eq!(pending_count(&db, 1).unwrap(), 1, "the attachment is still queued");
+    }
+
+    #[test]
+    fn failed_writes_stay_queued_and_a_changed_zotero_object_is_recorded_as_a_conflict() {
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "GOODKEY1", "Good");
+        article(&db, "DISKFULL", "Disk full");
+        article(&db, "CHANGED1", "Changed in Zotero");
+        insert_collection(&db, "COLLCHG1", "Changed collection", None, 1);
+        set_base_row(&db, "item", "CHANGED1", T1);
+        set_base_row(&db, "collection", "COLLCHG1", T1);
+        let plan = build(&db, &z, 1);
+
+        let results = vec![
+            ok_result("GOODKEY1", None),
+            failed_result("DISKFULL", "constraint failed"),
+            failed_result("CHANGED1", &format!("{BASELINE_CHANGED} (CHANGED1); not overwritten")),
+            failed_result("COLLCHG1", &format!("{BASELINE_CHANGED} (COLLCHG1); not overwritten")),
+        ];
+        let done = complete_push(&db, &plan, &results, None).unwrap();
+        assert_eq!(done.done, 1);
+        assert_eq!(done.failed.len(), 3);
+        assert_eq!(done.failed[0].key, "DISKFULL");
+        assert_eq!(done.failed[0].error, "constraint failed");
+        assert_eq!(pending_count(&db, 1).unwrap(), 3, "only the written object leaves the queue");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox WHERE key = 'GOODKEY1'"), 0);
+
+        // only the two "changed in Zotero" refusals become conflicts, resolved in Zotero's favour
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 2);
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts WHERE key = 'CHANGED1'").as_deref(), Some("remote"));
+        assert_eq!(
+            text(&db, "SELECT json_extract(local, '$.title') FROM sync_conflicts WHERE key = 'CHANGED1'").as_deref(),
+            Some("Changed in Zotero")
+        );
+        assert!(
+            text(&db, "SELECT json_extract(remote, '$.note') FROM sync_conflicts WHERE key = 'CHANGED1'")
+                .unwrap()
+                .contains("Zotero changed this after the last sync")
+        );
+        assert_eq!(text(&db, "SELECT local FROM sync_conflicts WHERE key = 'COLLCHG1'"), None, "collections keep no local copy");
+        // the baseline of a refused write is not moved
+        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'CHANGED1'").as_deref(), Some(T1));
+    }
+
+    #[test]
+    fn a_failure_inside_completion_rolls_everything_back() {
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "GOODKEY1", "Good");
+        article(&db, "BOOMKEY1", "Boom");
+        let plan = build(&db, &z, 1);
+        db.execute_batch(
+            "CREATE TRIGGER boom BEFORE INSERT ON sync_base WHEN NEW.key = 'BOOMKEY1'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let results = vec![ok_result("GOODKEY1", None), ok_result("BOOMKEY1", None)];
+
+        let failed = complete_push(&db, &plan, &results, None);
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(pending_count(&db, 1).unwrap(), 2, "the first object's clean-up is undone too");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0, "triggers work again");
+
+        db.execute_batch("DROP TRIGGER boom").unwrap();
+        let done = complete_push(&db, &plan, &results, None).unwrap();
+        assert_eq!(done.done, 2);
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key IN ('GOODKEY1', 'BOOMKEY1')"), 2);
+    }
+
+    #[test]
+    fn groups_stay_apart_and_read_only_groups_are_never_pushed_to_zotero() {
+        let db = library();
+        let z = Zdir::new();
+        let read_only = group(&db, 5, false);
+        let editable = group(&db, 6, true);
+
+        article(&db, "MYITEM01", "Mine");
+        insert_item(&db, "ROITEM01", "journalArticle", None, json!({ "title": "Read-only group" }), false, read_only);
+        insert_collection(&db, "ROCOLL01", "Read-only collection", None, read_only);
+        insert_item(&db, "RWITEM01", "journalArticle", None, json!({ "title": "Editable group" }), false, editable);
+
+        assert_eq!(pending_count(&db, 1).unwrap(), 1);
+        assert_eq!(pending_count(&db, read_only).unwrap(), 2);
+        assert_eq!(pending_count(&db, editable).unwrap(), 1);
+        assert_eq!(read_groups(&db, 1).unwrap().len(), 1);
+        assert_eq!(read_groups(&db, read_only).unwrap().len(), 2);
+
+        // edits to a read-only group are refused where they are made...
+        assert!(assert_writable(&db, read_only).is_err());
+        assert!(assert_writable(&db, editable).is_ok());
+        assert!(assert_writable(&db, 1).is_ok());
+
+        // ...and nothing of any group goes into the local Zotero library
+        let plan = build(&db, &z, 1);
+        let keys: Vec<&str> = plan.writes.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, vec!["MYITEM01"]);
+        assert!(plan.dropped.is_empty());
+        complete_push(&db, &plan, &[ok_result("MYITEM01", None)], None).unwrap();
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+        assert_eq!(pending_count(&db, read_only).unwrap(), 2, "the group's queue is untouched");
+        assert_eq!(pending_count(&db, editable).unwrap(), 1);
+    }
+
+    #[test]
+    fn erasing_a_linked_attachment_writes_an_erase_and_never_touches_the_file() {
+        let db = library();
+        let z = Zdir::new();
+        let own = z.at("own-storage");
+        std::fs::create_dir_all(&own).unwrap();
+        let linked = z.write("linked/notes.pdf", b"%PDF-1.4 linked");
+        article(&db, "PAPER001", "A paper");
+        insert_attachment(&db, "ATTLNK01", "PAPER001", "linked_file", &linked);
+        set_base_row(&db, "item", "ATTLNK01", T1);
+        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        db.execute("DELETE FROM items WHERE key = 'ATTLNK01'", &[]).unwrap();
+
+        let plan = build(&db, &z, 1);
+        let erase = write_of(&plan, "ATTLNK01", WriteOp::Erase);
+        assert!(erase.data.is_none() && erase.file.is_none());
+        assert!(plan.files.is_empty());
+        complete_push(&db, &plan, &[ok_result("ATTLNK01", None)], Some(own.as_str())).unwrap();
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'ATTLNK01'"), 0);
+        assert_eq!(pending_count(&db, 1).unwrap(), 0);
+        assert!(Path::new(&linked).exists(), "the linked file stays where the user keeps it");
+    }
+
+    #[test]
+    fn is_inside_means_strictly_inside_after_resolving_the_path() {
+        let z = Zdir::new();
+        z.write("storage/KEY00001/a.pdf", b"a");
+        z.write("storage2/x.pdf", b"x");
+        z.write("outside.pdf", b"o");
+        let storage = z.at("storage");
+
+        assert!(is_inside(&z.at("storage/KEY00001/a.pdf"), &storage));
+        assert!(is_inside(&z.at("storage/not-made-yet/b.pdf"), &storage), "a file that does not exist yet is judged by its folder");
+        assert!(!is_inside(&storage, &storage), "the folder itself is not inside it");
+        assert!(!is_inside(&z.at("storage2/x.pdf"), &storage), "a sibling that shares the name prefix");
+        assert!(!is_inside(&z.at("outside.pdf"), &storage));
+        assert!(!is_inside(&z.at("storage/../outside.pdf"), &storage), "`..` is resolved");
+        assert!(!is_inside(&z.at("storage/../nothing-here.pdf"), &storage), "also when the file is missing");
+        assert!(is_inside(&z.at("storage/../storage/KEY00001/a.pdf"), &storage));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_inside_follows_links_out_of_the_folder() {
+        let z = Zdir::new();
+        z.write("elsewhere/f.pdf", b"f");
+        let storage = z.at("storage");
+        std::os::unix::fs::symlink(z.at("elsewhere"), z.at("storage/escape")).unwrap();
+        assert!(!is_inside(&z.at("storage/escape/f.pdf"), &storage));
+    }
+}

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -84,7 +84,7 @@ impl StyleCatalogEntry {
 ///    - `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 ///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 ///    - `<exe_dir>/vendor/` (Windows / portable bundle)
-/// 3. Workspace `core/node_modules/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
+/// 3. Vendored copy `gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     if let Ok(p) = env::var("ZN_CITEPROC_JS") {
@@ -114,7 +114,7 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
 
     if let Ok(cwd) = env::current_dir() {
         for ancestor in cwd.ancestors().take(6) {
-            let candidate = ancestor.join("core/node_modules/citeproc/citeproc_commonjs.js");
+            let candidate = ancestor.join("gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js");
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -122,7 +122,7 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
     }
 
     let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/node_modules/citeproc/citeproc_commonjs.js");
+        .join("../../assets/vendor/citeproc/citeproc_commonjs.js");
     if manifest_rel.is_file() {
         return Some(manifest_rel);
     }
@@ -217,6 +217,25 @@ pub fn user_styles_dir() -> PathBuf {
         }
     }
     app_config_dir().join("styles")
+}
+
+/// `<library folder>/styles`, where the connector and Word installed styles before the app kept its
+/// own folder. The app sets it when a library opens; the style lookup reads it as a user folder.
+#[cfg(not(target_arch = "wasm32"))]
+static LIBRARY_STYLES_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Name the `styles` folder inside the open library's folder (`None` for a library without one).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_library_styles_dir(dir: Option<PathBuf>) {
+    if let Ok(mut slot) = LIBRARY_STYLES_DIR.lock() {
+        *slot = dir;
+    }
+}
+
+/// The `styles` folder inside the open library's folder, if the app named one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn library_styles_dir() -> Option<PathBuf> {
+    LIBRARY_STYLES_DIR.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// Folder for first-use QuickJS bytecode caches (app cache area, never the library folder).
@@ -375,9 +394,11 @@ pub fn parse_zotero_styles_index(
     }
 
     parsed.sort_by(|(dep_a, a), (dep_b, b)| {
-        dep_a
-            .cmp(dep_b)
-            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+        dep_a.cmp(dep_b).then_with(|| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        })
     });
 
     Ok(parsed.into_iter().map(|(_, entry)| entry).collect())
@@ -412,7 +433,9 @@ fn cache_is_fresh(path: &Path) -> bool {
 /// When `force_refresh` is `false` and a fresh cache exists, no network request is made.
 /// If a network fetch fails while a stale cache is available on disk, falls back to the cache.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_or_load_repo_index(force_refresh: bool) -> std::result::Result<Vec<RepoStyleEntry>, String> {
+pub fn fetch_or_load_repo_index(
+    force_refresh: bool,
+) -> std::result::Result<Vec<RepoStyleEntry>, String> {
     let cache_path = styles_index_cache_path();
     let installed_ids = collect_installed_style_ids();
 
@@ -474,11 +497,17 @@ pub fn fetch_or_load_repo_index(
             let xml = bundled_style_xml(spec.file);
             RepoStyleEntry {
                 id: spec.id.to_owned(),
-                title: xml.and_then(extract_style_title).unwrap_or_else(|| spec.id.to_owned()),
+                title: xml
+                    .and_then(extract_style_title)
+                    .unwrap_or_else(|| spec.id.to_owned()),
                 format: xml
                     .and_then(extract_style_category_explicit)
                     .unwrap_or_else(|| spec.category.to_owned()),
-                fields: spec.keywords.split_whitespace().map(str::to_owned).collect(),
+                fields: spec
+                    .keywords
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
                 updated: None,
                 installed: true,
             }
@@ -620,9 +649,122 @@ pub fn install_csl_xml_to_dir(
     Err("Installing custom CSL styles to disk is not supported in WebAssembly".to_owned())
 }
 
+/// How long a downloaded `.csl` file is kept in memory for the style preview and a following
+/// install. Past this, the next request downloads it again.
+#[cfg(not(target_arch = "wasm32"))]
+const REPO_STYLE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Most downloaded `.csl` files kept in memory at once.
+#[cfg(not(target_arch = "wasm32"))]
+const REPO_STYLE_CACHE_MAX: usize = 24;
+
+/// `(lowercase style id, when it was downloaded, CSL XML)`, oldest first.
+#[cfg(not(target_arch = "wasm32"))]
+static REPO_STYLE_CACHE: std::sync::Mutex<Vec<(String, std::time::Instant, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_repo_style_xml(key: &str) -> Option<String> {
+    let cache = REPO_STYLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .iter()
+        .find(|(id, at, _)| id == key && at.elapsed() < REPO_STYLE_CACHE_TTL)
+        .map(|(_, _, xml)| xml.clone())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_repo_style_xml(key: String, xml: &str) {
+    let mut cache = REPO_STYLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(id, at, _)| *id != key && at.elapsed() < REPO_STYLE_CACHE_TTL);
+    if cache.len() >= REPO_STYLE_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push((key, std::time::Instant::now(), xml.to_owned()));
+}
+
+/// The CSL XML of repository style `id`: from the in-memory cache when it was downloaded a
+/// moment ago (by a preview), else downloaded from zotero.org and cached.
+#[cfg(not(target_arch = "wasm32"))]
+fn repo_style_xml(agent: &ureq::Agent, id: &str) -> std::result::Result<String, String> {
+    let key = id.to_ascii_lowercase();
+    if let Some(xml) = cached_repo_style_xml(&key) {
+        return Ok(xml);
+    }
+    let url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{id}");
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("Could not download style '{id}' from zotero.org: {e}"))?;
+    let xml = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed to read style '{id}' response: {e}"))?;
+    validate_csl_xml(&xml)?;
+    store_repo_style_xml(key, &xml);
+    Ok(xml)
+}
+
+/// CSL XML that can format a citation, for previewing repository style `id` without installing
+/// it. `fetch` gets the CSL of a style id (the real one downloads it, see
+/// [`fetch_repo_style_for_preview`]).
+///
+/// An independent style gives its own XML. A dependent style whose parent is installed or
+/// bundled also gives its own XML (the engines find the parent). When the parent is neither,
+/// the parent's XML is fetched too and returned instead, as installing would do.
+pub fn resolve_repo_preview_xml(
+    id: &str,
+    fetch: &dyn Fn(&str) -> std::result::Result<String, String>,
+) -> std::result::Result<String, String> {
+    let trimmed = id.trim().strip_suffix(".csl").unwrap_or(id.trim());
+    if !is_valid_repo_style_id(trimmed) {
+        return Err(format!("Invalid citation style identifier: '{id}'"));
+    }
+    let xml = fetch(trimmed)?;
+    validate_csl_xml(&xml)?;
+    if xml.contains("<citation") {
+        return Ok(xml);
+    }
+    let Some(parent_id) = extract_independent_parent(&xml) else {
+        return Ok(xml);
+    };
+    if parent_id == sanitize_style_slug(trimmed) {
+        return Ok(xml);
+    }
+    if crate::resolve_style_xml(&parent_id).is_some() {
+        return Ok(xml);
+    }
+    let parent_xml = fetch(&parent_id).map_err(|e| {
+        format!("Could not download the style '{parent_id}' that '{trimmed}' is based on: {e}")
+    })?;
+    validate_csl_xml(&parent_xml)?;
+    Ok(parent_xml)
+}
+
+/// Download repository style `id` (and its parent when it has one that is not installed) and
+/// return CSL XML that formats a citation, without installing anything. The download stays in
+/// memory for a few minutes, so Install & Use right after reuses it. Blocking.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_repo_style_for_preview(id: &str) -> std::result::Result<String, String> {
+    let agent = build_http_agent();
+    resolve_repo_preview_xml(id, &|sid| repo_style_xml(&agent, sid))
+}
+
+/// On `wasm32`, remote CSL style downloads are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_repo_style_for_preview(id: &str) -> std::result::Result<String, String> {
+    let trimmed = id.trim().strip_suffix(".csl").unwrap_or(id.trim());
+    if !is_valid_repo_style_id(trimmed) {
+        return Err(format!("Invalid citation style identifier: '{id}'"));
+    }
+    Err(format!(
+        "Downloading remote CSL style '{trimmed}' is not supported in WebAssembly; using bundled styles only"
+    ))
+}
+
 /// Download a `.csl` style from `https://www.zotero.org/styles/{id}`, validate its XML,
 /// install it into `user_styles_dir()/{id}.csl`, and return its `StyleCatalogEntry`.
 ///
+/// A copy downloaded a moment ago by [`fetch_repo_style_for_preview`] is reused.
 /// For dependent journal styles (those linking to an `independent-parent`), also downloads
 /// and installs the independent parent style so citations can be formatted immediately.
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,16 +776,7 @@ pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCat
 
     let target_dir = user_styles_dir();
     let agent = build_http_agent();
-    let url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{trimmed}");
-
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("Could not download style '{trimmed}' from zotero.org: {e}"))?;
-    let xml = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed to read style '{trimmed}' response: {e}"))?;
+    let xml = repo_style_xml(&agent, trimmed)?;
 
     let entry = install_csl_xml_to_dir(trimmed, &xml, &target_dir)?;
 
@@ -654,11 +787,8 @@ pub fn download_and_install_repo_style(id: &str) -> std::result::Result<StyleCat
             && parent_slug != entry.id
             && !target_dir.join(format!("{parent_slug}.csl")).is_file()
         {
-            let parent_url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{parent_slug}");
-            if let Ok(mut parent_resp) = agent.get(&parent_url).call() {
-                if let Ok(parent_xml) = parent_resp.body_mut().read_to_string() {
-                    let _ = install_csl_xml_to_dir(&parent_slug, &parent_xml, &target_dir);
-                }
+            if let Ok(parent_xml) = repo_style_xml(&agent, &parent_slug) {
+                let _ = install_csl_xml_to_dir(&parent_slug, &parent_xml, &target_dir);
             }
         }
     }
@@ -753,12 +883,8 @@ pub fn install_csl_from_file_to_dir(
 
     let dest = target_dir.join(format!("{slug}.csl"));
     if !same_file(path, &dest) {
-        fs::write(&dest, &xml).map_err(|e| {
-            format!(
-                "Failed to write CSL style to '{}': {e}",
-                dest.display()
-            )
-        })?;
+        fs::write(&dest, &xml)
+            .map_err(|e| format!("Failed to write CSL style to '{}': {e}", dest.display()))?;
     }
 
     Ok(StyleCatalogEntry {
@@ -802,7 +928,9 @@ fn sanitize_style_slug(raw: &str) -> String {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             prev_dash = false;
-        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.') && !prev_dash && !out.is_empty()
+        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.')
+            && !prev_dash
+            && !out.is_empty()
         {
             out.push('-');
             prev_dash = true;
@@ -864,45 +992,119 @@ pub(crate) struct StyleRegistry {
 /// Every bundled file, keyed by its official style id (the file name without `.csl`). This
 /// includes the independent parents that bundled dependent styles point to.
 const BUNDLED_STYLES: &[(&str, &str)] = &[
-    ("american-anthropological-association", include_str!("../styles/american-anthropological-association.csl")),
-    ("american-chemical-society", include_str!("../styles/american-chemical-society.csl")),
-    ("american-institute-of-physics", include_str!("../styles/american-institute-of-physics.csl")),
-    ("american-mathematical-society-numeric", include_str!("../styles/american-mathematical-society-numeric.csl")),
-    ("american-medical-association", include_str!("../styles/american-medical-association.csl")),
-    ("american-political-science-association", include_str!("../styles/american-political-science-association.csl")),
-    ("american-sociological-association", include_str!("../styles/american-sociological-association.csl")),
+    (
+        "american-anthropological-association",
+        include_str!("../styles/american-anthropological-association.csl"),
+    ),
+    (
+        "american-chemical-society",
+        include_str!("../styles/american-chemical-society.csl"),
+    ),
+    (
+        "american-institute-of-physics",
+        include_str!("../styles/american-institute-of-physics.csl"),
+    ),
+    (
+        "american-mathematical-society-numeric",
+        include_str!("../styles/american-mathematical-society-numeric.csl"),
+    ),
+    (
+        "american-medical-association",
+        include_str!("../styles/american-medical-association.csl"),
+    ),
+    (
+        "american-political-science-association",
+        include_str!("../styles/american-political-science-association.csl"),
+    ),
+    (
+        "american-sociological-association",
+        include_str!("../styles/american-sociological-association.csl"),
+    ),
     ("apa", include_str!("../styles/apa.csl")),
-    ("associacao-brasileira-de-normas-tecnicas", include_str!("../styles/associacao-brasileira-de-normas-tecnicas.csl")),
-    ("bluebook-law-review", include_str!("../styles/bluebook-law-review.csl")),
+    (
+        "associacao-brasileira-de-normas-tecnicas",
+        include_str!("../styles/associacao-brasileira-de-normas-tecnicas.csl"),
+    ),
+    (
+        "bluebook-law-review",
+        include_str!("../styles/bluebook-law-review.csl"),
+    ),
     ("bmj", include_str!("../styles/bmj.csl")),
     ("cell", include_str!("../styles/cell.csl")),
-    ("chicago-author-date", include_str!("../styles/chicago-author-date.csl")),
-    ("chicago-notes-bibliography", include_str!("../styles/chicago-notes-bibliography.csl")),
-    ("chicago-notes-bibliography-subsequent-author-title-17th-edition", include_str!("../styles/chicago-notes-bibliography-subsequent-author-title-17th-edition.csl")),
-    ("chicago-shortened-notes-bibliography", include_str!("../styles/chicago-shortened-notes-bibliography.csl")),
-    ("china-national-standard-gb-t-7714-2015-numeric", include_str!("../styles/china-national-standard-gb-t-7714-2015-numeric.csl")),
+    (
+        "chicago-author-date",
+        include_str!("../styles/chicago-author-date.csl"),
+    ),
+    (
+        "chicago-notes-bibliography",
+        include_str!("../styles/chicago-notes-bibliography.csl"),
+    ),
+    (
+        "chicago-notes-bibliography-subsequent-author-title-17th-edition",
+        include_str!(
+            "../styles/chicago-notes-bibliography-subsequent-author-title-17th-edition.csl"
+        ),
+    ),
+    (
+        "chicago-shortened-notes-bibliography",
+        include_str!("../styles/chicago-shortened-notes-bibliography.csl"),
+    ),
+    (
+        "china-national-standard-gb-t-7714-2015-numeric",
+        include_str!("../styles/china-national-standard-gb-t-7714-2015-numeric.csl"),
+    ),
     ("din-1505-2", include_str!("../styles/din-1505-2.csl")),
-    ("elsevier-harvard", include_str!("../styles/elsevier-harvard.csl")),
-    ("elsevier-vancouver", include_str!("../styles/elsevier-vancouver.csl")),
+    (
+        "elsevier-harvard",
+        include_str!("../styles/elsevier-harvard.csl"),
+    ),
+    (
+        "elsevier-vancouver",
+        include_str!("../styles/elsevier-vancouver.csl"),
+    ),
     ("frontiers", include_str!("../styles/frontiers.csl")),
-    ("harvard-cite-them-right", include_str!("../styles/harvard-cite-them-right.csl")),
+    (
+        "harvard-cite-them-right",
+        include_str!("../styles/harvard-cite-them-right.csl"),
+    ),
     ("ieee", include_str!("../styles/ieee.csl")),
     ("jama", include_str!("../styles/jama.csl")),
     ("mhra-notes", include_str!("../styles/mhra-notes.csl")),
-    ("modern-language-association", include_str!("../styles/modern-language-association.csl")),
-    ("multidisciplinary-digital-publishing-institute", include_str!("../styles/multidisciplinary-digital-publishing-institute.csl")),
+    (
+        "modern-language-association",
+        include_str!("../styles/modern-language-association.csl"),
+    ),
+    (
+        "multidisciplinary-digital-publishing-institute",
+        include_str!("../styles/multidisciplinary-digital-publishing-institute.csl"),
+    ),
     ("nature", include_str!("../styles/nature.csl")),
-    ("nlm-citation-sequence", include_str!("../styles/nlm-citation-sequence.csl")),
+    (
+        "nlm-citation-sequence",
+        include_str!("../styles/nlm-citation-sequence.csl"),
+    ),
     ("oscola", include_str!("../styles/oscola.csl")),
     ("plos", include_str!("../styles/plos.csl")),
     ("plos-one", include_str!("../styles/plos-one.csl")),
     ("pnas", include_str!("../styles/pnas.csl")),
-    ("royal-society-of-chemistry", include_str!("../styles/royal-society-of-chemistry.csl")),
+    (
+        "royal-society-of-chemistry",
+        include_str!("../styles/royal-society-of-chemistry.csl"),
+    ),
     ("science", include_str!("../styles/science.csl")),
-    ("springer-basic-author-date", include_str!("../styles/springer-basic-author-date.csl")),
+    (
+        "springer-basic-author-date",
+        include_str!("../styles/springer-basic-author-date.csl"),
+    ),
     ("the-lancet", include_str!("../styles/the-lancet.csl")),
-    ("the-new-england-journal-of-medicine", include_str!("../styles/the-new-england-journal-of-medicine.csl")),
-    ("turabian-notes-bibliography", include_str!("../styles/turabian-notes-bibliography.csl")),
+    (
+        "the-new-england-journal-of-medicine",
+        include_str!("../styles/the-new-england-journal-of-medicine.csl"),
+    ),
+    (
+        "turabian-notes-bibliography",
+        include_str!("../styles/turabian-notes-bibliography.csl"),
+    ),
 ];
 
 /// The official XML of a bundled style, by its official id.
@@ -930,14 +1132,39 @@ const fn spec(
     category: &'static str,
     keywords: &'static str,
 ) -> BuiltinStyleSpec {
-    BuiltinStyleSpec { id, file, category, keywords }
+    BuiltinStyleSpec {
+        id,
+        file,
+        category,
+        keywords,
+    }
 }
 
 const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
-    spec("apa", "apa", "author-date", "apa apa7 psychology social science"),
-    spec("vancouver", "nlm-citation-sequence", "numeric", "vancouver nlm icmje biomedical medicine"),
-    spec("ieee", "ieee", "numeric", "ieee engineering computer science bracket"),
-    spec("chicago-author-date", "chicago-author-date", "author-date", "chicago cmos author-date"),
+    spec(
+        "apa",
+        "apa",
+        "author-date",
+        "apa apa7 psychology social science",
+    ),
+    spec(
+        "vancouver",
+        "nlm-citation-sequence",
+        "numeric",
+        "vancouver nlm icmje biomedical medicine",
+    ),
+    spec(
+        "ieee",
+        "ieee",
+        "numeric",
+        "ieee engineering computer science bracket",
+    ),
+    spec(
+        "chicago-author-date",
+        "chicago-author-date",
+        "author-date",
+        "chicago cmos author-date",
+    ),
     spec(
         "chicago-note-bibliography",
         "chicago-shortened-notes-bibliography",
@@ -950,10 +1177,25 @@ const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
         "note",
         "chicago cmos notes full note bibliography footnote humanities history",
     ),
-    spec("nature", "nature", "numeric", "nature springer science superscript"),
+    spec(
+        "nature",
+        "nature",
+        "numeric",
+        "nature springer science superscript",
+    ),
     spec("science", "science", "numeric", "science aaas"),
-    spec("the-lancet", "the-lancet", "numeric", "lancet medicine clinical superscript"),
-    spec("bmj", "bmj", "numeric", "bmj british medical journal medicine superscript"),
+    spec(
+        "the-lancet",
+        "the-lancet",
+        "numeric",
+        "lancet medicine clinical superscript",
+    ),
+    spec(
+        "bmj",
+        "bmj",
+        "numeric",
+        "bmj british medical journal medicine superscript",
+    ),
     spec(
         "new-england-journal-of-medicine",
         "the-new-england-journal-of-medicine",
@@ -961,24 +1203,84 @@ const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
         "nejm new england journal medicine superscript",
     ),
     spec("jama", "jama", "numeric", "jama ama medicine superscript"),
-    spec("cell", "cell", "author-date", "cell press biology life sciences"),
-    spec("plos-one", "plos-one", "numeric", "plos public library of science open access bracket"),
-    spec("mla", "modern-language-association", "author-date", "mla mla9 literature humanities"),
-    spec("harvard-cite-them-right", "harvard-cite-them-right", "author-date", "harvard cite them right uk"),
-    spec("springer-basic-author-date", "springer-basic-author-date", "author-date", "springer basic author-date"),
-    spec("elsevier-vancouver", "elsevier-vancouver", "numeric", "elsevier vancouver numeric bracket"),
-    spec("elsevier-harvard", "elsevier-harvard", "author-date", "elsevier harvard author-date"),
-    spec("american-chemical-society", "american-chemical-society", "numeric", "acs chemistry superscript"),
-    spec("american-institute-of-physics", "american-institute-of-physics", "numeric", "aip physics superscript"),
+    spec(
+        "cell",
+        "cell",
+        "author-date",
+        "cell press biology life sciences",
+    ),
+    spec(
+        "plos-one",
+        "plos-one",
+        "numeric",
+        "plos public library of science open access bracket",
+    ),
+    spec(
+        "mla",
+        "modern-language-association",
+        "author-date",
+        "mla mla9 literature humanities",
+    ),
+    spec(
+        "harvard-cite-them-right",
+        "harvard-cite-them-right",
+        "author-date",
+        "harvard cite them right uk",
+    ),
+    spec(
+        "springer-basic-author-date",
+        "springer-basic-author-date",
+        "author-date",
+        "springer basic author-date",
+    ),
+    spec(
+        "elsevier-vancouver",
+        "elsevier-vancouver",
+        "numeric",
+        "elsevier vancouver numeric bracket",
+    ),
+    spec(
+        "elsevier-harvard",
+        "elsevier-harvard",
+        "author-date",
+        "elsevier harvard author-date",
+    ),
+    spec(
+        "american-chemical-society",
+        "american-chemical-society",
+        "numeric",
+        "acs chemistry superscript",
+    ),
+    spec(
+        "american-institute-of-physics",
+        "american-institute-of-physics",
+        "numeric",
+        "aip physics superscript",
+    ),
     spec(
         "american-mathematical-society",
         "american-mathematical-society-numeric",
         "numeric",
         "ams mathematics math bracket",
     ),
-    spec("royal-society-of-chemistry", "royal-society-of-chemistry", "numeric", "royal society rsc chemistry superscript"),
-    spec("oscola", "oscola", "note", "oscola oxford law legal footnote"),
-    spec("bluebook-law-review", "bluebook-law-review", "note", "bluebook law legal footnote us"),
+    spec(
+        "royal-society-of-chemistry",
+        "royal-society-of-chemistry",
+        "numeric",
+        "royal society rsc chemistry superscript",
+    ),
+    spec(
+        "oscola",
+        "oscola",
+        "note",
+        "oscola oxford law legal footnote",
+    ),
+    spec(
+        "bluebook-law-review",
+        "bluebook-law-review",
+        "note",
+        "bluebook law legal footnote us",
+    ),
     spec(
         "modern-humanities-research-association",
         "mhra-notes",
@@ -992,9 +1294,24 @@ const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
         "turabian chicago note footnote bibliography",
     ),
     spec("pnas", "pnas", "numeric", "pnas science multidisciplinary"),
-    spec("frontiers", "frontiers", "author-date", "frontiers open access neuroscience biology"),
-    spec("mdpi", "multidisciplinary-digital-publishing-institute", "numeric", "mdpi open access bracket"),
-    spec("american-sociological-association", "american-sociological-association", "author-date", "asa sociology social science"),
+    spec(
+        "frontiers",
+        "frontiers",
+        "author-date",
+        "frontiers open access neuroscience biology",
+    ),
+    spec(
+        "mdpi",
+        "multidisciplinary-digital-publishing-institute",
+        "numeric",
+        "mdpi open access bracket",
+    ),
+    spec(
+        "american-sociological-association",
+        "american-sociological-association",
+        "author-date",
+        "asa sociology social science",
+    ),
     spec(
         "american-political-science-association",
         "american-political-science-association",
@@ -1007,7 +1324,12 @@ const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
         "author-date",
         "aaa anthropology social science",
     ),
-    spec("din-1505-2", "din-1505-2", "author-date", "din 1505 german deutschland standard"),
+    spec(
+        "din-1505-2",
+        "din-1505-2",
+        "author-date",
+        "din 1505 german deutschland standard",
+    ),
     spec(
         "associacao-brasileira-de-normas-tecnicas",
         "associacao-brasileira-de-normas-tecnicas",
@@ -1020,7 +1342,12 @@ const BUILTIN_CATALOG: &[BuiltinStyleSpec] = &[
         "numeric",
         "gb/t 7714 gbt7714 china chinese standard bracket",
     ),
-    spec("american-medical-association", "american-medical-association", "numeric", "ama medicine clinical superscript"),
+    spec(
+        "american-medical-association",
+        "american-medical-association",
+        "numeric",
+        "ama medicine clinical superscript",
+    ),
 ];
 
 impl StyleRegistry {
@@ -1047,7 +1374,11 @@ impl StyleRegistry {
         //    their bundled parent in `resolve_style`.
         for spec in BUILTIN_CATALOG {
             let Some(xml) = bundled_style_xml(spec.file) else {
-                debug_assert!(false, "built-in style '{}' has no bundled file '{}'", spec.id, spec.file);
+                debug_assert!(
+                    false,
+                    "built-in style '{}' has no bundled file '{}'",
+                    spec.id, spec.file
+                );
                 continue;
             };
             styles.insert(
@@ -1171,13 +1502,22 @@ impl StyleRegistry {
     ) -> Result<(String, String)> {
         let (xml, declared) = self.resolve_style_depth(style_id, 0)?;
         let lang = declared
-            .or_else(|| requested.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned))
+            .or_else(|| {
+                requested
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "en-US".to_owned());
         Ok((xml, lang))
     }
 
     /// `(style_xml, declared default locale)`.
-    fn resolve_style_depth(&self, style_id: &str, depth: usize) -> Result<(String, Option<String>)> {
+    fn resolve_style_depth(
+        &self,
+        style_id: &str,
+        depth: usize,
+    ) -> Result<(String, Option<String>)> {
         if depth > 3 {
             bail!("CSL style '{style_id}' has too many independent-parent indirections");
         }
@@ -1189,7 +1529,8 @@ impl StyleRegistry {
             let loc = extract_default_locale(trimmed);
             if !trimmed.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(trimmed) {
-                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    if let Ok((parent_xml, parent_loc)) =
+                        self.resolve_style_depth(&parent, depth + 1)
                     {
                         return Ok((parent_xml, loc.or(parent_loc)));
                     }
@@ -1214,7 +1555,8 @@ impl StyleRegistry {
             };
             match parent {
                 Some(parent) => {
-                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    if let Ok((parent_xml, parent_loc)) =
+                        self.resolve_style_depth(&parent, depth + 1)
                     {
                         return Ok((parent_xml, loc.or(parent_loc)));
                     }
@@ -1229,7 +1571,8 @@ impl StyleRegistry {
         if let Some(rec) = self.styles.get(&normalized) {
             if !rec.xml.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(&rec.xml) {
-                    if let Ok((parent_xml, parent_loc)) = self.resolve_style_depth(&parent, depth + 1)
+                    if let Ok((parent_xml, parent_loc)) =
+                        self.resolve_style_depth(&parent, depth + 1)
                     {
                         return Ok((parent_xml, extract_default_locale(&rec.xml).or(parent_loc)));
                     }
@@ -1331,10 +1674,10 @@ impl StyleRegistry {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_dynamic_user_style(normalized_id: &str) -> Option<String> {
-    let candidate = user_styles_dir().join(format!("{normalized_id}.csl"));
-    if !candidate.is_file() {
-        return None;
-    }
+    let file = format!("{normalized_id}.csl");
+    let candidate = std::iter::once(user_styles_dir().join(&file))
+        .chain(library_styles_dir().map(|d| d.join(&file)))
+        .find(|p| p.is_file())?;
     let xml = fs::read_to_string(&candidate).ok()?;
     xml.contains("<style").then_some(xml)
 }
@@ -1442,6 +1785,9 @@ fn candidate_style_dirs() -> Vec<(PathBuf, bool)> {
         push_unique(base.join("zinc/styles"), true);
         push_unique(base.join("zotero-next-gpui/styles"), true);
     }
+    if let Some(library_dir) = library_styles_dir() {
+        push_unique(library_dir, true);
+    }
     push_unique(user_styles_dir(), true);
 
     dirs
@@ -1486,7 +1832,8 @@ fn load_styles_and_locales_from_dir(
                     // through the user-folder lookup and follows it to the parent.
                     let is_dependent =
                         !xml.contains("<citation") && extract_independent_parent(&xml).is_some();
-                    if is_dependent && styles.get(&id).is_some_and(|e| e.xml.contains("<citation")) {
+                    if is_dependent && styles.get(&id).is_some_and(|e| e.xml.contains("<citation"))
+                    {
                         continue;
                     }
                     let title = extract_style_title(&xml).unwrap_or_else(|| stem.to_owned());
@@ -1718,12 +2065,16 @@ mod tests {
             );
             // Independent styles list their authors (dependent ones only link to their parent).
             assert!(
-                !raw.contains("<citation") || raw.contains("<author>") || raw.contains("<contributor>"),
+                !raw.contains("<citation")
+                    || raw.contains("<author>")
+                    || raw.contains("<contributor>"),
                 "'{}' lost its authors",
                 spec.id
             );
 
-            let (xml, locale) = reg.resolve_style(spec.id).unwrap_or_else(|e| panic!("'{}': {e:#}", spec.id));
+            let (xml, locale) = reg
+                .resolve_style(spec.id)
+                .unwrap_or_else(|e| panic!("'{}': {e:#}", spec.id));
             assert!(xml.contains("<citation"), "'{}' has no <citation>", spec.id);
             assert!(
                 xml.contains("<bibliography") || NO_BIBLIOGRAPHY.contains(&spec.id),
@@ -1732,13 +2083,22 @@ mod tests {
             );
             assert!(!locale.is_empty());
             let entry = reg.styles.get(spec.id).expect("catalogue entry");
-            assert!(!entry.title.is_empty() && entry.title != spec.id, "'{}' has no title", spec.id);
-            assert!(matches!(entry.category.as_str(), "author-date" | "numeric" | "note"));
+            assert!(
+                !entry.title.is_empty() && entry.title != spec.id,
+                "'{}' has no title",
+                spec.id
+            );
+            assert!(matches!(
+                entry.category.as_str(),
+                "author-date" | "numeric" | "note"
+            ));
         }
         // Every bundled file is used by the catalogue or is the parent of a bundled dependent.
         for (file, xml) in BUNDLED_STYLES {
             let used = BUILTIN_CATALOG.iter().any(|s| s.file == *file)
-                || BUNDLED_STYLES.iter().any(|(_, x)| extract_independent_parent(x).as_deref() == Some(*file));
+                || BUNDLED_STYLES
+                    .iter()
+                    .any(|(_, x)| extract_independent_parent(x).as_deref() == Some(*file));
             assert!(used, "bundled file '{file}' is not used");
             assert!(xml.contains("<style"), "'{file}' is not a CSL style");
         }
@@ -1760,14 +2120,19 @@ mod tests {
             assert!(xml.contains("position=\"ibid"), "'{id}' has no ibid rule");
         }
         let (full, _) = reg.resolve_style("chicago-notes-bibliography").unwrap();
-        assert!(full.contains("position=\"subsequent\""), "full notes shorten later notes");
+        assert!(
+            full.contains("position=\"subsequent\""),
+            "full notes shorten later notes"
+        );
     }
 
     #[test]
     fn dependent_and_renamed_styles_resolve_to_their_official_parent() {
         let reg = StyleRegistry::bundled_only();
         let id_of = |style: &str| {
-            let (xml, _) = reg.resolve_style(style).unwrap_or_else(|e| panic!("'{style}': {e:#}"));
+            let (xml, _) = reg
+                .resolve_style(style)
+                .unwrap_or_else(|e| panic!("'{style}': {e:#}"));
             extract_style_id(&xml).unwrap_or_default()
         };
         assert!(id_of("jama").ends_with("/american-medical-association"));
@@ -1775,8 +2140,11 @@ mod tests {
         assert!(id_of("turabian-fullnote-bibliography")
             .ends_with("/chicago-notes-bibliography-subsequent-author-title-17th-edition"));
         // Official (renamed) ids and old aliases reach the same files.
-        assert!(id_of("chicago-shortened-notes-bibliography").ends_with("/chicago-shortened-notes-bibliography"));
-        assert!(id_of("chicago-note-bibliography").ends_with("/chicago-shortened-notes-bibliography"));
+        assert!(id_of("chicago-shortened-notes-bibliography")
+            .ends_with("/chicago-shortened-notes-bibliography"));
+        assert!(
+            id_of("chicago-note-bibliography").ends_with("/chicago-shortened-notes-bibliography")
+        );
         assert!(id_of("chicago-fullnote-bibliography").ends_with("/chicago-notes-bibliography"));
         assert!(id_of("mhra-notes").ends_with("/mhra-notes"));
         assert!(id_of("vancouver").ends_with("/nlm-citation-sequence"));
@@ -1802,7 +2170,9 @@ mod tests {
         assert_eq!(lang_of("fr-BE"), "fr-FR");
         assert_eq!(lang_of("xx-YY"), "en-US");
         // The official US locale, not a short stand-in.
-        assert!(reg.locale_xml("en-US").contains("<term name=\"retrieved\">"));
+        assert!(reg
+            .locale_xml("en-US")
+            .contains("<term name=\"retrieved\">"));
         assert!(reg.all_locales_map().contains_key("en-US"));
     }
 

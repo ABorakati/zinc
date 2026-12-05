@@ -12,5 +12,5 @@ The count comes from the indexed full text of the item's best attachment.
 
 World: `plugin-ui` (cargo feature `ui`).
 
-Permissions: `library.read` (find the attachment), `library.fulltext.read`. Build: `bun plugin-host/scripts/build-plugin.ts plugin-api/samples/word-count`.
+Permissions: `library.read` (find the attachment), `library.fulltext.read`. Build: `bun tools/plugin-kit/scripts/build-plugin.ts plugin-api/samples/word-count`.
 The pure function `count_words` has a unit test (`cargo test` runs it on the host).

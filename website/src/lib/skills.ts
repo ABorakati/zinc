@@ -4,7 +4,7 @@
 // docs/developer-guide/wasm-plugins/agent-skills.md.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { writeZip, type ZipWriteEntry } from "../../../plugin-host/src/package/zip";
+import { writeZip, type ZipWriteEntry } from "../../../tools/plugin-kit/src/zip";
 
 // from the working folder (website/), as lib/llms.ts does: in the build bundle a module's own URL points into dist
 const SKILLS_ROOT = path.resolve(process.cwd(), "..", ".claude", "skills");

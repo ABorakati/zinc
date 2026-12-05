@@ -2814,4 +2814,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    // Further web-sync service tests (a shared mock server, request spy and rig).
+    include!("service_more_tests.rs");
 }

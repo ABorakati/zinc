@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_engine::{PdfDocumentData, ReaderAnnotation};
-use crate::reading_view::{ReflowBlock, build_structured_blocks_for_page};
+use crate::reading_view::{build_structured_blocks_for_page, ReflowBlock};
 
 /// Maximum number of per-document reader sessions persisted in `reader_sessions.json`.
 pub const MAX_RECENT_SESSIONS: usize = 200;
@@ -28,6 +28,16 @@ pub struct ReaderSession {
     /// `"normal"` | `"dark"` | `"sepia"`
     pub appearance: String,
     pub spread_two_up: bool,
+    /// `"vertical"` | `"horizontal"` | `"wrapped"` (View menu; default in Settings › Reader)
+    pub scroll_mode: String,
+    /// `"none"` | `"odd"` | `"even"` (new); `spread_two_up` stays for legacy sessions
+    pub spread_mode: String,
+    /// Per-page own rotations in degrees, by raw page index (Rotate Pages writes the file).
+    pub page_rotations: Vec<(usize, u16)>,
+    /// Display order of raw page indexes after Delete Pages wrote the file.
+    pub page_order: Vec<usize>,
+    /// Main-axis scroll offset where the reader left off, in css px (same zoom).
+    pub scroll_y: f32,
     pub sidebar_open: bool,
     /// `"thumbnails"` | `"outline"` | `"annotations"` | `"find"` | `"references"` | `"cited-by"` | `"figures"` | `"info"`
     /// `None` in legacy sessions saved before the right panel merged into the left sidebar.
@@ -76,6 +86,11 @@ impl Default for ReaderSession {
             rotation: 0,
             appearance: "normal".to_owned(),
             spread_two_up: false,
+            scroll_mode: "vertical".to_owned(),
+            spread_mode: "none".to_owned(),
+            page_rotations: Vec::new(),
+            page_order: Vec::new(),
+            scroll_y: 0.0,
             sidebar_open: true,
             sidebar_tab: None,
             right_panel_open: false,
@@ -301,12 +316,7 @@ impl AnnotationFilter {
             }
         }
 
-        if let Some(filter_tag) = self
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(filter_tag) = self.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let has_tag = ann
                 .tags
                 .iter()
@@ -335,9 +345,7 @@ impl AnnotationFilter {
 
     /// Returns `true` when at least one filter criterion is set.
     pub fn is_active(&self) -> bool {
-        self.color
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+        self.color.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.tag.as_deref().is_some_and(|s| !s.trim().is_empty())
             || !self.query.trim().is_empty()
     }
@@ -422,7 +430,11 @@ fn format_page_dimensions_label(page_dims: &[(f32, f32)]) -> String {
     } else {
         let w_in = w / 72.0;
         let h_in = h / 72.0;
-        format!("{w_in:.1} × {h_in:.1} in ({:.0} × {:.0} pt)", w.round(), h.round())
+        format!(
+            "{w_in:.1} × {h_in:.1} in ({:.0} × {:.0} pt)",
+            w.round(),
+            h.round()
+        )
     };
 
     if varied {
@@ -502,7 +514,13 @@ pub fn export_page_text_markdown(doc: &PdfDocumentData, page_index: usize) -> St
                     md.push_str("| ");
                     md.push_str(&headers.join(" | "));
                     md.push_str(" |\n| ");
-                    md.push_str(&headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | "));
+                    md.push_str(
+                        &headers
+                            .iter()
+                            .map(|_| "---")
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
                     md.push_str(" |\n");
                 }
                 for row in rows {
@@ -661,6 +679,11 @@ mod tests {
             rotation: 90,
             appearance: "sepia".to_owned(),
             spread_two_up: true,
+            scroll_mode: "wrapped".to_owned(),
+            spread_mode: "odd".to_owned(),
+            page_rotations: vec![(4, 90)],
+            page_order: vec![0, 2, 4, 6],
+            scroll_y: 0.35,
             sidebar_open: false,
             sidebar_tab: Some("figures".to_owned()),
             right_panel_open: false,
@@ -675,6 +698,11 @@ mod tests {
         let decoded: ReaderSession =
             serde_json::from_str(&json).expect("deserialize ReaderSession");
         assert_eq!(decoded, original);
+        assert_eq!(decoded.scroll_mode, "wrapped");
+        assert_eq!(decoded.spread_mode, "odd");
+        assert_eq!(decoded.page_rotations, vec![(4, 90)]);
+        assert_eq!(decoded.page_order, vec![0, 2, 4, 6]);
+        assert_eq!(decoded.scroll_y, 0.35);
 
         // Partial JSON fills missing fields from Default cleanly
         let partial: ReaderSession =
@@ -685,6 +713,11 @@ mod tests {
         assert_eq!(partial.reading_font, "Literata");
         assert_eq!(partial.reading_font_size, 17.0);
         assert_eq!(partial.reading_measure, 720.0);
+        assert_eq!(partial.scroll_mode, "vertical");
+        assert_eq!(partial.spread_mode, "none");
+        assert!(partial.page_rotations.is_empty());
+        assert!(partial.page_order.is_empty());
+        assert_eq!(partial.scroll_y, 0.0);
         assert_eq!(partial.resolved_sidebar_state(), (true, "thumbnails"));
     }
 
@@ -754,7 +787,9 @@ mod tests {
             Some("reader_sessions.json")
         );
         assert_eq!(
-            p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+            p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str()),
             Some("zotero-next-gpui")
         );
     }
@@ -821,7 +856,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(paragraphs.len(), 2, "expected left & right column paragraphs: {blocks:?}");
+        assert_eq!(
+            paragraphs.len(),
+            2,
+            "expected left & right column paragraphs: {blocks:?}"
+        );
         assert!(paragraphs[0].0.contains("Left first line"));
         assert!(paragraphs[0].0.contains("Left second [1]."));
         assert_eq!(paragraphs[0].1, &[1]);

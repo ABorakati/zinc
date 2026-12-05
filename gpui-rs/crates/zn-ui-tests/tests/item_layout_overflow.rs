@@ -9,7 +9,7 @@
 
 use zn_ui_itempane::{citekey_row_widths, meta_value_width};
 use zn_ui_list::{
-    fit_tag_pills, tag_overflow_chip_width, tag_pill_width, tags_row_width, TAG_PILL_GAP,
+    TAG_PILL_GAP, fit_tag_pills, tag_overflow_chip_width, tag_pill_width, tags_row_width,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -105,12 +105,24 @@ fn a_long_citekey_leaves_the_copy_and_pin_buttons_inside_a_narrow_pane() {
     assert!(close(value, 164.0), "value cell at {narrow}: {value}");
     assert!(row.key > 0.0, "the key keeps {0} px", row.key);
     assert!(row.copy > 0.0 && row.pin > 0.0, "{row:?}");
+    assert!(row.labels, "a 320 px pane keeps the buttons' labels");
     // Copy, Pin and the shrunk key stay inside the value cell, so the buttons stay in the pane
     // even with a very long key.
     assert!(
         row.total() <= value,
         "row {} exceeds the value cell {value}",
         row.total()
+    );
+
+    // At the pane's 260 px drag minimum the buttons drop their labels and still stay inside.
+    let narrowest = citekey_row_widths(260.0);
+    assert!(!narrowest.labels, "{narrowest:?}");
+    assert!(narrowest.key > 0.0, "{narrowest:?}");
+    assert!(
+        narrowest.total() <= meta_value_width(260.0),
+        "row {} exceeds the value cell {}",
+        narrowest.total(),
+        meta_value_width(260.0)
     );
 
     // A wider pane only widens the key, never the buttons.

@@ -51,10 +51,11 @@ mod native {
     use zn_db::files::storage::{FilesConfig, NativeFs, storage_view_with};
     use zn_services::fulltext_finder::{
         InstitutionalPdf, find_institutional_pdf, institutional_landing_url, institutional_pdf_url,
-        resolve_doi_landing,
+        download_open_access_pdf, resolve_doi_landing,
     };
     use zn_services::proxies::ProxyConfig;
-    use zn_services::{FullTextMatch, UreqHttpBackend, find_open_access_pdf_with};
+    use zn_services::fulltext_sources::FullTextSettings;
+    use zn_services::{FullTextMatch, UreqHttpBackend};
 
     use crate::types::{ActiveTab, ReaderTabInfo, ToastKind};
 
@@ -144,23 +145,32 @@ mod native {
         http: &UreqHttpBackend,
         finder: Option<&FullTextPdfFinder>,
         proxy: &ProxyConfig,
+        settings: &FullTextSettings,
         item: &SqlRow,
     ) -> Result<PdfLookup, AttachError> {
         let doi = item.get_str("doi");
         let title = item.get_str("title").unwrap_or("");
         let url = item.get_str("url");
-        let found = match finder {
-            Some(find) => find(doi, title, url),
-            None => find_open_access_pdf_with(http, doi, title, url),
-        };
-        let open_access = match &found {
-            Ok(m) => m
-                .pdf_url
-                .as_deref()
-                .filter(|url| is_http_url(url))
-                .ok_or(("No open-access PDF found", ToastKind::Info))
-                .and_then(|url| download_open_pdf(http, url)),
-            Err(_) => Err(("Could not look up an open-access PDF", ToastKind::Error)),
+        let not_found = ("No open-access PDF found", ToastKind::Info);
+        let (found, open_access) = if let Some(find) = finder {
+            let found = find(doi, title, url);
+            let download = match &found {
+                Ok(m) => m
+                    .pdf_url
+                    .as_deref()
+                    .filter(|url| is_http_url(url))
+                    .ok_or(not_found)
+                    .and_then(|url| download_open_pdf(http, url)),
+                Err(_) => Err(("Could not look up an open-access PDF", ToastKind::Error)),
+            };
+            (found, download)
+        } else {
+            let (matched, bytes) = download_open_access_pdf(settings, doi, title, url);
+            let download = bytes.map(|bytes| PdfLookup::Found {
+                public_url: matched.pdf_url.clone(),
+                bytes,
+            }).ok_or(not_found);
+            (Ok(matched), download)
         };
         let issue = match open_access {
             Ok(pdf) => return Ok(pdf),
@@ -312,7 +322,7 @@ mod native {
                 return;
             };
             let key = key.to_owned();
-            match self.store_fulltext_pdf(&key, None, bytes) {
+            match self.store_fulltext_pdf(&key, None, bytes, cx) {
                 Ok(true) => {
                     self.reload_items_sync();
                     self.load_selected_detail_sync();
@@ -332,6 +342,7 @@ mod native {
             parent_key: &str,
             public_url: Option<&str>,
             bytes: &[u8],
+            cx: &mut Context<Self>,
         ) -> Result<bool, AttachError> {
             let Some(parent) = inspect_parent(&*self.db, parent_key)? else {
                 return Ok(false);
@@ -357,7 +368,7 @@ mod native {
             // Keep downloaded PDFs in the library's own storage, not in a linked folder.
             let files_config = FilesConfig::default();
             let storage = storage_view_with(&files_config, db_file, None);
-            store_web_attachment_with(
+            let attachment_key = store_web_attachment_with(
                 &*self.db,
                 &NativeFs,
                 db_file,
@@ -376,6 +387,7 @@ mod native {
                 None,
             )
             .map_err(|_| ("Could not save the PDF in this library", ToastKind::Error))?;
+            self.queue_attachment_index(vec![attachment_key], cx);
             self.institutional_pdf.publisher_pages.remove(parent_key);
             self.services.acknowledge_db_self_write();
             if let Some(children) = self.item_children.get_mut(parent_key)
@@ -396,11 +408,13 @@ mod native {
                 cx.notify();
             }
             let finder = self.fulltext_pdf_finder.clone();
+            let settings = Arc::new(self.fulltext_settings.clone());
             let proxy = Arc::new(self.proxy_config().clone());
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let http = UreqHttpBackend::web();
                 let total = keys.len();
                 let mut added = 0;
+                let mut added_keys: Vec<String> = Vec::new();
                 let mut first_issue = None;
                 let mut needs_sign_in = false;
                 for key in keys {
@@ -411,17 +425,18 @@ mod native {
                         Ok(Some(parent)) => {
                             let http = http.clone();
                             let finder = finder.clone();
+                            let settings = Arc::clone(&settings);
                             let proxy = Arc::clone(&proxy);
                             let downloaded = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    lookup_pdf(&http, finder.as_ref(), &proxy, &parent)
+                                    lookup_pdf(&http, finder.as_ref(), &proxy, &settings, &parent)
                                 })
                                 .await;
                             match downloaded {
                                 Ok(PdfLookup::Found { public_url, bytes }) => {
-                                    let Ok(saved) = this.update(cx, |st, _| {
-                                        st.store_fulltext_pdf(&key, public_url.as_deref(), &bytes)
+                                    let Ok(saved) = this.update(cx, |st, cx| {
+                                        st.store_fulltext_pdf(&key, public_url.as_deref(), &bytes, cx)
                                     }) else {
                                         return;
                                     };
@@ -443,7 +458,10 @@ mod native {
                         Err(err) => Err(err),
                     };
                     match result {
-                        Ok(true) => added += 1,
+                        Ok(true) => {
+                            added += 1;
+                            added_keys.push(key.clone());
+                        }
                         Ok(false) => {
                             first_issue.get_or_insert((ALREADY_ATTACHED, ToastKind::Info));
                         }
@@ -457,6 +475,9 @@ mod native {
                     if added > 0 {
                         st.reload_items_sync();
                         st.load_selected_detail_sync();
+                    }
+                    if !added_keys.is_empty() {
+                        st.auto_organize_new_attachments(added_keys, cx);
                     }
                     if added > 0 || needs_sign_in {
                         cx.notify();

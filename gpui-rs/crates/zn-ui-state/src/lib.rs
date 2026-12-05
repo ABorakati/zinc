@@ -3,23 +3,70 @@ pub mod backend;
 pub mod collection_style;
 pub mod demo;
 pub mod item_sections;
+pub mod locate;
 pub mod shortcuts;
 pub mod types;
 
 pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
-pub use backend::{
-    AppState, ExternalOpenHook, MetadataHttpHook, CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview,
-    evaluate_saved_search, item_matches_condition, item_matches_saved_search,
+pub use backend::add_items_full::{
+    AddItemChoice, AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt,
+    DuplicateChoice, DuplicatePrompt, ExistingMatch, TranslatorAttachment,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::attachment_files::{
+    AttachmentFilesJob, AttachmentFilesOutcome, attachment_files_job, attachment_files_writable,
+    attachment_storage_view,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::default_user_db_path;
+pub use backend::style_preview::{
+    CITE_PREVIEW_MIN_PX, CITE_PREVIEW_SHARE, CITE_SIDE_BY_SIDE_MIN_PANE_PX, CiteColumns,
+    OnlineStylePreview, OnlineStylePreviewStatus, SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
+    STYLE_PREVIEW_DEBOUNCE, StyleFetcher, StylePreviewState, cite_columns_for_pane,
+    cite_preview_column_width, compute_style_preview, default_style_fetcher, format_duration_ms,
+    settings_pane_width, speed_vs_citeproc_js, timing_sentence,
+};
+pub use backend::sync_account::{
+    MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZOTERO_KEYS_URL, ZoteroKeyStore,
+    ZoteroSyncAccount, ZoteroSyncSettings, key_storage_note,
+};
+pub use backend::trash_files::{
+    TrashConfirm, descendants_count, erase_items_with_storage, trash_counts_now,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::zotero_local_sync::{
+    ZoteroFolderCandidate, ZoteroFolderCheck, ZoteroFolderSource, ZoteroLocalConflict,
+    ZoteroLocalJob, ZoteroLocalReport, ZoteroLocalState, ZoteroLocalStatus, ZoteroLocalView,
+    ZoteroLocated, check_zotero_folder, describe_data_dir, locate_zotero_folders,
+    locate_zotero_folders_under, zotero_local_dir_in_use,
+};
+pub use backend::{
+    AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, ExternalOpenHook,
+    MetadataHttpHook, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
+    WebSyncProgress, WebSyncTracker, compute_cite_preview, evaluate_saved_search,
+    item_matches_condition, item_matches_saved_search,
+};
+pub use backend::{
+    DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,
+    DuplicateMergeValue, core_error_message, field_label, open_duplicate_merge_session, value_text,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::{
+    EventOutcome, PLUGIN_EVENT_PUMP_BUSY_MS, PLUGIN_EVENT_PUMP_IDLE_MS, PLUGIN_TIMER_DEADLINE_MS,
+    PluginEventReport,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::{ExportFullRequest, ExportFullResult, ExportScope};
 pub use collection_style::*;
 pub use item_sections::{
-    DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order, move_section_before,
-    section_order_to_ids, step_section,
+    DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order,
+    move_section_before, section_order_to_ids, step_section,
 };
+pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, UrlOpenHook};
 pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};
 pub use types::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use zn_wasm_runtime::PluginInstallPlan;
 
 pub use zn_db::db::{
     collections::Collection,
@@ -27,4 +74,6 @@ pub use zn_db::db::{
     libraries::Library,
     tags::{TagColor, TagCount},
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use zn_db::files::storage::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 pub use zn_search::search::fts::SearchHit;

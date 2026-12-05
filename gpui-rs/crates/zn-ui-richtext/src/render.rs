@@ -10,10 +10,11 @@ use std::collections::HashSet;
 
 use gpui::{canvas, div, prelude::*, px, relative, AnyElement, Div, ElementId, Hsla, SharedString};
 use zn_richtext::editor::core::{ordered_marker, ordered_number, Unit};
-use zn_richtext::model::{Block, BlockId, BlockKind, RichText, Table, TableCell};
+use zn_richtext::model::{Block, BlockId, BlockKind, CellRange, RichText, Table, TableCell};
 
 use crate::bidi::Dir;
 use crate::editor::{BoundsMap, RichTextEditor};
+use crate::table_ui::CellBoundsMap;
 use crate::text::{Align, BlockTextSpec, RichTextElement, TextStyleSpec};
 
 const LIST_INDENT: f32 = 24.;
@@ -50,6 +51,8 @@ struct R<'a> {
     /// The document is one empty paragraph: show the placeholder.
     only_empty: bool,
     selected: HashSet<BlockId>,
+    /// The table and cells selected by a drag or a row / column bar.
+    picked: Option<(BlockId, CellRange)>,
 }
 
 fn text_style(s: &RichTextEditor) -> TextStyleSpec {
@@ -76,7 +79,8 @@ impl<'a> R<'a> {
         let blocks = &s.core.doc.blocks;
         let only_empty = matches!(blocks.as_slice(), [b] if b.kind == BlockKind::Text && b.text.is_empty() && b.children.is_empty());
         let selected = if s.core.in_block_mode() { s.core.block_sel_ids().into_iter().collect() } else { HashSet::new() };
-        R { s, units: s.core.units(), style: text_style(s), focused, caret_on, only_empty, selected }
+        let picked = s.core.cell_range();
+        R { s, units: s.core.units(), style: text_style(s), focused, caret_on, only_empty, selected, picked }
     }
 
     /// Paragraph direction of a block: its `dir` attr ("rtl"/"ltr"), else the
@@ -190,6 +194,7 @@ impl<'a> R<'a> {
         }
         let mut el = RichTextElement::new(id, b.text.clone(), style, spec, self.s.cache.clone());
         el.citation_labels = self.s.citation_labels.clone();
+        el.images = self.s.images.clone();
         el.align = match b.attrs.as_ref().and_then(|a| a["align"].as_str()) {
             Some("center") => Align::Center,
             Some("right") => Align::Right,
@@ -279,7 +284,7 @@ impl<'a> R<'a> {
     /// Code and display maths: monospace on a tinted background. Code does not
     /// wrap and scrolls sideways.
     fn literal_block(&self, b: &Block, spec: BlockTextSpec, math: bool) -> AnyElement {
-        let placeholder = (math && b.text.is_empty()).then(|| SharedString::from("LaTeX"));
+        let placeholder = b.text.is_empty().then(|| SharedString::from(if math { "LaTeX" } else { "Code" }));
         let mut el = self.text_el(b, spec, Env::default(), placeholder);
         // Code and LaTeX are always left to right.
         el.dir = Dir::Ltr;
@@ -301,6 +306,8 @@ impl<'a> R<'a> {
             Width::Frac(f) => d.w(relative(f)).flex_none(),
             Width::Px(p) => d.w(px(p)).flex_none(),
         };
+        let picked = self.picked.filter(|(id, _)| *id == b.id).map(|(_, r)| r);
+        let table_id = b.id;
         let rows = plan.iter().map(|row| {
             div().flex().w_full().children(row.iter().map(|slot| match *slot {
                 Slot::Spacer(w) => width(w, div().border_r_1().border_b_1().border_color(border)).into_any_element(),
@@ -312,7 +319,8 @@ impl<'a> R<'a> {
                         .and_then(|c| crate::color::parse(&c.0))
                         .or_else(|| header.then_some(self.s.theme.code_bg));
                     let env = Env { cell: true, header, depth: 0, ..env };
-                    width(w, div())
+                    let chosen = picked.is_some_and(|p| p.contains(r, c));
+                    width(w, div().relative())
                         .min_w_0()
                         .border_r_1()
                         .border_b_1()
@@ -321,6 +329,8 @@ impl<'a> R<'a> {
                         .py(px(5.))
                         .when_some(bg, |d, bg| d.bg(bg))
                         .child(self.blocks(&cell.blocks, env))
+                        .child(record_cell(table_id, r, c, self.s.cell_bounds.clone()))
+                        .when(chosen, |d| d.child(div().absolute().top_0().left_0().size_full().bg(self.s.theme.selection)))
                         .into_any_element()
                 }
             }))
@@ -332,6 +342,20 @@ impl<'a> R<'a> {
             .child(div().min_w_full().flex().flex_col().border_t_1().border_l_1().border_color(border).children(rows))
             .into_any_element()
     }
+}
+
+/// Records a table cell's painted box (for dragging a selection across cells).
+fn record_cell(table: BlockId, r: usize, c: usize, map: CellBoundsMap) -> impl IntoElement {
+    canvas(
+        move |b, _, _| {
+            map.borrow_mut().insert((table, r, c), b);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// Records a block's painted box (for hit-testing atomic blocks and block

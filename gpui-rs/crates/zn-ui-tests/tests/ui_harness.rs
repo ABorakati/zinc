@@ -14,13 +14,16 @@ use std::rc::Rc;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortDir, ViewMode,
 };
-use zn_ui_theme::tokens::{ColorSchemeId, ThemeMode, ThemeTokens};
 use zn_ui_tests::{
     TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, run_headless_gpui,
     run_headless_gpui_with_fixture, seed_keys,
 };
+use zn_ui_theme::tokens::{ColorSchemeId, ThemeMode, ThemeTokens};
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
     run_headless_gpui(|cx| {
@@ -44,8 +47,10 @@ fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
 
         // Exercise view mode, grouping, and selection transitions in separate GPUI update batches
         let second_key = h.state.read(cx).items[1].key.clone();
-        h.state.update(cx, |st, cx| st.set_view_mode(ViewMode::Table, cx));
-        h.state.update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
+        h.state
+            .update(cx, |st, cx| st.set_view_mode(ViewMode::Table, cx));
+        h.state
+            .update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
         h.state.update(cx, |st, cx| {
             st.select_item(second_key.clone(), 1, false, false, cx);
         });
@@ -81,7 +86,10 @@ fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
+)]
 #[test]
 fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end() {
     let fixture = TempLibraryFixture::seeded("harness-lifecycle").expect("seed fixture");
@@ -109,7 +117,10 @@ fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end()
             let st = h.state.read(cx);
             assert!(!st.left_open);
             assert!(!st.right_open);
-            assert!(matches!(st.open_dialog, Some(ActiveDialog::SavedSearchBuilder)));
+            assert!(matches!(
+                st.open_dialog,
+                Some(ActiveDialog::SavedSearchBuilder)
+            ));
         }
 
         // Restore panes, close dialog, open Settings -> Citations
@@ -157,7 +168,7 @@ fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end()
         assert_eq!(h.state.read(cx).active_tab, ActiveTab::Library);
         assert!(h.state.read(cx).reader_tabs.is_empty());
 
-        // 4. Sort & Quick Search actions + toast queue clamping (max 4 toasts)
+        // 4. Sort & Quick Search actions + toast stack clamping (3 on screen, the rest in the tray)
         h.state.update(cx, |st, cx| {
             st.run_menu_action(
                 MenuAction::SetSortLevel {
@@ -167,12 +178,14 @@ fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end()
                 },
                 cx,
             );
-            st.run_menu_action(
-                MenuAction::SetQuickSearchMode(QuickSearchMode::Fields),
-                cx,
-            );
+            st.run_menu_action(MenuAction::SetQuickSearchMode(QuickSearchMode::Fields), cx);
             for i in 0..6 {
-                st.toast(format!("Notice {i}"), None, zn_ui_state::ToastKind::Info, cx);
+                st.toast(
+                    format!("Notice {i}"),
+                    None,
+                    zn_ui_state::ToastKind::Info,
+                    cx,
+                );
             }
         });
         {
@@ -180,8 +193,13 @@ fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end()
             assert_eq!(st.sort_levels[0].key, "title");
             assert_eq!(st.sort_levels[0].dir, SortDir::Asc);
             assert_eq!(st.qmode, QuickSearchMode::Fields);
-            assert_eq!(st.toasts.len(), 4, "toast queue must cap at 4 messages");
-            let first_id = st.toasts[0].id;
+            assert_eq!(
+                st.visible_toasts().len(),
+                3,
+                "the toast stack shows at most 3 messages"
+            );
+            assert_eq!(st.toasts.len(), 6, "older toasts stay in the tray");
+            let first_id = st.visible_toasts()[0].id;
             assert!(first_id >= 3);
         }
 
@@ -189,7 +207,11 @@ fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end()
         h.state.update(cx, |st, cx| {
             st.set_view(LibraryView::Collection(seed_keys::COL_RTL.into()), cx);
         });
-        assert_eq!(h.state.read(cx).items.len(), 2, "RTL collection holds Arabic + Hebrew items");
+        assert_eq!(
+            h.state.read(cx).items.len(),
+            2,
+            "RTL collection holds Arabic + Hebrew items"
+        );
 
         h.state.update(cx, |st, cx| {
             st.set_view(LibraryView::Unfiled, cx);

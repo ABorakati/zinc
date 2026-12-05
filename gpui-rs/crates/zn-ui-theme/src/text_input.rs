@@ -128,6 +128,20 @@ impl ZnTextInput {
         self
     }
 
+    /// Switch between one line and several lines at run time (see [`Self::with_multiline`]), for
+    /// an input that edits a one-line field now and a many-line field next.
+    pub fn set_multiline(&mut self, multiline: bool, cx: &mut Context<Self>) {
+        if self.multiline != multiline {
+            self.multiline = multiline;
+            cx.notify();
+        }
+    }
+
+    /// Whether the input currently holds several lines (see [`Self::set_multiline`]).
+    pub fn is_multiline(&self) -> bool {
+        self.multiline
+    }
+
     pub fn with_transparent_bg(mut self) -> Self {
         self.transparent_bg = true;
         self

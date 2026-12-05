@@ -1,4 +1,4 @@
-//! Saved search persistence (table created lazily from `searches/schema.sql`).
+//! Saved search persistence (table created lazily from `zn-db/schema/searches.sql`).
 //!
 //! Exact Rust port of `core/src/searches/store.ts`.
 
@@ -13,7 +13,7 @@ use crate::searches::eval::{
 use crate::searches::types::{SavedSearch, SearchCondition, SearchDefinition, SearchOptions};
 use zn_base::traits::{Clock, SqlBackend, SqlValue};
 
-const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../../../src/searches/schema.sql");
+const SEARCHES_SCHEMA_SQL: &str = include_str!("../../../zn-db/schema/searches.sql");
 const KEY_CHARS: &[u8] = b"23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
 static KEY_SEQ: AtomicU64 = AtomicU64::new(1);
 

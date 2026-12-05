@@ -1,17 +1,25 @@
 #!/usr/bin/env bun
-// Load a BUILT plugin folder (manifest.json + plugin.wasm) through Zinc's plugin supervisor with stub imports,
-// run `startup`, and show what the plugin registered and called. No app, no core, no real library, no ports: every import is
-// answered by a stub defined here (Zinc's own handlers are not loaded).
+// Load a BUILT plugin folder (manifest.json + plugin.wasm) into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same
+// Wasmtime host the app uses), run `startup`, and show what the plugin registered and called. No app window, no real library, no ports:
+// the imports in DEFAULT_ANSWERS (and the ones you pass) are stubs defined here; every other import runs Zinc's real handler against a
+// throwaway in-memory library. The runtime lives in a temp folder that is deleted at the end.
 //
-//   bun smoke.ts <built dir> [--call <iface>.<fn> '<json array of args>'] ... [--keep-going]
+//   bun smoke.ts <built dir> [--call <iface>.<fn> '<json array of args>'] ...
 //   e.g. bun smoke.ts dist --call extend-handlers.on-menu-command '["hello-menu","hello.hello",null,{"window":1,"tab":{"id":"library","kind":"library"},"rows":[],"items":[],"itemCount":0,"itemsTruncated":false,"editable":true}]'
 //
 // As a module (see ../assets/plugin.test.ts) it exports openPlugin() and builders for the records callbacks take.
-// Values are jco values: camelCase fields, enums as strings, variants as { tag, val }, option as value or undefined/null,
-// u64 as BigInt. In --call JSON a number written as "123n" is turned into a BigInt.
+// Values are JSON: camelCase fields, enums as strings, variants as { tag, val }, option as value or undefined/null, u64 as a number
+// (a bigint you pass is sent as a number). In --call JSON a number written as "123n" is sent as a number.
+//
+// The runner is the `plugin_run` example of zn-wasm-runtime. Build it once (debug profile):
+//   cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run
+// or let the first run do it (`cargo run`), or set ZN_PLUGIN_RUN to a built binary.
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+// Types only (erased at run time): the kit is imported by a path found at run time, so this file also works from a copied skill folder.
+import type * as KitRunner from "../../../../tools/plugin-kit/src/runner";
+import type { Answers, PluginRun as OpenPlugin } from "../../../../tools/plugin-kit/src/runner";
 
 function findZinc(): string {
 	for (const c of [process.env.ZINC_ROOT, process.cwd(), import.meta.dir].filter(Boolean) as string[]) {
@@ -26,33 +34,20 @@ function findZinc(): string {
 	throw new Error("cannot find the Zinc root (the folder with plugin-api/wit): set ZINC_ROOT or run from inside the checkout");
 }
 export const zincRoot = findZinc();
-const host: any = await import(pathToFileURL(join(zincRoot, "plugin-host", "src", "index.ts")).href);
-// Zinc validates every UI tree a plugin returns against plugin-api/ui-schema/ui-tree.schema.json (unknown props are errors).
-// Use the same validator here so a typo shows up in the test, not in the app. Optional: skipped if the file has moved.
-const uiValidate: any = await import(pathToFileURL(join(zincRoot, "gpui-ui", "src", "wasmplugins", "ui", "validate.ts")).href).catch(() => undefined);
+// A run-time import on purpose: the skill may be copied out of the checkout, and the kit is found through ZINC_ROOT or the working folder.
+const runner: typeof KitRunner = await import(pathToFileURL(join(zincRoot, "tools", "plugin-kit", "src", "runner.ts")).href);
+export type { Answers, RecordedCall as Call, PluginRun as OpenPlugin } from "../../../../tools/plugin-kit/src/runner";
 
-/** Check a render-result a callback returned (`{ content: { tag: "json" | "patch" | "unchanged", val } }`). Returns an error text, or undefined when fine. */
-export function checkRender(r: any): string | undefined {
-	const c = r?.content;
-	if (!c || !uiValidate || (c.tag !== "json" && c.tag !== "patch")) return undefined;
-	let j: unknown;
-	try {
-		j = JSON.parse(c.val);
-	} catch (e) {
-		return "content is not JSON: " + (e as Error).message;
-	}
-	return c.tag === "json" ? uiValidate.validateTreeObject(j, "full") : uiValidate.validatePatchObject(j, "full");
+/**
+ * Check a UI render result a callback returned (`{ content: { tag: "json" | "patch", val } }`) with the rules the app applies to every
+ * tree and patch (unknown node kinds and bad props are errors). Returns an error text, or undefined when fine or not a UI result.
+ */
+export function checkRender(r: unknown): string | undefined {
+	return runner.uiProblem(r);
 }
-
-export interface Call {
-	iface: string;
-	fn: string;
-	args: unknown[];
-}
-export type Answers = Record<string, (...args: any[]) => unknown>;
 
 const ok = () => undefined;
-/** Answers that make a plugin's startup work. Your own `answers` override them. Anything not listed is "unavailable" to the plugin. */
+/** Answers that make a plugin's startup work. Your own `answers` override them. Every import not listed runs Zinc's real handler. */
 export const DEFAULT_ANSWERS: Answers = {
 	"extend.register-menu": ok,
 	"extend.register-column": ok,
@@ -76,13 +71,13 @@ export const DEFAULT_ANSWERS: Answers = {
 	"timers.set-interval": () => 1,
 	"timers.clear": ok,
 	"library.apply": () => ({ created: [], changed: 0 }),
-	"library.query-items": () => ({ total: 0n, items: [] }),
-	"library.count-items": () => 0n,
+	"library.query-items": () => ({ total: 0, items: [] }),
+	"library.count-items": () => 0,
 	"notifier.subscribe": () => 1,
 	"ui.refresh": ok,
 	"ui.push": ok,
-	"ui.show-toast": () => 1n,
-	"ui.open-dialog": () => 100n, // see closeDialog() to deliver the user's answer
+	"ui.show-toast": () => 1,
+	"ui.open-dialog": () => 100, // see closeDialog() to deliver the user's answer
 };
 
 export const repl = (_: string, v: unknown) => (typeof v === "bigint" ? `${v}n` : v instanceof Uint8Array ? `<${v.length} bytes>` : v);
@@ -91,70 +86,19 @@ export const show = (v: unknown, max = 600) => {
 	return s.length > max ? s.slice(0, max) + "..." : s;
 };
 
-function stubs(calls: Call[], answers: Answers, echoLog: boolean) {
-	const byIface = new Map<string, Record<string, (ctx: unknown, ...a: unknown[]) => unknown>>();
-	const all: Answers = {
-		"log.write": (level: string, m: string) => {
-			if (echoLog) console.log(`  [plugin log ${level}] ${m}`);
-		},
-		...DEFAULT_ANSWERS,
-		...answers,
-	};
-	for (const [name, fn] of Object.entries(all)) {
-		const [iface, f] = name.split(".");
-		const fns = byIface.get(iface) ?? {};
-		fns[f] = (_ctx, ...a) => {
-			calls.push({ iface, fn: f, args: a });
-			return fn(...a);
-		};
-		byIface.set(iface, fns);
-	}
-	return [...byIface].map(([iface, functions]) => host.defineHandler({ interface: `zinc:plugin/${iface}`, where: "zinc", functions }));
-}
-
 export interface OpenOptions {
 	/** Print the plugin's own log lines. Default true. */
 	echoLog?: boolean;
 	callTimeoutMs?: number;
-	lifecycleTimeoutMs?: number;
-}
-export interface OpenPlugin {
-	sup: any;
-	id: string;
-	calls: Call[];
-	/** `await p.call("extend-handlers", "on-menu-command", [menu, entry, undefined, ctx])` */
-	call(iface: string, fn: string, args?: unknown[]): Promise<any>;
-	/** Recorded import calls, `calledWith("extend.register-menu")`. */
-	calledWith(name: string): Call[];
-	shutdown(): Promise<void>;
+	/** Milliseconds for the install and `startup` (a cold `cargo run` builds the runner first). Default 600000. */
+	openTimeoutMs?: number;
+	/** Also grant the manifest's optional permissions. Default false. */
+	grantOptional?: boolean;
 }
 
-/** Load the built folder, grant the permissions its manifest declares, run `startup`. */
+/** Load the built folder, grant the permissions its manifest requires, run `startup`. Throws when `startup` fails. */
 export async function openPlugin(builtDir: string, answers: Answers = {}, o: OpenOptions = {}): Promise<OpenPlugin> {
-	const calls: Call[] = [];
-	// Plugins run in zhw, the Wasmtime host (cargo build --release in plugin-host-wasmtime, or set ZHW to its path).
-	if (!existsSync(host.resolveZhwPath())) throw new Error("the zhw binary was not found: run `cargo build --release` in plugin-host-wasmtime (or set ZHW)");
-	const sup = host.createPluginSupervisor({
-		importHandlers: stubs(calls, answers, o.echoLog ?? true),
-		discoverHostHandlers: false, // do not load src/imports/*.host.ts (they would talk to a real core)
-		callTimeoutMs: o.callTimeoutMs ?? 8000,
-		lifecycleTimeoutMs: o.lifecycleTimeoutMs ?? 15000,
-		loadTimeoutMs: 60000,
-	});
-	const info = await sup.load(resolve(builtDir));
-	await sup.start(info.id);
-	const id: string = info.id;
-	return {
-		sup,
-		id,
-		calls,
-		call: (iface, fn, args = []) => sup.call(id, iface, fn, args),
-		calledWith: (name) => {
-			const [i, f] = name.split(".");
-			return calls.filter((c) => c.iface === i && c.fn === f);
-		},
-		shutdown: () => sup.shutdown(),
-	};
+	return runner.openPluginRun(builtDir, { ...DEFAULT_ANSWERS, ...answers }, o);
 }
 
 // ---- builders for callback arguments (all required fields set: a missing one is an error) ----------------------------
@@ -186,7 +130,7 @@ export const viewContext = (view: string, params: unknown = {}, surface = "item-
 /** `ui-events.on-event` argument for a button press (or another kind). */
 export const uiEvent = (handler: string, kind = "press", payload: unknown = { tag: "none" }) => ({ handler, nodeKey: undefined, kind, modifiers: NO_MODS, payload, rev: 0n });
 /** Deliver the two `close` events a dialog sends: the pressed button, then the form values. `values`: `[{ name, value: { tag: "text", val } }]`. */
-export async function closeDialog(p: OpenPlugin, instance: bigint, button: string | undefined, values: { name: string; value: { tag: string; val?: unknown } }[] = []) {
+export async function closeDialog(p: OpenPlugin, instance: bigint | number, button: string | undefined, values: { name: string; value: { tag: string; val?: unknown } }[] = []) {
 	const base = { handler: button ?? "", nodeKey: undefined, kind: "close", modifiers: NO_MODS, rev: 0n };
 	await p.call("ui-events", "on-event", [instance, { ...base, payload: button === undefined ? { tag: "none" } : { tag: "button", val: button } }]);
 	await p.call("ui-events", "on-event", [instance, { ...base, payload: { tag: "form", val: values } }]);
@@ -252,14 +196,16 @@ if (import.meta.main) {
 				if (bad) {
 					code = 1;
 					console.log(`  UI TREE INVALID: ${bad}`);
-				} else if (r?.content?.tag === "json" || r?.content?.tag === "patch") console.log("  ui tree: valid against ui-tree.schema.json");
+				} else if (r?.content?.tag === "json" || r?.content?.tag === "patch") console.log("  ui tree: valid");
 			} catch (e: any) {
 				code = 1;
 				console.log(`call ${s.name} FAILED: ${e?.message ?? e} ${e?.payload ? show(e.payload) : ""}`);
 			}
 			for (const c of p.calls.slice(before).filter((c) => c.iface !== "log")) console.log(`  import ${c.iface}.${c.fn} ${show(c.args)}`);
 		}
-		console.log(`status: ${p.sup.get(p.id)?.status}`);
+		// the default stubs answer every `extend.register-*`, so the runtime keeps no contribution for them: count the recorded calls
+		const registered = p.calls.filter((c) => (c.iface === "extend" || c.iface === "reader" || c.iface === "mcp") && c.fn.startsWith("register-"));
+		console.log(`registered: ${registered.length} call(s) to extend/reader/mcp register-*; the runtime lists ${(await p.contributions()).length} contribution(s) (manifest-declared ones, and those of imports that were not stubbed)`);
 	} finally {
 		await p.shutdown();
 	}

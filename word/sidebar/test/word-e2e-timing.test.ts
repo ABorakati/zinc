@@ -21,11 +21,11 @@ import { join } from "node:path";
 import { App, type Pick } from "../src/app";
 import type { CiteEngineName } from "../src/cite-client";
 import { HARNESS_EXE, WordHarnessHost } from "./word-e2e-harness";
+import { buildTestLibrary, type LibraryItem } from "./test-library";
 const ENABLED = process.env.ZN_WORD_E2E === "1" && !!process.env.ZN_CITE_API;
 const d = ENABLED ? describe : describe.skip;
 const ROOT = join(import.meta.dir, "..", "..", "..");
-const CORE = join(ROOT, "core");
-const FIX = join(CORE, "test", "cite", "fixtures");
+const FIX = join(ROOT, "word", "shared", "fixtures", "cite");
 const N_ITEMS = 120;
 const N_CITES = Number(process.env.ZN_WORD_TIMING_CITES || 200);
 const ENGINES: CiteEngineName[] = ["citeproc-js", "citeproc-rs"];
@@ -55,15 +55,10 @@ d("Word timings with each formatter", () => {
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
-		const { openDb } = await import(join(CORE, "src", "db.ts"));
-		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
-		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
 		tmp = mkdtempSync(join(tmpdir(), "zn-word-time-"));
 		dbPath = join(tmp, "lib.sqlite");
-		const db = openDb(dbPath);
-		// Fixed library_key so citation item URIs in cached .docx fixtures match across runs.
-		db.query("INSERT OR REPLACE INTO meta(name, value) VALUES('library_key', ?)").run(TIMING_LIBRARY_KEY);
 		const r = rng(7);
+		const items: LibraryItem[] = [];
 		for (let i = 0; i < N_ITEMS; i++) {
 			const n = 1 + Math.floor(r() * 4);
 			const creators = Array.from({ length: n }, () => ({
@@ -71,7 +66,7 @@ d("Word timings with each formatter", () => {
 				firstName: GIVEN[Math.floor(r() * GIVEN.length)],
 				lastName: SURNAMES[Math.floor(r() * SURNAMES.length)],
 			}));
-			insertItem(db, {
+			items.push({
 				key: "TIME" + String(i).padStart(4, "0"),
 				itemType: "journalArticle",
 				title: `Outcomes after transplantation, study ${i}`,
@@ -82,8 +77,8 @@ d("Word timings with each formatter", () => {
 				pages: `${100 + i}-${110 + i}`,
 			});
 		}
-		rebuildSearchIndex(db);
-		db.close();
+		// Fixed library_key so citation item URIs in cached .docx fixtures match across runs.
+		buildTestLibrary(dbPath, { items, libraryKey: TIMING_LIBRARY_KEY });
 		cache = join(tmp, "cache");
 		mkdirSync(join(cache, "styles"), { recursive: true });
 		mkdirSync(join(cache, "locales"), { recursive: true });

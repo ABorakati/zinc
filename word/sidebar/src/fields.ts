@@ -1,7 +1,7 @@
-// Moved to core/src/cite/docfields.ts so the core (Word integration endpoints) and the add-in share one copy.
-import type { Run as CoreRun } from "../../../core/src/cite/docfields";
+// Lives in word/shared/src/cite/docfields.ts so the sidebar and the Office.js add-in share one copy.
+import type { Run as CoreRun } from "../../shared/src/cite/docfields";
 
-export * from "../../../core/src/cite/docfields";
+export * from "../../shared/src/cite/docfields";
 
 /** A piece of result text with its character formatting (extends core Run with dashed underline for delayed updates). */
 export interface Run extends CoreRun {

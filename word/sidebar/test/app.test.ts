@@ -7,7 +7,7 @@ import { App, DELAYED_BIBLIOGRAPHY_NOTICE, type ModifiedChoice, DELAY_PROMPT_TIM
 import { buildItemCode, isHandEdited, parseFieldCode, parsePrefsXml, uriToKey } from "../src/fields";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");
 
 function setup(prefsXml: string | null = null) {

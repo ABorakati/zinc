@@ -136,7 +136,8 @@ mod tests {
         assert!(md.contains("![Figure 1](https://example.org/fig.png)"));
 
         let back = markdown_to_html(&md);
-        assert!(back.contains("<a href=\"https://example.org/a?x=1&amp;y=2\" title=\"Docs\">Example</a>"));
+        assert!(back
+            .contains("<a href=\"https://example.org/a?x=1&amp;y=2\" title=\"Docs\">Example</a>"));
         assert!(back.contains("<a href=\"zotero://select/library/items/ABCD1234\">Zotero</a>"));
         assert!(back.contains("<img src=\"https://example.org/fig.png\" alt=\"Figure 1\">"));
         assert_eq!(html_to_markdown(&back), md);
@@ -158,7 +159,9 @@ mod tests {
         assert!(md.contains("click"));
 
         // Safe HTML escaping in md_to_html
-        let safe_html = markdown_to_html("Raw <script>alert(1)</script> & [bad](javascript:evil()) & ![bad](javascript:evil())");
+        let safe_html = markdown_to_html(
+            "Raw <script>alert(1)</script> & [bad](javascript:evil()) & ![bad](javascript:evil())",
+        );
         assert!(!safe_html.contains("<script>"));
         assert!(safe_html.contains("&lt;script&gt;"));
         assert!(!safe_html.contains("javascript:"));
@@ -167,7 +170,10 @@ mod tests {
     #[test]
     fn intraword_underscores_not_italicized() {
         let html = markdown_to_html("foo_bar_baz and _italic_ and __bold__");
-        assert_eq!(html, "<p>foo_bar_baz and <em>italic</em> and <strong>bold</strong></p>");
+        assert_eq!(
+            html,
+            "<p>foo_bar_baz and <em>italic</em> and <strong>bold</strong></p>"
+        );
     }
 
     #[test]
@@ -203,7 +209,10 @@ mod tests {
         assert_eq!(t3.chars().count(), 120);
         assert_eq!(p3.chars().count(), 200);
 
-        assert_eq!(note_plain_text_and_title(""), (String::new(), String::new()));
+        assert_eq!(
+            note_plain_text_and_title(""),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
@@ -215,7 +224,8 @@ mod tests {
             ("<div data-schema-version=\"9\">", "</div>")
         );
 
-        let rich = "<div data-schema-version=\"10\"><p><span class=\"highlight\">hi</span></p></div>";
+        let rich =
+            "<div data-schema-version=\"10\"><p><span class=\"highlight\">hi</span></p></div>";
         assert!(!is_simple_note_html(rich));
         assert_eq!(note_wrapper("<p>no wrapper</p>"), ("", ""));
     }
@@ -224,7 +234,7 @@ mod tests {
     #[test]
     fn converts_all_native_note_fixtures_cleanly() {
         let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../gpui-ui/src/notes/native/fixtures");
+            .join("../../../../core/native/crates/zn-richtext/tests/fixtures/html");
         assert!(
             fixtures_dir.is_dir(),
             "fixtures dir missing: {}",
@@ -261,7 +271,10 @@ mod tests {
             // 3. Plain text and title extraction succeeds
             let (plain, title) = note_plain_text_and_title(&html);
             if name != "09-images.html" {
-                assert!(!plain.is_empty(), "fixture {name} produced empty plain text");
+                assert!(
+                    !plain.is_empty(),
+                    "fixture {name} produced empty plain text"
+                );
                 assert!(!title.is_empty(), "fixture {name} produced empty title");
             }
 

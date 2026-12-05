@@ -2063,7 +2063,9 @@ mod tests {
         let res = detect_duplicates(&db, DetectOptions::default()).unwrap();
         assert_eq!(res.total, 2);
         assert_eq!(res.sets[0].keys, vec!["SUBT0001", "SUBT0002"]);
+        assert_eq!(res.sets[0].reason, DuplicateReason::Doi);
         assert_eq!(res.sets[1].keys, vec!["TRUN0001", "TRUN0002"]);
+        assert_eq!(res.sets[1].reason, DuplicateReason::Doi);
     }
 
     #[test]
@@ -2191,7 +2193,9 @@ mod tests {
         .unwrap();
         assert_eq!(res.total, 2);
         assert_eq!(res.sets[0].keys, vec!["TITL0001", "TITL0002", "TITL0003"]);
+        assert_eq!(res.sets[0].reason, DuplicateReason::Title);
         assert_eq!(res.sets[1].keys, vec!["ANON0001", "ANON0002"]);
+        assert_eq!(res.sets[1].reason, DuplicateReason::Title);
     }
 
     #[test]
@@ -2304,6 +2308,8 @@ mod tests {
         assert_eq!(detect_duplicates(&db, DetectOptions::default()).unwrap().total, 1);
         mark_not_duplicates(&db, &["EXCL0001".into(), "EXCL0002".into()]).unwrap();
         assert_eq!(detect_duplicates(&db, DetectOptions::default()).unwrap().total, 0);
+        let after = detect_duplicates(&db, DetectOptions::default()).unwrap();
+        assert!(after.sets.is_empty(), "the remembered pair is no longer grouped");
     }
 
     #[test]
@@ -2525,5 +2531,36 @@ mod tests {
         assert!(has("item", "DUPL0002", "trash"));
         assert!(has("item", "DUPL0003", "trash"));
         assert!(db.query_rows("SELECT * FROM sync_flags", &[]).unwrap().is_empty());
+
+        // creators chosen from DUPL0002 replace the master's
+        assert_eq!(
+            merged.data["creators"],
+            json!([{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }])
+        );
+        // dc:replaces holds the merged items' library URIs: http://zotero.org/users/local/<8 chars>/items/<KEY>
+        let uri_ok = |uri: &str, key: &str| -> bool {
+            let Some(rest) = uri.strip_prefix("http://zotero.org/users/local/") else {
+                return false;
+            };
+            let Some((user, tail)) = rest.split_once('/') else {
+                return false;
+            };
+            user.len() == 8
+                && user
+                    .chars()
+                    .all(|c| matches!(c, '2'..='9' | 'A'..='Z'))
+                && tail == format!("items/{key}")
+        };
+        let uris: Vec<&str> = replaces.iter().filter_map(Value::as_str).collect();
+        assert_eq!(uris.len(), 2);
+        assert!(uris.iter().any(|u| uri_ok(u, "DUPL0002")), "{uris:?}");
+        assert!(uris.iter().any(|u| uri_ok(u, "DUPL0003")), "{uris:?}");
+        // the merged items are in the trash, so only the NEWER001/OLDER001 pair from the first
+        // half of this test is still a duplicate set (the TS test runs both halves on fresh databases)
+        let after = detect_duplicates(&db, DetectOptions::default()).unwrap();
+        assert_eq!(after.total, 1);
+        assert_eq!(after.sets[0].keys, vec!["OLDER001", "NEWER001"]);
     }
+
+    include!("duplicates_parity_tests.rs");
 }

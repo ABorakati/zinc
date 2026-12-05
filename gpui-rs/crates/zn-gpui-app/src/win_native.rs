@@ -306,15 +306,11 @@ mod imp {
         if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from) {
             if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
                 candidates.push(gpui_rs_root.join("assets").join("icon.ico"));
-                if let Some(repo_root) = gpui_rs_root.parent() {
-                    candidates.push(repo_root.join("gpui-ui").join("assets").join("icon.ico"));
-                }
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("gpui-rs").join("assets").join("icon.ico"));
             candidates.push(cwd.join("assets").join("icon.ico"));
-            candidates.push(cwd.join("gpui-ui").join("assets").join("icon.ico"));
             candidates.push(cwd.join("icon.ico"));
         }
         candidates.into_iter().find(|p| p.is_file())

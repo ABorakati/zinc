@@ -194,8 +194,14 @@ fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
     assert!(folder_summary.plugin_dir.starts_with(&plugins_dir));
     assert!(folder_summary.plugin_dir.join("plugin.wasm").is_file());
 
+    // The install prompt's answers: everything it declares is ticked (a specific net host is
+    // medium risk, so it is only granted when the user allows it).
+    let approved: Vec<String> = ["library.read", "library.fulltext.read", "net.hosts:api.crossref.org"]
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
     let zip_summary = host
-        .install_plugin_from_path(&znplugin_path)
+        .install_plugin_with_approval(&znplugin_path, Some(&approved))
         .expect("install plugin from .znplugin archive");
     assert_eq!(zip_summary.id, zip_plugin_id);
     assert_eq!(zip_summary.name, "E2E Quick Archive");
@@ -951,7 +957,7 @@ fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution(
 #[test]
 fn e2e_workflow_3_hayro_pdf_reader_citations_overlay_reading_view_and_annotations() {
     let demo_pdf_path =
-        find_repo_demo_pdf().expect("checked-in gpui-ui/web/demo-article.pdf must exist");
+        find_repo_demo_pdf().expect("checked-in gpui-rs/assets/demo-article.pdf must exist");
     let orig_bytes = fs::read(&demo_pdf_path).expect("read demo-article.pdf bytes");
     assert!(
         orig_bytes.starts_with(b"%PDF-"),

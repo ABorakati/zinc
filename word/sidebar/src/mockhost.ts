@@ -3,7 +3,7 @@
 // The fake document keeps fields in document order with per-story indices and start/end positions (a `gap` of body text
 // before each field decides adjacency), and simulates doc.insert (cursor, placement footnote/endnote, `after` another
 // field), doc.convert (inline / footnote / endnote), doc.unlink and doc.delete the way WordDoc.cs does.
-import type { ZoteroItemData } from "../../../core/src/api-types";
+import type { ZoteroItemData } from "../../shared/src/api-types";
 import { type CiteTransport, httpCiteTransport } from "./cite-client";
 import type { Host } from "./host";
 

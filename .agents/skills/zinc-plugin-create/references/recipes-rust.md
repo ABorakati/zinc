@@ -1,6 +1,6 @@
 # Recipes, Rust
 
-Built with `bun plugin-host/scripts/build-plugin.ts` against the matching cargo feature (menu, column, section, prefs, dialog, notifier, library, reader, toast, and the condition/apply/query/note/prefs/timers/push snippets below); the `net` snippet is marked where it was not compiled. Contents: skeleton; menus and commands; columns; sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
+Built with `bun tools/plugin-kit/scripts/build-plugin.ts` against the matching cargo feature (menu, column, section, prefs, dialog, notifier, library, reader, toast, and the condition/apply/query/note/prefs/timers/push snippets below); the `net` snippet is marked where it was not compiled. Contents: skeleton; menus and commands; columns; sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
 
 ## Skeleton
 

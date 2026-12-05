@@ -1,23 +1,23 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Window, div, px,
-    relative, rgb,
-};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
+use gpui::{
+    div, px, relative, rgb, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
+    Styled, Window,
+};
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, Collection, CollectionGroupKey, CollectionHeaderRow,
-    CollectionItemRow, CollectionListRow, CollectionSortKey, CollectionStyleStore,
-    DragCollectionPayload, DragItemsPayload, Library, LibraryView, MenuAction, PopupMenuItem,
-    SavedSearchInfo, TagColor, TagCount, build_collection_rows, palette_hex,
+    build_collection_rows, palette_hex, ActiveDialog, ActiveTab, AppState, Collection,
+    CollectionGroupKey, CollectionHeaderRow, CollectionItemRow, CollectionListRow,
+    CollectionSortKey, CollectionStyleStore, DragCollectionPayload, DragItemsPayload, Library,
+    LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
 };
 use zn_ui_theme::{
-    TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    card_surface, collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color, with_alpha,
+    card_surface, collection_folder_color, count_badge, hot_call, icon, mix_hsla, parse_hex_color,
+    with_alpha, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -279,7 +279,11 @@ impl SidebarView {
         }
     }
 
-    fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_inner(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
 
         let snap = {
@@ -300,7 +304,7 @@ impl SidebarView {
                 collection_styles: st.collection_styles.clone(),
                 libraries: st.libraries.clone(),
                 tags: if st.tags_section_open {
-                    st.tags.clone()
+                    st.visible_tags()
                 } else {
                     Vec::new()
                 },
@@ -439,6 +443,7 @@ impl SidebarView {
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.library_section_open = !st.library_section_open;
+                    st.save_prefs_now();
                     cx.notify();
                 });
             }),
@@ -962,6 +967,7 @@ impl SidebarView {
                     cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
                             st.collections_section_open = !st.collections_section_open;
+                            st.save_prefs_now();
                             cx.notify();
                         });
                     }),
@@ -1142,7 +1148,8 @@ impl SidebarView {
         });
 
         let tint = if let Some(hex) = style.color.as_deref().and_then(palette_hex) {
-            let base = parse_hex_color(hex).unwrap_or_else(|| collection_folder_color(&col.key, theme.dark));
+            let base = parse_hex_color(hex)
+                .unwrap_or_else(|| collection_folder_color(&col.key, theme.dark));
             if theme.dark {
                 mix_hsla(base, 0.25, rgb(0xFFFFFF).into())
             } else {
@@ -1297,7 +1304,10 @@ impl SidebarView {
             })
             .on_drag(
                 drag_payload,
-                |payload: &DragCollectionPayload, _pos: Point<Pixels>, _window: &mut Window, cx: &mut App| {
+                |payload: &DragCollectionPayload,
+                 _pos: Point<Pixels>,
+                 _window: &mut Window,
+                 cx: &mut App| {
                     let name = payload.name.clone();
                     cx.new(|_| DragCollectionGhost { name })
                 },
@@ -1510,7 +1520,8 @@ impl SidebarView {
 
         if self.groups_section_open {
             for (idx, lib) in group_libs.iter().enumerate() {
-                let selected = current_library_id == lib.id && *current_view == LibraryView::MyLibrary;
+                let selected =
+                    current_library_id == lib.id && *current_view == LibraryView::MyLibrary;
                 let icon_color = if selected {
                     theme.primary
                 } else {
@@ -1620,7 +1631,7 @@ impl SidebarView {
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     let pos = ev.position;
                     let mut items = vec![PopupMenuItem::Action {
-                        label: "Show Automatic".into(),
+                        label: "Display Automatic".into(),
                         icon: None,
                         shortcut: None,
                         checked: show_auto,
@@ -1639,6 +1650,16 @@ impl SidebarView {
                             action: MenuAction::ClearTagFilter,
                         });
                     }
+                    items.push(PopupMenuItem::Separator);
+                    items.push(PopupMenuItem::Action {
+                        label: "Delete Automatic Tags in This Library…".into(),
+                        icon: Some("trash-2".into()),
+                        shortcut: None,
+                        checked: false,
+                        danger: true,
+                        disabled: false,
+                        action: MenuAction::ConfirmDeleteAutomaticTags,
+                    });
                     this.state.update(cx, |st, cx| {
                         st.open_popup_menu(pos, 190., items, cx);
                     });
@@ -1772,7 +1793,12 @@ impl SidebarView {
             .border_color(theme.border)
             .px(px(8.))
             .child(icon("search", 13., theme.muted_foreground))
-            .child(div().flex_1().min_w_0().child(self.tag_filter_input.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.tag_filter_input.clone()),
+            );
 
         if !snap.tag_search_query.is_empty() {
             let hover_bg = with_alpha(theme.foreground, 0.08);
@@ -1861,7 +1887,9 @@ impl SidebarView {
                 let active = snap.tag_filter.iter().any(|t| t == &tag.tag);
                 let color_info = snap.tag_colors.get(&tag.tag);
                 let dot_color = color_info.and_then(|c| parse_hex_color(&c.color));
-                let slot_num = color_info.filter(|c| c.position < 9).map(|c| c.position + 1);
+                let slot_num = color_info
+                    .filter(|c| c.position < 9)
+                    .map(|c| c.position + 1);
                 let has_color = dot_color.is_some();
                 let tag_for_click = tag.tag.clone();
                 let tag_for_drop = tag.tag.clone();
@@ -2139,10 +2167,7 @@ fn step_nav_target(
     if targets.is_empty() {
         return None;
     }
-    let idx = targets
-        .iter()
-        .position(|t| t == current)
-        .unwrap_or(0) as isize;
+    let idx = targets.iter().position(|t| t == current).unwrap_or(0) as isize;
     let next = (idx + delta).clamp(0, (targets.len() - 1) as isize) as usize;
     targets.get(next).cloned()
 }

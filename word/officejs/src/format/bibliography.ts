@@ -126,7 +126,7 @@ export function queueBibliographyFormat(field: Word.Field, _fmt: BibliographyFor
 	else res.styleBuiltIn = styleName;
 }
 
-/** Zotero's values for the Bibliography style, in twips (core/src/cite/docformat.ts bibliographyStyleFormat). */
+/** Zotero's values for the Bibliography style, in twips (word/shared/src/cite/docformat.ts bibliographyStyleFormat). */
 export interface BibliographyStyleFormat {
 	firstLineIndent: number;
 	indent: number;

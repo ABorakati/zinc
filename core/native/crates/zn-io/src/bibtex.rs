@@ -824,3 +824,7 @@ mod utf8_safety_tests {
         assert!(errs.len() < 200);
     }
 }
+
+#[cfg(test)]
+#[path = "bibtex_parity_tests.rs"]
+mod parity_tests;

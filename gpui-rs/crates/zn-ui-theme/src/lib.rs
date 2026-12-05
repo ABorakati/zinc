@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod bidi;
+pub mod daily_log;
 pub mod platform;
 pub mod primitives;
 pub mod telemetry;

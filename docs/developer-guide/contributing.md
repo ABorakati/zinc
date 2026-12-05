@@ -8,9 +8,10 @@ Bun 1.4.5 only. There is no Node, npm or npx anywhere in the workflow. From the 
 
 ```
 cd core         && bun install --frozen-lockfile
+cd word/shared  && bun install --frozen-lockfile     # citeproc for the code both Word add-ins share
 cd word/sidebar && bun install --frozen-lockfile     # the fuzz tests import word/sidebar/src
 cd gpui-ui      && bun install --frozen-lockfile
-bun core/scripts/fetch-zotero-vendor.ts              # Zotero's translators and framework, pinned commits
+cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch   # Zotero's translators and framework, pinned commits (Rust, no Bun)
 mkdir -p core/vendor/fulltext-wasm && : > core/vendor/fulltext-wasm/fulltext.wasm   # empty placeholder
 ```
 
@@ -125,8 +126,8 @@ Follow the steps in [Database](database.md): a new file in `core/src/migrations/
 
 Translators come from the `zotero/translators` repository.
 
-- To try newer translators without changing the repository: `bun core/scripts/update-translators.ts --data <scratch folder>` writes `<scratch folder>/translators`, which the app prefers when the library database is in that folder, or point `ZN_TRANSLATORS_DIR` at any folder of translator files.
-- To move the baseline that everyone gets: change the commit in the `PINS` table of `core/scripts/fetch-zotero-vendor.ts`, re-run it with `--force`, run the core tests, and let the script rewrite `core/vendor/zotero/README.md` (do not edit it by hand). CI caches the vendored folder on the hash of the script, so a new pin refreshes the cache.
+- To try newer translators without changing the repository: `cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- update-translators --data <scratch folder>` writes `<scratch folder>/translators`, which the app prefers when the library database is in that folder, or point `ZN_TRANSLATORS_DIR` at any folder of translator files.
+- To move the baseline that everyone gets: change the commit in the `PINS` table of `gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs`, re-run `zinc-vendor fetch --force`, run the core tests, and let the script rewrite `core/vendor/zotero/README.md` (do not edit it by hand). CI caches the vendored folder on the hash of that source file, so a new pin refreshes the cache.
 - Do not edit vendored files. They are unmodified AGPL-3.0 copies; see [Translators](translators.md).
 
 ## Documentation

@@ -56,7 +56,7 @@ The translators are Zotero's own, run in a restricted sandbox with time and size
 
 **New Item…** shows a searchable list of item types. Pick one and an empty item is created in the current collection and selected, ready to fill in on the item pane.
 
-Right-click an item for the same actions on that item: **Add Note**, and **Add Attachment** with **Stored File…**, **Link to File…** or **Link to URI…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations).
+Right-click an item for the same actions on that item: **Add Note**, and **Add Attachment** with **Stored File…**, **Link to File…** or **Link to URI…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations). **Duplicate Item** and **Create Parent Item…** are also in the **…** (More) menu at the top of the item pane. After one item is duplicated, or a new parent item is created, its title opens for editing so you can rename it right away.
 
 - **Stored File**: a copy of the file is kept in the library's storage folder.
 - **Link to File**: you give the full path (or use **Browse…**); the file stays where it is.

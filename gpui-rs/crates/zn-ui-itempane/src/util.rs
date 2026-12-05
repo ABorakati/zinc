@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use gpui::{Hsla, rgb, rgba};
+use gpui::{rgb, rgba, Hsla};
 use serde_json::Value;
 use zn_ui_state::{ChildSummary, Collection, ItemDetail};
 use zn_ui_theme::parse_hex_color;
@@ -41,11 +41,7 @@ pub struct ParsedDate {
 }
 
 pub fn data_str<'a>(detail: &'a ItemDetail, field: &str) -> &'a str {
-    detail
-        .data
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or("")
+    detail.data.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
 pub fn creator_type_label(ty: &str) -> &'static str {
@@ -134,7 +130,12 @@ pub fn creator_row_from_json(c: &Value) -> CreatorRow {
 
 /// Builds the stored creator object. Two-field creators keep `firstName` and `lastName`;
 /// single-field creators keep only `name`. Returns `None` when there is nothing to store.
-pub fn creator_to_json(creator_type: &str, two_field: bool, last: &str, first: &str) -> Option<Value> {
+pub fn creator_to_json(
+    creator_type: &str,
+    two_field: bool,
+    last: &str,
+    first: &str,
+) -> Option<Value> {
     let last = last.trim();
     let first = first.trim();
     if two_field {
@@ -241,8 +242,16 @@ pub fn extract_creators(detail: &ItemDetail) -> Vec<CreatorDisplay> {
             let full_name = if let Some(name) = c.get("name").and_then(Value::as_str) {
                 name.trim().to_owned()
             } else {
-                let first = c.get("firstName").and_then(Value::as_str).unwrap_or("").trim();
-                let last = c.get("lastName").and_then(Value::as_str).unwrap_or("").trim();
+                let first = c
+                    .get("firstName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let last = c
+                    .get("lastName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 match (first.is_empty(), last.is_empty()) {
                     (false, false) => format!("{first} {last}"),
                     (false, true) => first.to_owned(),
@@ -428,7 +437,11 @@ pub fn has_pdf_attachment(children: &[ChildSummary]) -> bool {
 }
 
 pub fn reader_button_label(att: &ChildSummary) -> &'static str {
-    let ct = att.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ct = att
+        .content_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if ct.contains("pdf") {
         "Open PDF"
     } else if ct.contains("epub") {
@@ -442,7 +455,11 @@ pub fn attachment_icon_and_color(att: &ChildSummary, muted: Hsla) -> (&'static s
     if att.link_mode.as_deref() == Some("linked_url") {
         return ("link", rgb(0x0EA5E9).into());
     }
-    let ct = att.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ct = att
+        .content_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if ct.contains("pdf") {
         ("file-text", rgb(0xEF4444).into())
     } else if ct.contains("epub") {
@@ -503,10 +520,8 @@ pub fn citation_key_of(detail: &ItemDetail) -> String {
 
 /// Resolves a collection key into its ancestor-first breadcrumb path (e.g. `["Parent", "Child"]`).
 pub fn collection_path(key: &str, collections: &[Collection]) -> Vec<String> {
-    let by_key: HashMap<&str, &Collection> = collections
-        .iter()
-        .map(|c| (c.key.as_str(), c))
-        .collect();
+    let by_key: HashMap<&str, &Collection> =
+        collections.iter().map(|c| (c.key.as_str(), c)).collect();
     let mut path = Vec::new();
     let mut cur = Some(key);
     let mut guard = 0;
@@ -619,8 +634,8 @@ fn sanitize_filename_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_space = false;
     for ch in raw.chars() {
-        let forbidden = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || ch.is_control();
+        let forbidden =
+            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control();
         if forbidden {
             if !last_space && !out.is_empty() {
                 out.push(' ');
@@ -683,7 +698,11 @@ fn attachment_extension(att: &ChildSummary) -> String {
             return clean;
         }
     }
-    let ct = att.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ct = att
+        .content_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if ct.contains("pdf") {
         "pdf".into()
     } else if ct.contains("epub") {
@@ -811,6 +830,43 @@ fn extract_extra_field(detail: &ItemDetail, prefix: &str) -> String {
     String::new()
 }
 
+/// A DOI as one URL path: like `encodeURI`, but `?` and `#` are escaped too so they cannot start
+/// a query or a fragment. `/` stays as it is, the DOI resolver takes it raw.
+fn doi_in_path(doi: &str) -> String {
+    let mut out = String::with_capacity(doi.len() + 8);
+    for b in doi.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'!'
+                    | b'~'
+                    | b'*'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b';'
+                    | b','
+                    | b'/'
+                    | b':'
+                    | b'@'
+                    | b'&'
+                    | b'='
+                    | b'+'
+                    | b'$'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(b >> 4));
+            out.push(hex_upper(b & 0x0F));
+        }
+    }
+    out
+}
+
 pub fn build_doi_url(detail: &ItemDetail) -> Option<String> {
     let raw = {
         let d = data_str(detail, "DOI").trim();
@@ -824,7 +880,7 @@ pub fn build_doi_url(detail: &ItemDetail) -> Option<String> {
     if doi.is_empty() {
         None
     } else {
-        Some(format!("https://doi.org/{doi}"))
+        Some(format!("https://doi.org/{}", doi_in_path(&doi)))
     }
 }
 
@@ -901,135 +957,13 @@ pub fn build_crossref_url(detail: &ItemDetail) -> Option<String> {
     ))
 }
 
-/// Builds a Z39.88-2004 (OpenURL 1.0 KEV) resolver link matching `gpui-ui/src/locate/openurl.ts`.
+/// Builds a Z39.88-2004 (OpenURL 1.0 KEV) resolver link matching `gpui-ui/src/locate/openurl.ts`
+/// (the one builder the Locate menu uses, in `zn_ui_state::locate`).
 pub fn build_openurl(detail: &ItemDetail, resolver: &str) -> Option<String> {
-    let base = resolver.trim();
-    let lower = base.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return None;
-    }
-
-    let title = data_str(detail, "title").trim();
-    let doi = normalize_doi(data_str(detail, "DOI"));
-    let issn = data_str(detail, "ISSN").trim();
-    let isbn = data_str(detail, "ISBN").trim();
-    let jtitle = container_venue(detail).trim();
-    if title.is_empty() && doi.is_empty() && issn.is_empty() && isbn.is_empty() && jtitle.is_empty()
-    {
-        return None;
-    }
-
-    let item_type = data_str(detail, "itemType");
-    let is_book = matches!(
-        item_type,
-        "book" | "bookSection" | "encyclopediaArticle" | "dictionaryEntry" | "thesis" | "report"
-    );
-    let genre = match item_type {
-        "journalArticle" | "magazineArticle" | "newspaperArticle" => "article",
-        "conferencePaper" => "conference",
-        "preprint" => "preprint",
-        "book" => "book",
-        "bookSection" | "encyclopediaArticle" | "dictionaryEntry" => "bookitem",
-        "thesis" => "dissertation",
-        "report" => "report",
-        _ => "document",
-    };
-
-    let mut params: Vec<(&str, String)> = vec![
-        ("url_ver", "Z39.88-2004".into()),
-        ("ctx_ver", "Z39.88-2004".into()),
-        (
-            "rft_val_fmt",
-            if is_book {
-                "info:ofi/fmt:kev:mtx:book".into()
-            } else {
-                "info:ofi/fmt:kev:mtx:journal".into()
-            },
-        ),
-        ("rft.genre", genre.into()),
-    ];
-
-    if !is_book {
-        if !title.is_empty() {
-            params.push(("rft.atitle", title.to_owned()));
-        }
-        if !jtitle.is_empty() {
-            params.push(("rft.jtitle", jtitle.to_owned()));
-        }
-    } else if matches!(
-        item_type,
-        "bookSection" | "encyclopediaArticle" | "dictionaryEntry"
-    ) {
-        if !title.is_empty() {
-            params.push(("rft.atitle", title.to_owned()));
-        }
-        let bt = data_str(detail, "bookTitle").trim();
-        if !bt.is_empty() {
-            params.push(("rft.btitle", bt.to_owned()));
-        }
-    } else if !title.is_empty() {
-        params.push(("rft.btitle", title.to_owned()));
-    }
-
-    for (k, f) in [
-        ("rft.volume", "volume"),
-        ("rft.issue", "issue"),
-        ("rft.date", "date"),
-        ("rft.issn", "ISSN"),
-        ("rft.isbn", "ISBN"),
-    ] {
-        let v = data_str(detail, f).trim();
-        if !v.is_empty() {
-            params.push((k, v.to_owned()));
-        }
-    }
-
-    let pages = data_str(detail, "pages").trim();
-    if !pages.is_empty() {
-        if let Some((s, e)) = pages
-            .split_once('-')
-            .or_else(|| pages.split_once('–'))
-            .or_else(|| pages.split_once('—'))
-        {
-            if !s.trim().is_empty() {
-                params.push(("rft.spage", s.trim().to_owned()));
-            }
-            if !e.trim().is_empty() {
-                params.push(("rft.epage", e.trim().to_owned()));
-            }
-        } else {
-            params.push(("rft.spage", pages.to_owned()));
-        }
-    }
-
-    let last = first_author_lastname(detail);
-    if !last.is_empty() {
-        params.push(("rft.aulast", last));
-    }
-    if !doi.is_empty() {
-        params.push(("rft_id", format!("info:doi/{doi}")));
-    }
-
-    let query = params
-        .into_iter()
-        .map(|(k, v)| format!("{k}={}", percent_encode_component(&v)))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let (head, frag) = match base.find('#') {
-        Some(pos) => (&base[..pos], &base[pos..]),
-        None => (base, ""),
-    };
-    let sep = if head.contains('?') {
-        if head.ends_with('?') || head.ends_with('&') {
-            ""
-        } else {
-            "&"
-        }
-    } else {
-        "?"
-    };
-    Some(format!("{head}{sep}{query}{frag}"))
+    zn_ui_state::locate::build_open_url(
+        &zn_ui_state::locate::LocateItem::from_data(&detail.data),
+        resolver,
+    )
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
@@ -1129,7 +1063,9 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
         let target = if p.is_dir() {
             trimmed
         } else {
-            p.parent().and_then(|parent| parent.to_str()).unwrap_or(trimmed)
+            p.parent()
+                .and_then(|parent| parent.to_str())
+                .unwrap_or(trimmed)
         };
         std::process::Command::new("xdg-open")
             .arg(target)
@@ -1148,7 +1084,7 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Map, json};
+    use serde_json::{json, Map};
 
     fn sample_detail() -> ItemDetail {
         let mut data = Map::new();
@@ -1204,13 +1140,22 @@ mod tests {
             split_creator_name("Mary Jane Watson"),
             ("Mary Jane".to_owned(), "Watson".to_owned())
         );
-        assert_eq!(split_creator_name("Aristotle"), (String::new(), "Aristotle".to_owned()));
+        assert_eq!(
+            split_creator_name("Aristotle"),
+            (String::new(), "Aristotle".to_owned())
+        );
 
-        let two = creator_row_from_json(&json!({"creatorType": "editor", "firstName": "A", "lastName": "B"}));
-        assert!(two.two_field && two.first == "A" && two.last == "B" && two.creator_type == "editor");
+        let two = creator_row_from_json(
+            &json!({"creatorType": "editor", "firstName": "A", "lastName": "B"}),
+        );
+        assert!(
+            two.two_field && two.first == "A" && two.last == "B" && two.creator_type == "editor"
+        );
         let named = creator_row_from_json(&json!({"creatorType": "author", "name": "WHO"}));
         assert!(!named.two_field && named.last == "WHO");
-        let flagged = creator_row_from_json(&json!({"creatorType": "author", "lastName": "ACME", "fieldMode": 1}));
+        let flagged = creator_row_from_json(
+            &json!({"creatorType": "author", "lastName": "ACME", "fieldMode": 1}),
+        );
         assert!(!flagged.two_field && flagged.last == "ACME");
 
         assert_eq!(
@@ -1222,7 +1167,9 @@ mod tests {
             Some(json!({"creatorType": "author", "firstName": "Jane", "lastName": "Smith"}))
         );
         assert_eq!(creator_to_json("author", true, " ", ""), None);
-        assert!(valid_creator_types("journalArticle").iter().any(|(t, _)| t == "editor"));
+        assert!(valid_creator_types("journalArticle")
+            .iter()
+            .any(|(t, _)| t == "editor"));
         assert_eq!(primary_creator_type("patent"), "inventor");
     }
 
@@ -1231,9 +1178,15 @@ mod tests {
         let det = sample_detail();
         let att = sample_att("download.pdf", "application/pdf");
         let name = canonical_attachment_filename(&det, &att);
-        assert_eq!(name, "Smith - 2025 - Liver Transplant Outcomes 2025 A B C D.pdf");
+        assert_eq!(
+            name,
+            "Smith - 2025 - Liver Transplant Outcomes 2025 A B C D.pdf"
+        );
         for bad in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
-            assert!(!name.contains(bad), "filename contained forbidden char {bad}");
+            assert!(
+                !name.contains(bad),
+                "filename contained forbidden char {bad}"
+            );
         }
     }
 
@@ -1250,7 +1203,10 @@ mod tests {
             related: None,
         };
         let att = sample_att("report:final?.epub", "application/epub+zip");
-        assert_eq!(canonical_attachment_filename(&det, &att), "report final.epub");
+        assert_eq!(
+            canonical_attachment_filename(&det, &att),
+            "report final.epub"
+        );
     }
 
     #[test]
@@ -1275,14 +1231,13 @@ mod tests {
         assert!(pm.starts_with("https://pubmed.ncbi.nlm.nih.gov/?term="));
 
         let cr = build_crossref_url(&det).unwrap();
-        assert_eq!(
-            cr,
-            "https://search.crossref.org/?q=10.1056%2FNEJMoa2400123"
-        );
+        assert_eq!(cr, "https://search.crossref.org/?q=10.1056%2FNEJMoa2400123");
 
-        let openurl = build_openurl(&det, "https://library.example.edu/openurl?sid=zinc#top")
-            .unwrap();
-        assert!(openurl.starts_with("https://library.example.edu/openurl?sid=zinc&url_ver=Z39.88-2004"));
+        let openurl =
+            build_openurl(&det, "https://library.example.edu/openurl?sid=zinc#top").unwrap();
+        assert!(
+            openurl.starts_with("https://library.example.edu/openurl?sid=zinc&url_ver=Z39.88-2004")
+        );
         assert!(openurl.contains("rft.genre=article"));
         assert!(openurl.contains("rft.aulast=Smith"));
         assert!(openurl.contains("rft.spage=1201&rft.epage=1215"));
@@ -1292,5 +1247,52 @@ mod tests {
         // Invalid or empty resolver returns None
         assert!(build_openurl(&det, "").is_none());
         assert!(build_openurl(&det, "ftp://invalid.example").is_none());
+    }
+
+    #[test]
+    fn doi_link_keeps_whole_doi_in_the_path() {
+        let mut det = sample_detail();
+        det.data
+            .insert("DOI".into(), json!("doi:10.1002/abc#def?x&y+z"));
+        let url = build_doi_url(&det).unwrap();
+        assert_eq!(url, "https://doi.org/10.1002/abc%23def%3Fx&y+z");
+        assert!(!url.contains('#') && !url.contains('?'));
+
+        det.data
+            .insert("DOI".into(), json!("10.1371/journal.pmed.1000097"));
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.1371/journal.pmed.1000097")
+        );
+
+        // A DOI kept in Extra is escaped the same way.
+        det.data.insert("DOI".into(), json!(""));
+        det.data.insert("extra".into(), json!("DOI: 10.5555/a?b#c"));
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.5555/a%3Fb%23c")
+        );
+    }
+
+
+    #[test]
+    fn doi_url_escapes_query_and_fragment_characters_but_keeps_slashes() {
+        let mut det = sample_detail();
+        det.data
+            .insert("DOI".into(), json!("10.1002/abc#def?x&y+z"));
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.1002/abc%23def%3Fx&y+z")
+        );
+        det.data.insert("DOI".into(), json!("doi:10.1000/a b"));
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.1000/a%20b")
+        );
+        det.data.insert("DOI".into(), json!("10.1/\u{e9}"));
+        assert_eq!(
+            build_doi_url(&det).as_deref(),
+            Some("https://doi.org/10.1/%C3%A9")
+        );
     }
 }

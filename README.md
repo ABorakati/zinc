@@ -389,7 +389,7 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 | --- | --- |
 | `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly app: `crates/` (UI, reader, settings, webview, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-gpui-app`, `zn-gpui-web`, `zn-ui-tests`, `zn-bench`), `assets/` (fonts, icons), and `scripts/` (standalone bundling, packaging, WASM builds) |
 | `core/native/` | Shared pure-Rust core crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`) linked directly into `gpui-rs` |
-| `core/` | The earlier TypeScript core (reference code, migrations, vendor scripts such as `fetch-zotero-vendor.ts`, the MCP stdio script) and its fuzz and integration tests. The released app does not run it |
+| `core/` | The earlier TypeScript core (reference code, migrations, the earlier `fetch-zotero-vendor.ts`, replaced by the Rust `zinc-vendor`, the MCP stdio script) and its fuzz and integration tests. The released app does not run it |
 | `gpui-ui/` | The earlier Bun/SolidJS/GPUIX interface and its historical benchmark and packaging scripts. The released app does not run it |
 | `word/` | The Word add-in (`addin/`, C#), its sidebar (`sidebar/`, TypeScript) and a test harness |
 | `connector-host/` | Installation scripts and legacy Bun wrapper for the browser connector native-messaging host (the pure-Rust host lives in `core/native/crates/zn-connector-host`) |
@@ -421,7 +421,7 @@ This is an independent project and is not affiliated with or endorsed by Zotero.
 
 ## Licence
 
-Zinc is licensed under the **GNU Affero General Public License, version 3 or later** ([`LICENSE`](LICENSE)), the same licence as Zotero. The Zotero code that is built into it (translators, translate framework, utilities, schema, web reader and note editor) is AGPL-3.0 as well. See [`core/vendor/zotero/README.md`](core/vendor/zotero/README.md) (the folder is created by `bun core/scripts/fetch-zotero-vendor.ts`); fuller notices travel with each vendored folder. Code adapted from MIT-licensed projects, such as Better BibTeX, keeps its own notice.
+Zinc is licensed under the **GNU Affero General Public License, version 3 or later** ([`LICENSE`](LICENSE)), the same licence as Zotero. The Zotero code that is built into it (translators, translate framework, utilities, schema, web reader and note editor) is AGPL-3.0 as well. See [`core/vendor/zotero/README.md`](core/vendor/zotero/README.md) (the folder is created by `zinc-vendor fetch`, see `docs/developer-guide/translators.md`); fuller notices travel with each vendored folder. Code adapted from MIT-licensed projects, such as Better BibTeX, keeps its own notice.
 
 ## A side project, with no warranty
 

@@ -22,11 +22,13 @@ use gpui::{
 use serde_json::{json, Value};
 use web_time::Instant;
 use zn_richtext::editor::core::{self as rc, Core, EditKind, Pos, Selection};
-use zn_richtext::model::{Block, BlockId, BlockKind, Document, InlineKind, RichText};
+use zn_richtext::model::{Block, BlockId, BlockKind, Document, InlineKind, RichText, ATOM};
 use zn_richtext::{commands, pm};
 use zn_ui_theme::{with_alpha, ThemeTokens};
 
+use crate::images::{ImageResolver, ImageStore};
 use crate::keymap as k;
+use crate::table_ui::{self, CellBoundsMap};
 use crate::text::{hit_test, CitationLabels, LayoutCache};
 use crate::RichTextEvent;
 
@@ -176,6 +178,10 @@ pub struct RichTextEditor {
     blink_anchor: Instant,
     blink_task: Option<Task<()>>,
     last_selection: Option<Value>,
+    /// Decoded pictures of image nodes.
+    pub images: ImageStore,
+    /// Painted box of every table cell (for dragging across cells).
+    pub cell_bounds: CellBoundsMap,
 }
 
 impl EventEmitter<RichTextEvent> for RichTextEditor {}
@@ -208,6 +214,8 @@ impl RichTextEditor {
             blink_anchor: Instant::now(),
             blink_task: None,
             last_selection: None,
+            images: Default::default(),
+            cell_bounds: Default::default(),
         }
     }
 
@@ -220,6 +228,7 @@ impl RichTextEditor {
         self.caret_row_end = None;
         self.goal_x = None;
         self.cache.borrow_mut().clear();
+        self.images.borrow_mut().clear();
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.emit_selection(cx);
         cx.notify();
@@ -240,6 +249,15 @@ impl RichTextEditor {
     /// Text shown while the note is one empty paragraph.
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = text.into();
+        cx.notify();
+    }
+
+    /// Installs the host callback that supplies the bytes of attachment-backed images (those
+    /// with an `attachmentKey`). Pictures already decoded or laid out are dropped so they are
+    /// looked up again.
+    pub fn set_image_resolver(&mut self, resolver: Option<ImageResolver>, cx: &mut Context<Self>) {
+        self.images.borrow_mut().set_resolver(resolver);
+        self.cache.borrow_mut().clear();
         cx.notify();
     }
 
@@ -318,6 +336,18 @@ impl RichTextEditor {
             "redo" => {
                 self.marked = None;
                 self.core.redo();
+            }
+            n if n.starts_with("table") => {
+                let Some(action) = table_ui::action_for(n, args) else { return false };
+                if !table_ui::apply(&mut self.core, &action) {
+                    return false;
+                }
+                self.marked = None;
+            }
+            "editMath" => {
+                if !self.edit_math_at_caret() {
+                    return false;
+                }
             }
             _ => {
                 if !commands::run(&mut self.core, name, args) {
@@ -798,6 +828,93 @@ impl RichTextEditor {
         }
     }
 
+    /// The byte offset of the inline maths atom painted under `p`.
+    fn math_at(&self, p: Point<Pixels>, block: BlockId) -> Option<usize> {
+        let hit = self.cache.borrow().get(&block)?.atom_at(p)?;
+        self.core.math_source(Pos::new(block, hit.offset)).map(|_| hit.offset)
+    }
+
+    /// Turns the maths atom at `offset` back into its LaTeX source as text
+    /// (`$source`, caret at the end): edit it, then type the closing `$` and
+    /// the Markdown shortcut makes it an equation again.
+    fn edit_math_source(&mut self, block: BlockId, offset: usize) {
+        let Some(src) = self.core.math_source(Pos::new(block, offset)).map(String::from) else { return };
+        self.core.break_coalescing();
+        self.core.replace_in_block(block, offset..offset + ATOM.len(), &format!("${src}"));
+        self.core.break_coalescing();
+    }
+
+    /// The inline equation just before or at the caret, as editable source.
+    fn edit_math_at_caret(&mut self) -> bool {
+        let h = self.core.sel.head;
+        let before = h.offset.checked_sub(ATOM.len());
+        let at = [before, Some(h.offset)].into_iter().flatten().find(|o| self.core.math_source(Pos::new(h.block, *o)).is_some());
+        let Some(o) = at else { return false };
+        self.edit_math_source(h.block, o);
+        true
+    }
+
+    fn set_block(&mut self, ty: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        // The same shortcut again turns the block back into a paragraph.
+        let current = commands::selection_state(&self.core)["block"].as_str().map(str::to_owned);
+        let ty = if ty != "paragraph" && current.as_deref() == Some(ty) { "paragraph" } else { ty };
+        commands::run(&mut self.core, "setBlock", &json!({ "type": ty }));
+        self.changed(cx);
+    }
+    fn paragraph(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("paragraph", cx);
+    }
+    fn heading1(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading1", cx);
+    }
+    fn heading2(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading2", cx);
+    }
+    fn heading3(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading3", cx);
+    }
+    fn heading4(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading4", cx);
+    }
+    fn heading5(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading5", cx);
+    }
+    fn heading6(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("heading6", cx);
+    }
+    fn code_block(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_block("code", cx);
+    }
+    fn insert_math(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || self.core.in_block_mode() {
+            return;
+        }
+        let s = self.core.sel;
+        let seed = if !s.is_collapsed() && s.anchor.block == s.head.block { self.core.selected_text() } else { String::new() };
+        if let Some(p) = self.core.insert_math(&seed) {
+            if seed.is_empty() {
+                self.edit_math_source(p.block, p.offset);
+            }
+        }
+        self.changed(cx);
+    }
+    fn insert_rule(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle("insertHorizontalRule", cx);
+    }
+    fn insert_table(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        commands::run(&mut self.core, "insertTable", &json!({ "rows": 3, "cols": 3 }));
+        self.changed(cx);
+    }
+    fn strike(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle("toggleStrike", cx);
+    }
+
     fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
@@ -943,6 +1060,14 @@ impl RichTextEditor {
                 cx.emit(RichTextEvent::CitationClicked(attrs));
                 return;
             }
+            if !self.read_only {
+                if let Some(offset) = self.math_at(ev.position, pos.block) {
+                    self.core.clear_block_sel();
+                    self.edit_math_source(pos.block, offset);
+                    self.changed(cx);
+                    return;
+                }
+            }
             // ctrl/cmd-click, or any click when the note is read-only
             if self.read_only || ev.modifiers.control || ev.modifiers.platform {
                 if let Some(href) = self.link_at(ev.position, pos.block) {
@@ -957,7 +1082,7 @@ impl RichTextEditor {
         self.goal_x = None;
         let text = self.core.text_of(pos.block).map(|t| t.text.clone()).unwrap_or_default();
         if ev.modifiers.shift {
-            if self.scope_of(pos.block) == self.scope_of(self.core.sel.anchor.block) {
+            if !self.extend_cells_to(ev.position) && self.scope_of(pos.block) == self.scope_of(self.core.sel.anchor.block) {
                 self.set_caret(pos, true);
             }
         } else if ev.click_count == 2 && !text.is_empty() {
@@ -980,6 +1105,11 @@ impl RichTextEditor {
 
     fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         self.drag_at = Some(p);
+        if self.extend_cells_to(p) {
+            self.emit_selection(cx);
+            cx.notify();
+            return;
+        }
         let Some((pos, at_row_end)) = self.pos_at(p) else { return };
         // A drag stays inside the anchor's table cell, or out of tables.
         if pos != self.core.sel.head && self.scope_of(pos.block) == self.scope_of(self.core.sel.anchor.block) {
@@ -1154,6 +1284,18 @@ impl RichTextEditor {
             (k::Italic, italic),
             (k::Underline, underline),
             (k::Link, link),
+            (k::Paragraph, paragraph),
+            (k::Heading1, heading1),
+            (k::Heading2, heading2),
+            (k::Heading3, heading3),
+            (k::Heading4, heading4),
+            (k::Heading5, heading5),
+            (k::Heading6, heading6),
+            (k::CodeBlock, code_block),
+            (k::InsertMath, insert_math),
+            (k::InsertRule, insert_rule),
+            (k::InsertTable, insert_table),
+            (k::Strike, strike),
         );
         root.on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(

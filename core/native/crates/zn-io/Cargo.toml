@@ -11,3 +11,6 @@ zn-base = { path = "../zn-base" }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+zn-sync = { path = "../zn-sync" }

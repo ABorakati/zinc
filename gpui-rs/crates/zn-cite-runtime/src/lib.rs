@@ -11,11 +11,6 @@
 //!   graceful fallback if `citeproc_commonjs.js` is absent (on disk, or in the page).
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
-#[cfg(not(target_arch = "wasm32"))]
-mod collation;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod js_bytecode;
-pub mod citeproc_js;
 pub mod cite_session;
 #[cfg(not(target_arch = "wasm32"))]
 mod cite_session_qjs;
@@ -23,20 +18,25 @@ mod cite_session_qjs;
 mod cite_session_v8;
 #[cfg(target_arch = "wasm32")]
 mod cite_session_web;
+pub mod citeproc_js;
+#[cfg(not(target_arch = "wasm32"))]
+mod collation;
 pub mod csl_convert;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod js_bytecode;
 #[cfg(not(target_arch = "wasm32"))]
 mod js_host;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs_worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod resilience_tests;
 mod styles;
 #[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
 mod v8_worker;
-#[cfg(not(target_arch = "wasm32"))]
-mod worker_health;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod resilience_tests;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_health;
 
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,16 +60,19 @@ pub use cite_session::{
 };
 pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
 #[cfg(not(target_arch = "wasm32"))]
-pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
-#[cfg(not(target_arch = "wasm32"))]
 pub use js_host::precompile_citeproc_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
     ZOTERO_STYLES_INDEX_URL, csl_locale_xml, download_and_install_repo_style,
-    fetch_or_load_repo_index, install_csl_from_file, install_csl_from_file_to_dir,
-    install_csl_xml_to_dir, parse_zotero_styles_index, resolve_style_xml, search_repo_styles,
-    search_styles, styles_index_cache_path, user_styles_dir,
+    fetch_or_load_repo_index, fetch_repo_style_for_preview, install_csl_from_file,
+    install_csl_from_file_to_dir, install_csl_xml_to_dir, parse_zotero_styles_index,
+    resolve_repo_preview_xml, resolve_style_xml, search_repo_styles, search_styles,
+    styles_index_cache_path, user_styles_dir,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use styles::{library_styles_dir, set_library_styles_dir};
 
 use csl_convert::normalize_item_for_bbt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,6 +208,10 @@ pub struct EnginePreviewOutput {
     pub label: String,
     pub citation: String,
     pub bibliography: String,
+    /// Whole milliseconds the `CiteRuntime::format_items` call took (rounded down): finding and
+    /// parsing the style, converting the items, building the engine for the style, and
+    /// formatting one citation and the reference list. With citeproc-js it also includes
+    /// starting the worker when it was not running yet. Download time is not included.
     pub elapsed_ms: u64,
     pub error: Option<String>,
     pub matches_js: Option<bool>,
@@ -362,12 +369,20 @@ impl Default for CiteRuntime {
 /// parse again. citeproc-rs reads the flag per name.
 pub(crate) fn keep_names_whole(items: &mut [Value]) {
     for item in items.iter_mut() {
-        let Some(obj) = item.as_object_mut() else { continue };
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
         for value in obj.values_mut() {
-            let Some(list) = value.as_array_mut() else { continue };
+            let Some(list) = value.as_array_mut() else {
+                continue;
+            };
             for name in list.iter_mut() {
-                let Some(n) = name.as_object_mut() else { continue };
-                let is_name = ["family", "given", "literal"].iter().any(|k| n.contains_key(*k));
+                let Some(n) = name.as_object_mut() else {
+                    continue;
+                };
+                let is_name = ["family", "given", "literal"]
+                    .iter()
+                    .any(|k| n.contains_key(*k));
                 if is_name && !n.contains_key("parse-names") {
                     n.insert("parse-names".to_owned(), Value::Bool(false));
                 }
@@ -379,8 +394,9 @@ pub(crate) fn keep_names_whole(items: &mut [Value]) {
 /// Runs a citeproc-rs call, turning a panic inside it (for example a style whose macros call
 /// each other in a loop) into an error, so a bad style cannot take the app down.
 pub(crate) fn guard_citeproc_rs<T>(f: impl FnOnce() -> T) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .map_err(|_| anyhow!("citeproc-rs could not format with this style (it stopped unexpectedly)"))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
+        anyhow!("citeproc-rs could not format with this style (it stopped unexpectedly)")
+    })
 }
 
 /// Normalizes already-converted CSL-JSON items into the id-keyed map citeproc-rs expects, keeping
@@ -537,7 +553,9 @@ impl CiteRuntime {
             }
 
             Self {
-                document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
+                document_engine: std::sync::atomic::AtomicU8::new(engine_code(
+                    CiteRuntimeEngine::CiteprocRs,
+                )),
                 include_paper_urls: std::sync::atomic::AtomicBool::new(false),
                 styles,
                 sessions: Default::default(),
@@ -556,7 +574,9 @@ impl CiteRuntime {
         {
             let _ = backend;
             Self {
-                document_engine: std::sync::atomic::AtomicU8::new(engine_code(CiteRuntimeEngine::CiteprocRs)),
+                document_engine: std::sync::atomic::AtomicU8::new(engine_code(
+                    CiteRuntimeEngine::CiteprocRs,
+                )),
                 include_paper_urls: std::sync::atomic::AtomicBool::new(false),
                 styles,
                 sessions: Default::default(),
@@ -568,7 +588,10 @@ impl CiteRuntime {
     /// add-ins and the browser connector leave the choice to the app). Citeproc-rs until the app
     /// sets it.
     pub fn document_engine(&self) -> CiteRuntimeEngine {
-        engine_from_code(self.document_engine.load(std::sync::atomic::Ordering::Relaxed))
+        engine_from_code(
+            self.document_engine
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Follow the app's citation engine setting in documents. Quick preview (Hayagriva) is for
@@ -585,7 +608,8 @@ impl CiteRuntime {
     /// Whether journal, magazine and newspaper articles with pages keep their URL in references
     /// (Zotero's "Include URLs of paper articles in references"). Off until the app sets it.
     pub fn include_paper_urls(&self) -> bool {
-        self.include_paper_urls.load(std::sync::atomic::Ordering::Relaxed)
+        self.include_paper_urls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Follow the app's "Include URLs of paper articles in references" setting.
@@ -641,7 +665,12 @@ impl CiteRuntime {
         {
             return None;
         }
-        match CiteprocHost::spawn(path, self.js_backend, self.v8_warm_styles(), self.js_timeout) {
+        match CiteprocHost::spawn(
+            path,
+            self.js_backend,
+            self.v8_warm_styles(),
+            self.js_timeout,
+        ) {
             Ok(host) => {
                 let host = Arc::new(host);
                 slot.host = Some(Arc::clone(&host));
@@ -680,7 +709,8 @@ impl CiteRuntime {
         let res = f(&host);
         match &res {
             Err(err)
-                if worker_health::engine_failure(err) == Some(worker_health::FailureKind::Stopped)
+                if worker_health::engine_failure(err)
+                    == Some(worker_health::FailureKind::Stopped)
                     && !host.is_alive() =>
             {
                 drop(host);
@@ -1056,7 +1086,14 @@ impl CiteRuntime {
                 .map(|(i, ids)| CiteCluster::from_ids(format!("c{i}"), ids))
                 .collect();
             return self
-                .format_document_citeproc_rs(&style_xml, &default_locale, csl_items, &full, &[], format)
+                .format_document_citeproc_rs(
+                    &style_xml,
+                    &default_locale,
+                    csl_items,
+                    &full,
+                    &[],
+                    format,
+                )
                 .map(|(c, b, _)| (c, b, CiteRuntimeEngine::CiteprocRs));
         }
 
@@ -1076,7 +1113,11 @@ impl CiteRuntime {
             });
             match res {
                 Some(Ok(out)) => {
-                    return Ok((out.citations, out.bibliography, CiteRuntimeEngine::CiteprocJs));
+                    return Ok((
+                        out.citations,
+                        out.bibliography,
+                        CiteRuntimeEngine::CiteprocJs,
+                    ));
                 }
                 Some(Err(err)) if !citeproc_failure_falls_back(&err) => return Err(err),
                 Some(Err(err)) => log::warn!(
@@ -1098,7 +1139,11 @@ impl CiteRuntime {
                 format.as_str(),
             ) {
                 Ok(out) => {
-                    return Ok((out.citations, out.bibliography, CiteRuntimeEngine::CiteprocJs));
+                    return Ok((
+                        out.citations,
+                        out.bibliography,
+                        CiteRuntimeEngine::CiteprocJs,
+                    ));
                 }
                 Err(err) => log_web_fallback_once(&err),
             }
@@ -1285,7 +1330,12 @@ impl CiteRuntime {
                 self.format_document_citeproc_rs(style_xml, lang, items, &[cluster], &[], format)?;
             return Ok(FormattedCitation {
                 engine_used: CiteRuntimeEngine::CiteprocRs,
-                citation: citations.into_iter().next().unwrap_or_default().trim().to_owned(),
+                citation: citations
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
                 bibliography: bibliography.trim().to_owned(),
                 elapsed_ms: started.elapsed_ms(),
             });
@@ -1361,16 +1411,14 @@ impl CiteRuntime {
         clusters: &[CiteCluster],
         uncited: &[String],
         format: CiteOutputFormat,
-    ) -> Result<(Vec<String>, String, Option<cite_session::BibliographyDetail>)> {
+    ) -> Result<(
+        Vec<String>,
+        String,
+        Option<cite_session::BibliographyDetail>,
+    )> {
         let items_map = csl_items_to_citeproc_rs_map(csl_items);
         let req = self.build_citeproc_rs_doc_request(
-            style_xml,
-            lang,
-            items_map,
-            clusters,
-            uncited,
-            true,
-            false,
+            style_xml, lang, items_map, clusters, uncited, true, false,
         );
 
         let resp = guard_citeproc_rs(|| citeproc::zinc_format_doc(req))?
@@ -1785,7 +1833,7 @@ mod tests {
             let runtime = CiteRuntime::with_js_backend(backend);
             assert!(
                 runtime.citeproc_available(),
-                "expected core/node_modules/citeproc/citeproc_commonjs.js to load in QuickJS-NG"
+                "expected gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js to load in QuickJS-NG"
             );
 
             let items = vec![sample_zotero_article()];
@@ -1799,7 +1847,11 @@ mod tests {
                 .expect("citeproc-js APA text formatting should succeed");
 
             assert_eq!(text_out.engine_used, CiteRuntimeEngine::CiteprocJs);
-            assert_eq!(runtime.js_backend_in_use(), Some(backend), "no silent engine fallback");
+            assert_eq!(
+                runtime.js_backend_in_use(),
+                Some(backend),
+                "no silent engine fallback"
+            );
             assert!(
                 text_out.citation.contains("Smith")
                     && text_out.citation.contains("Jones")
@@ -1828,7 +1880,9 @@ mod tests {
                 .expect("citeproc-js APA HTML formatting should succeed");
             assert_eq!(html_out.engine_used, CiteRuntimeEngine::CiteprocJs);
             assert!(
-                html_out.bibliography.contains("<i>New England Journal of Medicine</i>"),
+                html_out
+                    .bibliography
+                    .contains("<i>New England Journal of Medicine</i>"),
                 "expected italicized journal title in APA HTML: {}",
                 html_out.bibliography
             );
@@ -1872,7 +1926,11 @@ mod tests {
             .expect("Hayagriva Vancouver formatting should succeed");
         assert_eq!(vancouver.engine_used, CiteRuntimeEngine::Hayagriva);
         assert_eq!(vancouver.citation, "(1,2)");
-        assert!(vancouver.bibliography.contains("<div class=\"csl-bib-body\">"));
+        assert!(
+            vancouver
+                .bibliography
+                .contains("<div class=\"csl-bib-body\">")
+        );
     }
 
     #[test]
@@ -1888,11 +1946,25 @@ mod tests {
 
             for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
                 let (cites, bib) = runtime
-                    .format_document(engine, "vancouver", &items, &clusters, CiteOutputFormat::Text)
+                    .format_document(
+                        engine,
+                        "vancouver",
+                        &items,
+                        &clusters,
+                        CiteOutputFormat::Text,
+                    )
                     .expect("format_document should succeed");
                 assert_eq!(cites.len(), 3);
-                assert!(cites[0].contains('1'), "engine={engine:?}, cite0={}", cites[0]);
-                assert!(cites[1].contains('2'), "engine={engine:?}, cite1={}", cites[1]);
+                assert!(
+                    cites[0].contains('1'),
+                    "engine={engine:?}, cite0={}",
+                    cites[0]
+                );
+                assert!(
+                    cites[1].contains('2'),
+                    "engine={engine:?}, cite1={}",
+                    cites[1]
+                );
                 assert!(
                     bib.contains("Smith") && bib.contains("Schwartz"),
                     "engine={engine:?}, bib={bib}"
@@ -1922,7 +1994,10 @@ mod tests {
 
         // Also works on CSL-JSON input directly.
         let csl = zotero_item_to_csl_json(&article);
-        assert_eq!(runtime.generate_citekey(&csl), "smithEnhancedRecoverySurgery2020");
+        assert_eq!(
+            runtime.generate_citekey(&csl),
+            "smithEnhancedRecoverySurgery2020"
+        );
     }
 
     #[test]
@@ -1945,12 +2020,22 @@ mod tests {
             }
 
             let items = vec![sample_zotero_article()];
-            for style_id in ["chicago-author-date", "ieee", "mla", "harvard-cite-them-right"] {
+            for style_id in [
+                "chicago-author-date",
+                "ieee",
+                "mla",
+                "harvard-cite-them-right",
+            ] {
                 for engine in [CiteRuntimeEngine::CiteprocJs, CiteRuntimeEngine::Hayagriva] {
                     let res = runtime
                         .format_items(engine, style_id, &items, CiteOutputFormat::Text)
-                        .unwrap_or_else(|e| panic!("style={style_id} engine={engine:?} failed: {e}"));
-                    assert!(!res.citation.is_empty(), "empty citation for {style_id} ({engine:?})");
+                        .unwrap_or_else(|e| {
+                            panic!("style={style_id} engine={engine:?} failed: {e}")
+                        });
+                    assert!(
+                        !res.citation.is_empty(),
+                        "empty citation for {style_id} ({engine:?})"
+                    );
                     assert!(
                         res.bibliography.contains("Smith"),
                         "missing author in {style_id} ({engine:?}): {}",
@@ -2126,10 +2211,8 @@ mod tests {
 
     #[test]
     fn install_csl_from_file_validates_and_copies_to_temp_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "zn_cite_runtime_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zn_cite_runtime_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let src_dir = base.join("src");
         let dest_dir = base.join("styles");
@@ -2167,7 +2250,11 @@ mod tests {
         assert_eq!(installed.default_locale, "en-GB");
         assert!(installed.is_custom);
         let copied = dest_dir.join("custom-surgical-journal.csl");
-        assert!(copied.is_file(), "expected copied file at {}", copied.display());
+        assert!(
+            copied.is_file(),
+            "expected copied file at {}",
+            copied.display()
+        );
 
         // Malformed file should return an Err
         let invalid_path = src_dir.join("broken.csl");
@@ -2179,7 +2266,10 @@ mod tests {
         // Missing file should return an Err
         let missing_err = install_csl_from_file_to_dir(&src_dir.join("missing.csl"), &dest_dir)
             .expect_err("missing csl should fail");
-        assert!(missing_err.contains("not found"), "unexpected error: {missing_err}");
+        assert!(
+            missing_err.contains("not found"),
+            "unexpected error: {missing_err}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2234,7 +2324,11 @@ mod tests {
 
         let entries = parse_zotero_styles_index(sample_json, &installed)
             .expect("valid Zotero styles.json should parse");
-        assert_eq!(entries.len(), 5, "invalid path-traversal entry must be skipped");
+        assert_eq!(
+            entries.len(),
+            5,
+            "invalid path-traversal entry must be skipped"
+        );
 
         // Independent styles come before dependent styles, then A-Z
         assert_eq!(entries[0].id, "apa");
@@ -2265,10 +2359,8 @@ mod tests {
         assert!(med_numeric.iter().all(|e| e.format == "numeric"));
 
         // XML validation & install_csl_xml_to_dir
-        let base = std::env::temp_dir().join(format!(
-            "zn_cite_repo_install_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zn_cite_repo_install_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         let dependent_xml = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2294,7 +2386,9 @@ mod tests {
         assert!(base.join("the-lancet-oncology.csl").is_file());
 
         // Invalid XML rejected
-        assert!(install_csl_xml_to_dir("broken", "<!DOCTYPE html><html>404</html>", &base).is_err());
+        assert!(
+            install_csl_xml_to_dir("broken", "<!DOCTYPE html><html>404</html>", &base).is_err()
+        );
 
         // Invalid ID rejected before any network call
         assert!(download_and_install_repo_style("../evil").is_err());
@@ -2346,12 +2440,26 @@ mod tests {
             for round in 0..3 {
                 for style in ["apa"] {
                     let out = runtime
-                        .format_items(CiteRuntimeEngine::CiteprocJs, style, &items, CiteOutputFormat::Html)
+                        .format_items(
+                            CiteRuntimeEngine::CiteprocJs,
+                            style,
+                            &items,
+                            CiteOutputFormat::Html,
+                        )
                         .unwrap_or_else(|e| panic!("format_items {style} round {round}: {e}"));
                     assert_eq!(out.engine_used, CiteRuntimeEngine::CiteprocJs);
-                    assert!(out.bibliography.contains("Family49") || out.bibliography.contains("Family0"));
+                    assert!(
+                        out.bibliography.contains("Family49")
+                            || out.bibliography.contains("Family0")
+                    );
                     let (cites, bib) = runtime
-                        .format_document(CiteRuntimeEngine::CiteprocJs, style, &items, &clusters, CiteOutputFormat::Html)
+                        .format_document(
+                            CiteRuntimeEngine::CiteprocJs,
+                            style,
+                            &items,
+                            &clusters,
+                            CiteOutputFormat::Html,
+                        )
                         .unwrap_or_else(|e| panic!("format_document {style} round {round}: {e}"));
                     assert_eq!(cites.len(), clusters.len());
                     assert!(!bib.is_empty());
@@ -2372,7 +2480,12 @@ mod tests {
             }
             let items = vec![sample_zotero_article(), sample_zotero_book()];
             let expected = cold
-                .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                .format_items(
+                    CiteRuntimeEngine::CiteprocJs,
+                    "apa",
+                    &items,
+                    CiteOutputFormat::Text,
+                )
                 .unwrap();
             assert_eq!(expected.engine_used, CiteRuntimeEngine::CiteprocJs);
 
@@ -2387,7 +2500,12 @@ mod tests {
                             runtime.prewarm("apa", None);
                         }
                         runtime
-                            .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                            .format_items(
+                                CiteRuntimeEngine::CiteprocJs,
+                                "apa",
+                                &items,
+                                CiteOutputFormat::Text,
+                            )
                             .unwrap()
                     })
                 })
@@ -2417,7 +2535,12 @@ mod tests {
             let time_first = |runtime: &CiteRuntime| {
                 let t = Instant::now();
                 runtime
-                    .format_items(CiteRuntimeEngine::CiteprocJs, "apa", &items, CiteOutputFormat::Text)
+                    .format_items(
+                        CiteRuntimeEngine::CiteprocJs,
+                        "apa",
+                        &items,
+                        CiteOutputFormat::Text,
+                    )
                     .unwrap();
                 t.elapsed().as_secs_f64() * 1e3
             };
@@ -2620,11 +2743,16 @@ mod tests {
         assert_eq!(html_to_plain_text("&amp;amp;"), "&amp;");
         // Decimal, hex Unicode, and named entities
         assert_eq!(
-            html_to_plain_text("pp. 10&ndash;20 &mdash; &#8220;Quote&#x201D; &amp; &#39;ok&#39;&nbsp;end"),
+            html_to_plain_text(
+                "pp. 10&ndash;20 &mdash; &#8220;Quote&#x201D; &amp; &#39;ok&#39;&nbsp;end"
+            ),
             "pp. 10\u{2013}20 \u{2014} \u{201C}Quote\u{201D} & 'ok' end"
         );
         // Bare ampersand before a real entity and unknown/invalid entities preserved safely
-        assert_eq!(html_to_plain_text("A & B &lt; C &unknown; &#999999999;"), "A & B < C &unknown; &#999999999;");
+        assert_eq!(
+            html_to_plain_text("A & B &lt; C &unknown; &#999999999;"),
+            "A & B < C &unknown; &#999999999;"
+        );
     }
 
     #[test]
@@ -2636,7 +2764,10 @@ mod tests {
         };
         // citeproc-rs HTML for the "transplantation" style (`tests/data/zinc-whitespace` in the
         // citeproc-rs fork), whose last display div is followed by the entry's trailing space.
-        let with_space = entry("<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S</span>. Expanding outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>", " ");
+        let with_space = entry(
+            "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S</span>. Expanding outcomes. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>",
+            " ",
+        );
         let text = entry_plain_text(&with_space);
         assert!(text.starts_with("1. Cho S. Expanding"), "{text:?}");
         assert!(text.ends_with("2018; 18: 1321. "), "{text:?}");
@@ -2645,16 +2776,25 @@ mod tests {
         assert!(html_to_plain_text(&with_space.html).ends_with("1321."));
 
         // An entry that ends with a URL has no space to keep, whatever the HTML's indentation.
-        let no_space = entry("<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Rivera M. Overview. https://example.org/stats</div>\n  </div>", "");
+        let no_space = entry(
+            "<div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Rivera M. Overview. https://example.org/stats</div>\n  </div>",
+            "",
+        );
         assert!(entry_plain_text(&no_space).ends_with("stats"));
 
         // No display divs: line breaks around the entry go, `trailing` is the only trailing space.
         assert_eq!(
-            entry_plain_text(&entry("  <div class=\"csl-entry\">Smith J. Title. 2020; 1: 5. </div>\n", " ")),
+            entry_plain_text(&entry(
+                "  <div class=\"csl-entry\">Smith J. Title. 2020; 1: 5. </div>\n",
+                " "
+            )),
             "Smith J. Title. 2020; 1: 5. "
         );
         assert_eq!(
-            entry_plain_text(&entry("  <div class=\"csl-entry\">Smith J. Title.</div>\n", "")),
+            entry_plain_text(&entry(
+                "  <div class=\"csl-entry\">Smith J. Title.</div>\n",
+                ""
+            )),
             "Smith J. Title."
         );
 
@@ -2666,7 +2806,10 @@ mod tests {
             )),
             "1. Smith"
         );
-        assert_eq!(entry_plain_text(&entry("<div class=\"csl-entry\"> </div>", "")), "");
+        assert_eq!(
+            entry_plain_text(&entry("<div class=\"csl-entry\"> </div>", "")),
+            ""
+        );
     }
 
     #[test]
@@ -2708,7 +2851,8 @@ mod tests {
             "{rtf:?}"
         );
         assert!(
-            rtf.trim_end_matches('}').ends_with("Principles of Surgery\r\n "),
+            rtf.trim_end_matches('}')
+                .ends_with("Principles of Surgery\r\n "),
             "{rtf:?}"
         );
 

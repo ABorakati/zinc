@@ -148,7 +148,11 @@ fn collect_available_icons(icon_dir: &Path) -> BTreeMap<String, PathBuf> {
     map
 }
 
-fn scan_rust_literals(src: &str, available: &BTreeMap<String, PathBuf>, out: &mut BTreeSet<String>) {
+fn scan_rust_literals(
+    src: &str,
+    available: &BTreeMap<String, PathBuf>,
+    out: &mut BTreeSet<String>,
+) {
     let bytes = src.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -203,18 +207,7 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .expect("gpui-rs root");
-    let gpui_rs_icons = gpui_rs_root.join("assets").join("icons");
-    let icon_dir = if gpui_rs_icons.is_dir() {
-        gpui_rs_icons
-    } else if let Some(repo_root) = gpui_rs_root.parent() {
-        repo_root
-            .join("gpui-ui")
-            .join("node_modules")
-            .join("lucide-static")
-            .join("icons")
-    } else {
-        gpui_rs_icons
-    };
+    let icon_dir = gpui_rs_root.join("assets").join("icons");
     println!("cargo:rerun-if-changed={}", icon_dir.display());
 
     let available = collect_available_icons(&icon_dir);

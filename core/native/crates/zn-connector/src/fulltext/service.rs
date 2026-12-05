@@ -1601,6 +1601,8 @@ mod tests {
     use crate::fulltext::wasm::{EngineBridgeError, FulltextEngineBackend};
     use zn_base::traits::HttpResponse;
 
+    mod parity;
+
     struct TestClock(i64);
     impl Clock for TestClock {
         fn now_ms(&self) -> i64 {

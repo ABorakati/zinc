@@ -1348,3 +1348,1015 @@ pub fn apply_changes(
         )
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+    use zn_db::db::libraries::{GroupInfo, upsert_group_library};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::files::storage::NativeFs;
+    use zn_search::search::fts::{SearchOpts, search_items};
+
+    use super::*;
+
+    const T1: &str = "2026-06-01T10:00:00Z";
+    const T2: &str = "2026-06-02T10:00:00Z";
+    const T3: &str = "2026-06-03T10:00:00Z";
+    const T5: &str = "2026-06-05T10:00:00Z";
+    const NOW: &str = "2026-06-10T00:00:00Z";
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// A throwaway Zotero data folder with an empty `storage/`.
+    struct Zdir(PathBuf);
+
+    impl Zdir {
+        fn new() -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("zn-apply-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("storage")).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+
+        /// Writes a file below the folder and returns its full path.
+        fn write(&self, rel: &str, bytes: &[u8]) -> String {
+            let file = self.0.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            file.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Zdir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn library() -> RusqliteBackend {
+        RusqliteBackend::open_library(":memory:").unwrap()
+    }
+
+    fn group(db: &dyn SqlBackend, group_id: i64) -> i64 {
+        upsert_group_library(
+            db,
+            &GroupInfo {
+                group_id,
+                name: format!("Group {group_id}"),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    fn obj(v: Value) -> ZoteroJson {
+        v.as_object().cloned().unwrap()
+    }
+
+    fn up(entity_type: EntityType, key: &str, mut data: Value, dm: &str) -> ZoteroUpsert {
+        data.as_object_mut()
+            .unwrap()
+            .insert("key".to_owned(), json!(key));
+        ZoteroUpsert {
+            entity_type,
+            key: key.to_owned(),
+            data: obj(data),
+            date_modified: dm.to_owned(),
+        }
+    }
+
+    fn up_item(key: &str, mut data: Value, dm: &str) -> ZoteroUpsert {
+        let map = data.as_object_mut().unwrap();
+        if !map.contains_key("dateModified") {
+            map.insert("dateModified".to_owned(), json!(dm));
+        }
+        up(EntityType::Item, key, data, dm)
+    }
+
+    fn up_coll(key: &str, name: &str, parent: Option<&str>, dm: &str) -> ZoteroUpsert {
+        up(
+            EntityType::Collection,
+            key,
+            json!({ "name": name, "parentCollection": parent.map(|p| json!(p)).unwrap_or(json!(false)) }),
+            dm,
+        )
+    }
+
+    fn up_annotation(key: &str, attachment: &str, comment: &str, dm: &str) -> ZoteroUpsert {
+        up(
+            EntityType::Annotation,
+            key,
+            json!({
+                "parentItem": attachment,
+                "type": "highlight",
+                "text": "quoted text",
+                "comment": comment,
+                "color": "#ffd400",
+                "pageLabel": "3",
+                "sortIndex": "00002|000100|00000",
+                "position": { "pageIndex": 2, "rects": [[1, 2, 3, 4]] },
+                "tags": [],
+                "dateModified": dm,
+            }),
+            dm,
+        )
+    }
+
+    fn del(entity_type: EntityType, key: &str) -> ZoteroDelete {
+        ZoteroDelete {
+            entity_type,
+            key: key.to_owned(),
+        }
+    }
+
+    fn apply_in(
+        db: &dyn SqlBackend,
+        dir: &Zdir,
+        library_id: i64,
+        upserts: Vec<ZoteroUpsert>,
+        deletes: Vec<ZoteroDelete>,
+    ) -> CoreResult<ApplyReport> {
+        apply_changes_with(
+            db,
+            &RemoteChanges { upserts, deletes },
+            &dir.path(),
+            library_id,
+            Some(&NativeFs),
+            &FilesConfig::default(),
+            None,
+            NOW,
+        )
+    }
+
+    fn apply_ok(db: &dyn SqlBackend, dir: &Zdir, upserts: Vec<ZoteroUpsert>, deletes: Vec<ZoteroDelete>) -> ApplyReport {
+        apply_in(db, dir, 1, upserts, deletes).unwrap()
+    }
+
+    fn count(db: &dyn SqlBackend, sql: &str) -> i64 {
+        db.query_rows(sql, &[]).unwrap()[0].get_i64("n").unwrap()
+    }
+
+    fn text(db: &dyn SqlBackend, sql: &str) -> Option<String> {
+        db.query_rows(sql, &[])
+            .unwrap()
+            .first()
+            .and_then(|r| r.at(0))
+            .and_then(SqlValue::as_str)
+            .map(str::to_owned)
+    }
+
+    fn int(db: &dyn SqlBackend, sql: &str) -> Option<i64> {
+        db.query_rows(sql, &[])
+            .unwrap()
+            .first()
+            .and_then(|r| r.at(0))
+            .and_then(SqlValue::as_i64)
+    }
+
+    fn item_json(db: &dyn SqlBackend, key: &str) -> Value {
+        let raw = text(db, &format!("SELECT data FROM items WHERE key = '{key}'")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn outbox(db: &dyn SqlBackend) -> Vec<String> {
+        db.query_rows("SELECT type, key, op FROM sync_outbox ORDER BY seq", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "{}:{}:{}",
+                    r.get_str("type").unwrap(),
+                    r.get_str("key").unwrap(),
+                    r.get_str("op").unwrap()
+                )
+            })
+            .collect()
+    }
+
+    /// One local edit of a title, the way the app makes it (triggers queue it for pushing).
+    fn edit_title(db: &dyn SqlBackend, key: &str, title: &str, dm: &str) {
+        db.execute(
+            "UPDATE items SET title = ?, data = json_set(data, '$.title', ?), date_modified = ? WHERE key = ?",
+            &[
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(dm.to_owned()),
+                SqlValue::Text(key.to_owned()),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn plain_article(key: &str, title: &str, dm: &str) -> ZoteroUpsert {
+        up_item(
+            key,
+            json!({ "itemType": "journalArticle", "title": title }),
+            dm,
+        )
+    }
+
+    /// Every change kind in one batch; returns (stored pdf path, linked pdf path).
+    fn seed_every_kind(db: &dyn SqlBackend, z: &Zdir) -> (String, String) {
+        let pdf = z.write("storage/ATT00001/paper.pdf", b"%PDF-1.4 stored");
+        let linked = z.write("linked/notes.pdf", b"%PDF-1.4 linked");
+        let report = apply_ok(
+            db,
+            z,
+            vec![
+                up_coll("COLLPAR1", "Parent", None, T1),
+                up_coll("COLLCHD1", "Child", Some("COLLPAR1"), T1),
+                up_item(
+                    "ITEM0001",
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Remote paper",
+                        "date": "2021-03-04",
+                        "creators": [{ "creatorType": "author", "firstName": "Ann", "lastName": "Smith" }],
+                        "tags": [{ "tag": "red" }, { "tag": "auto", "type": 1 }],
+                        "collections": ["COLLCHD1"],
+                        "relations": { "dc:relation": "http://zotero.org/users/1/items/ITEM0002" },
+                        "publicationTitle": "J Test",
+                        "version": 7
+                    }),
+                    T1,
+                ),
+                up_item("ITEM0002", json!({ "itemType": "book", "title": "A book" }), T1),
+                up_item(
+                    "NOTE0001",
+                    json!({ "itemType": "note", "parentItem": "ITEM0001", "note": "<p>remote note</p>" }),
+                    T1,
+                ),
+                up_item(
+                    "ATT00001",
+                    json!({
+                        "itemType": "attachment", "parentItem": "ITEM0001", "linkMode": "imported_file",
+                        "contentType": "application/pdf", "filename": "paper.pdf", "title": "paper.pdf"
+                    }),
+                    T1,
+                ),
+                up_item(
+                    "LINK0001",
+                    json!({
+                        "itemType": "attachment", "parentItem": "ITEM0001", "linkMode": "linked_file",
+                        "contentType": "application/pdf", "path": linked, "title": "notes.pdf"
+                    }),
+                    T1,
+                ),
+                up_item(
+                    "URL00001",
+                    json!({
+                        "itemType": "attachment", "parentItem": "ITEM0001", "linkMode": "linked_url",
+                        "url": "https://example.org/x", "title": "A page"
+                    }),
+                    T1,
+                ),
+                up_annotation("ANNO0001", "ATT00001", "first comment", T1),
+            ],
+            vec![],
+        );
+        assert_eq!(report.applied, 9, "{report:?}");
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.conflicts, 0);
+        assert!(report.failed.is_none());
+        (pdf, linked)
+    }
+
+    #[test]
+    fn every_change_kind_is_applied_and_recorded_without_queueing_a_push() {
+        let db = library();
+        let z = Zdir::new();
+        let (_pdf, linked) = seed_every_kind(&db, &z);
+
+        let item = item_json(&db, "ITEM0001");
+        assert_eq!(item["title"], "Remote paper");
+        assert_eq!(item["collections"], json!(["COLLCHD1"]));
+        assert_eq!(
+            item["relations"]["dc:relation"],
+            "http://zotero.org/users/1/items/ITEM0002"
+        );
+        assert_eq!(
+            text(&db, "SELECT creators_summary FROM items WHERE key = 'ITEM0001'").as_deref(),
+            Some("Smith")
+        );
+        assert_eq!(int(&db, "SELECT year FROM items WHERE key = 'ITEM0001'"), Some(2021));
+        assert_eq!(int(&db, "SELECT version FROM items WHERE key = 'ITEM0001'"), Some(7));
+        assert_eq!(
+            text(&db, "SELECT item_type FROM items WHERE key = 'ITEM0002'").as_deref(),
+            Some("book")
+        );
+
+        // tags keep their type, collections their nesting, children their parent
+        assert_eq!(
+            int(&db, "SELECT type FROM item_tags WHERE item_key = 'ITEM0001' AND tag = 'red'"),
+            Some(0)
+        );
+        assert_eq!(
+            int(&db, "SELECT type FROM item_tags WHERE item_key = 'ITEM0001' AND tag = 'auto'"),
+            Some(1)
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM collection_items WHERE collection_key = 'COLLCHD1' AND item_key = 'ITEM0001'"),
+            1
+        );
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM collections WHERE key = 'COLLCHD1'").as_deref(),
+            Some("COLLPAR1")
+        );
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM items WHERE key = 'NOTE0001'").as_deref(),
+            Some("ITEM0001")
+        );
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'NOTE0001'").as_deref(),
+            Some("remote note")
+        );
+
+        // attachments: stored file path, linked file path, linked URL (no path)
+        assert_eq!(
+            text(&db, "SELECT path FROM attachments WHERE item_key = 'ATT00001'"),
+            Some(join_path(&z.path(), &["storage", "ATT00001", "paper.pdf"]))
+        );
+        assert_eq!(
+            text(&db, "SELECT link_mode FROM attachments WHERE item_key = 'ATT00001'").as_deref(),
+            Some("imported_file")
+        );
+        assert_eq!(
+            text(&db, "SELECT content_type FROM attachments WHERE item_key = 'ATT00001'").as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            text(&db, "SELECT path FROM attachments WHERE item_key = 'LINK0001'"),
+            Some(linked)
+        );
+        assert_eq!(
+            text(&db, "SELECT link_mode FROM attachments WHERE item_key = 'LINK0001'").as_deref(),
+            Some("linked_file")
+        );
+        assert_eq!(text(&db, "SELECT path FROM attachments WHERE item_key = 'URL00001'"), None);
+        assert_eq!(
+            text(&db, "SELECT url FROM attachments WHERE item_key = 'URL00001'").as_deref(),
+            Some("https://example.org/x")
+        );
+
+        // annotation sits under its attachment, in the reader's shape
+        assert_eq!(
+            text(&db, "SELECT attachment_key FROM annotations WHERE key = 'ANNO0001'").as_deref(),
+            Some("ATT00001")
+        );
+        assert_eq!(
+            text(&db, "SELECT json_extract(data, '$.comment') FROM annotations WHERE key = 'ANNO0001'").as_deref(),
+            Some("first comment")
+        );
+        assert_eq!(
+            text(&db, "SELECT json_extract(data, '$.id') FROM annotations WHERE key = 'ANNO0001'").as_deref(),
+            Some("ANNO0001")
+        );
+
+        // what Zotero last said is remembered, nothing is queued, and the trigger switch is off again
+        assert_eq!(
+            text(&db, "SELECT date_modified FROM sync_base WHERE type = 'item' AND key = 'ITEM0001'").as_deref(),
+            Some(T1)
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 9);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0);
+    }
+
+    #[test]
+    fn zotero_updates_trash_restore_and_deletes_reach_the_library() {
+        let db = library();
+        let z = Zdir::new();
+        let (_pdf, linked) = seed_every_kind(&db, &z);
+
+        // an edit: new title, other tags, no collections; one item goes to the trash
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                up_item(
+                    "ITEM0001",
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Remote paper, second edition",
+                        "date": "2022",
+                        "tags": [{ "tag": "blue" }],
+                        "collections": [],
+                        "version": 8
+                    }),
+                    T2,
+                ),
+                up_item(
+                    "ITEM0002",
+                    json!({ "itemType": "book", "title": "A book", "deleted": 1 }),
+                    T2,
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'ITEM0001'").as_deref(),
+            Some("Remote paper, second edition")
+        );
+        assert_eq!(int(&db, "SELECT year FROM items WHERE key = 'ITEM0001'"), Some(2022));
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM item_tags WHERE item_key = 'ITEM0001' AND tag IN ('red', 'auto')"),
+            0
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM item_tags WHERE item_key = 'ITEM0001' AND tag = 'blue'"),
+            1
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM collection_items WHERE item_key = 'ITEM0001'"),
+            0
+        );
+        assert_eq!(item_json(&db, "ITEM0001")["collections"], json!([]));
+        assert_eq!(int(&db, "SELECT deleted FROM items WHERE key = 'ITEM0002'"), Some(1));
+
+        // restored in Zotero: the item comes back out of the trash
+        apply_ok(
+            &db,
+            &z,
+            vec![up_item("ITEM0002", json!({ "itemType": "book", "title": "A book" }), T3)],
+            vec![],
+        );
+        assert_eq!(int(&db, "SELECT deleted FROM items WHERE key = 'ITEM0002'"), Some(0));
+
+        // erased in Zotero: annotation, note, linked attachment and a collection
+        let report = apply_ok(
+            &db,
+            &z,
+            vec![],
+            vec![
+                del(EntityType::Annotation, "ANNO0001"),
+                del(EntityType::Item, "NOTE0001"),
+                del(EntityType::Item, "LINK0001"),
+                del(EntityType::Collection, "COLLCHD1"),
+            ],
+        );
+        assert_eq!(report.deleted, 4, "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('NOTE0001', 'LINK0001')"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM attachments WHERE item_key = 'LINK0001'"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collections WHERE key = 'COLLCHD1'"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key IN ('ANNO0001', 'NOTE0001', 'LINK0001', 'COLLCHD1')"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        // the erased attachment was only linked: its file is still where it was
+        assert!(std::path::Path::new(&linked).exists());
+        // everything else is untouched
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('ITEM0001', 'ITEM0002', 'ATT00001', 'URL00001')"), 4);
+    }
+
+    #[test]
+    fn search_index_follows_applied_and_erased_items() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(&db, &z, vec![plain_article("ZEBRA001", "Zebra migration routes", T1)], vec![]);
+        let hits = search_items(&db, "zebra", SearchOpts::default()).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].key, "ZEBRA001");
+
+        apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "ZEBRA001")]);
+        let hits = search_items(&db, "zebra", SearchOpts::default()).unwrap();
+        assert!(hits.hits.is_empty());
+    }
+
+    #[test]
+    fn invalid_keys_and_orphans_are_reported_as_not_stored_and_stored_later() {
+        let db = library();
+        let z = Zdir::new();
+        let report = apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("../evil01", "Path trick", T1),
+                up_item(
+                    "ORPHAN01",
+                    json!({ "itemType": "note", "parentItem": "LATER001", "note": "<p>child first</p>" }),
+                    T1,
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(report.skipped, 2, "{report:?}");
+        assert_eq!(report.conflicts, 0);
+        let failed = report.failed.clone().expect("the orphan is reported");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].key, "ORPHAN01");
+        assert_eq!(failed[0].entity_type, EntityType::Item);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 0);
+
+        // the parent arrives (the child is sent again): both are stored and nothing is left over
+        let report = apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("LATER001", "Parent", T2),
+                up_item(
+                    "ORPHAN01",
+                    json!({ "itemType": "note", "parentItem": "LATER001", "note": "<p>child first</p>" }),
+                    T2,
+                ),
+            ],
+            vec![],
+        );
+        assert!(report.failed.is_none(), "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('LATER001', 'ORPHAN01')"), 2);
+    }
+
+    #[test]
+    fn attachment_paths_follow_the_storage_folder_and_refuse_tricks() {
+        let db = library();
+        let z = Zdir::new();
+        z.write("storage/ATTA0001/a.pdf", b"a");
+        z.write("storage/ATTD0001/d.pdf", b"d");
+        let attach = |key: &str, extra: Value, dm: &str| {
+            let mut data = json!({
+                "itemType": "attachment", "parentItem": "PARENT01", "contentType": "application/pdf", "title": key
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                data.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            up_item(key, data, dm)
+        };
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                attach("ATTA0001", json!({ "linkMode": "imported_file", "filename": "a.pdf" }), T1),
+                attach("ATTB0001", json!({ "linkMode": "imported_file", "filename": "missing.pdf" }), T1),
+                attach("ATTC0001", json!({ "linkMode": "imported_file", "filename": "../evil.pdf" }), T1),
+                attach("ATTD0001", json!({ "linkMode": "imported_file", "path": "storage:d.pdf" }), T1),
+                attach("ATTE0001", json!({ "linkMode": "linked_file", "path": "attachments:rel/x.pdf" }), T1),
+            ],
+            vec![],
+        );
+        let path_of = |key: &str| text(&db, &format!("SELECT path FROM attachments WHERE item_key = '{key}'"));
+        assert_eq!(path_of("ATTA0001"), Some(join_path(&z.path(), &["storage", "ATTA0001", "a.pdf"])));
+        assert_eq!(path_of("ATTB0001"), None, "no file in storage yet");
+        assert_eq!(path_of("ATTC0001"), None, "a file name with a folder part is ignored");
+        assert_eq!(path_of("ATTD0001"), Some(join_path(&z.path(), &["storage", "ATTD0001", "d.pdf"])));
+        assert_eq!(path_of("ATTE0001"), None, "a relative linked path cannot be resolved here");
+
+        // the file shows up later (a later edit of the attachment in Zotero): the path is filled in
+        z.write("storage/ATTB0001/missing.pdf", b"b");
+        apply_ok(
+            &db,
+            &z,
+            vec![attach("ATTB0001", json!({ "linkMode": "imported_file", "filename": "missing.pdf", "title": "later" }), T2)],
+            vec![],
+        );
+        assert_eq!(path_of("ATTB0001"), Some(join_path(&z.path(), &["storage", "ATTB0001", "missing.pdf"])));
+    }
+
+    #[test]
+    fn erasing_in_zotero_never_removes_files() {
+        let db = library();
+        let z = Zdir::new();
+        let (pdf, linked) = seed_every_kind(&db, &z);
+        apply_ok(
+            &db,
+            &z,
+            vec![],
+            vec![del(EntityType::Item, "ATT00001"), del(EntityType::Item, "LINK0001")],
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM attachments"), 1, "only the web link is left");
+        assert!(std::path::Path::new(&pdf).exists(), "Zotero's own storage is left alone");
+        assert!(std::path::Path::new(&linked).exists(), "a linked file is never deleted");
+    }
+
+    #[test]
+    fn a_group_batch_cannot_touch_my_library_objects() {
+        let db = library();
+        let z = Zdir::new();
+        let g = group(&db, 7);
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                up_coll("MLCOLL01", "Mine", None, T1),
+                plain_article("PARENT01", "Mine", T1),
+                up_item(
+                    "CHILD001",
+                    json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>mine</p>" }),
+                    T1,
+                ),
+                up_item(
+                    "ATT00001",
+                    json!({ "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "linked_url", "url": "https://example.org", "title": "x" }),
+                    T1,
+                ),
+                up_annotation("ANNO0001", "ATT00001", "mine", T1),
+            ],
+            vec![],
+        );
+
+        let report = apply_in(
+            &db,
+            &z,
+            g,
+            vec![
+                // same key as My Library's note: skipped and counted, never overwritten
+                up_item(
+                    "CHILD001",
+                    json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>group</p>" }),
+                    T2,
+                ),
+                // a child of a parent that only My Library has
+                up_item(
+                    "GNOTE001",
+                    json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>injected</p>" }),
+                    T2,
+                ),
+                // a sub-collection that names a My Library collection as its parent
+                up_coll("GCOLL001", "Group sub", Some("MLCOLL01"), T2),
+            ],
+            vec![
+                del(EntityType::Item, "PARENT01"),
+                del(EntityType::Item, "CHILD001"),
+                del(EntityType::Annotation, "ANNO0001"),
+                del(EntityType::Collection, "MLCOLL01"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(report.collisions, Some(1), "{report:?}");
+        assert_eq!(report.deleted, 0, "a group's deletions leave My Library alone");
+        assert_eq!(
+            text(&db, "SELECT json_extract(data, '$.note') FROM items WHERE key = 'CHILD001'").as_deref(),
+            Some("<p>mine</p>")
+        );
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM items WHERE key = 'CHILD001'").as_deref(),
+            Some("PARENT01")
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('PARENT01', 'ATT00001')"), 2);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations WHERE key = 'ANNO0001'"), 1);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collections WHERE key = 'MLCOLL01'"), 1);
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM items WHERE key = 'GNOTE001'"),
+            0,
+            "a group child cannot attach itself to a My Library parent"
+        );
+        assert_eq!(
+            report.failed.as_ref().map(|f| f.iter().map(|x| x.key.clone()).collect::<Vec<_>>()),
+            Some(vec!["GNOTE001".to_owned()]),
+            "the refused child is reported as not stored, not as a conflict"
+        );
+        assert_eq!(report.conflicts, 0);
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM collections WHERE key = 'GCOLL001'"),
+            None,
+            "a group collection cannot sit below a My Library collection"
+        );
+        assert_eq!(int(&db, "SELECT library_id FROM collections WHERE key = 'GCOLL001'"), Some(g));
+    }
+
+    #[test]
+    fn an_ordinary_group_batch_applies_into_the_group() {
+        let db = library();
+        let z = Zdir::new();
+        let g = group(&db, 9);
+        let report = apply_in(
+            &db,
+            &z,
+            g,
+            vec![
+                up_coll("GCOLLP01", "Top", None, T1),
+                up_coll("GCOLLC01", "Sub", Some("GCOLLP01"), T1),
+                up_item(
+                    "GPARENT1",
+                    json!({ "itemType": "journalArticle", "title": "Group paper", "collections": ["GCOLLC01"] }),
+                    T1,
+                ),
+                up_item(
+                    "GCHILD01",
+                    json!({ "itemType": "note", "parentItem": "GPARENT1", "note": "<p>group note</p>" }),
+                    T1,
+                ),
+            ],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(report.applied, 4, "{report:?}");
+        assert_eq!(report.collisions, None);
+        for table in ["items", "collections"] {
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) AS n FROM {table} WHERE library_id <> {g}")),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(int(&db, "SELECT library_id FROM items WHERE key = 'GCHILD01'"), Some(g));
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM collections WHERE key = 'GCOLLC01'").as_deref(),
+            Some("GCOLLP01")
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collection_items WHERE collection_key = 'GCOLLC01'"), 1);
+        // My Library sees none of it
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE library_id = 1"), 0);
+    }
+
+    #[test]
+    fn a_newer_zotero_edit_wins_and_the_local_version_is_kept_as_a_conflict() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(&db, &z, vec![plain_article("ITEM0001", "Base", T1)], vec![]);
+
+        edit_title(&db, "ITEM0001", "Local edit", T2);
+        assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()]);
+        let report = apply_ok(&db, &z, vec![plain_article("ITEM0001", "Zotero edit", T3)], vec![]);
+
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'ITEM0001'").as_deref(),
+            Some("Zotero edit")
+        );
+        assert!(outbox(&db).is_empty(), "the lost edit is not pushed back");
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("remote"));
+        assert_eq!(
+            text(&db, "SELECT json_extract(local, '$.title') FROM sync_conflicts").as_deref(),
+            Some("Local edit")
+        );
+        assert_eq!(
+            text(&db, "SELECT json_extract(remote, '$.title') FROM sync_conflicts").as_deref(),
+            Some("Zotero edit")
+        );
+    }
+
+    #[test]
+    fn a_newer_local_edit_wins_stays_queued_and_is_not_reported_twice() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(&db, &z, vec![plain_article("ITEM0001", "Base", T1)], vec![]);
+
+        edit_title(&db, "ITEM0001", "Local edit", T5);
+        let report = apply_ok(&db, &z, vec![plain_article("ITEM0001", "Zotero edit", T3)], vec![]);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("local"));
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'ITEM0001'").as_deref(),
+            Some("Local edit")
+        );
+        assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()], "still waiting to be written");
+        assert_eq!(
+            text(&db, "SELECT date_modified FROM sync_base WHERE key = 'ITEM0001'").as_deref(),
+            Some(T3),
+            "the next write is checked against what Zotero holds now"
+        );
+
+        // the same Zotero state is read again: no second conflict
+        let report = apply_ok(&db, &z, vec![plain_article("ITEM0001", "Zotero edit", T3)], vec![]);
+        assert_eq!(report.conflicts, 0, "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 1);
+        assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()]);
+    }
+
+    #[test]
+    fn a_local_edit_without_a_zotero_change_is_no_conflict() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(&db, &z, vec![plain_article("ITEM0001", "Base", T1)], vec![]);
+        edit_title(&db, "ITEM0001", "Local edit", T2);
+
+        let report = apply_ok(&db, &z, vec![plain_article("ITEM0001", "Base", T1)], vec![]);
+        assert_eq!(report.conflicts, 0, "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 0);
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'ITEM0001'").as_deref(),
+            Some("Local edit")
+        );
+        assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()]);
+    }
+
+    #[test]
+    fn erased_in_zotero_but_edited_here_keeps_the_local_item() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(&db, &z, vec![plain_article("ITEM0001", "Base", T1)], vec![]);
+        edit_title(&db, "ITEM0001", "Local edit", T2);
+
+        let report = apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "ITEM0001")]);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(report.deleted, 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key = 'ITEM0001'"), 1);
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("local"));
+        assert_eq!(text(&db, "SELECT remote FROM sync_conflicts"), None);
+        assert_eq!(
+            count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'ITEM0001'"),
+            0,
+            "no baseline: the next push creates the item in Zotero again"
+        );
+        assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()]);
+    }
+
+    #[test]
+    fn a_parent_erased_in_zotero_stays_while_a_child_has_unsent_changes() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                up_item("NOTE0001", json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>old</p>" }), T1),
+            ],
+            vec![],
+        );
+        db.execute(
+            "UPDATE items SET title = 'edited', data = json_set(data, '$.note', '<p>edited</p>'), date_modified = ? WHERE key = 'NOTE0001'",
+            &[SqlValue::Text(T5.to_owned())],
+        )
+        .unwrap();
+
+        let report = apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "PARENT01")]);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(report.deleted, 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('PARENT01', 'NOTE0001')"), 2);
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("local"));
+        assert_eq!(
+            text(&db, "SELECT json_extract(local, '$.pendingChildren[0]') FROM sync_conflicts").as_deref(),
+            Some("NOTE0001")
+        );
+        let queue = outbox(&db);
+        assert!(queue.contains(&"item:PARENT01:upsert".to_owned()), "{queue:?}");
+        assert!(queue.contains(&"item:NOTE0001:upsert".to_owned()), "{queue:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'PARENT01'"), 0);
+    }
+
+    #[test]
+    fn without_unsent_changes_in_the_tree_the_erase_goes_through() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                up_item("NOTE0001", json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>old</p>" }), T1),
+            ],
+            vec![],
+        );
+        let report = apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "PARENT01")]);
+        assert_eq!(report.deleted, 1, "{report:?}");
+        assert_eq!(report.conflicts, 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 0, "the note goes with its parent");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 0);
+    }
+
+    #[test]
+    fn an_annotation_with_unsent_changes_keeps_its_attachment_and_parent() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                up_item(
+                    "ATT00001",
+                    json!({ "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "linked_url", "url": "https://example.org", "title": "x" }),
+                    T1,
+                ),
+                up_annotation("ANNO0001", "ATT00001", "theirs", T1),
+            ],
+            vec![],
+        );
+        db.execute(
+            "UPDATE annotations SET data = json_set(data, '$.comment', 'mine'), date_modified = ? WHERE key = 'ANNO0001'",
+            &[SqlValue::Text(T5.to_owned())],
+        )
+        .unwrap();
+
+        let report = apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "PARENT01")]);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('PARENT01', 'ATT00001')"), 2);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations WHERE key = 'ANNO0001'"), 1);
+        assert_eq!(
+            text(&db, "SELECT json_extract(local, '$.pendingChildren[0]') FROM sync_conflicts").as_deref(),
+            Some("ANNO0001")
+        );
+    }
+
+    #[test]
+    fn annotation_deletes_respect_unsent_edits_and_arrive_as_item_deletes_too() {
+        let db = library();
+        let z = Zdir::new();
+        apply_ok(
+            &db,
+            &z,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                up_item(
+                    "ATT00001",
+                    json!({ "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "linked_url", "url": "https://example.org", "title": "x" }),
+                    T1,
+                ),
+                up_annotation("ANNO0001", "ATT00001", "one", T1),
+                up_annotation("ANNO0002", "ATT00001", "two", T1),
+                up_annotation("ANNO0003", "ATT00001", "three", T1),
+            ],
+            vec![],
+        );
+        // an unsent edit of the second annotation
+        db.execute(
+            "UPDATE annotations SET data = json_set(data, '$.comment', 'mine'), date_modified = ? WHERE key = 'ANNO0002'",
+            &[SqlValue::Text(T5.to_owned())],
+        )
+        .unwrap();
+
+        let report = apply_ok(
+            &db,
+            &z,
+            vec![],
+            vec![
+                del(EntityType::Annotation, "ANNO0001"),
+                del(EntityType::Annotation, "ANNO0002"),
+                // the reader cannot tell an annotation from an item in Zotero's delete log
+                del(EntityType::Item, "ANNO0003"),
+            ],
+        );
+        assert_eq!(report.deleted, 2, "{report:?}");
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations WHERE key IN ('ANNO0001', 'ANNO0003')"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations WHERE key = 'ANNO0002'"), 1, "the unsent edit is kept");
+        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("local"));
+        assert_eq!(outbox(&db), vec!["annotation:ANNO0002:upsert".to_owned()]);
+
+        // erasing the attachment takes its remaining annotations with it
+        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        db.execute("DELETE FROM sync_base WHERE key = 'ANNO0002'", &[]).unwrap();
+        apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "ATT00001")]);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations"), 0);
+    }
+
+    #[test]
+    fn a_failing_batch_rolls_back_whole_and_leaves_the_library_usable() {
+        let db = library();
+        let z = Zdir::new();
+        // PARENT01 cannot be stored, so ORPHANKY is cleaned up afterwards; that clean-up fails too
+        db.execute_batch(
+            "CREATE TRIGGER fail_parent BEFORE INSERT ON items WHEN NEW.key = 'PARENT01'
+             BEGIN SELECT RAISE(ABORT, 'parent refused'); END;
+             CREATE TRIGGER fail_orphan_cleanup BEFORE DELETE ON items WHEN OLD.key = 'ORPHANKY'
+             BEGIN SELECT RAISE(ABORT, 'clean-up refused'); END;",
+        )
+        .unwrap();
+        let batch = || {
+            vec![
+                plain_article("GOOD0001", "Fine", T1),
+                plain_article("PARENT01", "Refused", T1),
+                up_item(
+                    "ORPHANKY",
+                    json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>x</p>" }),
+                    T1,
+                ),
+            ]
+        };
+
+        let result = apply_in(&db, &z, 1, batch(), vec![]);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 0, "nothing of the batch stays");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0, "triggers are switched on again");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+
+        // the same batch goes through once the cause is gone
+        db.execute_batch("DROP TRIGGER fail_parent; DROP TRIGGER fail_orphan_cleanup;")
+            .unwrap();
+        let report = apply_ok(&db, &z, batch(), vec![]);
+        assert_eq!(report.applied, 3, "{report:?}");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 3);
+
+        // a local edit made after that is queued again: the suppress switch did not stick
+        edit_title(&db, "GOOD0001", "Edited", T5);
+        assert_eq!(outbox(&db), vec!["item:GOOD0001:upsert".to_owned()]);
+    }
+
+    #[test]
+    fn same_content_ignores_bookkeeping_and_tag_order() {
+        let a = json!({
+            "key": "A", "version": 1, "dateModified": T1, "title": "T",
+            "tags": [{ "tag": "b" }, { "tag": "a" }], "collections": ["X", "Y"]
+        });
+        let b = json!({
+            "key": "A", "version": 9, "dateModified": T3, "title": "T",
+            "tags": [{ "tag": "a" }, { "tag": "b" }], "collections": ["Y", "X"], "deleted": 0, "synced": 1
+        });
+        assert!(same_content(&a, &b));
+        let c = json!({ "key": "A", "title": "Other", "tags": [{ "tag": "a" }, { "tag": "b" }], "collections": ["Y", "X"] });
+        assert!(!same_content(&a, &c));
+    }
+}

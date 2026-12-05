@@ -77,7 +77,10 @@ pub fn handle_ui_api_at(
 
     if pathname == "/api/ui/reveal" {
         if req.method != "POST" {
-            return Some(json_response(405, &json!({ "error": "method not allowed" })));
+            return Some(json_response(
+                405,
+                &json!({ "error": "method not allowed" }),
+            ));
         }
         let Ok(body) = read_json_body(req) else {
             return Some(json_response(400, &json!({ "error": "invalid JSON body" })));
@@ -169,7 +172,10 @@ pub fn handle_ui_api_at(
     }
 
     if req.method != "POST" {
-        return Some(json_response(405, &json!({ "error": "method not allowed" })));
+        return Some(json_response(
+            405,
+            &json!({ "error": "method not allowed" }),
+        ));
     }
     let Ok(body) = read_json_body(req) else {
         return Some(json_response(400, &json!({ "error": "invalid JSON body" })));
@@ -192,12 +198,15 @@ pub fn handle_ui_api(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_db::db::items::{create_item, CreateItemOptions};
-    use zn_db::db::rusqlite_backend::RusqliteBackend;
     use serde_json::Map;
     use std::collections::BTreeMap;
+    use zn_db::db::items::{create_item, CreateItemOptions};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     fn ui_req(method: &str, path: &str, body: Option<&[u8]>) -> ApiRequest {
         let mut headers = BTreeMap::new();
@@ -228,7 +237,12 @@ mod tests {
         }))
         .unwrap();
         let parent = create_item(&db, &parent_input, None, CreateItemOptions::default()).unwrap();
-        let parent_key = parent.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let parent_key = parent
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
 
         let html_input: Map<String, Value> = serde_json::from_value(json!({
             "itemType": "attachment",
@@ -239,7 +253,12 @@ mod tests {
         }))
         .unwrap();
         let html = create_item(&db, &html_input, None, CreateItemOptions::default()).unwrap();
-        let html_key = html.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let html_key = html
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
 
         let pdf_input: Map<String, Value> = serde_json::from_value(json!({
             "itemType": "attachment",
@@ -250,7 +269,12 @@ mod tests {
         }))
         .unwrap();
         let pdf = create_item(&db, &pdf_input, None, CreateItemOptions::default()).unwrap();
-        let pdf_key = pdf.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let pdf_key = pdf
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
 
         // Reveal with open: true picks PDF
         let r1 = handle_ui_api_at(
@@ -308,9 +332,13 @@ mod tests {
             400
         );
         assert_eq!(
-            handle_ui_api(&db, &state, &ui_req("POST", "/api/ui/reveal", Some(b"not json")))
-                .unwrap()
-                .status,
+            handle_ui_api(
+                &db,
+                &state,
+                &ui_req("POST", "/api/ui/reveal", Some(b"not json"))
+            )
+            .unwrap()
+            .status,
             400
         );
         assert_eq!(

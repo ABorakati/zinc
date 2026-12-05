@@ -45,9 +45,9 @@ Mapping used: `ZoteroPane.getSelectedItems` -> `ctx.items`; `registerColumn` + `
 `item.setField("extra")` + `saveTx` -> one `library.apply` of `update-item` patches with `expectedModified`. The pure Extra-field parser was kept (rewritten only to be string-in, string-out).
 Permissions: `library.read`, `library.write`. Not ported in the dry run: file-open trigger, shortcuts, tag sync, the custom-status editor, the export patch.
 
-It built in ~4 s and ran through `verify-port.ts` against the throwaway core with a scenario that checked: startup registered one menu, one column, one pref pane; the "Read" menu command wrote
+It built in ~4 s and its first run, with the former harness (a throwaway TypeScript core and the old plugin supervisor), checked: startup registered one menu, one column, one pref pane; the "Read" menu command wrote
 `Read_Status: Read` and a date into Extra; the column returned `Read`; "None" removed both lines; with the "label new items" pref set to "To Read", an item created through the core's API (origin: user)
-received `Read_Status: To Read` from the notifier handler. 8 of 8 checks passed (`scripts/scenario.example.ts`).
+received `Read_Status: To Read` from the notifier handler. 8 of 8 checks passed. `scripts/scenario.example.ts` is the same scenario ported to the current harness (`verify-port.ts` in the plugin runtime, items created with `t.library.create`); it has not been run since the port.
 
 ## What went wrong on the way, and what the skill now says
 

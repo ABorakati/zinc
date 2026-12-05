@@ -1025,7 +1025,8 @@ fn search_cwd_opted_in() -> bool {
 }
 
 /// Translator folders in order of preference: the user's configured folder
-/// (`ZN_TRANSLATORS_DIR`), then the app's own bundled copy next to the executable. Source-tree
+/// (`ZN_TRANSLATORS_DIR`), the refreshed copy in `<ZN_DATA_DIR>/translators`, then the app's own
+/// bundled copy next to the executable. Source-tree
 /// folders are only used in development builds or when opted in (see [`search_cwd_opted_in`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn candidate_translator_dirs() -> Vec<PathBuf> {
@@ -1034,6 +1035,11 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
         if !env_dir.trim().is_empty() {
             dirs.push(PathBuf::from(env_dir));
         }
+    }
+    // `zinc-vendor update-translators` writes the newest translators to `<data folder>/translators`;
+    // they win over the copy that ships with the app.
+    if let Some(data) = zn_base::util::platform_dirs::data_dir_override() {
+        dirs.push(data.join("translators"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {

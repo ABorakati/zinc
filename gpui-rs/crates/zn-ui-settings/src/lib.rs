@@ -1,5 +1,15 @@
+mod bbt_section;
 mod controls;
+#[cfg(not(target_arch = "wasm32"))]
+mod fulltext_section;
+#[cfg(not(target_arch = "wasm32"))]
+mod fulltext_sources_section;
+mod locate_section;
 mod sections;
+mod sync_section;
+mod update_section;
 mod view;
+#[cfg(not(target_arch = "wasm32"))]
+mod zotero_local_section;
 
 pub use view::SettingsView;

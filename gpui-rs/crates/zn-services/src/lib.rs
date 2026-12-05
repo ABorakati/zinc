@@ -9,16 +9,22 @@
 //! - Duplicate detection & merging (`duplicates_service`).
 
 #[cfg(not(target_arch = "wasm32"))]
+mod api_routes;
+#[cfg(not(target_arch = "wasm32"))]
 mod cite_document_api;
 pub mod connector_server;
+pub mod bbt_service;
 pub mod db_watcher;
 pub mod duplicates_service;
 pub mod fulltext_finder;
+pub mod fulltext_sources;
 pub mod http_client;
 pub mod integrations;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod update_install;
 pub mod updater;
 
 use std::collections::{HashMap, HashSet};
@@ -67,9 +73,15 @@ pub use sync_service::{
     import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use update_install::{
+    INSTALLER_ARGS_ENV, InstallMethod, InstallPlan, InstallerArgsInput, InstallerRunner,
+    RELAUNCH_PARAM, default_installer_args, download_dir, install_plan, installer_args,
+    manual_install_reason, verify_download,
+};
 pub use updater::{
-    MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256, SignatureVerifier,
-    Ed25519Verifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
+    Ed25519Verifier, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256,
+    SignatureVerifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
     canonical_json_bytes, canonical_manifest_bytes, check_for_update, compare_versions,
     configured_feed_url, configured_public_key, current_platform, decode_base64,
     default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
@@ -291,6 +303,14 @@ impl ServicesManager {
         &self,
         items: Vec<(String, String, Option<String>, Option<String>)>,
     ) {
+        self.start_fulltext_batch_configured(items, fulltext_sources::FullTextSettings::default());
+    }
+
+    pub fn start_fulltext_batch_configured(
+        &self,
+        items: Vec<(String, String, Option<String>, Option<String>)>,
+        settings: fulltext_sources::FullTextSettings,
+    ) {
         let total = items.len();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -311,13 +331,15 @@ impl ServicesManager {
             let _ = thread::Builder::new()
                 .name("zn-fulltext-batch".to_owned())
                 .spawn(move || {
-                    let http = UreqHttpBackend::web();
-                    let _ = run_fulltext_batch_with(&http, items, &progress);
+                    let http = fulltext_sources::PublicFullTextHttp::new();
+                    let _ = fulltext_finder::run_fulltext_batch(items, &progress, |doi, title, url| {
+                        Ok(fulltext_finder::download_open_access_pdf_with(&http, &settings, doi, title, url).0)
+                    });
                 });
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = items;
+            let _ = (items, settings);
             if let Ok(mut guard) = self.fulltext_progress.lock() {
                 *guard = FullTextJobProgress {
                     active: false,
@@ -419,7 +441,10 @@ impl ServicesManager {
                 item_key: conflict.item_key,
                 resolution,
                 created_copy_key: None,
-                message: format!("Resolved conflict for '{}' ({resolution:?})", conflict.title),
+                message: format!(
+                    "Resolved conflict for '{}' ({resolution:?})",
+                    conflict.title
+                ),
             })
         }
     }
@@ -441,7 +466,9 @@ impl ServicesManager {
 
     /// Bound local API HTTP base URL (e.g. `http://127.0.0.1:23120`), if running.
     pub fn api_base_url(&self) -> Option<String> {
-        self.api_server.as_ref().map(ConnectorServerHandle::base_url)
+        self.api_server
+            .as_ref()
+            .map(ConnectorServerHandle::base_url)
     }
 
     /// Drain all queued service events for the GPUI window to process (shared across both ports).
@@ -460,7 +487,10 @@ impl ServicesManager {
         match &self.connector {
             Some(handle) => ServicesStatus {
                 running: handle.is_running()
-                    || self.api_server.as_ref().is_some_and(ConnectorServerHandle::is_running),
+                    || self
+                        .api_server
+                        .as_ref()
+                        .is_some_and(ConnectorServerHandle::is_running),
                 port: Some(handle.port()),
                 api_port,
                 base_url: Some(handle.base_url()),
@@ -559,14 +589,20 @@ pub fn export_bibtex_bbt(
         {
             let resolved = resolve_stored_path_with_base(Some(raw_path), None)
                 .unwrap_or_else(|| raw_path.to_owned());
-            files_by_item.entry(pk.to_owned()).or_default().push(resolved);
+            files_by_item
+                .entry(pk.to_owned())
+                .or_default()
+                .push(resolved);
         }
     }
 
     let mut export_items = Vec::with_capacity(keys.len());
     for key in keys {
         let rows = db
-            .query_rows("SELECT data FROM items WHERE key = ?", &[SqlValue::Text(key.clone())])
+            .query_rows(
+                "SELECT data FROM items WHERE key = ?",
+                &[SqlValue::Text(key.clone())],
+            )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let Some(row) = rows.first() else {
             continue;
@@ -618,7 +654,10 @@ mod tests {
                 .read_to_string()
                 .expect("format body");
             let v: Value = serde_json::from_str(&body).expect("format json");
-            assert!(v["citation"].as_str().unwrap_or("").contains("Smith"), "{body}");
+            assert!(
+                v["citation"].as_str().unwrap_or("").contains("Smith"),
+                "{body}"
+            );
         }
         assert!(Arc::ptr_eq(mgr.ui_selection.cite_runtime(), &app_runtime));
         assert!(!mgr.set_cite_runtime(Arc::new(zn_cite_runtime::CiteRuntime::new())));
@@ -667,7 +706,10 @@ mod tests {
             .expect("mcp body");
         let mcp_json: Value = serde_json::from_str(&mcp_body).expect("mcp json");
         let tools = mcp_json["result"]["tools"].as_array().expect("tools array");
-        assert!(!tools.is_empty(), "MCP tools/list should expose built-in tools");
+        assert!(
+            !tools.is_empty(),
+            "MCP tools/list should expose built-in tools"
+        );
 
         // 3. POST /connector/saveItems + GET /api/items
         let save_payload = json!({
@@ -690,7 +732,10 @@ mod tests {
             .expect("save body");
         let save_json: Value = serde_json::from_str(&save_body).expect("save json");
         assert_eq!(save_json["count"], 1);
-        let saved_key = save_json["saved"][0].as_str().expect("saved key").to_owned();
+        let saved_key = save_json["saved"][0]
+            .as_str()
+            .expect("saved key")
+            .to_owned();
 
         let items_body = ureq::get(&format!("{base}/api/items?q=GPUI&limit=10"))
             .call()
@@ -769,8 +814,16 @@ mod tests {
             .expect("create item")
         };
 
-        make_article("DUP00001", "The Education of a Computer", "10.1145/609784.609818");
-        make_article("DUP00002", "The Education of a Computer", "10.1145/609784.609818");
+        make_article(
+            "DUP00001",
+            "The Education of a Computer",
+            "10.1145/609784.609818",
+        );
+        make_article(
+            "DUP00002",
+            "The Education of a Computer",
+            "10.1145/609784.609818",
+        );
 
         let sets = detect_duplicate_sets(&db, None).expect("detect duplicates");
         assert_eq!(sets.len(), 1);
@@ -786,7 +839,10 @@ mod tests {
         .expect("BBT BibTeX export");
         assert!(bib.contains("@article{"));
         let unbraced = bib.replace(['{', '}'], "");
-        assert!(unbraced.contains("Education of a Computer"), "unexpected bib:\n{bib}");
+        assert!(
+            unbraced.contains("Education of a Computer"),
+            "unexpected bib:\n{bib}"
+        );
         assert!(bib.contains("10.1145/609784.609818"));
     }
 
@@ -835,10 +891,7 @@ mod tests {
             .uri(format!("{base}/api/cite/format"))
             .header("Origin", "https://localhost:44321")
             .header("Access-Control-Request-Method", "POST")
-            .header(
-                "Access-Control-Request-Headers",
-                "Content-Type, X-Zotero-Connector-API-Version",
-            )
+            .header("Access-Control-Request-Headers", "Content-Type")
             .header("Access-Control-Request-Private-Network", "true")
             .body(())
             .expect("build OPTIONS request");
@@ -860,14 +913,15 @@ mod tests {
             .get("access-control-allow-methods")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(allow_methods.contains("GET") && allow_methods.contains("POST") && allow_methods.contains("OPTIONS"));
+        assert!(allow_methods.contains("GET") && allow_methods.contains("POST"));
+        assert!(!allow_methods.contains("DELETE"));
         let allow_headers = preflight_resp
             .headers()
             .get("access-control-allow-headers")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(allow_headers.contains("Content-Type"));
-        assert!(allow_headers.contains("X-Zotero-Connector-API-Version"));
+        assert!(!allow_headers.contains("X-Zotero-Connector-API-Version"));
         assert_eq!(
             preflight_resp
                 .headers()
@@ -926,7 +980,10 @@ mod tests {
             .read_to_string()
             .expect("save body");
         let save_json: Value = serde_json::from_str(&save_body).expect("save json");
-        let saved_key = save_json["saved"][0].as_str().expect("saved key").to_owned();
+        let saved_key = save_json["saved"][0]
+            .as_str()
+            .expect("saved key")
+            .to_owned();
 
         let search_body = ureq::get(&format!("{base}/api/cite/search?q=Liver"))
             .call()
@@ -972,10 +1029,8 @@ mod tests {
         assert_eq!(DEFAULT_CONNECTOR_PORT, 23119);
         assert_eq!(DEFAULT_API_PORT, 23120);
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zn-services-dual-port-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zn-services-dual-port-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let db_file = tmp_dir.join("library.sqlite");
@@ -1110,9 +1165,9 @@ mod tests {
             assert_eq!(
                 sel_resp
                     .headers()
-                    .get("access-control-allow-private-network")
+                    .get("access-control-allow-origin")
                     .and_then(|v| v.to_str().ok()),
-                Some("true")
+                Some("https://localhost:44321")
             );
             let sel: Value =
                 serde_json::from_str(&sel_resp.into_body().read_to_string().unwrap()).unwrap();
@@ -1327,9 +1382,11 @@ mod tests {
             by_uri_json["http://zotero.org/users/5106252/items/OLDK0001"],
             "AAAA1111"
         );
-        assert!(by_uri_json
-            .get("http://zotero.org/users/5106252/items/UNKNOWN1")
-            .is_none());
+        assert!(
+            by_uri_json
+                .get("http://zotero.org/users/5106252/items/UNKNOWN1")
+                .is_none()
+        );
 
         // 7. GET /api/cite/styles/:id (JSON default for Office.js + raw application/xml via Accept)
         let style_json_resp = agent
@@ -1418,7 +1475,10 @@ mod tests {
         .unwrap();
         assert_eq!(search_doi["total"], 1);
         assert_eq!(search_doi["items"][0]["key"], "AAAA1111");
-        assert_eq!(search_doi["items"][0]["fields"]["DOI"], "10.1000/tx.2021.001");
+        assert_eq!(
+            search_doi["items"][0]["fields"]["DOI"],
+            "10.1000/tx.2021.001"
+        );
 
         let search_year: Value = serde_json::from_str(
             &agent
@@ -1465,8 +1525,11 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(websync_status["mode"], "zotero-org");
-        assert_eq!(websync_status["account"]["userId"], 5106252);
+        // Same answer as core/src/websync: local Zotero is the default route, and an account is
+        // reported only when a key is stored, which this library does not have.
+        assert_eq!(websync_status["mode"], "zotero-local");
+        assert_eq!(websync_status["account"]["keySet"], false);
+        assert!(websync_status["account"]["userId"].is_null());
 
         // 11. GET /api/references/lookup validates missing params (400)
         let bad_lookup = agent

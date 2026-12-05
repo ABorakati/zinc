@@ -37,8 +37,8 @@ use zn_cite_runtime::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
 };
 
-const APA_XML: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
-const VANCOUVER_XML: &str = include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
+const APA_XML: &str = include_str!("fixtures/apa.csl");
+const VANCOUVER_XML: &str = include_str!("fixtures/vancouver.csl");
 const IEEE_XML: &str = include_str!("fixtures/ieee.csl");
 const CHICAGO_NOTE_XML: &str = include_str!("fixtures/chicago-note.csl");
 const OSCOLA_XML: &str = include_str!("fixtures/oscola.csl");

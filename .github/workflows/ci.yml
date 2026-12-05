@@ -52,16 +52,16 @@ jobs:
         working-directory: core
         run: bun install --frozen-lockfile
 
-      # core/vendor is git-ignored. The script downloads the commits pinned in its PINS table, so the cache key is the script.
+      # core/vendor is git-ignored. zinc-vendor (Rust) downloads the commits pinned in its PINS table, so the cache key is its source file.
       - name: Cache vendored Zotero translation code
         id: vendor
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: core/vendor/zotero
-          key: zotero-vendor-${{ hashFiles('core/scripts/fetch-zotero-vendor.ts') }}
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs') }}
       - name: Fetch vendored Zotero translation code
         if: steps.vendor.outputs.cache-hit != 'true'
-        run: bun core/scripts/fetch-zotero-vendor.ts
+        run: bash scripts/zinc-vendor.sh fetch
 
       # core/src/fulltext/wasm.ts imports core/vendor/fulltext-wasm/fulltext.wasm, which is built in a separate private repo and is
       # not available here. A zero-byte placeholder lets the module graph resolve; the tests that need the real engine skip
@@ -110,12 +110,16 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-rest-${{ hashFiles('core/bun.lock', 'word/sidebar/bun.lock') }}
+          key: bun-${{ runner.os }}-rest-${{ hashFiles('core/bun.lock', 'word/shared/bun.lock', 'word/sidebar/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-rest-
 
-      # word/sidebar's tests import core/src/cite (citeproc and friends come from core's packages)
+      # word/sidebar and word/officejs import word/shared (citeproc comes from its packages); a few sidebar tests build a test
+      # library with core's own code, so core is installed too.
       - name: Install core
         working-directory: core
+        run: bun install --frozen-lockfile
+      - name: Install word/shared
+        working-directory: word/shared
         run: bun install --frozen-lockfile
       - name: Install word/sidebar
         working-directory: word/sidebar

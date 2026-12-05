@@ -1,7 +1,7 @@
 // The seams between the Office.js add-in's parts. Each part lives in its own folder and is written separately; they meet only
 // here. Results and parameters of every method are exactly those of the Windows COM add-in (word/addin/Bridge.cs, WordDoc.cs),
 // which the sidebar (word/sidebar) already speaks; word/sidebar/src/mockhost.ts is an in-memory copy of the same contract.
-import type { Run as CoreRun } from "../../../core/src/cite/docfields";
+import type { Run as CoreRun } from "../../shared/src/cite/docfields";
 
 /** A piece of result text with its character formatting (matches word/sidebar/src/fields.ts Run). */
 export interface Run extends CoreRun {

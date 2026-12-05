@@ -1,9 +1,11 @@
-// Builds test/fixtures/globals-probe with scripts/build.ts (real QuickJS component) and runs it through the supervisor, with a stub
-// `timers` that answers like the host. Proves the prelude globals work inside a real guest. Slow (one componentize run).
+// Builds test/fixtures/globals-probe with scripts/build.ts (real QuickJS component) and runs it in Zinc's plugin runtime (the Rust crate
+// zn-wasm-runtime, through tools/plugin-kit/src/runner.ts), with stub `log` and `timers` imports that answer like the host. Proves the
+// prelude globals work inside a real guest. Slow (one componentize run). Build the runner first (debug profile):
+//   cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { createPluginSupervisor, defineHandler, type PluginSupervisor } from "../../../../plugin-host/src/index";
+import { openPluginRun, type PluginRun } from "../../../../tools/plugin-kit/src/runner";
 import { buildJsPlugin } from "../scripts/build";
 
 const scratch = join(process.env.TEMP ?? process.env.TMPDIR ?? "/tmp", `zn-date-sdk-${process.pid}`);
@@ -12,12 +14,11 @@ let lines: string[] = [];
 let mono = 1000n;
 let nextTimer = 41;
 const cleared: number[] = [];
-let sup: PluginSupervisor;
-let id: string;
+let p: PluginRun;
 
 const result = async (name: string) => {
 	lines = [];
-	await sup.call(id, "events", "on-locale-changed", [name]);
+	await p.call("events", "on-locale-changed", [name]);
 	const l = lines.find((x) => x.startsWith(`RESULT ${name} = `));
 	if (!l) throw new Error(`${name}: ${lines.join(" | ")}`);
 	return JSON.parse(l.slice(`RESULT ${name} = `.length));
@@ -27,24 +28,21 @@ beforeAll(async () => {
 	await mkdir(scratch, { recursive: true });
 	const out = join(scratch, "out");
 	await buildJsPlugin({ dir: join(import.meta.dir, "fixtures", "globals-probe"), out });
-	const h = (iface: string, functions: Record<string, (...a: any[]) => unknown>) =>
-		defineHandler({ interface: `zinc:plugin/${iface}`, where: "zinc", functions: Object.fromEntries(Object.entries(functions).map(([k, f]) => [k, (_c: unknown, ...a: unknown[]) => f(...a)])) as any });
-	sup = createPluginSupervisor({
-		importHandlers: [
-			h("log", { write: (_l: string, m: string) => void lines.push(m) }),
-			h("timers", { now: () => WALL, "monotonic-ms": () => (mono += 7n), "set-timeout": () => nextTimer++, "set-interval": () => nextTimer++, clear: (t: number) => void cleared.push(t) }),
-		],
-		discoverHostHandlers: false,
-		callTimeoutMs: 8000,
-		lifecycleTimeoutMs: 15000,
-		loadTimeoutMs: 60000,
-	});
-	const info = await sup.load(out);
-	await sup.start(info.id);
-	id = info.id;
-}, 240_000);
+	p = await openPluginRun(
+		out,
+		{
+			"log.write": (_l: string, m: string) => void lines.push(m),
+			"timers.now": () => WALL,
+			"timers.monotonic-ms": () => (mono += 7n),
+			"timers.set-timeout": () => nextTimer++,
+			"timers.set-interval": () => nextTimer++,
+			"timers.clear": (t: number) => void cleared.push(t),
+		},
+		{ echoLog: false, callTimeoutMs: 8000, openTimeoutMs: 900_000 },
+	);
+}, 900_000);
 afterAll(async () => {
-	await sup?.shutdown();
+	await p?.shutdown();
 	await rm(scratch, { recursive: true, force: true });
 });
 
@@ -82,11 +80,11 @@ describe("prelude in a real built plugin", () => {
 		expect(await result("types")).toEqual(["function", "function", "function", "function", "object", "function", "function", "function"]);
 		expect(await result("timeoutSet")).toEqual([41, 42]);
 		lines = [];
-		await sup.call(id, "events", "on-timer", [41, "timeout"]);
-		await sup.call(id, "events", "on-timer", [41, "timeout"]); // one-shot, already gone: the plugin's own onTimer gets it
-		await sup.call(id, "events", "on-timer", [42, "interval"]);
-		await sup.call(id, "events", "on-timer", [42, "interval"]);
-		await sup.call(id, "events", "on-timer", [99, "timeout"]);
+		await p.call("events", "on-timer", [41, "timeout"]);
+		await p.call("events", "on-timer", [41, "timeout"]); // one-shot, already gone: the plugin's own onTimer gets it
+		await p.call("events", "on-timer", [42, "interval"]);
+		await p.call("events", "on-timer", [42, "interval"]);
+		await p.call("events", "on-timer", [99, "timeout"]);
 		expect(lines).toEqual(["FIRED xy", "OWN-TIMER 41 timeout", "TICK", "TICK", "OWN-TIMER 99 timeout"]);
 		await result("timeoutClear");
 		expect(cleared).toEqual([42]);

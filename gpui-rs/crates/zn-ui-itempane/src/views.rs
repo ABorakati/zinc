@@ -10,6 +10,7 @@ use zn_ui_theme::{
 };
 
 use crate::rich_note::{parse_note_source, parse_zotero_note_html, render_rich_note_blocks};
+use crate::header::{item_copy_menu_items, note_more_button};
 use crate::util::{collection_path, data_str, first_note_title};
 use crate::note_toolbar::render_note_toolbar;
 use crate::{ItemPaneView, NoteColorPanel, NoteFormatAction, NoteViewMode};
@@ -707,7 +708,7 @@ pub fn render_multi_select(
         let items: Vec<(String, String, String)> = keys
             .iter()
             .map(|k| {
-                if state.read_keys.contains(k) {
+                if !state.is_key_unread_in_list(k) {
                     read_cnt += 1;
                 }
                 if let Some(item) = state.items.iter().find(|i| &i.key == k) {
@@ -1101,9 +1102,8 @@ pub fn render_multi_select(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
                             if all_read {
-                                for k in &keys_read {
-                                    s.read_keys.remove(k);
-                                }
+                                s.set_keys_read(&keys_read, false);
+                                s.save_read_state_now();
                                 s.toast(
                                     format!("Marked {} item(s) unread", keys_read.len()),
                                     None,
@@ -1111,9 +1111,8 @@ pub fn render_multi_select(
                                     cx,
                                 );
                             } else {
-                                for k in &keys_read {
-                                    s.read_keys.insert(k.clone());
-                                }
+                                s.set_keys_read(&keys_read, true);
+                                s.save_read_state_now();
                                 s.toast(
                                     format!("Marked {} item(s) read", keys_read.len()),
                                     None,
@@ -1309,6 +1308,8 @@ pub fn render_note_pane(
     let parent_key = data_str(detail, "parentItem").to_owned();
     let note_html = data_str(detail, "note");
     let title = first_note_title(note_html);
+    // Duplicate Item and Create Parent Item for a standalone note (a note under an item has none).
+    let note_menu = item_copy_menu_items(detail);
 
     div()
         .flex()
@@ -1329,26 +1330,33 @@ pub fn render_note_pane(
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(
-                    div().flex().items_start().child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded_full()
-                            .bg(theme.primary_tint)
-                            .px(px(10.))
-                            .py(px(4.))
-                            .child(icon("sticky-note", 14., theme.primary_deep))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.primary_deep)
-                                    .whitespace_nowrap()
-                                    .child("NOTE"),
-                            ),
-                    ),
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded_full()
+                                .bg(theme.primary_tint)
+                                .px(px(10.))
+                                .py(px(4.))
+                                .child(icon("sticky-note", 14., theme.primary_deep))
+                                .child(
+                                    div()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary_deep)
+                                        .whitespace_nowrap()
+                                        .child("NOTE"),
+                                ),
+                        )
+                        .when(!note_menu.is_empty(), |d| {
+                            d.child(note_more_button(note_menu.clone(), theme, cx))
+                        }),
                 )
                 .child({
                     let title_rtl = is_rtl(&title);

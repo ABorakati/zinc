@@ -101,6 +101,7 @@ cargo check --offline --manifest-path core/native/Cargo.toml -p zn-core-wasm --t
 
 ```
 cd core         && bun install --frozen-lockfile
+cd word/shared  && bun install --frozen-lockfile     # citeproc for the code both Word add-ins share
 cd word/sidebar && bun install --frozen-lockfile     # the TS fuzz tests import word/sidebar/src
 cd gpui-ui      && bun install --frozen-lockfile
 ```
@@ -108,7 +109,7 @@ cd gpui-ui      && bun install --frozen-lockfile
 `core/vendor/` and the root `vendor/` are git-ignored. A fresh checkout needs:
 
 ```
-bun core/scripts/fetch-zotero-vendor.ts    # Zotero translators etc., pinned commits, ~10 s (skips if already there)
+cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch    # Zotero translators etc., pinned commits (skips if already there)
 ```
 
 Two other pieces cannot be fetched and are not in CI. Their tests skip when the file is missing (`core/test/needs.ts`):

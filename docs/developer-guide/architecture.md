@@ -70,7 +70,7 @@ flowchart LR
 | --- | --- |
 | `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly workspace: 15 crates (`zn-gpui-app`, `zn-gpui-web`, UI crates, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-ui-tests`, `zn-bench`), bundled assets (variable fonts, Lucide SVG icons), and packaging/WASM build scripts |
 | `core/native/` | Shared pure-Rust core workspace: 20 crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`, plus N-API/WASM bindings) |
-| `core/` | Reference TypeScript core, database schema and migrations, vendor fetcher (`fetch-zotero-vendor.ts`), MCP stdio entry point, and integration/fuzz tests |
+| `core/` | Reference TypeScript core, database schema and migrations, earlier vendor fetcher (`fetch-zotero-vendor.ts`; the Rust `zinc-vendor` in `gpui-rs/crates/zn-bench` replaces it), MCP stdio entry point, and integration/fuzz tests |
 | `gpui-ui/` | Legacy Bun/SolidJS/GPUIX desktop frontend and historical packaging/benchmark scripts |
 | `word/` | `addin/` (C# COM add-in, .NET Framework 4.8), `sidebar/` (TypeScript sidebar and agent API), `harness/` (test harness), `build.ps1`, `install.ps1`, `uninstall.ps1` |
 | `connector-host/` | Registry install/uninstall scripts for Chrome and Edge native messaging (the pure-Rust host binary is built from `core/native/crates/zn-connector-host`) |
@@ -165,7 +165,7 @@ GPUI renders the main application natively on the GPU. Only HTML snapshots, EPUB
 `gpui-rs/crates/zn-gpui-web` compiles `zn-gpui-app` and its UI crates to `wasm32-unknown-unknown` using `gpui_web` + `gpui_wgpu` (WebGPU / WebGL2 rendering in a canvas) paired with `@sqlite.org/sqlite-wasm` for SQLite storage. The release bundle (`30.7 MB` raw / `10.4 MB` gzip) embeds all 6 variable fonts, 233 Lucide icons, `hayro`, `hayagriva`, and the full desktop interface. All three citation engines are available. citeproc-rs and Hayagriva are compiled into the wasm module. citeproc-js runs on the page's own JavaScript engine: the web build ships `citeproc-web.js` (built by `build-wasm-app.*` from `citeproc_commonjs.js` plus the same glue file the desktop JS workers use, `zn-cite-runtime/js/citeproc_helpers.js`), `zn-cite-runtime` calls it through `wasm-bindgen`, and falls back to `hayagriva` per call if it is absent or throws.
 
 - As a standalone web page, it runs a read-only demo library.
-- Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges database queries to either the browser's OPFS SQLite library or the native messaging host.
+- Packaged as the Zinc Connector extension's library page (`-Target extension`), `extension-bridge.js` bridges the page to either the connector's native messaging host or the browser library: an offscreen document (`extension/offscreen.js`) that owns a module worker (`extension/db-worker.js`) running SQLite on OPFS with `zn-core-wasm`. The frames and what the worker serves are in `gpui-rs/crates/zn-gpui-web/extension/CONTRACT.md`.
 
 ## External Windows components
 

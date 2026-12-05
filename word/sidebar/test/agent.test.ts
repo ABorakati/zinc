@@ -7,7 +7,7 @@ import { parseFieldCode, parsePrefsXml } from "../src/fields";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 import type { Host } from "../src/host";
 
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const read = (f: string) => readFileSync(join(FIX, f), "utf8");
 
 function setup(otherDocs: string[] = []) {

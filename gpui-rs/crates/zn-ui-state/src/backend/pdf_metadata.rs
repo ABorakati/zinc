@@ -17,9 +17,7 @@ use zn_connector::additems::sources::{extract_pdf_identifiers, fetch_by_identifi
 use zn_connector::references::sources::{NetOptions, encode_uri_component};
 use zn_db::db::attachments::get_attachment_with_base;
 use zn_db::db::items::{CreateItemOptions, create_item};
-use zn_db::db::keys::resolve_now_iso;
 use zn_db::db::libraries::USER_LIBRARY;
-use zn_search::search::fts::index_item;
 
 use crate::types::{PdfMetadataProgress, ToastKind};
 
@@ -49,7 +47,6 @@ struct PdfLookupInput {
 }
 
 struct PdfLookupOutput {
-    extracted_text: Option<String>,
     result: Result<Map<String, Value>, String>,
 }
 
@@ -204,51 +201,65 @@ fn fetch_openalex_doi_fallback(
     Some(item)
 }
 
+/// The text layer of the PDF file on disk (its first `PDF_HEAD_CHARS` characters), or what to tell the user.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_pdf_file_text(input: &PdfLookupInput) -> Result<String, String> {
+    let Some(path) = input.file_path.as_deref().filter(|p| !p.trim().is_empty()) else {
+        return Err("Could not find this PDF file on disk".to_owned());
+    };
+    let bytes = std::fs::read(path).map_err(|_| "Could not read this PDF file".to_owned())?;
+    zn_search::extract::pdf_hayro::extract_pdf_text(&bytes, None, Some(PDF_HEAD_CHARS))
+        .map(|res| res.text)
+        .map_err(|error| {
+            if error.to_string().to_ascii_lowercase().contains("encrypted") {
+                "This PDF is password-protected".to_owned()
+            } else {
+                "Could not read text from this PDF".to_owned()
+            }
+        })
+}
+
 fn lookup_one_pdf_off_ui(
     input: &PdfLookupInput,
     http: Option<&(dyn HttpBackend + Send + Sync)>,
     net: &NetOptions,
 ) -> PdfLookupOutput {
-    let (full_text, extracted_text) = match input
+    let cached = input
         .cached_text
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(cached) => (cached.to_owned(), None),
-        None => {
+        .filter(|text| !text.trim().is_empty());
+    let cached_has_identifier = cached.is_some_and(|text| {
+        let head: String = text.chars().take(PDF_HEAD_CHARS).collect();
+        !extract_pdf_identifiers(&head).is_empty()
+    });
+    let full_text = match cached {
+        Some(cached) if cached_has_identifier => cached.to_owned(),
+        // The saved text has no identifier: the file may say more (the saved text can be partial). When the
+        // file cannot be read, the saved text is all there is.
+        _ => {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let Some(path) = input.file_path.as_deref().filter(|p| !p.trim().is_empty()) else {
-                    return PdfLookupOutput {
-                        extracted_text: None,
-                        result: Err("Could not find this PDF file on disk".to_owned()),
-                    };
-                };
-                let bytes = match std::fs::read(path) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return PdfLookupOutput {
-                            extracted_text: None,
-                            result: Err("Could not read this PDF file".to_owned()),
-                        };
-                    }
-                };
-                match zn_search::extract::pdf_hayro::extract_pdf_text(&bytes, None, None) {
-                    Ok(res) => (res.text.clone(), Some(res.text)),
-                    Err(_) => {
-                        return PdfLookupOutput {
-                            extracted_text: None,
-                            result: Err("Could not read text from this PDF".to_owned()),
-                        };
-                    }
+                match read_pdf_file_text(input) {
+                    Ok(text) => text,
+                    Err(message) => match cached {
+                        Some(cached) => cached.to_owned(),
+                        None => return PdfLookupOutput { result: Err(message) },
+                    },
                 }
             }
             #[cfg(target_arch = "wasm32")]
             {
-                return PdfLookupOutput {
-                    extracted_text: None,
-                    result: Err("Reading PDF files is not available in the browser version".to_owned()),
-                };
+                match cached {
+                    Some(cached) => cached.to_owned(),
+                    None => {
+                        return PdfLookupOutput {
+                            result: Err(
+                                "Reading PDF files is not available in the browser version"
+                                    .to_owned(),
+                            ),
+                        };
+                    }
+                }
             }
         }
     };
@@ -256,7 +267,6 @@ fn lookup_one_pdf_off_ui(
     let head: String = full_text.chars().take(PDF_HEAD_CHARS).collect();
     if head.trim().is_empty() {
         return PdfLookupOutput {
-            extracted_text,
             result: Err("This PDF has no readable text".to_owned()),
         };
     }
@@ -264,15 +274,15 @@ fn lookup_one_pdf_off_ui(
     let candidates = extract_pdf_identifiers(&head);
     if candidates.is_empty() {
         return PdfLookupOutput {
-            extracted_text,
             result: Err("No DOI or ISBN found in this PDF".to_owned()),
         };
     }
 
     let Some(http) = http else {
         return PdfLookupOutput {
-            extracted_text,
-            result: Err("Online metadata lookup is not available in the browser version".to_owned()),
+            result: Err(
+                "Online metadata lookup is not available in the browser version".to_owned(),
+            ),
         };
     };
 
@@ -281,16 +291,15 @@ fn lookup_one_pdf_off_ui(
         match fetch_by_identifier(http, cand, None, net) {
             Ok(Some(item_map)) => {
                 return PdfLookupOutput {
-                    extracted_text,
                     result: Ok(item_map),
                 };
             }
             Ok(None) => {
                 if cand.kind == IdKind::Doi {
-                    if let Some(oa_item) = fetch_openalex_doi_fallback(http, &cand.id, net.timeout_ms)
+                    if let Some(oa_item) =
+                        fetch_openalex_doi_fallback(http, &cand.id, net.timeout_ms)
                     {
                         return PdfLookupOutput {
-                            extracted_text,
                             result: Ok(oa_item),
                         };
                     }
@@ -308,7 +317,6 @@ fn lookup_one_pdf_off_ui(
         "No metadata found for the identifier in this PDF".to_owned()
     };
     PdfLookupOutput {
-        extracted_text,
         result: Err(err),
     }
 }
@@ -353,13 +361,10 @@ impl AppState {
                 })
                 .filter(|s| !s.trim().is_empty());
 
-            let att = get_attachment_with_base(
-                &*self.db,
-                key,
-                self.attachments_base_dir.as_deref(),
-            )
-            .ok()
-            .flatten();
+            let att =
+                get_attachment_with_base(&*self.db, key, self.attachments_base_dir.as_deref())
+                    .ok()
+                    .flatten();
             let mut file_path = att
                 .as_ref()
                 .and_then(|a| a.path.clone())
@@ -395,23 +400,22 @@ impl AppState {
         &mut self,
         input: &PdfLookupInput,
         output: PdfLookupOutput,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        cx: &mut Context<Self>,
     ) -> Result<(String, String), String> {
-        if let Some(text) = output.extracted_text {
-            let now = resolve_now_iso(&*self.db, None);
-            let _ = self.db.execute(
-                "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf-hayro', ?)
-                 ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
-                &[
-                    SqlValue::Text(input.key.clone()),
-                    SqlValue::Text(text),
-                    SqlValue::Text(now),
-                ],
-            );
-        }
-
         let mut data = output.result?;
         data.entry("itemType".to_owned())
             .or_insert_with(|| Value::String("journalArticle".to_owned()));
+        // The work may already be in the library: the PDF then goes under that item.
+        if let Some(existing) = self.attach_pdf_to_matching_item(
+            &input.key,
+            input.library_id,
+            &input.collections,
+            input.has_non_regular_parent,
+            &data,
+        ) {
+            return Ok(existing);
+        }
         if !self.auto_tag {
             data.remove("tags");
         }
@@ -462,7 +466,9 @@ impl AppState {
         if let Err(err) = reparent_item(&*self.db, &input.key, &parent_key, None) {
             return Err(format!("Could not move PDF under new item: {err}"));
         }
-        let _ = index_item(&*self.db, &parent_key);
+        self.reindex_item(&input.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.queue_attachment_index(vec![input.key.clone()], cx);
         self.services.acknowledge_db_self_write();
         Ok((parent_key, parent_title))
     }
@@ -475,12 +481,7 @@ impl AppState {
         }
         let inputs = self.collect_pdf_lookup_inputs(&keys);
         if inputs.is_empty() {
-            self.toast(
-                "No standalone PDFs selected",
-                None,
-                ToastKind::Info,
-                cx,
-            );
+            self.toast("No standalone PDFs selected", None, ToastKind::Info, cx);
             return;
         }
 
@@ -564,7 +565,7 @@ impl AppState {
                 let mut applied_res: Result<(String, String), String> =
                     Err("Metadata lookup cancelled".to_owned());
                 let updated = this.update(cx, |st, cx| {
-                    applied_res = st.apply_pdf_metadata_result(&input, output);
+                    applied_res = st.apply_pdf_metadata_result(&input, output, cx);
                     st.pdf_metadata_progress.completed += 1;
                     match &applied_res {
                         Ok((parent_key, _)) => {
@@ -603,7 +604,8 @@ impl AppState {
             let _ = this.update(cx, |st, cx| {
                 st.pdf_metadata_progress.active = false;
                 st.pdf_metadata_progress.current_title.clear();
-                st.dismiss_toast(progress_toast_id, cx);
+                // The finished progress row leaves the tray too; the summary toast below replaces it.
+                st.dismiss_notification(progress_toast_id, cx);
 
                 if found > 0 {
                     if let Some((_att_key, parent_key, parent_title)) = last_parent {
@@ -612,12 +614,7 @@ impl AppState {
                             st.primary_selected = Some(parent_key);
                             st.load_selected_detail_sync();
                             let desc = (!parent_title.is_empty()).then_some(parent_title);
-                            st.toast(
-                                "Found metadata for PDF",
-                                desc,
-                                ToastKind::Success,
-                                cx,
-                            );
+                            st.toast("Found metadata for PDF", desc, ToastKind::Success, cx);
                         } else {
                             let desc = if failed > 0 { first_error } else { None };
                             st.toast(

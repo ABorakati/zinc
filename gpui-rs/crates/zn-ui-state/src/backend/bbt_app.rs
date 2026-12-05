@@ -1,0 +1,452 @@
+//! Better BibTeX in the desktop app: citation keys that stay up to date, pin and unpin,
+//! "Copy Citation Key", the settings behind Settings > Better BibTeX and automatic exports.
+//!
+//! The work is done by `zn_services::bbt_service` on the app's own database connection; this
+//! file connects it to the window (toasts, list refresh, clipboard, the 400 ms poll).
+
+use std::collections::HashMap;
+
+use gpui::{ClipboardItem, Context};
+use serde_json::{Map, Value};
+use zn_base::error::CoreError;
+use zn_db::db::items::ItemDetail;
+use zn_services::bbt_service::{
+    self, AutoExport, AutoExportOptions, AutoExportStatus, BbtSettings, FormulaPreview,
+    NewAutoExport,
+};
+
+use crate::types::ToastKind;
+
+use super::AppState;
+
+/// Items given a key per poll while the library is being filled in after opening.
+const BACKFILL_CHUNK: usize = 200;
+
+/// What the app remembers between polls about Better BibTeX.
+#[derive(Default)]
+pub struct BbtAppState {
+    backfill_done: bool,
+    backfill_made: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    scheduler: bbt_service::AutoExportScheduler,
+    published_selection: Vec<String>,
+    published_style: String,
+    reported_errors: HashMap<i64, String>,
+}
+
+fn message_of(e: &CoreError) -> String {
+    match e {
+        CoreError::Http { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+impl AppState {
+    /// Called with every service poll (about 2 to 3 times a second): brings the citation keys of
+    /// new and changed items up to date, fills in keys for the rest of the library after
+    /// opening (in small steps), tells the local server what is selected, and runs automatic
+    /// exports that are due.
+    pub fn bbt_tick(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        #[cfg(target_arch = "wasm32")]
+        let now_ms = 0u64;
+        self.bbt_tick_at(now_ms, cx);
+    }
+
+    /// [`Self::bbt_tick`] with the time given in milliseconds (tests use it).
+    pub fn bbt_tick_at(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        let mut keys_changed = false;
+        if let Ok(n) = bbt_service::flush_keys(&*self.db)
+            && n > 0
+        {
+            keys_changed = true;
+        }
+        if !self.bbt.backfill_done {
+            match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
+                Ok(step) => {
+                    self.bbt.backfill_made += step.made;
+                    if step.done {
+                        self.bbt.backfill_done = true;
+                        // show the new keys in the list once, when all of them exist
+                        keys_changed |= self.bbt.backfill_made > 0;
+                    }
+                }
+                // do not retry a failing step on every poll
+                Err(_) => self.bbt.backfill_done = true,
+            }
+        }
+        if keys_changed {
+            self.services.acknowledge_db_self_write();
+            if self.visible_columns.iter().any(|c| c == "citationKey") || self.show_card_citekey {
+                self.reload_items_sync();
+            }
+            cx.notify();
+        }
+
+        if self.bbt.published_selection != self.selected_keys
+            || self.bbt.published_style != self.cite_style
+        {
+            self.services
+                .set_bbt_hints(&self.selected_keys, &self.cite_style);
+            self.bbt.published_selection = self.selected_keys.clone();
+            self.bbt.published_style = self.cite_style.clone();
+        }
+        if let Some(text) = self.services.take_bbt_clipboard() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.bbt_run_due_exports(now_ms, cx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = now_ms;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bbt_run_due_exports(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        let base_dir = self.attachment_base_dir().effective;
+        let base = move || base_dir.clone();
+        // one export per poll, so a large library never holds the window for long
+        let mut scheduler = std::mem::take(&mut self.bbt.scheduler);
+        let ran = scheduler.tick(&*self.db, now_ms, &base, 1);
+        self.bbt.scheduler = scheduler;
+        if ran.is_empty() {
+            return;
+        }
+        self.services.acknowledge_db_self_write();
+        for e in &ran {
+            match (&e.status, &e.error) {
+                (AutoExportStatus::Error, Some(msg)) => {
+                    if self.bbt.reported_errors.get(&e.id) != Some(msg) {
+                        self.bbt.reported_errors.insert(e.id, msg.clone());
+                        self.toast(
+                            "Automatic export failed",
+                            Some(format!("{}: {msg}", e.path)),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                _ => {
+                    self.bbt.reported_errors.remove(&e.id);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------------- keys
+
+    /// Key and pin state of one item. Brings the item's key up to date first (a key edit shows
+    /// at once); `None` for notes, attachments and annotations.
+    pub fn bbt_key_info(&self, item_key: &str) -> Option<(String, bool)> {
+        let exists = |table: &str| -> bool {
+            self.db
+                .query_rows(
+                    &format!("SELECT 1 AS x FROM {table} WHERE item_key = ?"),
+                    &[zn_base::traits::SqlValue::Text(item_key.to_owned())],
+                )
+                .map(|r| !r.is_empty())
+                .unwrap_or(true)
+        };
+        let will_write = !exists("bbt_keys") || exists("bbt_dirty");
+        let info = bbt_service::key_info(&*self.db, item_key).ok().flatten();
+        if will_write {
+            self.services.acknowledge_db_self_write();
+        }
+        info.map(|i| (i.key, i.pinned))
+    }
+
+    /// Whether the item's citation key is pinned.
+    pub fn bbt_is_pinned(&self, item_key: &str) -> bool {
+        self.bbt_key_info(item_key).is_some_and(|(_, pinned)| pinned)
+    }
+
+    /// The citation key of `det`: the stored key (pinned or generated by the formula in the
+    /// settings), else one made from the default formula.
+    pub fn bbt_citekey(&self, det: &ItemDetail) -> String {
+        let item_key = det.data.get("key").and_then(Value::as_str).unwrap_or("");
+        match self.bbt_key_info(item_key) {
+            Some((key, _)) => key,
+            None => self
+                .cite_runtime
+                .generate_citekey(&Value::Object(det.data.clone())),
+        }
+    }
+
+    fn bbt_after_key_edit(&mut self, cx: &mut Context<Self>) {
+        self.services.acknowledge_db_self_write();
+        self.reload_items_sync();
+        self.load_selected_detail_sync();
+        cx.notify();
+    }
+
+    fn bbt_report(&mut self, what: &str, e: &CoreError, cx: &mut Context<Self>) {
+        self.toast(what, Some(message_of(e)), ToastKind::Error, cx);
+    }
+
+    /// Pin the item's citation key (to `value` when given, else the current key).
+    pub fn bbt_pin_citekey(&mut self, item_key: &str, value: Option<&str>, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        match bbt_service::pin_key(&*self.db, item_key, value) {
+            Ok(info) => {
+                self.bbt_after_key_edit(cx);
+                self.toast("Pinned the citation key", Some(info.key), ToastKind::Success, cx);
+            }
+            Err(e) => self.bbt_report("Could not pin the citation key", &e, cx),
+        }
+    }
+
+    /// Unpin the item's citation key; a new key is made from the formula.
+    pub fn bbt_unpin_citekey(&mut self, item_key: &str, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        match bbt_service::unpin_key(&*self.db, item_key) {
+            Ok(info) => {
+                self.bbt_after_key_edit(cx);
+                self.toast(
+                    "Unpinned the citation key",
+                    Some(info.key),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => self.bbt_report("Could not unpin the citation key", &e, cx),
+        }
+    }
+
+    /// The Pin button: pins an unpinned key, unpins a pinned one.
+    pub fn bbt_toggle_citekey_pin(&mut self, item_key: &str, cx: &mut Context<Self>) {
+        if self.bbt_is_pinned(item_key) {
+            self.bbt_unpin_citekey(item_key, cx);
+        } else {
+            self.bbt_pin_citekey(item_key, None, cx);
+        }
+    }
+
+    /// Make the keys of these items again from the formula (pinned keys stay).
+    pub fn bbt_refresh_citekeys(&mut self, item_keys: Option<Vec<String>>, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        match bbt_service::refresh_citation_keys(&*self.db, item_keys.as_deref()) {
+            Ok(n) => {
+                self.bbt_after_key_edit(cx);
+                self.toast(
+                    if item_keys.is_some() {
+                        "Refreshed the citation key".to_owned()
+                    } else if n == 0 {
+                        "All citation keys were up to date".to_owned()
+                    } else {
+                        format!(
+                            "Regenerated {n} citation key{}",
+                            if n == 1 { "" } else { "s" }
+                        )
+                    },
+                    None,
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => self.bbt_report("Could not refresh the citation keys", &e, cx),
+        }
+    }
+
+    /// How many generated keys are out of date with the formula in the settings.
+    pub fn bbt_stale_keys(&self) -> i64 {
+        bbt_service::stale_key_count(&*self.db).unwrap_or(0)
+    }
+
+    // ----------------------------------------------------------- Copy Citation Key
+
+    /// The text Copy Citation Key gives for these items, from the Quick Copy settings.
+    pub fn bbt_copy_text(&self, item_keys: &[String]) -> Result<String, String> {
+        bbt_service::quick_copy_with_settings(&*self.db, item_keys).map_err(|e| message_of(&e))
+    }
+
+    /// Put the Quick Copy text of these items (`\cite{key}`, `[@key]`, ...) on the clipboard.
+    pub fn copy_citation_keys(&mut self, item_keys: &[String], cx: &mut Context<Self>) {
+        if item_keys.is_empty() {
+            return;
+        }
+        match self.bbt_copy_text(item_keys) {
+            Ok(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.services.acknowledge_db_self_write();
+                let n = item_keys.len();
+                let shown = if text.chars().count() > 120 {
+                    format!("{}…", text.chars().take(117).collect::<String>())
+                } else {
+                    text
+                };
+                self.toast(
+                    if n == 1 {
+                        "Copied the citation key".to_owned()
+                    } else {
+                        format!("Copied the citation keys of {n} items")
+                    },
+                    Some(shown),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(msg) => {
+                self.toast("Could not copy the citation key", Some(msg), ToastKind::Error, cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    pub fn bbt_settings(&self) -> BbtSettings {
+        bbt_service::settings_of(&*self.db)
+    }
+
+    /// Save some settings (camelCase names as in the settings JSON). A new formula or key option
+    /// leaves existing generated keys as they are until they are refreshed.
+    pub fn bbt_save_settings(
+        &mut self,
+        patch: Map<String, Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<BbtSettings, String> {
+        match bbt_service::set_bbt_settings(&*self.db, &patch) {
+            Ok(s) => {
+                self.services.acknowledge_db_self_write();
+                cx.notify();
+                Ok(s)
+            }
+            Err(e) => {
+                let msg = message_of(&e);
+                self.toast("Could not save", Some(msg.clone()), ToastKind::Error, cx);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Save one text setting (`citekeyFormat`, `skipWords`, `postfix`, ...).
+    pub fn bbt_set_text(&mut self, name: &str, value: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let mut patch = Map::new();
+        patch.insert(name.to_owned(), Value::String(value.to_owned()));
+        self.bbt_save_settings(patch, cx).map(|_| ())
+    }
+
+    /// Save one on/off setting (`citekeyFold`, `exportNotes`, ...).
+    pub fn bbt_set_flag(&mut self, name: &str, on: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let mut patch = Map::new();
+        patch.insert(name.to_owned(), Value::Bool(on));
+        self.bbt_save_settings(patch, cx).map(|_| ())
+    }
+
+    /// Save one number setting (`autoExportDelay`, `autoExportIdle`).
+    pub fn bbt_set_number(&mut self, name: &str, n: f64, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(num) = serde_json::Number::from_f64(n) else {
+            return Err("Enter a number".to_owned());
+        };
+        let mut patch = Map::new();
+        patch.insert(name.to_owned(), Value::Number(num));
+        self.bbt_save_settings(patch, cx).map(|_| ())
+    }
+
+    /// What `formula` would give the selected item (a sample article when none is selected).
+    pub fn bbt_formula_preview(&self, formula: &str) -> FormulaPreview {
+        bbt_service::preview_formula(&*self.db, formula, self.primary_selected.as_deref())
+            .unwrap_or_else(|e| FormulaPreview {
+                ok: false,
+                error: Some(message_of(&e)),
+                ..Default::default()
+            })
+    }
+
+    // ------------------------------------------------------------ automatic exports
+
+    pub fn bbt_auto_exports(&self) -> Vec<AutoExport> {
+        bbt_service::list_auto_exports(&*self.db).unwrap_or_default()
+    }
+
+    /// Add an automatic export of the whole library (or one collection) and write it once now.
+    pub fn bbt_add_auto_export(
+        &mut self,
+        path: &str,
+        format: &str,
+        collection_key: Option<String>,
+        on_idle: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let base = self.attachment_base_dir().effective;
+        #[cfg(target_arch = "wasm32")]
+        let base: Option<String> = None;
+        let new = NewAutoExport {
+            path: path.to_owned(),
+            format: format.to_owned(),
+            collection_key,
+            trigger: Some(if on_idle { "idle" } else { "change" }.to_owned()),
+            options: AutoExportOptions::default(),
+        };
+        match bbt_service::add_auto_export(&*self.db, new, base.as_deref()) {
+            Ok(created) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.bbt.scheduler.note_ran(&*self.db, created.id);
+                self.services.acknowledge_db_self_write();
+                if created.status == AutoExportStatus::Error {
+                    self.toast(
+                        "The automatic export was added, but the first export failed",
+                        created.error.clone(),
+                        ToastKind::Error,
+                        cx,
+                    );
+                } else {
+                    self.toast("Automatic export added", None, ToastKind::Success, cx);
+                }
+                cx.notify();
+                Ok(())
+            }
+            Err(e) => {
+                let msg = message_of(&e);
+                self.toast(
+                    "Could not add the automatic export",
+                    Some(msg.clone()),
+                    ToastKind::Error,
+                    cx,
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn bbt_remove_auto_export(&mut self, id: i64, cx: &mut Context<Self>) {
+        match bbt_service::remove_auto_export(&*self.db, id) {
+            Ok(_) => {
+                self.services.acknowledge_db_self_write();
+                cx.notify();
+            }
+            Err(e) => self.bbt_report("Could not remove the automatic export", &e, cx),
+        }
+    }
+
+    /// "Export now": write the file at once, whatever the schedule says.
+    pub fn bbt_run_auto_export(&mut self, id: i64, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let base = self.attachment_base_dir().effective;
+        #[cfg(target_arch = "wasm32")]
+        let base: Option<String> = None;
+        match bbt_service::run_auto_export(&*self.db, id, base.as_deref()) {
+            Ok(out) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.bbt.scheduler.note_ran(&*self.db, id);
+                self.services.acknowledge_db_self_write();
+                if out.status == AutoExportStatus::Error {
+                    self.toast("Export failed", out.error.clone(), ToastKind::Error, cx);
+                }
+                cx.notify();
+            }
+            Err(e) => self.bbt_report("Export failed", &e, cx),
+        }
+    }
+}

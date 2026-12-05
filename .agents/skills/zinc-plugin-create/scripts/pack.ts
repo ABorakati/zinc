@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Pack a BUILT plugin folder into <id>-<version>.zplugin (a zip: manifest.json, plugin.wasm, locale/, icons/, assets/), or with
 // --wasm into ONE file <id>-<version>.wasm: plugin.wasm with the rest embedded in its "zinc:package" custom section
-// (plugin-host/src/package/wasm-package.ts). Zinc 0.2.3 and later install either from Settings > Plugins.
+// (tools/plugin-kit/src/wasm-package.ts). Zinc 0.2.3 and later install either from Settings > Plugins.
 // Validates the manifest against plugin-api/manifest.schema.json and the permission rules first, checks plugin.wasm against
 // main.sha256, and leaves out transpiled/ and target/ (the installer ignores a shipped transpiled/ from older builds).
 //
@@ -23,8 +23,9 @@ function findZinc(): string {
 	throw new Error("cannot find the Zinc root: set ZINC_ROOT or run from inside the checkout");
 }
 const zinc = findZinc();
-const pkg: any = await import(pathToFileURL(join(zinc, "plugin-host", "src", "package", "index.ts")).href);
-const { validateManifest } = await import(pathToFileURL(join(zinc, "plugin-host", "src", "package", "validate.ts")).href);
+// Run-time imports on purpose: the skill may be copied out of the checkout, and the kit is found through ZINC_ROOT or the working folder.
+const pkg: any = await import(pathToFileURL(join(zinc, "tools", "plugin-kit", "src", "index.ts")).href);
+const { validateManifest } = pkg;
 
 const args = process.argv.slice(2);
 const wi = args.indexOf("--wasm");
@@ -75,7 +76,7 @@ if (existsSync(out) && statSync(out).isDirectory()) out = join(out, file);
 const mainName = manifest.main?.wasm ?? "plugin.wasm";
 const bytes: Uint8Array = single ? pkg.embedPackage(wasm, entries.filter((e) => e.name !== mainName)) : pkg.writeZip(entries);
 await Bun.write(out, bytes);
-// read it back with the installer's own (hostile-input) readers
+// read it back with the kit's hostile-input readers (the same limits the installer applies)
 const back: { name: string; data: Uint8Array }[] = single ? pkg.extractPackage(bytes) : pkg.readZip(bytes);
 if (!back?.some((f) => f.name === "manifest.json")) fail("written package has no manifest.json");
 if (single) {

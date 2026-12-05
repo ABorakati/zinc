@@ -8,19 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_base::error::{CoreError, CoreResult};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_db::files::storage::{own_storage_dir, storage_view};
-use zn_db::files::storage::{
-    FilesConfig, StorageView, generate_key, guess_content_type, now_iso_utc,
-    path_basename, safe_filename, secs_to_iso_utc, storage_target_for_with,
-    stored_form_for_new_link,
-};
 use zn_base::schema::has_field;
 use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
+use zn_base::util::platform_dirs::join_path;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::platform_dirs::{DirInput, mendeley_data_dirs};
-use zn_base::util::platform_dirs::join_path;
 use zn_base::util::venue::venue_of;
+use zn_db::files::storage::{
+    FilesConfig, StorageView, generate_key, guess_content_type, now_iso_utc, path_basename,
+    safe_filename, secs_to_iso_utc, storage_target_for_with, stored_form_for_new_link,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::files::storage::{own_storage_dir, storage_view};
 
 // ---------------------------------------------------------------- pure AES-256-OFB (FIPS 197)
 
@@ -241,9 +240,7 @@ pub fn is_encrypted_mendeley_header(header: &[u8]) -> bool {
     }
     let raw_ps = u16::from_be_bytes([header[16], header[17]]) as usize;
     let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
-    header[20] == 12
-        && (512..=65536).contains(&page_size)
-        && (page_size & (page_size - 1)) == 0
+    header[20] == 12 && (512..=65536).contains(&page_size) && (page_size & (page_size - 1)) == 0
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -279,7 +276,10 @@ pub fn decrypt_mendeley_bytes(data: &mut [u8], original_name: &str) -> CoreResul
     }
     let raw_ps = u16::from_be_bytes([data[16], data[17]]) as usize;
     let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
-    if data[20] as usize != RESERVED_SIZE || page_size < 512 || !data.len().is_multiple_of(page_size) {
+    if data[20] as usize != RESERVED_SIZE
+        || page_size < 512
+        || !data.len().is_multiple_of(page_size)
+    {
         return Err(CoreError::InvalidInput(
             "unsupported Mendeley database encryption".to_owned(),
         ));
@@ -474,26 +474,6 @@ fn is_extra_field(field: &str) -> bool {
 }
 
 pub fn convert_note(note: &str) -> String {
-    let mut s = note.to_owned();
-    // <br\s*\/> -> <br/>\n
-    while let Some(pos) = s.find("<br") {
-        let rest = &s[pos + 3..];
-        let mut ws = 0;
-        while ws < rest.len() && rest.as_bytes()[ws].is_ascii_whitespace() {
-            ws += 1;
-        }
-        if rest[ws..].starts_with("/>") {
-            let end = pos + 3 + ws + 2;
-            if s.get(end..end + 1) == Some("\n") {
-                // Already followed by \n, avoid infinite loop by replacing with marker or stepping
-                break;
-            }
-            s.replace_range(pos..end, "<br/>\n");
-        } else {
-            break;
-        }
-    }
-    // Better single-pass replacement for <br\s*/>
     let s = replace_br_tags(note);
     s.replace("<m:linebreak></m:linebreak>", "<br/>")
         .replace("<m:bold>", "<b>")
@@ -502,7 +482,10 @@ pub fn convert_note(note: &str) -> String {
         .replace("</m:italic>", "</i>")
         .replace("<m:center>", "<p style=\"text-align: center;\">")
         .replace("</m:center>", "</p>")
-        .replace("<m:underline>", "<span style=\"text-decoration: underline;\">")
+        .replace(
+            "<m:underline>",
+            "<span style=\"text-decoration: underline;\">",
+        )
         .replace("</m:underline>", "</span>")
 }
 
@@ -635,16 +618,30 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn file_url_to_path(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("file://")?;
-    let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
-        format!("/{after_host}")
-    } else {
-        rest.to_owned()
+    let rest = url.strip_prefix("file:")?;
+    // `file:///C:/x` and `file:/C:/x` have no host. `file://host/share/x` names one.
+    let (host, path_part) = match rest.strip_prefix("//") {
+        Some(after) => match after.find('/') {
+            Some(i) => (&after[..i], &after[i..]),
+            None => (after, ""),
+        },
+        None => ("", rest),
     };
-    let decoded = percent_decode(&path_part);
+    let decoded = percent_decode(path_part);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        // A network share: `\\host\share\x` on Windows, not addressable elsewhere.
+        #[cfg(windows)]
+        {
+            return Some(format!("\\\\{host}{}", decoded.replace('/', "\\")));
+        }
+        #[cfg(not(windows))]
+        {
+            return None;
+        }
+    }
     // Windows `file:///C:/...` -> `C:\...` or `C:/...`
     let b = decoded.as_bytes();
-    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
         let stripped = &decoded[1..];
         #[cfg(windows)]
         {
@@ -745,7 +742,11 @@ fn derive_creators_summary(creators: &[Value]) -> String {
                 .get("lastName")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .or_else(|| c.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    c.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
                 .or_else(|| {
                     c.get("firstName")
                         .and_then(Value::as_str)
@@ -753,7 +754,11 @@ fn derive_creators_summary(creators: &[Value]) -> String {
                 })
                 .map(str::trim)
                 .unwrap_or("");
-            if s.is_empty() { None } else { Some(s.to_owned()) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_owned())
+            }
         })
         .collect();
     match names.len() {
@@ -862,7 +867,10 @@ fn insert_item_sql(
         data.insert("relations".to_owned(), Value::Object(Map::new()));
     }
     if item_type == "attachment" && !data.contains_key("linkMode") {
-        data.insert("linkMode".to_owned(), Value::String("linked_url".to_owned()));
+        data.insert(
+            "linkMode".to_owned(),
+            Value::String("linked_url".to_owned()),
+        );
     }
 
     let mut title = data
@@ -1034,7 +1042,10 @@ fn add_mendeley_file_sql(
     let file_name = path_basename(&stored).to_owned();
     let mut data = Map::new();
     data.insert("key".to_owned(), Value::String(key.clone()));
-    data.insert("itemType".to_owned(), Value::String("attachment".to_owned()));
+    data.insert(
+        "itemType".to_owned(),
+        Value::String("attachment".to_owned()),
+    );
     data.insert("linkMode".to_owned(), Value::String(final_mode.clone()));
     data.insert("title".to_owned(), Value::String(title.clone()));
     data.insert(
@@ -1103,14 +1114,25 @@ fn is_valid_http_like_url(raw: &str) -> bool {
     true
 }
 
-fn add_link_sql(db: &dyn SqlBackend, parent_key: &str, raw_url: &str, title: &str) -> CoreResult<()> {
+fn add_link_sql(
+    db: &dyn SqlBackend,
+    parent_key: &str,
+    raw_url: &str,
+    title: &str,
+) -> CoreResult<()> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || !is_valid_http_like_url(trimmed) {
         return Err(CoreError::http(400, "invalid url"));
     }
     let mut data = Map::new();
-    data.insert("itemType".to_owned(), Value::String("attachment".to_owned()));
-    data.insert("linkMode".to_owned(), Value::String("linked_url".to_owned()));
+    data.insert(
+        "itemType".to_owned(),
+        Value::String("attachment".to_owned()),
+    );
+    data.insert(
+        "linkMode".to_owned(),
+        Value::String("linked_url".to_owned()),
+    );
     data.insert("title".to_owned(), Value::String(title.to_owned()));
     data.insert("url".to_owned(), Value::String(trimmed.to_owned()));
     data.insert("accessDate".to_owned(), Value::String(now_iso_utc()));
@@ -1133,7 +1155,7 @@ fn create_document(
     result: &mut MendeleyImportResult,
     fs: &dyn FsBackend,
     copy_verified: &dyn Fn(&str, &str) -> CoreResult<()>,
-) -> CoreResult<()> {
+) -> CoreResult<String> {
     let item_type = guess_item_type(doc);
     let mut data = Map::new();
     data.insert("itemType".to_owned(), Value::String(item_type.clone()));
@@ -1323,7 +1345,7 @@ fn create_document(
             result.attachments += 1;
         }
     }
-    Ok(())
+    Ok(parent_key)
 }
 
 /// Read an already-open Mendeley SQLite database into `db`.
@@ -1368,21 +1390,24 @@ pub fn read_mendeley_library_with(
     ) {
         if let Some(doc_id) = r.get_i64("documentId") {
             let ct = map_creator_type(&row_str(&r, "contribution")).to_owned();
-            contributors
-                .entry(doc_id)
-                .or_default()
-                .push((ct, row_str(&r, "firstNames"), row_str(&r, "lastName")));
+            contributors.entry(doc_id).or_default().push((
+                ct,
+                row_str(&r, "firstNames"),
+                row_str(&r, "lastName"),
+            ));
         }
     }
 
     let mut tags: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
-    for r in query_rows_optional(src, "SELECT documentId, tag AS tag, 0 AS type FROM DocumentTags")
-        .into_iter()
-        .chain(query_rows_optional(
-            src,
-            "SELECT documentId, keyword AS tag, 1 AS type FROM DocumentKeywords",
-        ))
-    {
+    for r in query_rows_optional(
+        src,
+        "SELECT documentId, tag AS tag, 0 AS type FROM DocumentTags",
+    )
+    .into_iter()
+    .chain(query_rows_optional(
+        src,
+        "SELECT documentId, keyword AS tag, 1 AS type FROM DocumentKeywords",
+    )) {
         if let Some(doc_id) = r.get_i64("documentId") {
             let name = row_str(&r, "tag").trim().to_owned();
             if name.is_empty() {
@@ -1517,6 +1542,7 @@ pub fn read_mendeley_library_with(
         }
     }
 
+    let mut created_keys: Vec<String> = Vec::new();
     db.begin_transaction()?;
     let tx_res = (|| -> CoreResult<()> {
         for doc in &documents {
@@ -1570,11 +1596,12 @@ pub fn read_mendeley_library_with(
                 fs,
                 copy_verified,
             ) {
-                Ok(()) => {
+                Ok(key) => {
                     if !uuid.is_empty() {
                         existing.insert(uuid);
                     }
                     result.created += 1;
+                    created_keys.push(key);
                 }
                 Err(e) => {
                     let title = row_str(doc, "title");
@@ -1597,6 +1624,13 @@ pub fn read_mendeley_library_with(
         return Err(e);
     }
     db.commit()?;
+    // Items are written with plain SQL, so make them searchable now. A failure here must not undo the import.
+    let keys: Vec<&str> = created_keys.iter().map(String::as_str).collect();
+    if let Err(e) = zn_search::search::fts::index_items(db, &keys) {
+        result
+            .errors
+            .push(format!("the search index could not be updated: {e}"));
+    }
     Ok(())
 }
 
@@ -1747,9 +1781,9 @@ pub fn import_mendeley(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_db::db::rusqlite_backend::RusqliteBackend;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1848,7 +1882,10 @@ mod tests {
                 &plain[n * size..n * size + 4084]
             );
         }
-        assert!(decrypt_mendeley_db(&copy, &tmp.0.join("out2.sqlite").to_string_lossy(), None).is_err());
+        assert!(
+            decrypt_mendeley_db(&copy, &tmp.0.join("out2.sqlite").to_string_lossy(), None)
+                .is_err()
+        );
     }
 
     fn build_mendeley_fixture(dir: &Path) -> String {
@@ -1999,6 +2036,17 @@ mod tests {
                 .is_empty()
         );
 
+        // The new items are searchable right away.
+        let hits = db
+            .query_rows(
+                "SELECT count(*) AS c FROM search WHERE search MATCH 'Lancet'",
+                &[],
+            )
+            .unwrap()[0]
+            .get_i64("c")
+            .unwrap();
+        assert_eq!(hits, 1);
+
         // Second import skips existing UUIDs
         let res2 = import_mendeley(
             &db,
@@ -2081,5 +2129,37 @@ mod tests {
             .get_i64("n")
             .unwrap();
         assert_eq!(cnt, 60);
+    }
+
+    #[test]
+    fn note_markup_and_file_urls_convert_like_the_old_importer() {
+        assert_eq!(
+            convert_note("a<br  />b<m:bold>c</m:bold><m:linebreak></m:linebreak>"),
+            "a<br/>\nb<b>c</b><br/>"
+        );
+        let drive = if cfg!(windows) {
+            "C:\\Mendeley\\My Paper.pdf"
+        } else {
+            "C:/Mendeley/My Paper.pdf"
+        };
+        assert_eq!(
+            file_url_to_path("file:///C:/Mendeley/My%20Paper.pdf").as_deref(),
+            Some(drive)
+        );
+        assert_eq!(
+            file_url_to_path("file:/C:/Mendeley/My%20Paper.pdf").as_deref(),
+            Some(drive)
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/home/u/a.pdf").as_deref(),
+            Some("/home/u/a.pdf")
+        );
+        let share = file_url_to_path("file://server/share/a.pdf");
+        if cfg!(windows) {
+            assert_eq!(share.as_deref(), Some("\\\\server\\share\\a.pdf"));
+        } else {
+            assert_eq!(share, None);
+        }
+        assert_eq!(file_url_to_path("/plain/path"), None);
     }
 }

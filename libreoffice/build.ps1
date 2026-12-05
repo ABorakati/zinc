@@ -38,7 +38,7 @@ Copy-Item -Recurse (Join-Path $sidebarOut 'addin\sidebar') (Join-Path $paneOut '
 Add-Type -AssemblyName System.Drawing
 $icons = Join-Path $stage 'icons'
 New-Item -ItemType Directory -Force $icons | Out-Null
-$src = [System.Drawing.Image]::FromFile((Resolve-Path '..\gpui-ui\assets\icon.png'))
+$src = [System.Drawing.Image]::FromFile((Resolve-Path '..\gpui-rs\assets\icon.png'))
 foreach ($n in 24, 42) {
   $bmp = New-Object System.Drawing.Bitmap $n, $n
   $g = [System.Drawing.Graphics]::FromImage($bmp)

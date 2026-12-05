@@ -643,6 +643,68 @@ pub fn resolve_attachment_file(
     )
 }
 
+/// Native resolver shared by the importers and the relink pass. It tries the canonical Zotero location first and builds
+/// the fallback file index only on the first miss (directory listings only, so cloud-only placeholders are never hydrated).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NativeFileResolver {
+    storage_dir: String,
+    base_attach: Option<String>,
+    fuzzy: bool,
+    /// Fallback search roots. `None` disables the fallback search.
+    roots: Option<Vec<String>>,
+    index: Option<FileIndex>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeFileResolver {
+    pub fn new(
+        storage_dir: &str,
+        base_attach: Option<&str>,
+        fuzzy: bool,
+        roots: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            storage_dir: storage_dir.to_owned(),
+            base_attach: base_attach.map(str::to_owned),
+            fuzzy,
+            roots,
+            index: None,
+        }
+    }
+
+    /// `on_index` runs once, right before the fallback index is built.
+    pub fn resolve(
+        &mut self,
+        spec: &FileSpec,
+        raw_path: Option<&str>,
+        on_index: &dyn Fn(),
+    ) -> Option<FileMatch> {
+        if let Some(m) = resolve_attachment_file(
+            spec,
+            raw_path,
+            &self.storage_dir,
+            self.base_attach.as_deref(),
+            self.fuzzy,
+            None,
+        ) {
+            return Some(m);
+        }
+        let roots = self.roots.as_ref()?;
+        if self.index.is_none() {
+            on_index();
+            self.index = Some(build_file_index(roots, None, None));
+        }
+        resolve_attachment_file(
+            spec,
+            raw_path,
+            &self.storage_dir,
+            self.base_attach.as_deref(),
+            self.fuzzy,
+            self.index.as_ref(),
+        )
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -899,4 +961,6 @@ mod tests {
             .is_none()
         );
     }
+
+    include!("resolve_files_parity_tests.rs");
 }

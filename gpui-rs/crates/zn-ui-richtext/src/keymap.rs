@@ -50,6 +50,18 @@ actions!(
         Italic,
         Underline,
         Link,
+        Paragraph,
+        Heading1,
+        Heading2,
+        Heading3,
+        Heading4,
+        Heading5,
+        Heading6,
+        CodeBlock,
+        InsertMath,
+        InsertRule,
+        InsertTable,
+        Strike,
     ]
 );
 
@@ -158,6 +170,20 @@ pub fn bindings() -> Vec<KeyBinding> {
             kb(format!("{p}-i"), Italic, c),
             kb(format!("{p}-u"), Underline, c),
             kb(format!("{p}-k"), Link, c),
+        ]);
+        b.extend([
+            kb(format!("{p}-alt-0"), Paragraph, c),
+            kb(format!("{p}-alt-1"), Heading1, c),
+            kb(format!("{p}-alt-2"), Heading2, c),
+            kb(format!("{p}-alt-3"), Heading3, c),
+            kb(format!("{p}-alt-4"), Heading4, c),
+            kb(format!("{p}-alt-5"), Heading5, c),
+            kb(format!("{p}-alt-6"), Heading6, c),
+            kb(format!("{p}-alt-c"), CodeBlock, c),
+            kb(format!("{p}-alt-m"), InsertMath, c),
+            kb(format!("{p}-alt-r"), InsertRule, c),
+            kb(format!("{p}-alt-t"), InsertTable, c),
+            kb(format!("{p}-shift-x"), Strike, c),
         ]);
     }
     if !mac {

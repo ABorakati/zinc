@@ -16,7 +16,7 @@ import { parseFieldCode } from "../src/fields";
 import { HARNESS_EXE, HarnessHost } from "./harness-host";
 import spec from "../../addin/McpTools.json";
 
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const DB = process.env.ZN_TEST_DB ?? "";
 const CITE_API = process.env.ZN_CITE_API ?? "";
 const PART1 = process.env.ZN_MCP_E2E === "1" || process.env.ZN_WORD_E2E === "1";

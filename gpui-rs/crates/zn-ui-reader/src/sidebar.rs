@@ -53,6 +53,9 @@ pub struct SidebarAnnotationsControls {
     pub on_delete_annotation: Rc<dyn Fn(&mut ReaderView, String, &mut Context<ReaderView>)>,
     /// Invoked when the user clicks `"Save to PDF"` in the Annotations tab header.
     pub on_save_to_pdf: Rc<dyn Fn(&mut ReaderView, &mut Context<ReaderView>)>,
+    /// Invoked to create a child note from the selected visible annotations.
+    pub on_note_from_annotations:
+        Rc<dyn Fn(&mut ReaderView, Vec<String>, &mut Context<ReaderView>)>,
 }
 
 impl Default for SidebarAnnotationsControls {
@@ -68,6 +71,7 @@ impl Default for SidebarAnnotationsControls {
             on_remove_tag: Rc::new(|_, _, _, _| {}),
             on_delete_annotation: Rc::new(|_, _, _| {}),
             on_save_to_pdf: Rc::new(|_, _| {}),
+            on_note_from_annotations: Rc::new(|_, _, _| {}),
         }
     }
 }
@@ -889,7 +893,13 @@ fn render_annotations_body(
         );
     }
 
-    let filter_strip = div()
+    let on_note_from_annotations = Rc::clone(&controls.on_note_from_annotations);
+    let note_hover = with_alpha(theme.primary, 0.14);
+    let note_annotation_ids: Vec<String> = filtered
+        .iter()
+        .map(|(_, annotation)| annotation.id.clone())
+        .collect();
+    let mut filter_strip = div()
         .flex()
         .flex_none()
         .flex_col()
@@ -902,6 +912,28 @@ fn render_annotations_body(
         .bg(with_alpha(theme.muted, 0.45))
         .child(swatch_row)
         .child(status_row);
+    if visible_count > 0 {
+        filter_strip = filter_strip.child(
+            div()
+                .id("reader-ann-note-from-annotations")
+                .flex()
+                .flex_none()
+                .h(px(24.))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(move |style| style.bg(note_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    (on_note_from_annotations)(this, note_annotation_ids.clone(), cx);
+                }))
+                .text_size(px(10.5 * theme.scale))
+                .text_color(theme.foreground)
+                .child("Add note from annotations"),
+        );
+    }
 
     let hover_bg = with_alpha(theme.foreground, 0.04);
     let mut list = div()

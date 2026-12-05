@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -20,6 +22,16 @@ use zn_ui_theme::{
 };
 
 use crate::RemoveTagColorTarget;
+
+mod add_items_dialog;
+mod trash_confirm_dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_install;
+#[cfg(not(target_arch = "wasm32"))]
+use plugin_install::PluginInstallPrompt;
+use crate::duplicates_merge_pane::DuplicatesMergePane;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::export_full_dialog::ExportFullDialog;
 
 /// Quiet Paper / Zotero 9-color tag swatch palette.
 const TAG_PALETTE: &[(&str, &str)] = &[
@@ -121,9 +133,9 @@ struct SearchConditionRow {
 }
 
 pub struct OverlayHostView {
-    state: Entity<AppState>,
+    pub(crate) state: Entity<AppState>,
     identifier_resolving: bool,
-    dialog_input: Entity<ZnTextInput>,
+    pub(crate) dialog_input: Entity<ZnTextInput>,
     identifier_input: Entity<ZnTextInput>,
     secondary_input: Entity<ZnTextInput>,
     tertiary_input: Entity<ZnTextInput>,
@@ -133,13 +145,18 @@ pub struct OverlayHostView {
     import_format: String,
     pending_import_format: Option<String>,
     export_format: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_dialog: Option<(String, Entity<ExportFullDialog>)>,
     search_match_all: bool,
     search_edit_key: Option<String>,
     search_rows: Vec<SearchConditionRow>,
     search_expanded_picker: Option<(usize, bool)>,
+    pub(crate) advanced_search: crate::advanced_search::AdvancedSearchState,
     col_style_tab: String,
     selected_dup_group: usize,
     selected_dup_master: Option<String>,
+    /// The merge pane view, created the first time the dialog draws it.
+    duplicates_pane: RefCell<Option<Entity<DuplicatesMergePane>>>,
     zotero_oauth_started: bool,
     sync_conflict_policy: String,
     sync_last_time: Option<String>,
@@ -149,6 +166,8 @@ pub struct OverlayHostView {
     plugin_dialog_toggles: HashMap<String, bool>,
     plugin_dialog_sliders: HashMap<String, f32>,
     confirm_uninstall_plugin: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_install: Option<PluginInstallPrompt>,
 }
 
 impl OverlayHostView {
@@ -229,6 +248,10 @@ impl OverlayHostView {
                     }
                     Some(ActiveDialog::ExportLibrary { .. }) => {
                         this.export_format = "bibtex".into();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            this.export_dialog = None;
+                        }
                         this.dialog_input.update(cx, |inp, cx| {
                             inp.set_placeholder("Destination path (e.g. zinc-export.bib)", cx);
                             inp.set_text("zinc-export.bib", cx);
@@ -236,10 +259,7 @@ impl OverlayHostView {
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::SavedSearchBuilder) => {
-                        this.search_edit_key = None;
-                        this.search_match_all = true;
-                        this.search_expanded_picker = None;
-                        this.search_rows = vec![this.make_search_row("title", "contains", "", cx)];
+                        crate::advanced_search::open_new(&mut this.advanced_search, &state_entity, cx);
                         this.dialog_input.update(cx, |inp, cx| {
                             inp.set_placeholder("Saved search name", cx);
                             inp.set_text("", cx);
@@ -247,31 +267,19 @@ impl OverlayHostView {
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::EditSavedSearch { key }) => {
-                        let def_opt = state_entity.read(cx).saved_search_def(&key).cloned();
-                        this.search_edit_key = Some(key);
-                        this.search_expanded_picker = None;
-                        if let Some(def) = def_opt {
-                            this.search_match_all = def.match_all;
-                            this.search_rows = if def.conditions.is_empty() {
-                                vec![this.make_search_row("title", "contains", "", cx)]
-                            } else {
-                                def.conditions
-                                    .iter()
-                                    .map(|c| this.make_search_row(&c.field, &c.operator, &c.value, cx))
-                                    .collect()
-                            };
-                            this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Saved search name", cx);
-                                inp.set_text(def.name, cx);
-                            });
-                        } else {
-                            this.search_match_all = true;
-                            this.search_rows = vec![this.make_search_row("title", "contains", "", cx)];
-                            this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Saved search name", cx);
-                                inp.set_text("", cx);
-                            });
-                        }
+                        let def = state_entity.read(cx).saved_search_def(&key).cloned();
+                        let name = crate::advanced_search::edit_name(def.as_ref());
+                        crate::advanced_search::open_edit(
+                            &mut this.advanced_search,
+                            &key,
+                            def,
+                            &state_entity,
+                            cx,
+                        );
+                        this.dialog_input.update(cx, |inp, cx| {
+                            inp.set_placeholder("Saved search name", cx);
+                            inp.set_text(name, cx);
+                        });
                         this.needs_input_focus = true;
                     }
                     Some(ActiveDialog::RenameSavedSearch { current, .. }) => {
@@ -345,6 +353,18 @@ impl OverlayHostView {
                             inp.set_text(webdav_url, cx);
                         });
                         this.needs_input_focus = true;
+                    }
+                    Some(ActiveDialog::AddItems(add)) => {
+                        // Only "Create Parent Item" has a text box; the other questions are buttons.
+                        let wants_input =
+                            matches!(add.prompt, zn_ui_state::AddItemsPrompt::CreateParent(_));
+                        if wants_input {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("DOI, ISBN, PMID, PMCID or arXiv ID", cx);
+                                inp.set_text("", cx);
+                            });
+                        }
+                        this.needs_input_focus = wants_input;
                     }
                     _ => {
                         this.needs_input_focus = false;
@@ -423,13 +443,17 @@ impl OverlayHostView {
             import_format: "auto".into(),
             pending_import_format: None,
             export_format: "bibtex".into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            export_dialog: None,
             search_match_all: true,
             search_edit_key: None,
             search_rows: Vec::new(),
             search_expanded_picker: None,
+            advanced_search: crate::advanced_search::AdvancedSearchState::default(),
             col_style_tab: "color".into(),
             selected_dup_group: 0,
             selected_dup_master: None,
+            duplicates_pane: RefCell::new(None),
             zotero_oauth_started: false,
             sync_conflict_policy: "ask".into(),
             sync_last_time: None,
@@ -439,6 +463,8 @@ impl OverlayHostView {
             plugin_dialog_toggles: HashMap::new(),
             plugin_dialog_sliders: HashMap::new(),
             confirm_uninstall_plugin: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_install: None,
         }
     }
 
@@ -486,7 +512,7 @@ impl OverlayHostView {
             .collect()
     }
 
-    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.confirm_uninstall_plugin = None;
         self.state.update(cx, |st, cx| {
             st.open_dialog = None;
@@ -508,9 +534,27 @@ impl OverlayHostView {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
                         this.confirm_uninstall_plugin = None;
+                        // The browser edition has no install prompt: it installs at once.
+                        #[cfg(target_arch = "wasm32")]
                         this.state.update(cx, |st, cx| {
                             let _ = st.install_plugin_from_path(&path, cx);
                         });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        match this.state.read(cx).plan_plugin_install(&path) {
+                            Ok(plan) => {
+                                this.plugin_install = Some(PluginInstallPrompt::from_plan(plan));
+                            }
+                            Err(err) => {
+                                this.state.update(cx, |st, cx| {
+                                    st.toast(
+                                        "Could not review plugin",
+                                        Some(err),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
                         cx.notify();
                     });
                 }
@@ -565,35 +609,7 @@ impl OverlayHostView {
         .detach();
     }
 
-    fn browse_first_run_library(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select an existing Zinc or Zotero library file".into()),
-        });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        let path_str = path.to_string_lossy().into_owned();
-                        let detected = detect_import_format_from_path(&path, "sqlite");
-                        let backend_fmt = match detected {
-                            "sqlite" => "zotero_sqlite",
-                            other => other,
-                        };
-                        this.state.update(cx, |st, cx| {
-                            st.open_dialog = None;
-                            st.import_from_path(&path_str, backend_fmt, cx);
-                        });
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn submit_active_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_active_dialog(&mut self, cx: &mut Context<Self>) {
         let dialog = self.state.read(cx).open_dialog.clone();
         let text = if matches!(dialog, Some(ActiveDialog::AddByIdentifier)) {
             self.identifier_input.read(cx).text().trim().to_owned()
@@ -699,6 +715,11 @@ impl OverlayHostView {
                     st.import_from_path(&resolved_path, backend_fmt, cx);
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(ActiveDialog::ExportLibrary { .. }) => {
+                crate::export_full_dialog::submit(&self.export_dialog, cx);
+            }
+            #[cfg(target_arch = "wasm32")]
             Some(ActiveDialog::ExportLibrary { .. }) => {
                 let dest = if text.is_empty() {
                     let ext = EXPORT_FORMATS
@@ -717,22 +738,8 @@ impl OverlayHostView {
                 });
             }
             Some(ActiveDialog::SavedSearchBuilder) | Some(ActiveDialog::EditSavedSearch { .. }) => {
-                let conds = self.current_search_conditions(cx);
-                let edit_key = self.search_edit_key.clone();
-                let match_all = self.search_match_all;
-                let name = if text.is_empty() {
-                    conds
-                        .iter()
-                        .find(|c| !c.value.is_empty())
-                        .map(|c| format!("{} {} {}", search_field_label(&c.field), search_op_label(&c.operator), c.value))
-                        .unwrap_or_else(|| "Untitled Saved Search".to_owned())
-                } else {
-                    text
-                };
-                self.state.update(cx, |st, cx| {
-                    st.open_dialog = None;
-                    st.save_saved_search(edit_key.as_deref(), &name, match_all, conds, cx);
-                });
+                let state = self.state.clone();
+                self.advanced_search.submit(&text, &state, cx);
             }
             Some(ActiveDialog::RenameSavedSearch { key, current }) => {
                 self.state.update(cx, |st, cx| {
@@ -786,6 +793,16 @@ impl OverlayHostView {
                         cx.notify();
                     }
                 });
+            }
+            Some(ActiveDialog::AddItems(add)) => {
+                if let zn_ui_state::AddItemsPrompt::CreateParent(p) = add.prompt {
+                    if text.is_empty() {
+                        return;
+                    }
+                    self.state.update(cx, |st, cx| {
+                        st.create_parent_from_identifier(p.item_key, &text, cx)
+                    });
+                }
             }
             Some(ActiveDialog::ZoteroSignIn) => {
                 let api_key = text;
@@ -890,6 +907,8 @@ impl OverlayHostView {
     }
 
     fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state.update(cx, |st, cx| st.apply_plugin_toast_actions(cx));
         if self.needs_input_focus {
             self.needs_input_focus = false;
             let fh = if matches!(
@@ -916,7 +935,16 @@ impl OverlayHostView {
             )
         };
 
-        if open_menu.is_none() && open_dialog.is_none() && toasts.is_empty() && !tray_open {
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin_install_open = self.plugin_install.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let plugin_install_open = false;
+        if open_menu.is_none()
+            && open_dialog.is_none()
+            && toasts.is_empty()
+            && !tray_open
+            && !plugin_install_open
+        {
             return div();
         }
 
@@ -930,7 +958,16 @@ impl OverlayHostView {
         }
 
         if let Some(dialog) = open_dialog {
-            root = root.child(self.render_dialog(&dialog, &theme, cx));
+            if matches!(&dialog, ActiveDialog::FirstRun) {
+                // The first-run page fills the window: no library is open behind it yet.
+                root = root.child(crate::first_run::render_first_run_page(self, &theme, cx));
+            } else {
+                root = root.child(self.render_dialog(&dialog, &theme, cx));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(prompt) = self.plugin_install.clone() {
+            root = root.child(self.render_plugin_install_prompt(&prompt, &theme, cx));
         }
 
         // The tray lists every toast, including the newest, so it stands in for the stack.
@@ -1160,7 +1197,7 @@ impl OverlayHostView {
     }
 
     fn render_dialog(
-        &self,
+        &mut self,
         dialog: &ActiveDialog,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -1174,6 +1211,7 @@ impl OverlayHostView {
             | ActiveDialog::ExportLibrary { .. }
             | ActiveDialog::CollectionStylePicker { .. } => 480.,
             ActiveDialog::ZoteroSignIn | ActiveDialog::SyncStatus => 490.,
+            ActiveDialog::AddItems(_) => 460.,
             ActiveDialog::ShortcutHelp
             | ActiveDialog::DiagnosticReport
             | ActiveDialog::FirstRun
@@ -1269,6 +1307,10 @@ impl OverlayHostView {
                 )
                 .into_any_element()
             }
+            ActiveDialog::TrashConfirm(action) => self
+                .render_trash_confirm(action.clone(), theme, cx)
+                .into_any_element(),
+            ActiveDialog::AddItems(add) => self.render_add_items_dialog(add.clone(), theme, cx),
             ActiveDialog::ConfirmDeleteCollectionAndItems { key, name } => {
                 let key = key.clone();
                 self.render_confirm_dialog(
@@ -1292,15 +1334,23 @@ impl OverlayHostView {
                 self.render_customize_cards_dialog(theme, cx).into_any_element()
             }
             ActiveDialog::ImportFile => self.render_import_dialog(theme, cx).into_any_element(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ActiveDialog::ExportLibrary { scope } => {
+                crate::export_full_dialog::show(&mut self.export_dialog, &self.state, scope, cx)
+            }
+            #[cfg(target_arch = "wasm32")]
             ActiveDialog::ExportLibrary { scope } => self
                 .render_export_dialog(scope, theme, cx)
                 .into_any_element(),
-            ActiveDialog::SavedSearchBuilder => self
-                .render_saved_search_builder_dialog(None, theme, cx)
-                .into_any_element(),
-            ActiveDialog::EditSavedSearch { key } => self
-                .render_saved_search_builder_dialog(Some(key), theme, cx)
-                .into_any_element(),
+            ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => {
+                crate::advanced_search::render(
+                    &self.advanced_search,
+                    &self.dialog_input,
+                    &self.state,
+                    theme,
+                    cx,
+                )
+            }
             ActiveDialog::RenameSavedSearch { .. } => self
                 .render_input_dialog("Rename Saved Search", None, "Rename", theme, cx)
                 .into_any_element(),
@@ -1371,6 +1421,32 @@ impl OverlayHostView {
                     cx,
                 )
                 .into_any_element(),
+            ActiveDialog::ConfirmBulkEdit {
+                title,
+                body,
+                label,
+                keys,
+                action,
+            } => {
+                let keys = keys.clone();
+                let action = action.clone();
+                self.render_confirm_dialog(
+                    title,
+                    body.clone(),
+                    label,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let keys = keys.clone();
+                        let action = action.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.run_bulk_edit(&keys, action, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
         };
 
         div()
@@ -3569,20 +3645,34 @@ impl OverlayHostView {
             ("app.toggle_item_pane", "Toggle item pane"),
             ("nav.next_pane", "Move to the next pane"),
             ("nav.previous_pane", "Move to the previous pane"),
+            ("tabs.next", "Next tab"),
+            ("tabs.previous", "Previous tab"),
+            ("tabs.close", "Close the current tab"),
         ]);
+        let main_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        view_rows.push((
+            format!("{main_key}+1 – 9"),
+            "Go to tab 1–9 (9 is the last)".to_owned(),
+        ));
         view_rows.push(("Esc".to_owned(), "Close menus & dialogs".to_owned()));
-        let groups: Vec<(&str, Vec<(String, String)>)> = vec![
-            (
-                "Library & Search",
-                vec![
-                    ("Ctrl+F".to_owned(), "Focus quick search".to_owned()),
-                    ("Ctrl+Shift+F".to_owned(), "Advanced / Saved search".to_owned()),
-                    ("Ctrl+N".to_owned(), "New item".to_owned()),
-                    ("Ctrl+Shift+N".to_owned(), "Add by identifier (DOI/ISBN)".to_owned()),
-                    ("1 – 9".to_owned(), "Toggle coloured tag slots 1–9".to_owned()),
-                    ("Delete".to_owned(), "Move selected items to Trash".to_owned()),
-                ],
+        // In the library the document-search keys also go to the quick search box.
+        let mut library_rows = vec![(
+            format!(
+                "{} / {}",
+                shortcuts.display("reader.find"),
+                shortcuts.display("library.focus_search")
             ),
+            "Focus quick search".to_owned(),
+        )];
+        library_rows.extend(changeable(&[
+            ("library.advanced_search", "Advanced / Saved search"),
+            ("library.new_item", "New item"),
+            ("library.add_by_identifier", "Add by identifier (DOI/ISBN)"),
+        ]));
+        library_rows.push(("1 – 9".to_owned(), "Toggle coloured tag slots 1–9".to_owned()));
+        library_rows.push(("Delete".to_owned(), "Move selected items to Trash".to_owned()));
+        let groups: Vec<(&str, Vec<(String, String)>)> = vec![
+            ("Library & Search", library_rows),
             ("Citations & View", view_rows),
         ];
 
@@ -3910,207 +4000,7 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg = with_alpha(theme.foreground, 0.035);
-        let hover_border = theme.primary_line;
-        let is_demo = self.state.read(cx).is_demo;
-
-        let card_base = |id: &'static str,
-                         ic: &'static str,
-                         title: &'static str,
-                         desc: &'static str,
-                         badge: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .p(px(13.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                .child(
-                    div()
-                        .flex()
-                        .size(px(36.))
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .bg(theme.primary_soft)
-                        .border_1()
-                        .border_color(theme.primary_line)
-                        .child(icon(ic, 17., theme.primary_deep)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(13. * theme.scale))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .text_size(px(10. * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child(badge),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12. * theme.scale))
-                                .line_height(px(16. * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .child(desc),
-                        ),
-                )
-                .child(icon("chevron-right", 15., theme.muted_foreground))
-        };
-
-        let open_existing_card = card_base(
-            "first-run-open-existing",
-            "folder-open",
-            "Open Existing Library…",
-            "Choose an existing Zinc or Zotero library file.",
-            "Existing Library",
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.browse_first_run_library(cx);
-        }));
-
-        let import_card = card_base(
-            "first-run-import",
-            "upload",
-            "Import from Zotero / Mendeley",
-            "Import papers from BibTeX, RIS, CSL-JSON, Zotero, or Mendeley Desktop.",
-            "Migration",
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.pending_import_format = Some("mendeley".into());
-            this.state.update(cx, |st, cx| {
-                st.open_dialog = Some(ActiveDialog::ImportFile);
-                cx.notify();
-            });
-        }));
-
-        let explore_demo_card = card_base(
-            "first-run-demo",
-            "sparkles",
-            "Explore Demo Library",
-            "Try the Quiet Paper reading room with sample papers, rich notes, PDF annotations, and citations.",
-            if is_demo { "Active" } else { "Quick Start" },
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state.update(cx, |st, cx| {
-                st.open_dialog = None;
-                st.active_tab = ActiveTab::Library;
-                st.toast(
-                    "Ready to explore",
-                    Some("Browse sample papers, rich notes, and PDF annotations.".into()),
-                    ToastKind::Info,
-                    cx,
-                );
-            });
-        }));
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .rounded_full()
-                                    .bg(theme.primary_soft)
-                                    .border_1()
-                                    .border_color(theme.primary_line)
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .text_size(px(10. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.primary_deep)
-                                    .child("QUIET PAPER · FIRST-RUN SETUP"),
-                            ),
-                    )
-                    .child(dialog_title("Welcome to Zinc", theme))
-                    .child(dialog_description(
-                        "A fast, native Zotero-compatible reference manager. Choose how you would like to begin:",
-                        theme,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .w_full()
-                    .child(open_existing_card)
-                    .child(import_card)
-                    .child(explore_demo_card),
-            )
-            .child(
-                div()
-                    .mt(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        button(
-                            "dialog-first-run-oauth",
-                            "Sign in to Zotero…",
-                            Some("cloud"),
-                            ButtonVariant::Ghost,
-                            30.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |st, cx| {
-                                st.open_dialog = Some(ActiveDialog::ZoteroSignIn);
-                                cx.notify();
-                            });
-                        })),
-                    )
-                    .child(
-                        button(
-                            "dialog-first-run-continue",
-                            "Continue to Library",
-                            None,
-                            ButtonVariant::Primary,
-                            30.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
-                    ),
-            )
+        crate::first_run::render_first_run_page(self, theme, cx)
     }
 
     fn render_sync_status_dialog(
@@ -4748,24 +4638,7 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (groups, item_titles) = {
-            let st = self.state.read(cx);
-            let titles: std::collections::HashMap<String, (String, String)> = st
-                .items
-                .iter()
-                .map(|it| {
-                    let meta = format!(
-                        "{}{}",
-                        it.creators_summary,
-                        it.year
-                            .map(|y| format!(" ({y})"))
-                            .unwrap_or_default()
-                    );
-                    (it.key.clone(), (it.title.clone(), meta))
-                })
-                .collect();
-            (st.duplicate_groups.clone(), titles)
-        };
+        let groups = self.state.read(cx).duplicate_groups.clone();
 
         let mut col = div()
             .flex()
@@ -4774,7 +4647,8 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title("Merge Duplicate Items", theme))
             .child(dialog_description(
-                "Choose a duplicate set and pick the master item to keep. Other items in the set are moved to Trash.",
+                "Pick a duplicate set, then choose which version to keep and which value each \
+                 differing field keeps. Merge, or mark the set “Not Duplicates”.",
                 theme,
             ));
 
@@ -4826,13 +4700,6 @@ impl OverlayHostView {
         }
 
         let active_idx = self.selected_dup_group.min(groups.len() - 1);
-        let active_group = &groups[active_idx];
-        let active_master = self
-            .selected_dup_master
-            .clone()
-            .filter(|m| active_group.keys.iter().any(|k| k == m))
-            .or_else(|| active_group.keys.first().cloned())
-            .unwrap_or_default();
 
         let hover_bg = with_alpha(theme.foreground, 0.04);
         let mut group_list = div()
@@ -4845,7 +4712,7 @@ impl OverlayHostView {
 
         for (idx, grp) in groups.iter().enumerate() {
             let selected = idx == active_idx;
-            let first_key = grp.keys.first().cloned();
+            let group_keys = grp.keys.clone();
             group_list = group_list.child(
                 div()
                     .id(("dup-group-row", idx))
@@ -4868,7 +4735,10 @@ impl OverlayHostView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_dup_group = idx;
-                        this.selected_dup_master = first_key.clone();
+                        let keys = group_keys.clone();
+                        this.selected_dup_master = keys.first().cloned();
+                        this.state
+                            .update(cx, |st, cx| st.open_merge_items(keys, cx));
                         cx.notify();
                     }))
                     .child(
@@ -4914,94 +4784,6 @@ impl OverlayHostView {
             );
         }
 
-        let mut master_list = div().flex().flex_col().gap(px(6.)).w_full();
-        for (kidx, key) in active_group.keys.iter().enumerate() {
-            let is_master = *key == active_master;
-            let key_click = key.clone();
-            let (title, meta) = item_titles
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| (active_group.title.clone(), format!("Item key {key}")));
-
-            master_list = master_list.child(
-                div()
-                    .id(("dup-master-opt", kidx))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .cursor_pointer()
-                    .when(is_master, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
-                    })
-                    .when(!is_master, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.border)
-                            .hover(move |s| s.bg(hover_bg))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_dup_master = Some(key_click.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(12.5 * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child(if meta.trim().is_empty() {
-                                        format!("Key: {key}")
-                                    } else {
-                                        format!("{meta} · {key}")
-                                    }),
-                            ),
-                    )
-                    .child(if is_master {
-                        div()
-                            .flex_none()
-                            .rounded_full()
-                            .bg(theme.primary)
-                            .px(px(8.))
-                            .py(px(2.))
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.primary_foreground)
-                            .child("Master")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_none()
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("Merge")
-                            .into_any_element()
-                    }),
-            );
-        }
-
-        let merge_master = active_master.clone();
-        let merge_keys = active_group.keys.clone();
-        let merge_group_id = active_group.id.clone();
-
         col.child(
             div()
                 .flex()
@@ -5017,62 +4799,19 @@ impl OverlayHostView {
                 .child(group_list),
         )
         .child(divider(theme))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
-                        .child("CHOOSE MASTER ITEM"),
-                )
-                .child(master_list),
-        )
-        .child(
-            div()
-                .mt(px(4.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    button(
-                        "dialog-dup-cancel",
-                        "Close",
-                        None,
-                        ButtonVariant::Outline,
-                        30.,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
-                )
-                .child(
-                    button(
-                        "dialog-dup-merge",
-                        "Merge selected set",
-                        Some("copy"),
-                        ButtonVariant::Primary,
-                        30.,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let master = merge_master.clone();
-                        let keys = merge_keys.clone();
-                        let gid = merge_group_id.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.merge_duplicates_keep(&master, &keys, cx);
-                            st.duplicate_groups.retain(|g| g.id != gid);
-                            cx.notify();
-                        });
-                        this.selected_dup_group = 0;
-                        this.selected_dup_master = None;
-                        cx.notify();
-                    })),
-                ),
-        )
+        .child(self.duplicates_merge_pane(cx))
+    }
+
+    /// The merge pane lives in its own view so its choices, rows and footer stay in one
+    /// place; it is created once and follows the set loaded in `AppState`.
+    fn duplicates_merge_pane(&self, cx: &mut Context<Self>) -> Entity<DuplicatesMergePane> {
+        if let Some(pane) = self.duplicates_pane.borrow().clone() {
+            return pane;
+        }
+        let state = self.state.clone();
+        let pane = cx.new(|cx| DuplicatesMergePane::new(state, cx));
+        *self.duplicates_pane.borrow_mut() = Some(pane.clone());
+        pane
     }
 
     fn render_plugin_manager_dialog(
@@ -5237,6 +4976,41 @@ impl OverlayHostView {
                             })),
                         );
                 } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !plugin.pending_approval.is_empty() {
+                        let review_id = plugin.id.clone();
+                        actions_row = actions_row.child(
+                            button(
+                                ("dialog-plugin-review-permissions", idx),
+                                "Review permissions",
+                                Some("shield"),
+                                ButtonVariant::Outline,
+                                24.,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let plan = this.state.read(cx).plugin_approval_plan(&review_id);
+                                match plan {
+                                    Ok(Some(plan)) => {
+                                        this.plugin_install =
+                                            Some(PluginInstallPrompt::review(plan));
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        this.state.update(cx, |st, cx| {
+                                            st.toast(
+                                                "Could not review plugin permissions",
+                                                Some(err),
+                                                ToastKind::Error,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                        );
+                    }
                     actions_row = actions_row
                         .child(
                             button(
@@ -7440,7 +7214,6 @@ impl OverlayHostView {
             .bottom(px(28.))
             .right(px(8.))
             .w(px(320.))
-            .max_h(px(340.))
             .flex()
             .flex_col()
             .rounded(px(8.))
@@ -7451,7 +7224,15 @@ impl OverlayHostView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(div().flex().flex_col().min_h_0().overflow_y_scroll().child(rows));
+            .child(
+                div()
+                    .id("plugin-permission-rows")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .child(rows),
+            );
 
         div()
             .absolute()
@@ -7571,6 +7352,8 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
             format!("del-col-items:{key}")
         }
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
+        ActiveDialog::TrashConfirm(action) => format!("trash-confirm:{}", action.identity()),
+        ActiveDialog::AddItems(add) => format!("add-items:{}", add.prompt.identity()),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
         ActiveDialog::ImportFile => "import-file".into(),
         ActiveDialog::ExportLibrary { scope } => format!("export-lib:{scope}"),
@@ -7594,6 +7377,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::PluginDialog {
             plugin_id, title, ..
         } => format!("plugin-dialog:{plugin_id}:{title}"),
+        ActiveDialog::ConfirmBulkEdit { keys, .. } => format!("bulk-edit:{}", keys.join(",")),
     }
 }
 

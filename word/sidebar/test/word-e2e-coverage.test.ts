@@ -16,9 +16,10 @@ import { join } from "node:path";
 import { App, type Pick } from "../src/app";
 import { parseFieldCode, uriToKey } from "../src/fields";
 import { HARNESS_EXE, HarnessHost } from "./harness-host";
+import { buildTestLibrary } from "./test-library";
 
 const ENABLED = process.env.ZN_WORD_E2E === "1";
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const d = ENABLED ? describe : describe.skip;
 const key = (i: number) => "ITEM" + String(i).padStart(4, "0");
 
@@ -40,34 +41,29 @@ d("coverage scenarios in an invisible Word", () => {
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
-		const CORE = join(import.meta.dir, "..", "..", "..", "core");
-		const { openDb } = await import(join(CORE, "src", "db.ts"));
-		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
-		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
 		const tmp = mkdtempSync(join(tmpdir(), "zn-word-cov-"));
 		const dbPath = join(tmp, "lib.sqlite");
-		const db = openDb(dbPath);
-		for (let i = 1; i <= 6; i++)
-			insertItem(db, {
-				key: key(i),
-				itemType: "journalArticle",
-				title: `Liver transplantation outcomes study number ${i}`,
-				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + i }],
-				date: String(1990 + i),
-				publicationTitle: "Journal of Hepatology",
-			});
-		// two items by the same author in the same year: APA must disambiguate them (2020a / 2020b)
-		for (const i of [7, 8])
-			insertItem(db, {
-				key: key(i),
-				itemType: "journalArticle",
-				title: `Graft survival study ${i === 7 ? "alpha" : "beta"}`,
-				creators: [{ creatorType: "author", firstName: "Sam", lastName: "Same" }],
-				date: "2020",
-				publicationTitle: "Journal of Hepatology",
-			});
-		rebuildSearchIndex(db);
-		db.close();
+		buildTestLibrary(dbPath, {
+			items: [
+				...Array.from({ length: 6 }, (_, k) => ({
+					key: key(k + 1),
+					itemType: "journalArticle",
+					title: `Liver transplantation outcomes study number ${k + 1}`,
+					creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + (k + 1) }],
+					date: String(1991 + k),
+					publicationTitle: "Journal of Hepatology",
+				})),
+				// two items by the same author in the same year: APA must disambiguate them (2020a / 2020b)
+				...[7, 8].map((i) => ({
+					key: key(i),
+					itemType: "journalArticle",
+					title: `Graft survival study ${i === 7 ? "alpha" : "beta"}`,
+					creators: [{ creatorType: "author", firstName: "Sam", lastName: "Same" }],
+					date: "2020",
+					publicationTitle: "Journal of Hepatology",
+				})),
+			],
+		});
 		const cache = join(tmp, "cache");
 		mkdirSync(join(cache, "styles"), { recursive: true });
 		mkdirSync(join(cache, "locales"), { recursive: true });

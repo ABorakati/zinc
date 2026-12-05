@@ -120,8 +120,14 @@ fn push_decoded_entities(buf: &mut String, raw: &str) -> (u32, u32) {
                 }
                 if j > hex_start && j < bytes.len() && bytes[j] == b';' {
                     let num = u32::from_str_radix(&raw[hex_start..j], 16).ok();
-                    num.and_then(|n| if n > 0 && n < 0x110000 { char::from_u32(n) } else { None })
-                        .map(|c| (c, j + 1))
+                    num.and_then(|n| {
+                        if n > 0 && n < 0x110000 {
+                            char::from_u32(n)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|c| (c, j + 1))
                 } else {
                     None
                 }
@@ -132,8 +138,14 @@ fn push_decoded_entities(buf: &mut String, raw: &str) -> (u32, u32) {
                 }
                 if j > dec_start && j < bytes.len() && bytes[j] == b';' {
                     let num = raw[dec_start..j].parse::<u32>().ok();
-                    num.and_then(|n| if n > 0 && n < 0x110000 { char::from_u32(n) } else { None })
-                        .map(|c| (c, j + 1))
+                    num.and_then(|n| {
+                        if n > 0 && n < 0x110000 {
+                            char::from_u32(n)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|c| (c, j + 1))
                 } else {
                     None
                 }
@@ -228,7 +240,9 @@ pub(crate) fn parse_xml_str(xml: &str) -> XmlDoc {
             }
             let (ts, tl) = push_decoded_entities(&mut strings, &xml[start..pos]);
             let top = *stack.last().unwrap() as usize;
-            build_nodes[top].parts.push(Part::Text { start: ts, len: tl });
+            build_nodes[top]
+                .parts
+                .push(Part::Text { start: ts, len: tl });
             continue;
         }
 
@@ -242,7 +256,9 @@ pub(crate) fn parse_xml_str(xml: &str) -> XmlDoc {
                     let inner = &xml[pos + 9..pos + 9 + end_rel];
                     let (ts, tl) = push_str(&mut strings, inner);
                     let top = *stack.last().unwrap() as usize;
-                    build_nodes[top].parts.push(Part::Text { start: ts, len: tl });
+                    build_nodes[top]
+                        .parts
+                        .push(Part::Text { start: ts, len: tl });
                     pos += 9 + end_rel + 3;
                     continue;
                 }
@@ -559,7 +575,12 @@ impl XmlDoc {
         let slice = &self.attrs[s..s + n.attrs_len as usize];
         slice
             .iter()
-            .map(|a| (self.str_slice(a.k_start, a.k_len), self.str_slice(a.v_start, a.v_len)))
+            .map(|a| {
+                (
+                    self.str_slice(a.k_start, a.k_len),
+                    self.str_slice(a.v_start, a.v_len),
+                )
+            })
             .collect()
     }
 
@@ -720,3 +741,7 @@ mod unterminated_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "xml_parity_tests.rs"]
+mod parity_tests;

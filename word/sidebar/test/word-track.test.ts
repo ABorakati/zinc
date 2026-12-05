@@ -11,9 +11,10 @@ import { join } from "node:path";
 import { App, type Pick } from "../src/app";
 import { buildItemCode, parseFieldCode } from "../src/fields";
 import { HARNESS_EXE, HarnessHost } from "./harness-host";
+import { buildTestLibrary } from "./test-library";
 
 const ENABLED = process.env.ZN_WORD_E2E === "1";
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const d = ENABLED ? describe : describe.skip;
 const key = (i: number) => "ITEM" + String(i).padStart(4, "0");
 
@@ -27,26 +28,19 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
-		// core's own library code builds the test library; imported by path at run time so the sidebar's typecheck stays
-		// within the sidebar (core's .sql text imports only type-check under core's own config)
-		const CORE = join(import.meta.dir, "..", "..", "..", "core");
-		const { openDb } = await import(join(CORE, "src", "db.ts"));
-		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
-		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
+		// Zinc's own code builds the test library (zinc-test-library, see test-library.ts)
 		const tmp = mkdtempSync(join(tmpdir(), "zn-word-track-"));
 		const dbPath = join(tmp, "lib.sqlite");
-		const db = openDb(dbPath);
-		for (let i = 1; i <= 12; i++)
-			insertItem(db, {
-				key: key(i),
+		buildTestLibrary(dbPath, {
+			items: Array.from({ length: 12 }, (_, k) => ({
+				key: key(k + 1),
 				itemType: "journalArticle",
-				title: `Liver transplantation outcomes study number ${i}`,
-				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + i }],
-				date: String(1990 + i),
+				title: `Liver transplantation outcomes study number ${k + 1}`,
+				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + (k + 1) }],
+				date: String(1991 + k),
 				publicationTitle: "Journal of Hepatology",
-			});
-		rebuildSearchIndex(db);
-		db.close();
+			})),
+		});
 		const cache = join(tmp, "cache");
 		mkdirSync(join(cache, "styles"), { recursive: true });
 		mkdirSync(join(cache, "locales"), { recursive: true });

@@ -297,6 +297,7 @@ pub struct InstalledPluginInfo {
     pub description: String,
     pub permissions: Vec<String>,
     pub aot_cached: bool,
+    pub pending_approval: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -361,12 +362,27 @@ pub struct SavedSearchCondition {
     pub value: String,
 }
 
+/// The saved-search options besides all/any, kept with the search in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSearchOptions {
+    #[serde(default)]
+    pub include_parents_and_children: bool,
+    #[serde(default)]
+    pub search_subcollections: bool,
+    #[serde(default)]
+    pub top_level_only: bool,
+    #[serde(default)]
+    pub include_trash: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSearchDef {
     pub key: String,
     pub name: String,
     pub match_all: bool,
     pub conditions: Vec<SavedSearchCondition>,
+    pub options: SavedSearchOptions,
 }
 
 /// Seconds an Info or Success toast shows before it hides itself.
@@ -501,6 +517,15 @@ pub enum MenuAction {
     ClearTagFilter,
     OpenTagColorPicker(String),
     ConfirmDeleteTag(String),
+    /// Delete trashed items for good, with the files they own (asks first).
+    ConfirmDeletePermanently(Vec<String>),
+    /// Take items out of a collection; they stay in the library (asks first).
+    ConfirmRemoveItemsFromCollection {
+        collection_key: String,
+        keys: Vec<String>,
+    },
+    /// Delete every automatic tag in this library (asks first).
+    ConfirmDeleteAutomaticTags,
     CopyCitation(String),
     CopyBibliography(String),
     CopyDoi(String),
@@ -514,17 +539,44 @@ pub enum MenuAction {
     ToggleRightPane,
     ToggleMenubar,
     SyncNow,
+    RebuildSearchIndex,
+    IndexMissingFiles,
     OpenImportDialog,
     OpenExportDialog,
     OpenSavedSearchBuilder,
     OpenDuplicateMerge,
+    /// "Merge Items…" on a hand-picked selection: open the merge pane for those items.
+    OpenMergeItems(Vec<String>),
     OpenPluginManager,
     OpenZoteroSignIn,
     FindFullText(String),
     #[cfg(not(target_arch = "wasm32"))]
     FindPdfViaLibrary(String),
     RetrieveMetadataForPdf(Vec<String>),
+    /// "Duplicate Item": copy these top-level items (fields, creators, tags, collections; no children).
+    DuplicateItems(Vec<String>),
+    /// "Create Parent Item…": ask for an identifier or an item type, then move the attachment or note under the new item.
+    OpenCreateParentDialog(String),
     PinCitekey(String),
+    /// "Copy Citation Key": put the Quick Copy text (`\cite{key}`, `[@key]`, ...) of these items on the clipboard.
+    CopyCitationKeys(Vec<String>),
+    /// Make the citation keys of these items again from the formula (pinned keys stay).
+    RefreshCitationKeys(Vec<String>),
+    /// Rename attachment files from the configured file name pattern (or creator, year, title).
+    RenameAttachmentFromMetadata(Vec<String>),
+    /// "Rename File…": ask for a name, then rename the files in place.
+    RenameAttachmentFile(Vec<String>),
+    /// "Show File": open the folder holding the attachment's file.
+    ShowAttachmentFile(Vec<String>),
+    /// Move (or copy) attachment files into a folder, as linked files.
+    MoveAttachmentFiles {
+        keys: Vec<String>,
+        copy: bool,
+    },
+    /// Copy linked attachment files into the library's own storage folder.
+    ConvertAttachmentToStored(Vec<String>),
+    /// Attach the newest file in the chosen folder to each item.
+    AttachNewestFile(Vec<String>),
     /// Change the creator type (Author, Editor, ...) of the creator at `index` on an item.
     SetCreatorType {
         item_key: String,
@@ -546,6 +598,8 @@ pub enum MenuAction {
         plugin_id: String,
         action_id: String,
     },
+    /// An item menu extra: Open, Locate, collections, My Publications, … (`backend::menus_extra`).
+    Extra(crate::backend::menus_extra::ExtraAction),
     Noop,
 
     // Collection customization & organization actions
@@ -624,6 +678,18 @@ pub struct OpenMenu {
     pub items: Vec<PopupMenuItem>,
 }
 
+/// A change applied to every item in a selection.
+#[derive(Debug, Clone)]
+pub enum BulkEdit {
+    AddTag(String),
+    RemoveTag(String),
+    AddToCollection(String),
+    RemoveFromCollection(String),
+    SetField { field: String, value: String },
+    ClearField { field: String },
+    MoveToTrash,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
     NewCollection {
@@ -644,6 +710,11 @@ pub enum ActiveDialog {
     ConfirmEmptyTrash {
         count: i64,
     },
+    /// A permanent delete, collection removal or automatic-tag clean-up waiting to be accepted.
+    TrashConfirm(crate::backend::trash_files::TrashConfirm),
+    /// A question while items are being added: the item is already in the library, which of several found items to add,
+    /// or where a standalone attachment or note should get its parent item.
+    AddItems(crate::backend::add_items_full::AddItemsDialog),
     ConfirmDeleteCollection {
         key: String,
         name: String,
@@ -698,6 +769,13 @@ pub enum ActiveDialog {
         title: String,
         subtitle: Option<String>,
         tree_json: String,
+    },
+    ConfirmBulkEdit {
+        title: String,
+        body: String,
+        label: String,
+        keys: Vec<String>,
+        action: BulkEdit,
     },
 }
 
@@ -771,8 +849,8 @@ pub struct PersistedPrefs {
     pub visible_columns: Vec<String>,
     #[serde(default = "default_column_widths")]
     pub column_widths: HashMap<String, f32>,
-    /// Experimental: edit notes directly with formatting buttons (off by default).
-    #[serde(default)]
+    /// Use the rich note editor by default; false keeps the Markdown editor available.
+    #[serde(default = "default_true")]
     pub native_note_editor: bool,
     /// Keyboard shortcuts the person has changed: command id to its keys (`ctrl-shift-l`).
     /// Commands not listed use their defaults; older preference files have no such field.
@@ -782,6 +860,38 @@ pub struct PersistedPrefs {
     /// older preference files have no such field.
     #[serde(default)]
     pub item_section_order: Vec<String>,
+    /// Window and sidebar choices that used to reset on every start. Older preference files have
+    /// none of these fields, so each one falls back to what the app did before.
+    #[serde(default)]
+    pub show_menubar: bool,
+    #[serde(default = "default_true")]
+    pub library_section_open: bool,
+    #[serde(default = "default_true")]
+    pub collections_section_open: bool,
+    #[serde(default = "default_true")]
+    pub tags_section_open: bool,
+    #[serde(default = "default_true")]
+    pub show_auto_tags: bool,
+    /// Reader defaults from Settings > Reader.
+    #[serde(default = "default_reader_zoom")]
+    pub reader_default_zoom: String,
+    #[serde(default = "default_reader_appearance")]
+    pub reader_appearance: String,
+    #[serde(default = "default_reader_scroll_mode")]
+    pub reader_scroll_mode: String,
+    #[serde(default = "default_reader_spread_mode")]
+    pub reader_spread_mode: String,
+    #[serde(default)]
+    pub reader_open_reading_view: bool,
+    /// Import behaviour from Settings > General.
+    #[serde(default = "default_true")]
+    pub auto_attach_pdfs: bool,
+    #[serde(default = "default_true")]
+    pub auto_tag: bool,
+    #[serde(default)]
+    pub openurl_resolver: String,
+    #[serde(default)]
+    pub fulltext_settings: Option<zn_services::fulltext_sources::FullTextSettings>,
 }
 
 impl Default for PersistedPrefs {
@@ -818,9 +928,39 @@ impl Default for PersistedPrefs {
             show_card_actions: true,
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),
-            native_note_editor: false,
+            native_note_editor: true,
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
+            show_menubar: false,
+            library_section_open: true,
+            collections_section_open: true,
+            tags_section_open: true,
+            show_auto_tags: true,
+            reader_default_zoom: default_reader_zoom(),
+            reader_appearance: default_reader_appearance(),
+            reader_scroll_mode: default_reader_scroll_mode(),
+            reader_spread_mode: default_reader_spread_mode(),
+            reader_open_reading_view: false,
+            auto_attach_pdfs: true,
+            auto_tag: true,
+            openurl_resolver: String::new(),
+            fulltext_settings: None,
         }
     }
+}
+
+fn default_reader_zoom() -> String {
+    "fit-width".into()
+}
+
+fn default_reader_appearance() -> String {
+    "normal".into()
+}
+
+fn default_reader_scroll_mode() -> String {
+    "vertical".into()
+}
+
+fn default_reader_spread_mode() -> String {
+    "none".into()
 }

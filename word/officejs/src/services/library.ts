@@ -5,8 +5,8 @@
 //   - lib.items   (Library.Items)
 //   - lib.byUri   (Library.ByUri)
 
-import type { ItemDetail, ItemList, ItemSummary, SearchResult, ZoteroItemData } from "../../../../core/src/api-types";
-import { venueOf } from "../../../../core/src/venue";
+import type { ItemDetail, ItemList, ItemSummary, SearchResult, ZoteroItemData } from "../../../shared/src/api-types";
+import { venueOf } from "../../../shared/src/venue";
 import { CoreHttpError, type HttpClient, mapPool } from "./http";
 import type { SettingsStore } from "./settings";
 

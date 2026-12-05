@@ -45,11 +45,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/sidebar/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/shared/bun.lock', 'word/sidebar/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Install core
         working-directory: core
+        run: bun install --frozen-lockfile
+      - name: Install word/shared
+        working-directory: word/shared
         run: bun install --frozen-lockfile
       - name: Install word/sidebar
         working-directory: word/sidebar
@@ -60,10 +63,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: core/vendor/zotero
-          key: zotero-vendor-${{ hashFiles('core/scripts/fetch-zotero-vendor.ts') }}
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs') }}
       - name: Fetch vendored Zotero translation code
         if: steps.vendor.outputs.cache-hit != 'true'
-        run: bun core/scripts/fetch-zotero-vendor.ts
+        run: bash scripts/zinc-vendor.sh fetch
 
       # See ci.yml: placeholder so core/src/fulltext/wasm.ts resolves.
       - name: Placeholder for the fulltext wasm

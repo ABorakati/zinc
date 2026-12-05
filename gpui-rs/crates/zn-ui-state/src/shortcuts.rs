@@ -58,6 +58,55 @@ pub const COMMANDS: &[CommandDef] = &[
         defaults: &["ctrl-shift-a"],
     },
     CommandDef {
+        id: "library.advanced_search",
+        label: "Open the Advanced Search window",
+        group: GROUP_LIBRARY,
+        keywords: "advanced search saved search conditions find",
+        defaults: &["ctrl-shift-f"],
+    },
+    CommandDef {
+        id: "library.focus_search",
+        label: "Go to the quick search box",
+        group: GROUP_LIBRARY,
+        keywords: "quick search find box focus filter list ctrl f",
+        defaults: &["ctrl-shift-k"],
+    },
+    CommandDef {
+        id: "library.new_item",
+        label: "Add a new item",
+        group: GROUP_LIBRARY,
+        keywords: "new item create add book article",
+        defaults: &["ctrl-n"],
+    },
+    CommandDef {
+        id: "library.add_by_identifier",
+        label: "Add an item by DOI, ISBN or other identifier",
+        group: GROUP_LIBRARY,
+        keywords: "add identifier doi isbn pmid arxiv lookup",
+        defaults: &["ctrl-shift-n"],
+    },
+    CommandDef {
+        id: "tabs.next",
+        label: "Go to the next tab",
+        group: GROUP_NAVIGATION,
+        keywords: "tab next switch document reader library",
+        defaults: &["ctrl-tab", "ctrl-pagedown"],
+    },
+    CommandDef {
+        id: "tabs.previous",
+        label: "Go to the previous tab",
+        group: GROUP_NAVIGATION,
+        keywords: "tab previous back switch document reader library",
+        defaults: &["ctrl-shift-tab", "ctrl-pageup"],
+    },
+    CommandDef {
+        id: "tabs.close",
+        label: "Close the current tab",
+        group: GROUP_NAVIGATION,
+        keywords: "tab close document reader settings",
+        defaults: &["ctrl-w"],
+    },
+    CommandDef {
         id: "app.settings",
         label: "Open Settings",
         group: GROUP_NAVIGATION,
@@ -184,15 +233,16 @@ impl Chord {
         let mut rest = text.trim().to_ascii_lowercase();
         let (mut primary, mut alt, mut shift) = (false, false, false);
         loop {
-            let (flag, len) = if let Some(n) = prefix_len(&rest, &["ctrl-", "cmd-", "primary-", "mod-"]) {
-                (&mut primary, n)
-            } else if let Some(n) = prefix_len(&rest, &["alt-"]) {
-                (&mut alt, n)
-            } else if let Some(n) = prefix_len(&rest, &["shift-"]) {
-                (&mut shift, n)
-            } else {
-                break;
-            };
+            let (flag, len) =
+                if let Some(n) = prefix_len(&rest, &["ctrl-", "cmd-", "primary-", "mod-"]) {
+                    (&mut primary, n)
+                } else if let Some(n) = prefix_len(&rest, &["alt-"]) {
+                    (&mut alt, n)
+                } else if let Some(n) = prefix_len(&rest, &["shift-"]) {
+                    (&mut shift, n)
+                } else {
+                    break;
+                };
             *flag = true;
             rest.drain(..len);
         }
@@ -202,7 +252,12 @@ impl Chord {
         if rest.chars().count() > 1 && rest.contains('-') {
             return None;
         }
-        Some(Chord { primary, alt, shift, key: rest })
+        Some(Chord {
+            primary,
+            alt,
+            shift,
+            key: rest,
+        })
     }
 
     /// The chord a key press stands for. Modifier-only presses return `None`.
@@ -234,7 +289,11 @@ impl Chord {
 
     /// The text GPUI key bindings use on this computer (`cmd-` on macOS, `ctrl-` elsewhere).
     pub fn to_gpui(&self) -> String {
-        self.build(if cfg!(target_os = "macos") { "cmd" } else { "ctrl" })
+        self.build(if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        })
     }
 
     fn build(&self, primary_name: &str) -> String {
@@ -385,7 +444,12 @@ impl ShortcutRegistry {
             return saved.iter().filter_map(|c| Chord::parse(c)).collect();
         }
         command(id)
-            .map(|def| def.defaults.iter().filter_map(|c| Chord::parse(c)).collect())
+            .map(|def| {
+                def.defaults
+                    .iter()
+                    .filter_map(|c| Chord::parse(c))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -543,7 +607,8 @@ mod tests {
             assert!(ids.insert(def.id), "duplicate id {}", def.id);
             assert!(!def.defaults.is_empty(), "{} has no default", def.id);
             for d in def.defaults {
-                let c = Chord::parse(d).unwrap_or_else(|| panic!("{} default {d} unreadable", def.id));
+                let c =
+                    Chord::parse(d).unwrap_or_else(|| panic!("{} default {d} unreadable", def.id));
                 if let Some((_, other)) = seen.iter().find(|(s, _)| *s == c) {
                     panic!("{} and {other} share {d}", def.id);
                 }
@@ -559,7 +624,10 @@ mod tests {
         assert_eq!(reg.display_for("app.settings", true), "Cmd+,");
         assert_eq!(reg.display_for("app.shortcut_help", false), "F1 / Ctrl+/");
         assert!(reg.matches("app.toggle_sidebar", &ks("ctrl-b")));
-        assert!(reg.matches("app.toggle_sidebar", &ks("cmd-b")), "cmd counts as the main key");
+        assert!(
+            reg.matches("app.toggle_sidebar", &ks("cmd-b")),
+            "cmd counts as the main key"
+        );
         assert!(!reg.matches("app.toggle_sidebar", &ks("ctrl-shift-b")));
         assert!(reg.matches("nav.previous_pane", &ks("shift-f6")));
         assert!(!reg.matches("nav.next_pane", &ks("shift-f6")));
@@ -569,21 +637,34 @@ mod tests {
     #[test]
     fn parsing_and_formatting_chords() {
         let c = chord("Ctrl-Shift-L");
-        assert_eq!((c.primary, c.alt, c.shift, c.key.as_str()), (true, false, true, "l"));
+        assert_eq!(
+            (c.primary, c.alt, c.shift, c.key.as_str()),
+            (true, false, true, "l")
+        );
         assert_eq!(c.to_storage(), "ctrl-shift-l");
         assert_eq!(c.display_for(false), "Ctrl+Shift+L");
         assert_eq!(c.display_for(true), "Cmd+Shift+L");
         assert_eq!(chord("cmd-,").to_storage(), "ctrl-,");
         assert_eq!(chord("ctrl--").key, "-");
         assert_eq!(chord("f1").display_for(false), "F1");
-        assert_eq!(chord("ctrl-alt-pageup").display_for(false), "Ctrl+Alt+PageUp");
-        assert_eq!(chord("alt-ctrl-r").to_storage(), "ctrl-alt-r", "modifier order does not matter");
+        assert_eq!(
+            chord("ctrl-alt-pageup").display_for(false),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            chord("alt-ctrl-r").to_storage(),
+            "ctrl-alt-r",
+            "modifier order does not matter"
+        );
         assert!(Chord::parse("").is_none());
         assert!(Chord::parse("ctrl-").is_none());
         assert!(Chord::parse("ctrl-shift").is_none());
         let g = chord("ctrl-alt-r").to_gpui();
         assert!(g == "ctrl-alt-r" || g == "cmd-alt-r");
-        assert_eq!(Chord::from_keystroke(&ks("ctrl-shift-k")), Some(chord("ctrl-shift-k")));
+        assert_eq!(
+            Chord::from_keystroke(&ks("ctrl-shift-k")),
+            Some(chord("ctrl-shift-k"))
+        );
         assert!(Chord::from_keystroke(&Keystroke {
             key: "shift".into(),
             ..Keystroke::default()
@@ -594,13 +675,22 @@ mod tests {
     #[test]
     fn override_changes_what_matches() {
         let mut reg = ShortcutRegistry::new();
-        assert_eq!(reg.assign("app.settings", &chord("ctrl-j"), false), Ok(None));
+        assert_eq!(
+            reg.assign("app.settings", &chord("ctrl-j"), false),
+            Ok(None)
+        );
         assert!(reg.matches("app.settings", &ks("ctrl-j")));
-        assert!(!reg.matches("app.settings", &ks("ctrl-,")), "the old keys stop working");
+        assert!(
+            !reg.matches("app.settings", &ks("ctrl-,")),
+            "the old keys stop working"
+        );
         assert_eq!(reg.display_for("app.settings", false), "Ctrl+J");
         assert!(reg.is_customised("app.settings"));
         // Putting the default back clears the override.
-        assert_eq!(reg.assign("app.settings", &chord("ctrl-,"), false), Ok(None));
+        assert_eq!(
+            reg.assign("app.settings", &chord("ctrl-,"), false),
+            Ok(None)
+        );
         assert!(!reg.is_customised("app.settings"));
     }
 
@@ -608,10 +698,23 @@ mod tests {
     fn clash_is_reported_and_only_replaced_when_confirmed() {
         let mut reg = ShortcutRegistry::new();
         let clash = reg.assign("app.settings", &chord("ctrl-b"), false);
-        assert_eq!(clash, Err(ShortcutError::InUse(command("app.toggle_sidebar").unwrap())));
-        assert!(clash.unwrap_err().to_string().contains("Show or hide the left sidebar"));
-        assert_eq!(reg.display_for("app.settings", false), "Ctrl+,", "nothing saved on a clash");
-        assert_eq!(reg.check("app.settings", &chord("ctrl-b")), Ok(command("app.toggle_sidebar")));
+        assert_eq!(
+            clash,
+            Err(ShortcutError::InUse(command("app.toggle_sidebar").unwrap()))
+        );
+        assert!(clash
+            .unwrap_err()
+            .to_string()
+            .contains("Show or hide the left sidebar"));
+        assert_eq!(
+            reg.display_for("app.settings", false),
+            "Ctrl+,",
+            "nothing saved on a clash"
+        );
+        assert_eq!(
+            reg.check("app.settings", &chord("ctrl-b")),
+            Ok(command("app.toggle_sidebar"))
+        );
 
         let lost = reg.assign("app.settings", &chord("ctrl-b"), true).unwrap();
         assert_eq!(lost.map(|c| c.id), Some("app.toggle_sidebar"));
@@ -630,11 +733,23 @@ mod tests {
     #[test]
     fn plain_keys_and_text_editing_keys_are_refused() {
         let reg = ShortcutRegistry::new();
-        assert_eq!(reg.check("app.settings", &chord("j")), Err(ShortcutError::NeedsModifier));
-        assert_eq!(reg.check("app.settings", &chord("shift-j")), Err(ShortcutError::NeedsModifier));
-        assert!(matches!(reg.check("app.settings", &chord("ctrl-c")), Err(ShortcutError::Reserved(_))));
+        assert_eq!(
+            reg.check("app.settings", &chord("j")),
+            Err(ShortcutError::NeedsModifier)
+        );
+        assert_eq!(
+            reg.check("app.settings", &chord("shift-j")),
+            Err(ShortcutError::NeedsModifier)
+        );
+        assert!(matches!(
+            reg.check("app.settings", &chord("ctrl-c")),
+            Err(ShortcutError::Reserved(_))
+        ));
         assert_eq!(reg.check("app.settings", &chord("f2")), Ok(None));
-        assert_eq!(reg.check("no.such", &chord("ctrl-j")), Err(ShortcutError::UnknownCommand));
+        assert_eq!(
+            reg.check("no.such", &chord("ctrl-j")),
+            Err(ShortcutError::UnknownCommand)
+        );
     }
 
     #[test]
@@ -643,14 +758,18 @@ mod tests {
         reg.assign("app.settings", &chord("ctrl-b"), true).unwrap();
         // The sidebar command lost ctrl-b; resetting it takes the keys back from Settings.
         let displaced = reg.reset("app.toggle_sidebar");
-        assert_eq!(displaced.iter().map(|c| c.id).collect::<Vec<_>>(), ["app.settings"]);
+        assert_eq!(
+            displaced.iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["app.settings"]
+        );
         assert!(reg.matches("app.toggle_sidebar", &ks("ctrl-b")));
         assert_eq!(reg.display("app.settings"), "Not set");
         reg.reset("app.settings");
         assert!(!reg.any_customised());
 
         reg.assign("app.quit", &chord("ctrl-alt-q"), false).unwrap();
-        reg.assign("app.sync_now", &chord("ctrl-alt-s"), false).unwrap();
+        reg.assign("app.sync_now", &chord("ctrl-alt-s"), false)
+            .unwrap();
         reg.reset_all();
         assert!(!reg.any_customised());
         assert!(reg.matches("app.quit", &ks("ctrl-q")));
@@ -659,7 +778,8 @@ mod tests {
     #[test]
     fn saved_overrides_round_trip_and_bad_entries_are_ignored() {
         let mut reg = ShortcutRegistry::new();
-        reg.assign("app.settings", &chord("ctrl-alt-j"), false).unwrap();
+        reg.assign("app.settings", &chord("ctrl-alt-j"), false)
+            .unwrap();
         reg.assign("app.quit", &chord("ctrl-alt-q"), false).unwrap();
         let json = serde_json::to_string(reg.overrides()).unwrap();
         let back: BTreeMap<String, Vec<String>> = serde_json::from_str(&json).unwrap();
@@ -667,7 +787,10 @@ mod tests {
 
         let mut messy = back.clone();
         messy.insert("gone.command".into(), vec!["ctrl-x".into()]);
-        messy.insert("app.sync_now".into(), vec!["not a chord-".into(), "ctrl-alt-y".into()]);
+        messy.insert(
+            "app.sync_now".into(),
+            vec!["not a chord-".into(), "ctrl-alt-y".into()],
+        );
         messy.insert("app.toggle_sidebar".into(), vec!["ctrl-b".into()]); // same as the default
         let loaded = ShortcutRegistry::from_overrides(&messy);
         assert!(loaded.overrides().get("gone.command").is_none());

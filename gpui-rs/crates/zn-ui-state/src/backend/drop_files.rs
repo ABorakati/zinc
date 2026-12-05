@@ -13,6 +13,7 @@ use zn_db::files::storage::NativeFs;
 use crate::types::ToastKind;
 
 use super::AppState;
+use super::fulltext_index;
 
 // Use one import connection at a time even when multiple batches are dropped in quick succession.
 static IMPORT_LOCK: Mutex<()> = Mutex::new(());
@@ -23,6 +24,7 @@ struct DropResult {
     folders: usize,
     failed: usize,
     pdf_keys: Vec<String>,
+    added_keys: Vec<String>,
 }
 
 fn import_files(
@@ -65,7 +67,13 @@ fn import_files(
         request.path = Some(path);
         match add_file_with(&db, &NativeFs, &request, None, &env) {
             Ok(item) => {
+                if let Some(key) = item.data.get("key").and_then(Value::as_str) {
+                    fulltext_index::index_attachment(&db, db_path, key);
+                }
                 result.added += 1;
+                if let Some(key) = item.data.get("key").and_then(Value::as_str) {
+                    result.added_keys.push(key.to_owned());
+                }
                 if item.data.get("contentType").and_then(Value::as_str) == Some("application/pdf")
                     && let Some(key) = item.data.get("key").and_then(Value::as_str)
                 {
@@ -128,6 +136,9 @@ impl AppState {
                     state.reload_all_sync();
                 }
                 state.toast(title, description, kind, cx);
+                if !result.added_keys.is_empty() {
+                    state.auto_organize_new_attachments(result.added_keys, cx);
+                }
                 if !result.pdf_keys.is_empty() {
                     state.retrieve_metadata_for_pdfs(result.pdf_keys, cx);
                 }

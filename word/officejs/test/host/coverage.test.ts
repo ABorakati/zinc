@@ -5,7 +5,7 @@
 //  - citations in footnotes and endnotes, with and without tracking, and moved between body and notes
 //  - fields written by real Zotero (`\* MERGEFORMAT`, `CSL_BIBLIOGRAPHY`, unwrapped) read, wrapped and rewritten
 import { describe, expect, test } from "bun:test";
-import { buildBiblCode, buildItemCode, type CitationData } from "../../../../core/src/cite/docfields";
+import { buildBiblCode, buildItemCode, type CitationData } from "../../../shared/src/cite/docfields";
 import type { HostContext } from "../../src/contracts";
 import { createDocMethods } from "../../src/host";
 import { FakeWordEnv, bodyPlainText, fieldPlainText } from "./fake-word";

@@ -1,13 +1,13 @@
 use gpui::{
-    Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, point, px,
+    div, point, px, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 use zn_ui_state::{
     ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ServiceStatus, SyncState,
     ViewMode,
 };
-use zn_ui_theme::{ThemeMode, ThemeTokens, WhenExt, hot_call, icon, icon_button, with_alpha};
+use zn_ui_theme::{hot_call, icon, icon_button, with_alpha, ThemeMode, ThemeTokens, WhenExt};
 
 pub struct TopBarView {
     state: Entity<AppState>,
@@ -19,7 +19,11 @@ impl TopBarView {
         Self { state }
     }
 
-    fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_inner(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
 
         let (
@@ -30,6 +34,7 @@ impl TopBarView {
             left_open,
             right_open,
             sync_status,
+            sync_progress,
             service_status,
         ) = {
             let st = self.state.read(cx);
@@ -41,6 +46,7 @@ impl TopBarView {
                 st.left_open,
                 st.right_open,
                 st.sync_status.clone(),
+                st.web_sync.progress().map(|progress| progress.label.clone()),
                 st.service_status.clone(),
             )
         };
@@ -101,13 +107,7 @@ impl TopBarView {
                         ),
                 )
                 // Tab strip
-                .child(self.render_tab_strip(
-                    &active_tab,
-                    &reader_tabs,
-                    settings_open,
-                    &theme,
-                    cx,
-                ))
+                .child(self.render_tab_strip(&active_tab, &reader_tabs, settings_open, &theme, cx))
                 // Flexible spacer
                 .child(div().flex_1())
                 // Right controls
@@ -116,6 +116,7 @@ impl TopBarView {
                     right_open,
                     active_tab == ActiveTab::Settings,
                     &sync_status,
+                    sync_progress.as_deref(),
                     &service_status,
                     &theme,
                     cx,
@@ -437,9 +438,9 @@ impl TopBarView {
                         MenuAction::OpenPluginManager,
                     ),
                     menu_action(
-                        "New Saved Search…",
+                        "Advanced Search…",
                         Some("search"),
-                        None,
+                        Some("Ctrl+Shift+F"),
                         false,
                         false,
                         false,
@@ -857,6 +858,7 @@ impl TopBarView {
         right_open: bool,
         settings_active: bool,
         sync_status: &SyncState,
+        sync_progress: Option<&str>,
         service_status: &ServiceStatus,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -889,7 +891,7 @@ impl TopBarView {
                 theme.primary_deep,
                 theme.primary_tint,
                 theme.primary_line,
-                "Syncing…".into(),
+                sync_progress.unwrap_or("Syncing…").into(),
             ),
             SyncState::Synced(msg) => (
                 "circle-check",

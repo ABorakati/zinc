@@ -6,9 +6,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use zn_core::additems::api::{handle_add_items_api, AddFileEnv};
+use zn_ops::import::{import_text_into_library, ImportDuplicatePolicy, ImportTextRequest};
 use zn_core::additems::duplicate::duplicate_item_with_fs;
 use zn_core::bbt::export_bibtex::{BbtExportItem, BibOptions};
 use zn_core::bbt::formula::{
@@ -47,21 +48,12 @@ use zn_core::files::storage::{
 };
 use zn_core::fulltext::api::{handle_fulltext_api, FulltextApiCtx};
 use zn_core::fulltext::service::FulltextService;
-use zn_core::io::bibtex::parse_bibtex_json;
-use zn_core::io::csljson::parse_csl_json;
-use zn_core::io::detect::detect_format;
-use zn_core::io::endnote::parse_endnote_xml_json;
 use zn_core::io::export::export_items_json;
-use zn_core::io::mods::parse_mods_json;
-use zn_core::io::pubmed::parse_nbib_json;
-use zn_core::io::rdf::parse_zotero_rdf_json;
-use zn_core::io::ris::parse_ris_json;
 use zn_core::maintenance::{
     automatic_tags, delete_automatic_tags, delete_tags, erase_items, now_ms, rename_files,
     rename_tag, trash_counts, trashed_keys, with_descendants,
 };
 use zn_core::references::api::{handle_references_api, ReferencesHooks};
-use zn_core::references::ids::normalize_doi;
 use zn_core::references::sources::{NetOptions, ResolveOptions};
 use zn_core::schema::get_schema;
 use zn_core::search::fts::{index_item, search_items, SearchOpts};
@@ -1061,10 +1053,22 @@ fn build_list_options(db: &dyn SqlBackend, req: &ApiRequest, include_limits: boo
     })
 }
 
+/// Library API routes over a library, answering with the network switched off (the browser host).
 fn dispatch_api_inner(
     db: &RusqliteBackend,
     req: &ApiRequest,
     on_extract: Option<&mut dyn FnMut(&RusqliteBackend, &str)>,
+) -> CoreResult<Option<ApiResponse>> {
+    dispatch_api_with_http(db, req, on_extract, &DisabledHttpBackend)
+}
+
+/// Library API routes (`/api/items`, `/api/collections`, `/api/searches`, `/api/maintenance/*`, `/api/add/*`,
+/// `/api/io/*`, ...) with the caller's outbound HTTP. `Ok(None)` for paths this does not serve.
+pub fn dispatch_api_with_http(
+    db: &RusqliteBackend,
+    req: &ApiRequest,
+    on_extract: Option<&mut dyn FnMut(&RusqliteBackend, &str)>,
+    http: &dyn zn_core::traits::HttpBackend,
 ) -> CoreResult<Option<ApiResponse>> {
     let path = req.path.as_str();
     let method = req.method.as_str();
@@ -1091,7 +1095,7 @@ fn dispatch_api_inner(
             let _ = &mut hook_wrapper;
             handle_add_items_api(
                 db,
-                &DisabledHttpBackend,
+                http,
                 &NativeFs,
                 req,
                 &env,
@@ -1120,7 +1124,7 @@ fn dispatch_api_inner(
         let _ = &mut opts;
         return Ok(handle_references_api(
             db,
-            &DisabledHttpBackend,
+            http,
             Some(&NativeFs),
             req,
             &opts,
@@ -1138,7 +1142,7 @@ fn dispatch_api_inner(
         let ctx = FulltextApiCtx {
             db,
             fs: &NativeFs,
-            http: None,
+            http: Some(http),
             clock: &clock,
             bridge: None,
             open_external: None,
@@ -1794,23 +1798,6 @@ fn handle_searches(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<A
     Ok(None)
 }
 
-#[derive(Debug, Deserialize)]
-struct ParsedIoOut {
-    #[serde(default)]
-    items: Vec<ParsedIoItem>,
-    #[serde(default)]
-    errors: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ParsedIoItem {
-    data: Map<String, Value>,
-    #[serde(default)]
-    notes: Vec<String>,
-    #[serde(default)]
-    collections: Vec<Vec<String>>,
-}
-
 fn handle_io(
     db: &dyn SqlBackend,
     db_file: Option<&str>,
@@ -1833,213 +1820,47 @@ fn handle_io(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CoreError::http(400, "text is required"))?;
-            let req_fmt = match b.get("format") {
+            let format = match b.get("format") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(s)) if s.is_empty() || s == "auto" => None,
-                Some(Value::String(s)) => Some(s.as_str()),
+                Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return Err(CoreError::http(400, "format must be a string")),
             };
-            let format = match req_fmt {
-                None => detect_format(text).ok_or_else(|| {
-                    CoreError::http(
-                        400,
-                        "could not recognise the format; expected BibTeX, RIS, CSL JSON, PubMed (.nbib), EndNote XML, Zotero RDF or MODS",
-                    )
-                })?,
-                Some(
-                    f @ ("bibtex" | "ris" | "csljson" | "pubmed-nbib" | "endnote-xml" | "rdf"
-                    | "mods"),
-                ) => f,
-                Some(other) => return Err(CoreError::http(400, format!("unknown format: {other}"))),
-            };
-
-            let mut collection_key = match b.get("collectionKey") {
+            let collection_key = match b.get("collectionKey") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if s.is_empty() => None,
-                Some(Value::String(s)) => {
-                    if !zn_core::db::collections::collection_exists(db, s)? {
-                        return Err(CoreError::http(404, "collection not found"));
-                    }
-                    Some(s.clone())
-                }
+                Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return Err(CoreError::http(400, "collectionKey must be a string")),
             };
-
-            let parsed_json = match format {
-                "bibtex" => parse_bibtex_json(text),
-                "ris" => parse_ris_json(text),
-                "csljson" => parse_csl_json(text),
-                "pubmed-nbib" => parse_nbib_json(text),
-                "endnote-xml" => parse_endnote_xml_json(text),
-                "rdf" => parse_zotero_rdf_json(text),
-                "mods" => parse_mods_json(text),
-                _ => unreachable!(),
+            let duplicate_policy = match b.get("duplicates") {
+                None | Some(Value::Null) => ImportDuplicatePolicy::Skip,
+                Some(Value::String(s)) if s == "skip" => ImportDuplicatePolicy::Skip,
+                Some(Value::String(s)) if s == "import" => ImportDuplicatePolicy::Import,
+                Some(_) => {
+                    return Err(CoreError::http(400, "duplicates must be \"skip\" or \"import\""))
+                }
             };
-            let parsed: ParsedIoOut = serde_json::from_str(&parsed_json).unwrap_or(ParsedIoOut {
-                items: Vec::new(),
-                errors: Vec::new(),
-            });
-
-            let auto_tag = b.get("autoTag").and_then(Value::as_bool) != Some(false);
-            let want_new_collection = collection_key.is_none()
-                && !matches!(b.get("collectionName"), Some(Value::Null));
-            let today = zn_core::maintenance::format_iso_utc(now_ms());
-            let default_coll_name = format!("Imported {}", &today[..10]);
-            let coll_name = match b.get("collectionName") {
-                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
-                _ => default_coll_name,
+            // A missing or empty `collectionName` gives the dated default collection, a name
+            // creates that collection, and `null` files the items without a collection.
+            let collection_name = match b.get("collectionName") {
+                Some(Value::Null) => Some(String::new()),
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                _ => None,
             };
 
-            let existing_rows = db.query_rows(
-                "SELECT json_extract(data, '$.DOI') AS doi FROM items WHERE deleted = 0 AND parent_key IS NULL AND json_extract(data, '$.DOI') <> ''",
-                &[],
-            )?;
-            let mut seen_dois: HashSet<String> = existing_rows
-                .into_iter()
-                .filter_map(|r| r.get_str("doi").and_then(normalize_doi))
-                .collect();
-
-            let mut item_keys = Vec::new();
-            let mut created = 0usize;
-            let mut skipped = 0usize;
-            let mut collections_created = 0usize;
-            let mut errors = parsed.errors;
-            let mut reported_key = collection_key.clone();
-            let root_collection = collection_key.clone();
-            let mut path_keys: HashMap<String, String> = HashMap::new();
-
-            for mut it in parsed.items {
-                if !auto_tag {
-                    it.data.remove("tags");
-                }
-                let doi = it
-                    .data
-                    .get("DOI")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_doi)
-                    .unwrap_or_default();
-                if !doi.is_empty() && seen_dois.contains(&doi) {
-                    skipped += 1;
-                    continue;
-                }
-
-                let mut keys = Vec::new();
-                for segs in &it.collections {
-                    let mut parent = root_collection.clone();
-                    for raw in segs {
-                        let name = raw.trim();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let cache_key = format!("{}\0{}", parent.as_deref().unwrap_or(""), name);
-                        if let Some(known) = path_keys.get(&cache_key) {
-                            parent = Some(known.clone());
-                            continue;
-                        }
-                        let existing = match parent.as_deref() {
-                            Some(pk) => db.query_rows(
-                                "SELECT key FROM collections WHERE name = ? AND parent_key = ?",
-                                &[SqlValue::Text(name.to_owned()), SqlValue::Text(pk.to_owned())],
-                            )?,
-                            None => db.query_rows(
-                                "SELECT key FROM collections WHERE name = ? AND parent_key IS NULL",
-                                &[SqlValue::Text(name.to_owned())],
-                            )?,
-                        };
-                        let next_key = if let Some(k) = existing.first().and_then(|r| r.get_str("key")) {
-                            k.to_owned()
-                        } else {
-                            let c = create_collection(
-                                db,
-                                name,
-                                parent.as_deref(),
-                                None,
-                                CreateCollectionOptions::default(),
-                            )?;
-                            collections_created += 1;
-                            c.key
-                        };
-                        path_keys.insert(cache_key, next_key.clone());
-                        parent = Some(next_key);
-                    }
-                    if let Some(k) = parent {
-                        if reported_key.is_none() {
-                            reported_key = Some(k.clone());
-                        }
-                        keys.push(k);
-                    }
-                }
-
-                if keys.is_empty() && collection_key.is_none() && want_new_collection {
-                    let c = create_collection(
-                        db,
-                        &coll_name,
-                        None,
-                        None,
-                        CreateCollectionOptions::default(),
-                    )?;
-                    collections_created += 1;
-                    collection_key = Some(c.key.clone());
-                    if reported_key.is_none() {
-                        reported_key = Some(c.key.clone());
-                    }
-                    keys.push(c.key);
-                } else if keys.is_empty()
-                    && let Some(ref ck) = collection_key
-                {
-                    keys.push(ck.clone());
-                }
-
-                let unique_keys: Vec<Value> = {
-                    let mut seen_k = HashSet::new();
-                    keys.into_iter()
-                        .filter(|k| seen_k.insert(k.clone()))
-                        .map(Value::String)
-                        .collect()
-                };
-                it.data.insert("collections".into(), Value::Array(unique_keys));
-
-                match create_item(db, &it.data, None, CreateItemOptions::default()) {
-                    Ok(detail) => {
-                        let pk = detail
-                            .data
-                            .get("key")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        for html in &it.notes {
-                            let mut note_data = Map::new();
-                            note_data.insert("itemType".into(), Value::String("note".into()));
-                            note_data.insert("note".into(), Value::String(html.clone()));
-                            note_data.insert("parentItem".into(), Value::String(pk.clone()));
-                            let _ = create_item(db, &note_data, None, CreateItemOptions::default());
-                        }
-                        index_item(db, &pk)?;
-                        if !doi.is_empty() {
-                            seen_dois.insert(doi);
-                        }
-                        item_keys.push(pk);
-                        created += 1;
-                    }
-                    Err(e) => {
-                        errors.push(e.to_string());
-                    }
-                }
-            }
-
-            json_ok(
-                200,
-                &json!({
-                    "created": created,
-                    "skipped": skipped,
-                    "errors": errors,
-                    "collectionKey": reported_key,
-                    "format": format,
-                    "itemKeys": item_keys,
-                    "collections": collections_created,
-                    "attachments": 0,
-                }),
-            )
+            // The request comes from a browser page: no `base_path`, so attachment files are
+            // never read from disk and only link attachments are created.
+            let request = ImportTextRequest {
+                text: text.to_owned(),
+                format,
+                base_path: None,
+                collection_key,
+                collection_name,
+                auto_tag: b.get("autoTag").and_then(Value::as_bool) != Some(false),
+                auto_attach_pdfs: false,
+                duplicate_policy,
+            };
+            let result = import_text_into_library(db, request)?;
+            json_ok(200, &result)
         }
         "export" => {
             let format = b
@@ -2081,7 +1902,7 @@ fn handle_io(
             };
 
             let keys = select_export_keys(db, req_keys.as_deref(), collection_key, library)?;
-            let gathered = gather_export_items(db, &keys, include_notes)?;
+            let mut gathered = gather_export_items(db, &keys, include_notes)?;
 
             let text = if let Some(bbt_fmt) = BbtExportFormat::from_str_name(format) {
                 let bbt_items: Vec<BbtExportItem> = gathered
@@ -2111,8 +1932,22 @@ fn handle_io(
                     },
                 )?
             } else {
+                let mut opts = json!({ "includeNotes": include_notes });
+                if format == "rdf" {
+                    // Zotero RDF carries the links of an item and, for a whole library or
+                    // collection export, the collection tree (not for a hand-picked selection)
+                    io_export::link_attachments(&mut gathered);
+                    if req_keys.as_ref().is_none_or(Vec::is_empty) {
+                        opts["collections"] = Value::Array(io_export::rdf_collections(
+                            db,
+                            collection_key,
+                            &keys,
+                            library,
+                        )?);
+                    }
+                }
                 let items_json = serde_json::to_string(&gathered)?;
-                let opts_json = serde_json::to_string(&json!({ "includeNotes": include_notes }))?;
+                let opts_json = serde_json::to_string(&opts)?;
                 export_items_json(format, &items_json, Some(&opts_json))?
             };
 
@@ -2223,13 +2058,35 @@ fn gather_export_items(
     let mut tags_by_item: HashMap<String, Vec<(String, i64)>> = HashMap::new();
     for r in db.query_rows(
         "SELECT item_key, tag, type FROM item_tags WHERE item_key IN (SELECT value FROM json_each(?)) ORDER BY item_key, tag COLLATE NOCASE",
-        &[SqlValue::Text(keys_json)],
+        &[SqlValue::Text(keys_json.clone())],
     )? {
         if let (Some(ik), Some(t)) = (r.get_str("item_key"), r.get_str("tag")) {
             tags_by_item
                 .entry(ik.to_owned())
                 .or_default()
                 .push((t.to_owned(), r.get_i64("type").unwrap_or(0)));
+        }
+    }
+
+    // the files (stored paths) and the links (linked URLs) of every item's attachments; trashed ones are left out
+    let mut attachments_by_item: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for r in db.query_rows(
+        "SELECT i.parent_key AS parent_key, a.link_mode, a.path, a.url FROM attachments a JOIN items i ON i.key = a.item_key
+         WHERE i.parent_key IN (SELECT value FROM json_each(?)) AND i.deleted = 0 ORDER BY i.parent_key, i.date_added, i.key",
+        &[SqlValue::Text(keys_json)],
+    )? {
+        let Some(parent) = r.get_str("parent_key") else {
+            continue;
+        };
+        let entry = attachments_by_item.entry(parent.to_owned()).or_default();
+        if r.get_str("link_mode") == Some("linked_url") {
+            if let Some(url) = r.get_str("url").filter(|u| !u.is_empty()) {
+                entry.1.push(url.to_owned());
+            }
+        } else if let Some(path) = r.get_str("path").filter(|p| !p.is_empty()) {
+            let shown = zn_core::files::storage::resolve_stored_path_with_base(Some(path), None)
+                .unwrap_or_else(|| path.to_owned());
+            entry.0.push(shown);
         }
     }
 
@@ -2270,14 +2127,15 @@ fn gather_export_items(
                 }
             }
         }
+        let (files, links) = attachments_by_item.remove(key).unwrap_or_default();
         out.push(json!({
             "data": data,
             "tags": tags,
             "autoTags": auto_tags,
             "notes": notes,
             "noteHtml": note_html,
-            "files": [],
-            "links": [],
+            "files": files,
+            "links": links,
         }));
     }
     Ok(out)
@@ -2620,14 +2478,17 @@ fn handle_bbt(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<ApiRes
                         })
                 })
                 .collect();
+            if picks.is_empty() {
+                return Err(CoreError::http(404, "none of these items has a citation key"));
+            }
             let mut params = BTreeMap::new();
+            // Quick Copy: pandoc is the bracketed form [@key]; the plain form is the "textcite" format (@key).
+            if format == "pandoc" {
+                params.insert("brackets".to_owned(), "1".to_owned());
+            }
             params.insert("format".to_owned(), format);
             params.insert("command".to_owned(), command);
-            let text = if picks.is_empty() {
-                String::new()
-            } else {
-                format_picks(&picks, &params)?
-            };
+            let text = format_picks(&picks, &params)?;
             json_ok(200, &json!({ "text": text }))
         }
         _ => Ok(None),
@@ -2647,6 +2508,17 @@ fn sample_bbt_item() -> Value {
         "publicationTitle": "Journal of Imaging"
     })
 }
+
+#[path = "io_export.rs"]
+mod io_export;
+
+#[cfg(test)]
+#[path = "io_tests.rs"]
+mod io_tests;
+
+#[cfg(test)]
+#[path = "api_bbt_tests.rs"]
+mod api_bbt_tests;
 
 #[cfg(test)]
 mod tests {

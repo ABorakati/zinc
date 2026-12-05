@@ -72,13 +72,13 @@ fails throws an object with `.payload` (the `error` variant). Types: `bun plugin
 ## Build
 
 ```bash
-bun plugin-host/scripts/build-plugin.ts <plugin dir> [--out <dir>]        # Rust: cargo --target wasm32-wasip2
+bun tools/plugin-kit/scripts/build-plugin.ts <plugin dir> [--out <dir>]   # Rust: cargo --target wasm32-wasip2
 bun plugin-api/sdk/js/scripts/build.ts  <plugin dir> [--out <dir>]        # JS: bundle the SDK in, componentize-qjs
 ```
 
 Output (default `<dir>/dist`): `manifest.json` (with the sha256 added), `plugin.wasm`. Rust needs the
-`wasm32-wasip2` target and a recent toolchain. JS needs `plugin-host/node_modules`. Running a plugin needs the `zhw` binary
-(`cd plugin-host-wasmtime && cargo build --release`).
+`wasm32-wasip2` target and a recent toolchain. JS needs `bun install` once in `tools/plugin-kit` (componentize-qjs). Running a plugin
+for tests needs the runner, a `zn-wasm-runtime` example (`cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run`).
 
 ## Manifest and permissions
 

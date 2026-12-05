@@ -4,6 +4,6 @@ pub mod frames;
 pub mod host;
 pub mod import_browser;
 pub mod reveal;
-pub mod sessions;
+pub use zn_core::connector::sessions;
 pub mod store;
 pub mod translators;

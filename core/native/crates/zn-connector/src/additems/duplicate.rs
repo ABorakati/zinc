@@ -230,6 +230,63 @@ pub fn duplicate_item(
     duplicate_item_with_fs(db, &fs, key, &env)
 }
 
+/// Duplicate with no file access, as in the browser edition: regular items, notes and linked web pages copy as
+/// usual; an attachment that has a file is refused with a plain message.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn duplicate_item_without_files(db: &dyn SqlBackend, key: &str) -> CoreResult<ItemDetail> {
+    struct NoFs;
+
+    fn no_files() -> CoreError {
+        CoreError::http(400, "Files cannot be copied in the browser version")
+    }
+
+    impl FsBackend for NoFs {
+        fn read_bytes(&self, _path: &str) -> CoreResult<Vec<u8>> {
+            Err(no_files())
+        }
+        fn write_bytes(&self, _path: &str, _data: &[u8]) -> CoreResult<()> {
+            Err(no_files())
+        }
+        fn exists(&self, _path: &str) -> bool {
+            false
+        }
+        fn remove_file(&self, _path: &str) -> CoreResult<()> {
+            Err(no_files())
+        }
+        fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Err(no_files())
+        }
+        fn read_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Err(no_files())
+        }
+        fn file_size(&self, _path: &str) -> CoreResult<u64> {
+            Err(no_files())
+        }
+    }
+
+    let has_file = db
+        .query_rows(
+            "SELECT link_mode FROM attachments WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )?
+        .first()
+        .and_then(|row| row.get_str("link_mode").map(str::to_owned))
+        .is_some_and(|mode| mode != "linked_url");
+    if has_file {
+        return Err(no_files());
+    }
+    duplicate_item_with_fs(db, &NoFs, key, &AddFileEnv::default())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn duplicate_item(
+    db: &dyn SqlBackend,
+    _db_file: Option<&str>,
+    key: &str,
+) -> CoreResult<ItemDetail> {
+    duplicate_item_without_files(db, key)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -386,5 +443,73 @@ mod tests {
             duplicate_item_with_fs(&db, &fs, "ZZZZZZZZ", &env),
             Err(CoreError::Http { status: 404, .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_without_file_access_copies_items_and_links_but_refuses_files() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let make = |value: Value| {
+            create_item(
+                &db,
+                value.as_object().unwrap(),
+                None,
+                CreateItemOptions::default(),
+            )
+            .unwrap()
+            .data["key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let article = make(json!({
+            "itemType": "journalArticle",
+            "title": "A paper",
+            "tags": [{ "tag": "liver" }]
+        }));
+        let note = make(json!({ "itemType": "note", "note": "<p>thought</p>" }));
+        let link = add_link(
+            &db,
+            &AddLinkRequest {
+                url: Some("https://example.org/page".into()),
+                title: Some("Saved page".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let link_key = link.data["key"].as_str().unwrap().to_owned();
+
+        let copy = duplicate_item_without_files(&db, &article).unwrap();
+        assert_ne!(copy.data["key"], json!(article));
+        assert_eq!(copy.data["title"], "A paper");
+        assert_eq!(copy.tags.len(), 1);
+        let note_copy = duplicate_item_without_files(&db, &note).unwrap();
+        assert_eq!(note_copy.data["note"], "<p>thought</p>");
+        let link_copy = duplicate_item_without_files(&db, &link_key).unwrap();
+        assert_eq!(link_copy.data["url"], "https://example.org/page");
+        assert_ne!(link_copy.data["key"], link.data["key"]);
+
+        // An attachment with a stored file cannot be copied without file access: nothing is created.
+        let file = make(json!({
+            "itemType": "attachment", "linkMode": "imported_file", "title": "paper.pdf",
+            "contentType": "application/pdf", "filename": "paper.pdf"
+        }));
+        db.execute(
+            "INSERT OR REPLACE INTO attachments(item_key, link_mode, content_type, path, url)
+             VALUES(?, 'imported_file', 'application/pdf', 'paper.pdf', NULL)",
+            &[SqlValue::Text(file.clone())],
+        )
+        .unwrap();
+        let before = db
+            .query_rows("SELECT COUNT(*) AS n FROM items", &[])
+            .unwrap()[0]
+            .get_i64("n");
+        let err = duplicate_item_without_files(&db, &file).unwrap_err();
+        assert!(err.to_string().contains("Files cannot be copied"), "{err}");
+        let after = db
+            .query_rows("SELECT COUNT(*) AS n FROM items", &[])
+            .unwrap()[0]
+            .get_i64("n");
+        assert_eq!(before, after);
     }
 }

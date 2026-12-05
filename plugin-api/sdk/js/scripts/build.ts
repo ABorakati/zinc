@@ -3,17 +3,17 @@
 //
 // Builds a JS (QuickJS) plugin: bundles the entry (default <dir>/src/main.js, then src/index.js|ts, plugin.js) and everything it
 // imports from the SDK into one ES module (componentize-qjs resolves only what is under the entry's folder, so the SDK has to be
-// inlined; the `zinc:plugin/*` imports stay as they are), then hands it to plugin-host/scripts/build-plugin.ts, which runs
+// inlined; the `zinc:plugin/*` imports stay as they are), then hands it to tools/plugin-kit/scripts/build-plugin.ts, which runs
 // componentize-qjs and writes <out>/{manifest.json,plugin.wasm}. Default <out>: <dir>/dist.
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { buildPlugin } from "../../../../plugin-host/scripts/build-plugin";
+import { buildPlugin } from "../../../../tools/plugin-kit/scripts/build-plugin";
 
 const sdk = resolve(import.meta.dir, "..");
 
 export async function buildJsPlugin(o: { dir: string; out?: string; entry?: string; log?: (l: string) => void }) {
 	const dir = resolve(o.dir);
-	const log = o.log ?? (() => {});
+	const log = o.log ?? (() => { });
 	if (!(await Bun.file(join(sdk, "src", "generated", "exports.ts")).exists())) {
 		log("generating SDK types");
 		const p = Bun.spawn(["bun", join(sdk, "scripts", "gen-types.ts")], { stdout: "pipe", stderr: "pipe" });

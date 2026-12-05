@@ -12,11 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePrefsXml } from "../src/fields";
 import { LoHarnessHost, loAvailable } from "./lo-harness-host";
+import { buildTestLibrary } from "./test-library";
 
 const ENABLED = process.env.ZN_LO_E2E === "1";
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const PANE_EXE = process.env.ZN_LO_PANE ?? join(ROOT, "libreoffice", "dist", "pane", "ZincLibreOfficePane.exe");
-const FIX = join(ROOT, "core", "test", "cite", "fixtures");
+const FIX = join(ROOT, "word", "shared", "fixtures", "cite");
 const d = ENABLED ? describe : describe.skip;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -26,7 +27,7 @@ class Pane {
 	/** every doc.* request the page sent, in order */
 	readonly docCalls: string[] = [];
 
-	constructor(private lo: LoHarnessHost) {}
+	constructor(private lo: LoHarnessHost) { }
 
 	start(args: string[]) {
 		this.proc = Bun.spawn([PANE_EXE, ...args], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
@@ -112,7 +113,7 @@ class Pane {
 	async stop() {
 		try {
 			this.send({ pane: "quit" });
-		} catch {}
+		} catch { }
 		const code = await Promise.race([this.proc.exited, sleep(8000).then(() => -1)]);
 		if (code === -1) this.proc.kill();
 	}
@@ -132,24 +133,18 @@ d("the sidebar page in the LibreOffice pane, driving a headless LibreOffice", ()
 			env: { ...process.env, ZN_WORD_DIST: tmp },
 		});
 		if (b.exitCode !== 0) throw new Error("sidebar build failed: " + b.stderr.toString());
-		// a synthetic library, made by core's own code (as word-track.test.ts does)
-		const CORE = join(ROOT, "core");
-		const { openDb } = await import(join(CORE, "src", "db.ts"));
-		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
-		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
+		// a synthetic library, made by Zinc's own code (zinc-test-library, see test-library.ts)
 		const dbPath = join(tmp, "lib.sqlite");
-		const db = openDb(dbPath);
-		for (let i = 1; i <= 6; i++)
-			insertItem(db, {
-				key: "LOIT" + String(i).padStart(4, "0"),
+		buildTestLibrary(dbPath, {
+			items: Array.from({ length: 6 }, (_, k) => ({
+				key: "LOIT" + String(k + 1).padStart(4, "0"),
 				itemType: "journalArticle",
-				title: `Liver transplantation outcomes study number ${i}`,
-				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + i }],
-				date: String(2000 + i),
+				title: `Liver transplantation outcomes study number ${k + 1}`,
+				creators: [{ creatorType: "author", firstName: "Ann", lastName: "Author" + (k + 1) }],
+				date: String(2001 + k),
 				publicationTitle: "Journal of Hepatology",
-			});
-		rebuildSearchIndex(db);
-		db.close();
+			})),
+		});
 		const cache = join(tmp, "cache");
 		mkdirSync(join(cache, "styles"), { recursive: true });
 		mkdirSync(join(cache, "locales"), { recursive: true });
@@ -216,7 +211,7 @@ d("the sidebar page in the LibreOffice pane, driving a headless LibreOffice", ()
 
 async function waitFields(lo: LoHarnessHost, ok: (f: any[]) => boolean, ms = 20000): Promise<any[]> {
 	const end = Date.now() + ms;
-	for (;;) {
+	for (; ;) {
 		const f = await lo.raw<any[]>("doc.fields");
 		if (ok(f)) return f;
 		if (Date.now() > end) throw new Error("document fields stayed " + JSON.stringify(f));

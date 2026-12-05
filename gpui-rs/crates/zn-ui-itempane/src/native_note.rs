@@ -1,4 +1,4 @@
-//! Built-in rich note editor wiring (experimental setting "Edit notes natively").
+//! Built-in rich note editor wiring (the default note editor).
 //!
 //! When the setting is on and a note is opened for editing, `ItemPaneView` shows a
 //! `RichTextEditor` plus the formatting toolbar instead of the Markdown source input. The note's
@@ -16,6 +16,14 @@
 //! - a note that changed elsewhere (sync, a plugin) since it was opened: the edits are saved as a
 //!   separate note next to it, so both versions are kept.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{AppContext, AsyncApp, Context, Entity, Focusable, Subscription, WeakEntity, Window};
@@ -24,11 +32,13 @@ use std::collections::HashMap;
 
 use zn_richtext::html::{NoteMeta, citation_label, parse_note, serialize_note};
 use zn_richtext::model::{Block, BlockKind, Document, InlineKind};
-use zn_ui_richtext::{RichTextEditor, RichTextEvent};
+use zn_ui_richtext::{ImageResolver, RichTextEditor, RichTextEvent};
 use zn_ui_state::ToastKind;
 use zn_ui_theme::TextInputEvent;
 
 use crate::ItemPaneView;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sections::resolve_attachment_path_and_url;
 use crate::note_toolbar::{NotePanel, cited_item_key, normalize_link_target};
 use crate::util::open_external_url;
 
@@ -202,12 +212,14 @@ impl ItemPaneView {
         match parsed {
             Ok((doc, meta)) => {
                 let labels = citation_labels(&doc, &meta);
+                let image_resolver = self.attachment_image_resolver(&doc, cx);
                 let newer = meta.is_newer_than_editor();
                 let read_only = !editing || newer;
                 let editor = cx.new(|cx| {
                     let mut ed = RichTextEditor::new(doc, window, cx);
                     ed.set_placeholder(if read_only { "This note is empty." } else { "Start writing…" }, cx);
                     ed.set_citation_labels(labels, cx);
+                    ed.set_image_resolver(image_resolver, cx);
                     ed.set_read_only(read_only, cx);
                     ed
                 });
@@ -251,6 +263,26 @@ impl ItemPaneView {
                 }
             }
         }
+    }
+
+    /// Supplies the files of the attachment-backed images in `doc`. Only the attachment keys the
+    /// note names are looked up. The files are read when an image is first painted.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attachment_image_resolver(&self, doc: &Document, cx: &Context<Self>) -> Option<ImageResolver> {
+        let files: HashMap<String, PathBuf> = image_attachment_keys(doc)
+            .into_iter()
+            .filter_map(|key| {
+                let (path, _url) = resolve_attachment_path_and_url(self, &key, cx);
+                path.filter(|p| !p.is_empty()).map(|p| (key, PathBuf::from(p)))
+            })
+            .collect();
+        (!files.is_empty()).then(|| files_resolver(files, MAX_NOTE_IMAGE_BYTES))
+    }
+
+    /// The browser has no local files, so attachment-backed images stay unresolved.
+    #[cfg(target_arch = "wasm32")]
+    fn attachment_image_resolver(&self, _doc: &Document, _cx: &Context<Self>) -> Option<ImageResolver> {
+        None
     }
 
     /// Save pending edits, then release the editor.
@@ -547,6 +579,55 @@ pub(crate) fn citation_labels(doc: &Document, meta: &NoteMeta) -> HashMap<String
     out
 }
 
+/// Largest attachment file the editor loads as a note image.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NOTE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Attachment keys of the images that need a file: those with an `attachmentKey` and no `data:`
+/// source (a `data:` source is shown as is). Table cells included, each key once.
+#[cfg(not(target_arch = "wasm32"))]
+fn image_attachment_keys(doc: &Document) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    doc.for_each_block(|b| {
+        for (_, marks) in b.text.spans() {
+            let Some(InlineKind::Image(attrs)) = &marks.inline else {
+                continue;
+            };
+            if attrs.get("src").and_then(Value::as_str).is_some_and(|s| s.starts_with("data:")) {
+                continue;
+            }
+            if let Some(key) = attrs.get("attachmentKey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                if seen.insert(key.to_owned()) {
+                    keys.push(key.to_owned());
+                }
+            }
+        }
+    });
+    keys
+}
+
+/// An image resolver over known attachment files: a key without a file, an unreadable file and
+/// one larger than `cap` bytes all resolve to nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn files_resolver(files: HashMap<String, PathBuf>, cap: u64) -> ImageResolver {
+    Rc::new(move |key| read_capped(files.get(key)?, cap))
+}
+
+/// The whole file, or `None` when it is not a regular file, cannot be read or exceeds `cap` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap catches a file that grew after the size check.
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +646,43 @@ mod tests {
     fn empty_note_parses() {
         let (doc, meta) = parse_note("").expect("parse empty");
         assert_eq!(serialize_note(&doc, &meta), "");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn image_keys_skip_data_sources_and_repeats() {
+        let html = "<div data-schema-version=\"10\">\
+            <p><img data-attachment-key=\"AAAA1111\" alt=\"a\"> \
+            <img data-attachment-key=\"AAAA1111\" alt=\"again\"></p>\
+            <p><img data-attachment-key=\"BBBB2222\" src=\"data:image/png;base64,iVBORwEC\"></p>\
+            <p><img alt=\"no key\" src=\"https://example.org/x.png\"></p>\
+            <p><img data-attachment-key=\"CCCC3333\" alt=\"c\"></p></div>";
+        let (doc, _) = parse_note(html).expect("parse");
+        assert_eq!(image_attachment_keys(&doc), ["AAAA1111", "CCCC3333"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolver_reads_only_known_bounded_files() {
+        let dir = std::env::temp_dir().join(format!("zn-note-image-resolver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let small = dir.join("small.bin");
+        let big = dir.join("big.bin");
+        std::fs::write(&small, [1u8, 2, 3, 4]).expect("write small");
+        std::fs::write(&big, [0u8; 9]).expect("write big");
+
+        let files = HashMap::from([
+            ("SMALL".to_owned(), small),
+            ("BIG".to_owned(), big),
+            ("GONE".to_owned(), dir.join("missing.bin")),
+            ("DIR".to_owned(), dir.clone()),
+        ]);
+        let resolve = files_resolver(files, 8);
+        assert_eq!(resolve("SMALL"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(resolve("BIG"), None);
+        assert_eq!(resolve("GONE"), None);
+        assert_eq!(resolve("DIR"), None);
+        assert_eq!(resolve("UNKNOWN"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

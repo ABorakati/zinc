@@ -14,7 +14,7 @@ use zn_db::files::storage::{
     find_base_attachment_path, now_iso_utc, path_dirname, resolve_path_native,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::import::resolve_files::{build_file_index, default_search_roots, resolve_attachment_file};
+use crate::import::resolve_files::{NativeFileResolver, default_search_roots};
 use crate::import::resolve_files::{
     FileIndex, FileSpec, resolve_attachment_file_with, zotero_raw_path_filename,
 };
@@ -1259,7 +1259,7 @@ pub fn import_zotero_backends(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn snapshot_zotero_db(zotero_dir: &str, work_dir: &Path) -> CoreResult<(String, &'static str)> {
+pub(crate) fn snapshot_zotero_db(zotero_dir: &str, work_dir: &Path) -> CoreResult<(String, &'static str)> {
     let src = join_path(zotero_dir, &["zotero.sqlite"]);
     if !Path::new(&src).exists() {
         return Err(CoreError::Io(format!(
@@ -1334,6 +1334,69 @@ fn swap_into_place(building: &str, target: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// Native import into a fresh `out` database: resolves files on disk (canonical location, storage-folder rename, then a
+/// lazily built fallback index over `search_roots`, `None` = no fallback) and reads the cached full text from `storage/`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_zotero_native(
+    src: &dyn SqlBackend,
+    out: &dyn SqlBackend,
+    zotero_dir: &str,
+    base_attach: Option<&str>,
+    snapshot_method: &str,
+    fuzzy: bool,
+    search_roots: Option<Vec<String>>,
+    on_progress: Option<&dyn Fn(&ImportProgress)>,
+) -> CoreResult<ImportReport> {
+    let storage_dir = join_path(zotero_dir, &["storage"]);
+    let storage_dirs: HashSet<String> = std::fs::read_dir(&storage_dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut resolver = NativeFileResolver::new(&storage_dir, base_attach, fuzzy, search_roots);
+    let mut resolve_file = |spec: &FileSpec, raw_path: Option<&str>| -> Option<(String, &'static str)> {
+        resolver
+            .resolve(spec, raw_path, &|| {
+                if let Some(cb) = on_progress {
+                    cb(&ImportProgress {
+                        phase: "files".to_owned(),
+                        done: None,
+                        total: None,
+                        message: Some("indexing fallback file locations".to_owned()),
+                    });
+                }
+            })
+            .map(|m| (m.path, m.how.as_str()))
+    };
+    let read_ft_cache = |ft_path: &str| -> CoreResult<Option<String>> {
+        if !Path::new(ft_path).exists() {
+            return Ok(None);
+        }
+        let s = std::fs::read_to_string(ft_path).map_err(|e| CoreError::Io(e.to_string()))?;
+        Ok(Some(s))
+    };
+
+    import_zotero_backends(
+        src,
+        out,
+        &storage_dir,
+        base_attach,
+        snapshot_method,
+        fuzzy,
+        &storage_dirs,
+        &mut resolve_file,
+        &read_ft_cache,
+        &now_iso_utc(),
+        on_progress,
+    )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn import_zotero(
     opts: &ImportOptions,
@@ -1342,7 +1405,6 @@ pub fn import_zotero(
     let started = std::time::Instant::now();
     let zotero_dir = resolve_path_native(&opts.zotero_dir);
     let target = resolve_path_native(&opts.target_db_path);
-    let storage_dir = join_path(&zotero_dir, &["storage"]);
 
     if Path::new(&target).exists() && !opts.replace {
         return Err(CoreError::InvalidInput(format!(
@@ -1373,18 +1435,7 @@ pub fn import_zotero(
     let work_dir = std::env::temp_dir().join(format!("zotero-next-import-{pid}-{nanos}"));
     std::fs::create_dir_all(&work_dir).map_err(|e| CoreError::Io(e.to_string()))?;
 
-    let storage_dirs: HashSet<String> = std::fs::read_dir(&storage_dir)
-        .ok()
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let fuzzy = opts.fuzzy_match.unwrap_or(true);
-    let mut file_index: Option<FileIndex> = None;
 
     let res = (|| -> CoreResult<ImportReport> {
         if let Some(cb) = on_progress {
@@ -1399,64 +1450,21 @@ pub fn import_zotero(
         let src = zn_db::db::rusqlite_backend::RusqliteBackend::open_file(&snap_path)?;
         let out = zn_db::db::rusqlite_backend::RusqliteBackend::open_file(&building)?;
 
-        let mut resolve_file = |spec: &FileSpec, raw_path: Option<&str>| -> Option<(String, &'static str)> {
-            if let Some(m) = resolve_attachment_file(
-                spec,
-                raw_path,
-                &storage_dir,
-                base_attach.as_deref(),
-                fuzzy,
-                None,
-            ) {
-                return Some((m.path, m.how.as_str()));
-            }
-            if opts.disable_fallback_search {
-                return None;
-            }
-            if file_index.is_none() {
-                if let Some(cb) = on_progress {
-                    cb(&ImportProgress {
-                        phase: "files".to_owned(),
-                        done: None,
-                        total: None,
-                        message: Some("indexing fallback file locations".to_owned()),
-                    });
-                }
-                let roots = opts.search_roots.clone().unwrap_or_else(|| {
-                    default_search_roots(Some(&zotero_dir), base_attach.as_deref(), None)
-                });
-                file_index = Some(build_file_index(&roots, None, None));
-            }
-            resolve_attachment_file(
-                spec,
-                raw_path,
-                &storage_dir,
-                base_attach.as_deref(),
-                fuzzy,
-                file_index.as_ref(),
-            )
-            .map(|m| (m.path, m.how.as_str()))
+        let roots = if opts.disable_fallback_search {
+            None
+        } else {
+            Some(opts.search_roots.clone().unwrap_or_else(|| {
+                default_search_roots(Some(&zotero_dir), base_attach.as_deref(), None)
+            }))
         };
-
-        let read_ft_cache = |ft_path: &str| -> CoreResult<Option<String>> {
-            if !Path::new(ft_path).exists() {
-                return Ok(None);
-            }
-            let s = std::fs::read_to_string(ft_path).map_err(|e| CoreError::Io(e.to_string()))?;
-            Ok(Some(s))
-        };
-
-        let mut report = import_zotero_backends(
+        let mut report = import_zotero_native(
             &src,
             &out,
-            &storage_dir,
+            &zotero_dir,
             base_attach.as_deref(),
             snap_method,
             fuzzy,
-            &storage_dirs,
-            &mut resolve_file,
-            &read_ft_cache,
-            &now_iso_utc(),
+            roots,
             on_progress,
         )?;
         out.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
@@ -1532,15 +1540,15 @@ pub fn import_zotero_with_fs(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
     impl TempDir {
-        fn new(prefix: &str) -> Self {
+        pub(crate) fn new(prefix: &str) -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let id = N.fetch_add(1, Ordering::Relaxed);
             let p = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
@@ -1555,7 +1563,7 @@ mod tests {
         }
     }
 
-    fn build_zotero_fixture(root: &Path) -> (String, String, String) {
+    pub(crate) fn build_zotero_fixture(root: &Path) -> (String, String, String) {
         let zdir = root.join("Zotero");
         let base = root.join("linked");
         std::fs::create_dir_all(zdir.join("storage").join("ATT00001")).unwrap();
@@ -1820,4 +1828,6 @@ mod tests {
             .collect();
         assert!(stray.is_empty());
     }
+
+    include!("zotero_parity_tests.rs");
 }

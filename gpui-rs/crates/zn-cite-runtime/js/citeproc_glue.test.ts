@@ -12,8 +12,8 @@ import { join, resolve } from "node:path";
 
 const here = import.meta.dir;
 const repo = resolve(here, "../../../..");
-const fixtures = join(repo, "core/test/cite/fixtures");
-const citeprocPath = [process.env.ZN_CITEPROC_JS, join(repo, "core/node_modules/citeproc/citeproc_commonjs.js")].find(
+const fixtures = join(here, "../tests/fixtures");
+const citeprocPath = [process.env.ZN_CITEPROC_JS, join(repo, "gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js")].find(
 	(p): p is string => !!p && existsSync(p),
 );
 const goldenPath = join(here, "citeproc_golden.json");

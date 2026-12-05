@@ -805,11 +805,10 @@ mod tests {
     fn extracts_demo_article_fixture_pdf() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../gpui-ui/web/demo-article.pdf"
+            "/../../../../gpui-rs/assets/demo-article.pdf"
         );
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
         let res = extract_pdf_text(&bytes, Some(2), None).unwrap();
         assert!(res.total_pages >= 2);
         assert_eq!(res.indexed_pages, 2);

@@ -39,6 +39,18 @@ pub struct DirInput {
 }
 
 pub fn join_path(base: &str, segs: &[&str]) -> String {
+    // A POSIX-style base (`/opfs/zinc`: the browser's file store, always '/'-separated) stays '/'-separated on Windows, where
+    // `PathBuf` would join it with '\'.
+    if cfg!(windows) && base.starts_with('/') && !base.contains('\\') {
+        let mut out = base.to_owned();
+        for s in segs {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(s);
+        }
+        return out;
+    }
     let mut p = PathBuf::from(base);
     for s in segs {
         p.push(s);

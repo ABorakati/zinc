@@ -91,6 +91,8 @@ pub enum UpdateError {
     Io(String),
     NoFeed,
     Disabled(String),
+    /// The verified download could not be put in place (installer or self-replacement).
+    Installer(String),
 }
 
 impl fmt::Display for UpdateError {
@@ -133,6 +135,7 @@ impl fmt::Display for UpdateError {
             Self::Io(msg) => write!(f, "file error: {msg}"),
             Self::NoFeed => write!(f, "no update feed is configured"),
             Self::Disabled(msg) => write!(f, "{msg}"),
+            Self::Installer(msg) => write!(f, "{msg}"),
         }
     }
 }

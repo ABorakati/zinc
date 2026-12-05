@@ -1,0 +1,145 @@
+//! The Updates settings row that installs a downloaded update ("Restart to Update").
+//!
+//! The row and its click actions live here so the shared settings view only holds a match arm
+//! and a short method. The install itself is `zn_services::update_install` (Windows Inno Setup
+//! installer, Linux AppImage swap, macOS Zinc.app swap).
+
+use std::path::{Path, PathBuf};
+
+use gpui::prelude::*;
+use gpui::{div, px, Context, Div, Entity, IntoElement, ParentElement, Styled};
+
+use zn_services::UpdateManifest;
+use zn_ui_state::{AppState, ToastKind};
+use zn_ui_theme::{button, ButtonVariant, ThemeTokens};
+
+use crate::controls::{setting_row_block, status_badge, BadgeTone};
+use crate::sections::SettingMeta;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::view::friendly_update_error;
+use crate::view::open_directory_in_file_manager;
+use crate::SettingsView;
+
+/// "Restart to Update": verify the download again, start the installer (Windows) or the
+/// self-replacement (Linux AppImage, macOS Zinc.app), and quit. On failure the download is
+/// dropped, Zinc keeps running on the old version, and the reason is returned for the row.
+pub fn restart_to_update(
+    state: &Entity<AppState>,
+    manifest: &UpdateManifest,
+    path: PathBuf,
+    cx: &mut Context<SettingsView>,
+) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let outcome = zn_services::update_install::install_plan(manifest, path)
+            .and_then(|plan| plan.restart_to_update(std::process::id()));
+        match outcome {
+            Ok(()) => {
+                cx.quit();
+                None
+            }
+            Err(err) => {
+                let friendly = friendly_update_error(&err.to_string());
+                state.update(cx, |s, cx| {
+                    s.toast(
+                        "Couldn't install the update",
+                        Some(friendly.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+                Some(friendly)
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (state, manifest, path);
+        Some("Automatic updates are not available in the browser edition.".to_owned())
+    }
+}
+
+/// The "Downloaded" row of the Updates section: the version, "Restart to Update" (unless this
+/// copy installs by hand, with the reason), and "Open Folder".
+pub fn downloaded_row(
+    meta: &SettingMeta,
+    last: bool,
+    version: &str,
+    path: &Path,
+    manifest: &UpdateManifest,
+    manual_reason: Option<&String>,
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let manifest_for_install = manifest.clone();
+    let path_for_install = path.to_path_buf();
+    let folder = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf());
+    let state_for_open = state.clone();
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(status_badge(
+            format!("Downloaded: Zinc {version}"),
+            BadgeTone::Success,
+            theme,
+        ));
+    if manual_reason.is_none() {
+        row = row.child(
+            button(
+                "settings-updates-install",
+                "Restart to Update",
+                Some("rotate-ccw"),
+                ButtonVariant::Primary,
+                28.,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.install_downloaded_update(
+                    manifest_for_install.clone(),
+                    path_for_install.clone(),
+                    cx,
+                );
+            })),
+        );
+    }
+    row = row.child(
+        button(
+            "settings-updates-open-folder",
+            "Open Folder",
+            Some("folder-open"),
+            ButtonVariant::Outline,
+            28.,
+            theme,
+        )
+        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+            let _ = open_directory_in_file_manager(&folder);
+            state_for_open.update(cx, |s, cx| {
+                s.toast("Opened update folder", None, ToastKind::Info, cx);
+            });
+        })),
+    );
+
+    let mut panel = div().flex().flex_col().gap(px(6.)).w_full().child(row);
+    if let Some(reason) = manual_reason {
+        panel = panel.child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(reason.clone()),
+        );
+    }
+    setting_row_block(
+        meta.label,
+        meta.description,
+        last,
+        panel.into_any_element(),
+        theme,
+    )
+}

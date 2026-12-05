@@ -13,4 +13,4 @@ Two entry points in the PDF/EPUB reader:
 | `annotations.list-annotations`, `library.apply` (`create-item`, a note as HTML) | `export` |
 | `ui.show-toast` (`ui::toast`) + `log.write` | reports how many annotations were exported |
 
-Permissions: `reader.ui`, `annotations.read`, `library.write`. Build: `bun plugin-host/scripts/build-plugin.ts plugin-api/samples/highlight-export`.
+Permissions: `reader.ui`, `annotations.read`, `library.write`. Build: `bun tools/plugin-kit/scripts/build-plugin.ts plugin-api/samples/highlight-export`.

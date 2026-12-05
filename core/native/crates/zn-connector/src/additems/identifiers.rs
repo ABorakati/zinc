@@ -669,4 +669,6 @@ mod tests {
         assert_eq!(v["ids"][0]["kind"], "pmid");
         assert_eq!(v["ids"][0]["id"], "42");
     }
+
+    include!("identifiers_parity_tests.rs");
 }

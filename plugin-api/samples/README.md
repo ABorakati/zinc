@@ -9,13 +9,14 @@
 Build one (output goes to `<dir>/dist`, or `--out`):
 
 ```bash
-bun plugin-host/scripts/build-plugin.ts plugin-api/samples/word-count --out "$TEMP/zn-wasm-samples/word-count"
+bun tools/plugin-kit/scripts/build-plugin.ts plugin-api/samples/word-count --out "$TEMP/zn-wasm-samples/word-count"
 bun plugin-api/sdk/js/scripts/build.ts   plugin-api/samples/quick-tags --out "$TEMP/zn-wasm-samples/quick-tags"
 ```
 
-Test all three (builds them, loads them through the supervisor with stub imports, checks what they register and do):
+Test all four (builds them, loads them into Zinc's own plugin runtime, the Rust crate `zn-wasm-runtime`, with stub imports, checks what they register and do). Build the runner once first (debug profile; without it the first run does a slower `cargo run`):
 
 ```bash
+cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run
 bun plugin-api/samples/test.ts [--only word-count] [--keep]
 ```
 

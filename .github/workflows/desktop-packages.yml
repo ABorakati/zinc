@@ -131,8 +131,16 @@ jobs:
         run: |
           (cd core && bun install --frozen-lockfile)
           (cd gpui-ui && bun install --frozen-lockfile)
+      # core/vendor is git-ignored. zinc-vendor (Rust) downloads the commits pinned in its PINS table, so the cache key is its source file.
+      - name: Cache vendored Zotero translation code
+        id: vendor
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: core/vendor/zotero
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs') }}
       - name: Fetch vendored Zotero translation code
-        run: bun core/scripts/fetch-zotero-vendor.ts
+        if: steps.vendor.outputs.cache-hit != 'true'
+        run: bash scripts/zinc-vendor.sh fetch
       - name: Placeholder for the fulltext wasm
         run: |
           mkdir -p core/vendor/fulltext-wasm
@@ -216,8 +224,16 @@ jobs:
         run: |
           (cd core && bun install --frozen-lockfile)
           (cd gpui-ui && bun install --frozen-lockfile)
+      # core/vendor is git-ignored. zinc-vendor (Rust) downloads the commits pinned in its PINS table, so the cache key is its source file.
+      - name: Cache vendored Zotero translation code
+        id: vendor
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: core/vendor/zotero
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-bench/src/bin/zinc_vendor.rs') }}
       - name: Fetch vendored Zotero translation code
-        run: bun core/scripts/fetch-zotero-vendor.ts
+        if: steps.vendor.outputs.cache-hit != 'true'
+        run: bash scripts/zinc-vendor.sh fetch
       - name: Placeholder for the fulltext wasm
         run: |
           mkdir -p core/vendor/fulltext-wasm

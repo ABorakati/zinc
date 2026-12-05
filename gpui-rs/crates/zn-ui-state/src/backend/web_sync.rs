@@ -1,0 +1,1000 @@
+//! Zotero cloud sync that runs off the UI thread.
+//!
+//! "Sync now" runs one two-way sync cycle (`zn_services::run_full_zotero_sync_with_http`: check the
+//! API key, pull, push, attachment files, optional WebDAV probe) on its own thread with its own
+//! connection to the library file. The UI thread only starts the job, shows progress and applies the
+//! result, so a slow network never blocks painting.
+//!
+//! Progress comes from the HTTP layer: every request the sync engine makes is classified (account
+//! check, receiving, sending, files, WebDAV) and reported, so the label follows what is really
+//! happening. A cancel flag is checked before each request, so "Stop" takes effect at the next one.
+//!
+//! The API key is not stored here. The caller passes a [`ZoteroSyncConfig`] (see
+//! [`AppState::web_sync_config`]) when it calls [`AppState::start_web_sync`].
+//!
+//! Wiring (one place in `backend.rs`): `mod web_sync;`, a `pub web_sync: web_sync::WebSyncTracker`
+//! field initialised with `Default::default()`, and `pub use web_sync::{..}` for the public types.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::Context;
+use zn_base::traits::HttpBackend;
+use zn_services::{FullSyncSummary, ZoteroSyncConfig};
+
+use crate::types::{SyncState, ToastKind};
+
+use super::AppState;
+
+/// Stand-in for the network while syncing (tests only).
+pub type WebSyncHttpHook = Arc<dyn HttpBackend + Send + Sync>;
+
+/// What the sync is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSyncPhase {
+    Starting,
+    CheckingAccount,
+    /// Pulling changes from zotero.org.
+    Receiving,
+    /// Pushing local changes to zotero.org.
+    Sending,
+    Files,
+    /// The optional WebDAV reachability check.
+    CheckingStorage,
+}
+
+impl WebSyncPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting sync…",
+            Self::CheckingAccount => "Checking your Zotero account…",
+            Self::Receiving => "Getting changes from Zotero…",
+            Self::Sending => "Sending your changes to Zotero…",
+            Self::Files => "Syncing attachment files…",
+            Self::CheckingStorage => "Checking your WebDAV server…",
+        }
+    }
+}
+
+/// A progress report from the running sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSyncProgress {
+    pub phase: WebSyncPhase,
+    /// Requests made to Zotero so far in this sync.
+    pub requests: u32,
+    /// Plain-language line to show: the phase label, or a note that Zotero asked us to wait.
+    pub label: String,
+}
+
+impl WebSyncProgress {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(phase: WebSyncPhase, requests: u32) -> Self {
+        Self {
+            phase,
+            requests,
+            label: phase.label().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSyncErrorKind {
+    /// No API key was given.
+    NotSignedIn,
+    /// This session cannot sync (temporary library, browser build).
+    Unavailable,
+    /// The library's sync setting is "off".
+    TurnedOff,
+    KeyRejected,
+    Offline,
+    Cancelled,
+    Failed,
+}
+
+/// Why a sync did not finish. `message` is a short plain-language line, `detail` the explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSyncError {
+    pub kind: WebSyncErrorKind,
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+impl WebSyncError {
+    fn new(kind: WebSyncErrorKind, message: &str, detail: Option<&str>) -> Self {
+        Self {
+            kind,
+            message: message.to_owned(),
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn failed(message: &str, detail: impl std::fmt::Display) -> Self {
+        Self::new(WebSyncErrorKind::Failed, message, Some(&detail.to_string()))
+    }
+
+    /// Problems found before any network call. They are not sync failures, so the sync status
+    /// stays as it was.
+    pub fn is_precondition(&self) -> bool {
+        matches!(
+            self.kind,
+            WebSyncErrorKind::NotSignedIn
+                | WebSyncErrorKind::Unavailable
+                | WebSyncErrorKind::TurnedOff
+        )
+    }
+}
+
+impl std::fmt::Display for WebSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{}. {detail}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+/// Sync state kept next to the rest of [`AppState`]: whether a sync runs, its progress, and how the
+/// last one ended. Add one field of this type to `AppState`.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct WebSyncTracker {
+    running: bool,
+    /// Goes up with every start, so a result from an older sync is never applied.
+    generation: u64,
+    progress: Option<WebSyncProgress>,
+    last_summary: Option<FullSyncSummary>,
+    last_error: Option<WebSyncError>,
+    /// UTC time (ISO 8601) the last successful sync finished.
+    last_finished_at: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+    /// The sync status before this sync started, restored if the sync is stopped.
+    status_before: Option<SyncState>,
+    /// Replaces the network (tests only).
+    #[doc(hidden)]
+    pub http_hook: Option<WebSyncHttpHook>,
+}
+
+impl WebSyncTracker {
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn progress(&self) -> Option<&WebSyncProgress> {
+        self.progress.as_ref()
+    }
+
+    pub fn last_summary(&self) -> Option<&FullSyncSummary> {
+        self.last_summary.as_ref()
+    }
+
+    pub fn last_error(&self) -> Option<&WebSyncError> {
+        self.last_error.as_ref()
+    }
+
+    pub fn last_finished_at(&self) -> Option<&str> {
+        self.last_finished_at.as_deref()
+    }
+}
+
+/// Checks that cost nothing and need no network.
+fn precheck(config: &ZoteroSyncConfig, db_path: &str, is_demo: bool) -> Result<(), WebSyncError> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(WebSyncError::new(
+            WebSyncErrorKind::Unavailable,
+            "Zotero sync is not available in the browser version",
+            None,
+        ));
+    }
+    if config.api_key.trim().is_empty() {
+        return Err(WebSyncError::new(
+            WebSyncErrorKind::NotSignedIn,
+            "Sign in to Zotero first",
+            Some("Open Settings, choose Sync, and add your Zotero API key."),
+        ));
+    }
+    let path = db_path.trim();
+    if is_demo || path.is_empty() || path == ":memory:" {
+        return Err(WebSyncError::new(
+            WebSyncErrorKind::Unavailable,
+            "Sync needs a saved library",
+            Some("This session uses a temporary library that is not saved on this computer."),
+        ));
+    }
+    if !std::path::Path::new(path).is_file() {
+        return Err(WebSyncError::new(
+            WebSyncErrorKind::Unavailable,
+            "Your library file could not be found",
+            Some(path),
+        ));
+    }
+    Ok(())
+}
+
+impl AppState {
+    /// Settings for a sync, built from the linked account and WebDAV address.
+    pub fn web_sync_config(&self, api_key: impl Into<String>) -> ZoteroSyncConfig {
+        let account = self.zotero_sync_account();
+        ZoteroSyncConfig {
+            api_key: api_key.into(),
+            user_id: account.user_id.to_string(),
+            username: account.username,
+            webdav_url: self.service_status.webdav_url.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Start one sync in the background. Returns `false` (after a toast) when it did not start:
+    /// one is already running, there is no API key, the library is not a saved file, or the
+    /// library's sync setting is off.
+    ///
+    /// While it runs, `sync_status` is `Syncing` and `web_sync.progress()` follows the work. When
+    /// it ends, `sync_status` is `Synced` (with a plain-language summary) or `Error`, new
+    /// conflicts are queued in `sync_conflicts`, and the lists reload.
+    pub fn start_web_sync(&mut self, config: ZoteroSyncConfig, cx: &mut Context<Self>) -> bool {
+        if self.web_sync.running {
+            self.toast("Sync is already running", None, ToastKind::Info, cx);
+            return false;
+        }
+        if let Err(error) = precheck(&config, &self.db_path, self.is_demo) {
+            self.report_web_sync_problem(error, cx);
+            return false;
+        }
+        self.begin_web_sync(config, cx)
+    }
+
+    /// Ask the running sync to stop at its next request. Changes already applied stay.
+    pub fn cancel_web_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(cancel) = self.web_sync.cancel.as_ref() else {
+            return;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(progress) = self.web_sync.progress.as_mut() {
+            progress.label = "Stopping sync…".to_owned();
+        }
+        cx.notify();
+    }
+
+    fn report_web_sync_problem(&mut self, error: WebSyncError, cx: &mut Context<Self>) {
+        let kind = if error.is_precondition() || error.kind == WebSyncErrorKind::Cancelled {
+            ToastKind::Info
+        } else {
+            ToastKind::Error
+        };
+        self.toast(error.message.clone(), error.detail.clone(), kind, cx);
+        self.web_sync.last_error = Some(error);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn begin_web_sync(&mut self, _config: ZoteroSyncConfig, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Mutex, MutexGuard, mpsc};
+    use std::time::Duration;
+
+    use gpui::{AsyncApp, Context, WeakEntity};
+    use zn_base::error::{CoreError, CoreResult};
+    use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend, SqlValue};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::files::storage::now_iso_utc;
+    use zn_services::{
+        FullSyncSummary, UreqHttpBackend, ZoteroSyncConfig, run_full_zotero_sync_with_http,
+    };
+
+    use super::{
+        Arc, AtomicBool, Ordering, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
+        WebSyncProgress,
+    };
+    use crate::types::{SyncState, ToastKind};
+
+    use super::super::AppState;
+
+    /// How often the UI thread looks for news from the sync thread.
+    const POLL_INTERVAL: Duration = Duration::from_millis(150);
+    const WAITING_LABEL: &str = "Zotero asked us to wait a moment…";
+
+    fn state_value(db: &dyn SqlBackend, name: &str) -> Option<String> {
+        let rows = db
+            .query_rows(
+                "SELECT value FROM sync_state WHERE name = ?",
+                &[SqlValue::Text(name.to_owned())],
+            )
+            .ok()?;
+        rows.first()?.get_str("value").map(str::to_owned)
+    }
+
+    struct Job {
+        config: ZoteroSyncConfig,
+        db_path: String,
+        cancel: Arc<AtomicBool>,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct WebSyncReport {
+        summary: FullSyncSummary,
+        /// Set when a configured WebDAV server did not answer the reachability check.
+        webdav_warning: Option<String>,
+    }
+
+    enum Msg {
+        Progress(WebSyncProgress),
+        Done(Result<WebSyncReport, WebSyncError>),
+    }
+
+    /// What the HTTP layer has seen, used to word the error when a sync fails.
+    #[derive(Default)]
+    struct Seen {
+        phase: Option<WebSyncPhase>,
+        waiting: bool,
+        account_status: Option<u16>,
+        /// The latest request failed before any answer (no network, DNS, timeout).
+        transport_failed: bool,
+        webdav_warning: Option<String>,
+    }
+
+    /// Wraps the real HTTP backend: reports progress, honours cancel, and records what happened.
+    struct ProgressHttp<'a> {
+        inner: &'a dyn HttpBackend,
+        tx: &'a mpsc::Sender<Msg>,
+        cancel: &'a AtomicBool,
+        requests: AtomicU32,
+        seen: Mutex<Seen>,
+    }
+
+    impl<'a> ProgressHttp<'a> {
+        fn new(inner: &'a dyn HttpBackend, tx: &'a mpsc::Sender<Msg>, cancel: &'a AtomicBool) -> Self {
+            Self {
+                inner,
+                tx,
+                cancel,
+                requests: AtomicU32::new(0),
+                seen: Mutex::new(Seen::default()),
+            }
+        }
+
+        fn seen(&self) -> MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Send a report when the phase changes, when Zotero asks us to wait, and every few requests.
+        fn announce(&self, phase: WebSyncPhase, waiting: bool) {
+            let requests = self.requests.load(Ordering::Relaxed);
+            let mut seen = self.seen();
+            let changed = seen.phase != Some(phase) || seen.waiting != waiting;
+            if !changed && requests % 8 != 0 {
+                return;
+            }
+            seen.phase = Some(phase);
+            seen.waiting = waiting;
+            drop(seen);
+            let mut progress = WebSyncProgress::new(phase, requests);
+            if waiting {
+                progress.label = WAITING_LABEL.to_owned();
+            }
+            let _ = self.tx.send(Msg::Progress(progress));
+        }
+
+        fn webdav_warning(&self) -> Option<String> {
+            self.seen().webdav_warning.clone()
+        }
+
+        fn explain(&self, error: &anyhow::Error) -> WebSyncError {
+            if self.cancel.load(Ordering::Relaxed) {
+                return WebSyncError::new(WebSyncErrorKind::Cancelled, "Sync stopped", None);
+            }
+            let seen = self.seen();
+            if seen.transport_failed {
+                return WebSyncError::new(
+                    WebSyncErrorKind::Offline,
+                    "Could not reach Zotero",
+                    Some("Check your internet connection and try again."),
+                );
+            }
+            if matches!(seen.account_status, Some(401 | 403 | 404)) {
+                return WebSyncError::new(
+                    WebSyncErrorKind::KeyRejected,
+                    "Zotero did not accept your API key",
+                    Some("Check the key in Settings, then try again."),
+                );
+            }
+            WebSyncError::failed("Zotero sync did not finish", format!("{error:#}"))
+        }
+    }
+
+    impl HttpBackend for ProgressHttp<'_> {
+        fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(CoreError::Io("sync was stopped".to_owned()));
+            }
+            let phase = classify_request(&req.method, &req.url);
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            self.announce(phase, false);
+
+            let result = self.inner.send(req);
+
+            let waiting = {
+                let mut seen = self.seen();
+                match (&result, phase) {
+                    (Ok(resp), WebSyncPhase::CheckingStorage) => {
+                        seen.webdav_warning = (!(200..400).contains(&resp.status))
+                            .then(|| format!("HTTP {}", resp.status));
+                        false
+                    }
+                    (Err(e), WebSyncPhase::CheckingStorage) => {
+                        seen.webdav_warning = Some(e.to_string());
+                        false
+                    }
+                    (Ok(resp), _) => {
+                        seen.transport_failed = false;
+                        if phase == WebSyncPhase::CheckingAccount {
+                            seen.account_status = Some(resp.status);
+                        }
+                        matches!(resp.status, 429 | 503)
+                    }
+                    (Err(_), _) => {
+                        seen.transport_failed = true;
+                        false
+                    }
+                }
+            };
+            if waiting {
+                self.announce(phase, true);
+            }
+            result
+        }
+    }
+
+    /// The part of a URL after the host, without query or fragment.
+    fn request_path(url: &str) -> &str {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let path = rest.find('/').map_or("", |i| &rest[i..]);
+        path.split(['?', '#']).next().unwrap_or("")
+    }
+
+    /// Which phase a request belongs to: account check, library data by method, attachment files
+    /// (the `/file` endpoints and any file host Zotero redirects to), or the WebDAV probe.
+    pub(super) fn classify_request(method: &str, url: &str) -> WebSyncPhase {
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            return WebSyncPhase::CheckingStorage;
+        }
+        let path = request_path(url);
+        let mut segments = path.split('/').filter(|s| !s.is_empty());
+        match segments.next() {
+            Some("keys") => WebSyncPhase::CheckingAccount,
+            Some("users" | "groups") => {
+                if segments.any(|s| s == "file") {
+                    WebSyncPhase::Files
+                } else if method.eq_ignore_ascii_case("GET") {
+                    WebSyncPhase::Receiving
+                } else {
+                    WebSyncPhase::Sending
+                }
+            }
+            _ => WebSyncPhase::Files,
+        }
+    }
+
+    fn count(n: usize, one: &str, many: &str) -> String {
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+
+    /// A finished sync in plain words, e.g. "Received 3 changes, sent 1 change".
+    pub(super) fn describe_summary(summary: &FullSyncSummary) -> String {
+        let mut parts = Vec::new();
+        if summary.pulled_items > 0 {
+            parts.push(format!(
+                "received {}",
+                count(summary.pulled_items, "change", "changes")
+            ));
+        }
+        if summary.pushed_items > 0 {
+            parts.push(format!(
+                "sent {}",
+                count(summary.pushed_items, "change", "changes")
+            ));
+        }
+        if summary.files_downloaded > 0 {
+            parts.push(format!(
+                "downloaded {}",
+                count(summary.files_downloaded, "file", "files")
+            ));
+        }
+        if summary.files_uploaded > 0 {
+            parts.push(format!(
+                "uploaded {}",
+                count(summary.files_uploaded, "file", "files")
+            ));
+        }
+        let mut text = if parts.is_empty() {
+            "Your library is up to date".to_owned()
+        } else {
+            let joined = parts.join(", ");
+            let mut chars = joined.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        };
+        match summary.conflicts.len() {
+            0 => {}
+            1 => text.push_str(". 1 conflict needs your review"),
+            n => text.push_str(&format!(". {n} conflicts need your review")),
+        }
+        text
+    }
+
+    /// One sync cycle on an open library. Blocking.
+    fn run_sync(
+        job: &Job,
+        db: &dyn SqlBackend,
+        http: &dyn HttpBackend,
+        tx: &mpsc::Sender<Msg>,
+    ) -> Result<WebSyncReport, WebSyncError> {
+        if state_value(db, "mode").as_deref() == Some("off") {
+            return Err(WebSyncError::new(
+                WebSyncErrorKind::TurnedOff,
+                "Sync is turned off for this library",
+                Some("Turn it on in Settings, under Sync, then try again."),
+            ));
+        }
+        let tracked = ProgressHttp::new(http, tx, &job.cancel);
+        match run_full_zotero_sync_with_http(db, Some(job.db_path.as_str()), &job.config, &tracked) {
+            // Stopped runs end "successfully" when only file requests were left, so check the flag.
+            Ok(_) if job.cancel.load(Ordering::Relaxed) => Err(WebSyncError::new(
+                WebSyncErrorKind::Cancelled,
+                "Sync stopped",
+                None,
+            )),
+            Ok(summary) => Ok(WebSyncReport {
+                summary,
+                webdav_warning: tracked.webdav_warning(),
+            }),
+            Err(error) => Err(tracked.explain(&error)),
+        }
+    }
+
+    /// Open the library on this thread and run the sync with the real (or test) network.
+    fn execute(
+        job: &Job,
+        hook: Option<&(dyn HttpBackend + Send + Sync)>,
+        tx: &mpsc::Sender<Msg>,
+    ) -> Result<WebSyncReport, WebSyncError> {
+        let _ = tx.send(Msg::Progress(WebSyncProgress::new(WebSyncPhase::Starting, 0)));
+        let db = RusqliteBackend::open_existing(&job.db_path)
+            .map_err(|e| WebSyncError::failed("Could not open your library for syncing", e))?;
+        let ureq;
+        let http: &dyn HttpBackend = match hook {
+            Some(hook) => hook,
+            None => {
+                ureq = UreqHttpBackend::zotero_api();
+                &ureq
+            }
+        };
+        run_sync(job, &db, http, tx)
+    }
+
+    fn spawn(job: Job, hook: Option<WebSyncHttpHook>) -> Result<mpsc::Receiver<Msg>, WebSyncError> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("zinc-web-sync".to_owned())
+            .spawn(move || {
+                let outcome = execute(&job, hook.as_deref(), &tx);
+                let _ = tx.send(Msg::Done(outcome));
+            })
+            .map_err(|e| WebSyncError::failed("Could not start syncing", e))?;
+        Ok(rx)
+    }
+
+    impl AppState {
+        pub(super) fn begin_web_sync(
+            &mut self,
+            config: ZoteroSyncConfig,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let job = Job {
+                config,
+                db_path: self.db_path.clone(),
+                cancel: Arc::clone(&cancel),
+            };
+            let db_path = job.db_path.clone();
+            let rx = match spawn(job, self.web_sync.http_hook.clone()) {
+                Ok(rx) => rx,
+                Err(error) => {
+                    self.report_web_sync_problem(error, cx);
+                    return false;
+                }
+            };
+
+            self.web_sync.generation += 1;
+            let generation = self.web_sync.generation;
+            self.web_sync.running = true;
+            self.web_sync.progress = Some(WebSyncProgress::new(WebSyncPhase::Starting, 0));
+            self.web_sync.last_error = None;
+            self.web_sync.cancel = Some(cancel);
+            self.web_sync.status_before =
+                Some(std::mem::replace(&mut self.sync_status, SyncState::Syncing));
+            cx.notify();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                loop {
+                    let mut latest = None;
+                    let mut done = None;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(Msg::Progress(progress)) => latest = Some(progress),
+                            Ok(Msg::Done(result)) => {
+                                done = Some(result);
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                done = Some(Err(WebSyncError::failed(
+                                    "Zotero sync stopped unexpectedly",
+                                    "the sync thread ended without a result",
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(result) = done {
+                        let _ = this.update(cx, |st, cx| {
+                            st.finish_web_sync(generation, db_path, result, cx)
+                        });
+                        return;
+                    }
+                    if let Some(progress) = latest
+                        && this
+                            .update(cx, |st, cx| st.apply_web_sync_progress(generation, progress, cx))
+                            .is_err()
+                    {
+                        return;
+                    }
+                    cx.background_executor().timer(POLL_INTERVAL).await;
+                }
+            })
+            .detach();
+            true
+        }
+
+        fn apply_web_sync_progress(
+            &mut self,
+            generation: u64,
+            progress: WebSyncProgress,
+            cx: &mut Context<Self>,
+        ) {
+            if generation != self.web_sync.generation || !self.web_sync.running {
+                return;
+            }
+            // A stop request keeps its "Stopping sync…" line until the sync ends.
+            let stopping = self
+                .web_sync
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed));
+            self.web_sync.progress = Some(if stopping {
+                WebSyncProgress {
+                    label: "Stopping sync…".to_owned(),
+                    ..progress
+                }
+            } else {
+                progress
+            });
+            cx.notify();
+        }
+
+        fn finish_web_sync(
+            &mut self,
+            generation: u64,
+            db_path: String,
+            result: Result<WebSyncReport, WebSyncError>,
+            cx: &mut Context<Self>,
+        ) {
+            if generation != self.web_sync.generation {
+                return;
+            }
+            let status_before = self.web_sync.status_before.take();
+            self.web_sync.running = false;
+            self.web_sync.progress = None;
+            self.web_sync.cancel = None;
+            // The person may have opened another library while this one synced.
+            let same_library = self.db_path == db_path;
+
+            match result {
+                Ok(WebSyncReport {
+                    summary,
+                    webdav_warning,
+                }) => {
+                    let text = describe_summary(&summary);
+                    let has_conflicts = !summary.conflicts.is_empty();
+                    self.web_sync.last_error = None;
+                    self.web_sync.last_finished_at = Some(now_iso_utc());
+                    if same_library {
+                        for conflict in &summary.conflicts {
+                            self.services.push_sync_conflict(conflict.clone());
+                        }
+                        self.sync_conflicts = self.services.sync_conflicts();
+                        if let Some(name) = state_value(&*self.db, "web_username")
+                            .filter(|name| !name.trim().is_empty())
+                        {
+                            self.service_status.zotero_username = Some(name);
+                        }
+                        self.services.acknowledge_db_self_write();
+                        self.reload_all_sync();
+                        self.load_selected_detail_sync();
+                        self.sync_status = SyncState::Synced(text.clone());
+                    } else {
+                        self.sync_status = status_before.unwrap_or(SyncState::Idle);
+                    }
+                    self.web_sync.last_summary = Some(summary);
+                    let details = match webdav_warning {
+                        Some(warning) => format!(
+                            "{text}. Your WebDAV server did not answer the check ({warning})."
+                        ),
+                        None => text,
+                    };
+                    self.toast(
+                        "Library synced",
+                        Some(details),
+                        if has_conflicts {
+                            ToastKind::Info
+                        } else {
+                            ToastKind::Success
+                        },
+                        cx,
+                    );
+                }
+                Err(error) if error.kind == WebSyncErrorKind::Cancelled => {
+                    self.sync_status = status_before.unwrap_or(SyncState::Idle);
+                    if same_library {
+                        // Changes applied before the stop are already in the library.
+                        self.services.acknowledge_db_self_write();
+                        self.reload_all_sync();
+                        self.load_selected_detail_sync();
+                    }
+                    self.report_web_sync_problem(error, cx);
+                }
+                Err(error) => {
+                    self.sync_status = SyncState::Error(error.to_string());
+                    self.toast(
+                        "Could not sync with Zotero",
+                        Some(error.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    self.web_sync.last_error = Some(error);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicUsize;
+
+        use zn_services::SyncConflict;
+
+        use super::*;
+        use crate::backend::web_sync::precheck;
+
+        struct FakeHttp {
+            calls: AtomicUsize,
+            handler: Box<dyn Fn(&HttpRequest) -> CoreResult<HttpResponse> + Send + Sync>,
+        }
+
+        impl FakeHttp {
+            fn new(
+                handler: impl Fn(&HttpRequest) -> CoreResult<HttpResponse> + Send + Sync + 'static,
+            ) -> Self {
+                Self {
+                    calls: AtomicUsize::new(0),
+                    handler: Box::new(handler),
+                }
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::Relaxed)
+            }
+        }
+
+        impl HttpBackend for FakeHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                (self.handler)(&req)
+            }
+        }
+
+        fn reply(status: u16, body: &str) -> CoreResult<HttpResponse> {
+            let mut headers = BTreeMap::new();
+            headers.insert("Last-Modified-Version".to_owned(), "10".to_owned());
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+
+        fn job() -> Job {
+            Job {
+                config: ZoteroSyncConfig {
+                    api_key: "test-key".to_owned(),
+                    ..Default::default()
+                },
+                db_path: ":memory:".to_owned(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn phases(rx: &mpsc::Receiver<Msg>) -> Vec<WebSyncPhase> {
+            rx.try_iter()
+                .filter_map(|msg| match msg {
+                    Msg::Progress(p) => Some(p.phase),
+                    Msg::Done(_) => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn requests_map_to_the_phase_a_person_would_name() {
+            let api = "https://api.zotero.org";
+            let cases = [
+                ("GET", format!("{api}/keys/current"), WebSyncPhase::CheckingAccount),
+                ("GET", format!("{api}/users/42/items?since=3&format=versions"), WebSyncPhase::Receiving),
+                ("POST", format!("{api}/users/42/items"), WebSyncPhase::Sending),
+                ("DELETE", format!("{api}/groups/7/items?itemKey=A"), WebSyncPhase::Sending),
+                ("GET", format!("{api}/users/42/items/ABCD1234/file"), WebSyncPhase::Files),
+                ("POST", format!("{api}/users/42/items/ABCD1234/file"), WebSyncPhase::Files),
+                ("POST", "https://files.example.com/upload".to_owned(), WebSyncPhase::Files),
+                ("OPTIONS", "https://dav.example.com/zotero/".to_owned(), WebSyncPhase::CheckingStorage),
+            ];
+            for (method, url, want) in cases {
+                assert_eq!(classify_request(method, &url), want, "{method} {url}");
+            }
+        }
+
+        #[test]
+        fn summary_uses_plain_words_and_counts() {
+            let mut summary = FullSyncSummary::default();
+            assert_eq!(describe_summary(&summary), "Your library is up to date");
+
+            summary.pulled_items = 3;
+            summary.pushed_items = 1;
+            summary.files_downloaded = 2;
+            assert_eq!(
+                describe_summary(&summary),
+                "Received 3 changes, sent 1 change, downloaded 2 files"
+            );
+
+            summary.conflicts.push(SyncConflict {
+                id: "conflict:A".to_owned(),
+                item_key: "A".to_owned(),
+                title: "A".to_owned(),
+                local_modified: String::new(),
+                remote_modified: String::new(),
+                diff_summary: String::new(),
+            });
+            assert!(describe_summary(&summary).ends_with(". 1 conflict needs your review"));
+        }
+
+        #[test]
+        fn precheck_stops_a_missing_key_and_a_temporary_library_before_any_work() {
+            let signed_in = ZoteroSyncConfig {
+                api_key: "key".to_owned(),
+                ..Default::default()
+            };
+            let no_key = ZoteroSyncConfig {
+                api_key: "   ".to_owned(),
+                ..Default::default()
+            };
+            let err = precheck(&no_key, "C:/lib/library.sqlite", false).unwrap_err();
+            assert_eq!(err.kind, WebSyncErrorKind::NotSignedIn);
+            assert!(err.is_precondition());
+
+            let err = precheck(&signed_in, ":memory:", false).unwrap_err();
+            assert_eq!(err.kind, WebSyncErrorKind::Unavailable);
+
+            let err = precheck(&signed_in, "C:/definitely/missing/library.sqlite", false)
+                .unwrap_err();
+            assert_eq!(err.kind, WebSyncErrorKind::Unavailable);
+        }
+
+        #[test]
+        fn rejected_key_is_named_and_stops_after_the_account_check() {
+            let db = RusqliteBackend::open_library(":memory:").expect("open library");
+            let http = FakeHttp::new(|_| reply(401, "Forbidden"));
+            let (tx, rx) = mpsc::channel();
+
+            let err = run_sync(&job(), &db, &http, &tx).expect_err("a rejected key fails");
+
+            assert_eq!(err.kind, WebSyncErrorKind::KeyRejected);
+            assert!(!err.is_precondition());
+            assert_eq!(http.calls(), 1, "nothing else is requested after the key check");
+            assert_eq!(phases(&rx), vec![WebSyncPhase::CheckingAccount]);
+        }
+
+        #[test]
+        fn lost_connection_is_reported_as_offline() {
+            let db = RusqliteBackend::open_library(":memory:").expect("open library");
+            let http = FakeHttp::new(|_| Err(CoreError::Io("dns error".to_owned())));
+            let (tx, _rx) = mpsc::channel();
+
+            let err = run_sync(&job(), &db, &http, &tx).expect_err("no network fails");
+
+            assert_eq!(err.kind, WebSyncErrorKind::Offline);
+        }
+
+        #[test]
+        fn library_set_to_off_makes_no_requests() {
+            let db = RusqliteBackend::open_library(":memory:").expect("open library");
+            db.execute(
+                "INSERT OR REPLACE INTO sync_state(name, value) VALUES('mode', 'off')",
+                &[],
+            )
+            .expect("turn sync off");
+            let http = FakeHttp::new(|_| reply(200, "{}"));
+            let (tx, _rx) = mpsc::channel();
+
+            let err = run_sync(&job(), &db, &http, &tx).expect_err("sync is off");
+
+            assert_eq!(err.kind, WebSyncErrorKind::TurnedOff);
+            assert_eq!(http.calls(), 0);
+        }
+
+        #[test]
+        fn stop_request_ends_the_sync_before_the_next_request() {
+            let db = RusqliteBackend::open_library(":memory:").expect("open library");
+            let http = FakeHttp::new(|_| reply(200, "{}"));
+            let (tx, _rx) = mpsc::channel();
+            let job = job();
+            job.cancel.store(true, Ordering::Relaxed);
+
+            let err = run_sync(&job, &db, &http, &tx).expect_err("a stopped sync fails");
+
+            assert_eq!(err.kind, WebSyncErrorKind::Cancelled);
+            assert_eq!(http.calls(), 0);
+        }
+
+        #[test]
+        fn empty_remote_library_syncs_and_reports_the_phases_it_went_through() {
+            let db = RusqliteBackend::open_library(":memory:").expect("open library");
+            let http = FakeHttp::new(|req| {
+                if req.url.ends_with("/keys/current") {
+                    return reply(
+                        200,
+                        r#"{"userID":42,"username":"ada","access":{"user":{"library":true,"write":false,"files":false},"groups":{}}}"#,
+                    );
+                }
+                if req.method == "GET"
+                    && (req.url.contains("/collections")
+                        || (req.url.contains("/items") && req.url.contains("format=versions")))
+                {
+                    return reply(200, "{}");
+                }
+                reply(404, "")
+            });
+            let (tx, rx) = mpsc::channel();
+
+            let report = run_sync(&job(), &db, &http, &tx).expect("the sync finishes");
+
+            assert_eq!(report.summary.pulled_items, 0);
+            assert_eq!(report.summary.pushed_items, 0);
+            assert!(report.webdav_warning.is_none());
+            assert_eq!(describe_summary(&report.summary), "Your library is up to date");
+            let seen = phases(&rx);
+            assert_eq!(seen.first(), Some(&WebSyncPhase::CheckingAccount));
+            assert!(seen.contains(&WebSyncPhase::Receiving), "phases: {seen:?}");
+            assert_eq!(
+                state_value(&db, "web_username").as_deref(),
+                Some("ada"),
+                "the account name is kept for the Settings page"
+            );
+        }
+    }
+}

@@ -20,3 +20,17 @@ zn-ops.workspace = true
 zn-notes.workspace = true
 zn-bbt.workspace = true
 zn-connector.workspace = true
+zn-sync.workspace = true
+
+# The zotero.org API key lives in the system keychain, never in the library or a plain file.
+# (No keychain library is available for Linux builds yet; those keep the key in a file only the
+# current user can read. The browser edition keeps it in memory for the session.)
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zn-io.workspace = true
+zn-zport.workspace = true

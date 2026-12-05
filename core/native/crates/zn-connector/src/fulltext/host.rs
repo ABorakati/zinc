@@ -3466,6 +3466,8 @@ mod tests {
     use zn_base::error::CoreError;
     use crate::fulltext::wasm::{EngineBridgeError, FulltextEngineBackend};
 
+    mod parity;
+
     #[derive(Default)]
     struct MemFs(RefCell<HashMap<String, Vec<u8>>>);
     impl FsBackend for MemFs {

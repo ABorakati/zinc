@@ -578,6 +578,9 @@ pub struct StorageConfig {
     pub allowed_ext: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<bool>,
+    /// File name pattern for renames (`{%a - }{%y}{ - %t}`); empty means creator, year, title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_title: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1727,6 +1730,8 @@ pub struct StorageView {
     pub behavior: String,
     pub allowed_ext: Vec<String>,
     pub rename: bool,
+    /// File name pattern for renames; empty means creator, year, title.
+    pub file_pattern: String,
     pub rename_title: bool,
     pub add_tag: bool,
     pub tag: String,
@@ -1756,6 +1761,8 @@ pub struct StoragePatch {
     pub allowed_ext: Option<Vec<String>>,
     #[serde(default)]
     pub rename: Option<bool>,
+    #[serde(default)]
+    pub file_pattern: Option<String>,
     #[serde(default)]
     pub rename_title: Option<bool>,
     #[serde(default)]
@@ -1822,6 +1829,7 @@ pub fn storage_view_with(
         },
         allowed_ext: s.allowed_ext.unwrap_or_default(),
         rename: s.rename.unwrap_or(false),
+        file_pattern: s.file_pattern.unwrap_or_default(),
         rename_title: s.rename_title.unwrap_or(true),
         add_tag: s.add_tag.unwrap_or(false),
         tag: s
@@ -1921,6 +1929,12 @@ pub fn apply_storage_patch(
     }
     if let Some(v) = patch.rename {
         next.rename = Some(v);
+    }
+    if let Some(p) = &patch.file_pattern {
+        if let Some(bad) = validate_pattern(p) {
+            return Err(CoreError::InvalidInput(bad));
+        }
+        next.file_pattern = Some(p.trim().to_owned());
     }
     if let Some(v) = patch.rename_title {
         next.rename_title = Some(v);
@@ -2116,19 +2130,35 @@ pub fn planned_name(
     if s.rename
         && let Some(pk) = parent_key.filter(|k| !k.is_empty())
     {
-        let rows = db.query_rows(
-            "SELECT creators_summary, year, title FROM items WHERE key = ?",
-            &[SqlValue::Text(pk.to_owned())],
-        )?;
-        if let Some(p) = rows.first()
-            && let Some(base) = base_name_for(
-                p.get_str("creators_summary"),
-                p.get_i64("year"),
-                p.get_str("title"),
-            )
-        {
+        let pattern_base = if s.file_pattern.is_empty() {
+            None
+        } else {
+            crate::files::zotmoov::pattern_file_name(
+                db,
+                &s.file_pattern,
+                Some(pk),
+                &s.undefined_str,
+                s.strip_diacritics,
+            )?
+        };
+        if let Some(base) = pattern_base {
             out = format!("{base}{}", path_extname(name));
             renamed = true;
+        } else {
+            let rows = db.query_rows(
+                "SELECT creators_summary, year, title FROM items WHERE key = ?",
+                &[SqlValue::Text(pk.to_owned())],
+            )?;
+            if let Some(p) = rows.first()
+                && let Some(base) = base_name_for(
+                    p.get_str("creators_summary"),
+                    p.get_i64("year"),
+                    p.get_str("title"),
+                )
+            {
+                out = format!("{base}{}", path_extname(name));
+                renamed = true;
+            }
         }
     }
     if s.strip_diacritics {
@@ -2377,6 +2407,12 @@ pub fn is_online_only_attrs(attrs: u32) -> bool {
     (attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS)) != 0
 }
 
+/// The browser edition has no local file system, so no file is a cloud placeholder there.
+#[cfg(target_arch = "wasm32")]
+pub fn is_online_only(_path: &str) -> bool {
+    false
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_online_only(path: &str) -> bool {
     #[cfg(windows)]
@@ -2596,7 +2632,7 @@ fn is_snapshot(content_type: Option<&str>) -> bool {
     ct.starts_with("text/html") || ct.starts_with("application/xhtml")
 }
 
-fn unique_name_for_plan(
+pub(crate) fn unique_name_for_plan(
     dir: &str,
     name: &str,
     taken: &HashSet<String>,

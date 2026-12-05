@@ -103,7 +103,8 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 
 | Keys | Action |
 |---|---|
-| `Ctrl+Shift+N` | New item |
+| `Ctrl+N` | New item |
+| `Ctrl+Shift+N` | Add an item by identifier (DOI, ISBN…) |
 | `Ctrl+Shift+O` | New standalone note |
 | `Ctrl+Shift+I` | Import |
 | `Ctrl+Shift+Alt+I` | Import from Clipboard |
@@ -119,7 +120,7 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+,` | Settings |
 | `Ctrl+/` | Keyboard Shortcuts |
 
-**Add Item by Identifier** has no shortcut by default, because Zotero uses `Ctrl+Shift+I` for Import. Give it one in Settings > Shortcuts.
+You can change any of these under Settings > Shortcuts. Add by Identifier does not use `Ctrl+Shift+I`, because Zotero uses that key for Import.
 
 **In the item list** (click an item first):
 
@@ -214,7 +215,7 @@ A section is a heading you make yourself. Use **Move to section > New section…
 
 ## Tags
 
-The **Tags** pane at the bottom of the sidebar lists the tags in the library as pills, with a **Filter tags** box. It always stays at the bottom of the sidebar. You can hide it under [Settings > Appearance > Sidebars](settings.md#sidebars). Click a tag to filter the item list by it; click several and they combine (an item must have all of them). The **⋯** menu offers **Show Automatic** (tags added by importers and translators are hidden by default), **Deselect All**, and **Delete Automatic Tags in This Library…**.
+The **Tags** pane at the bottom of the sidebar lists the tags in the library as pills, with a **Filter tags** box. It always stays at the bottom of the sidebar. You can hide it under [Settings > Appearance > Sidebars](settings.md#sidebars). Click a tag to filter the item list by it; click several and they combine (an item must have all of them). The **⋯** menu offers **Display Automatic** (on by default; turn it off to hide tags that only importers and translators added, except coloured ones), **Deselect All**, and **Delete Automatic Tags in This Library…**.
 
 Right-click a tag for:
 

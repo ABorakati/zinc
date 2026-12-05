@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zn_plugin_sup::{
@@ -15,8 +15,7 @@ use zn_plugin_sup::{
 
 use crate::host_bridge::PluginHostContext;
 use crate::plugin_ui::{
-    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, WitMcpToolDef,
-    WitUiTree,
+    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, WitMcpToolDef, WitUiTree,
 };
 use crate::sandbox::{ComponentImportError, WasmArtifactKind, WasmSandboxEngine};
 
@@ -92,6 +91,9 @@ pub struct PluginSummary {
     pub cwasm_path: Option<PathBuf>,
     pub plugin_dir: PathBuf,
     pub is_sample: bool,
+    /// Required permissions not approved yet (same field as the desktop runtime's summary).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approval: Vec<String>,
 }
 
 /// Detailed Wasm inspection of a plugin's `.wasm` component or core module.

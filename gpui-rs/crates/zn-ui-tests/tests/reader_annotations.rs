@@ -1,0 +1,492 @@
+//! Reader annotations are stored in the library: an annotation made in the PDF reader is still
+//! there when the reader is reopened, edits and deletes persist, annotations written by Zotero
+//! appear (and keep their extra fields when edited here), and a read-only group library is never
+//! changed.
+//!
+//! Every test opens a real `ReaderView` on a temporary library, drives it through the same
+//! create / edit / delete paths the reader's buttons use, then opens a second reader (with a new
+//! `AppState` on the same library file) to see what a user sees after closing and reopening it.
+
+use std::time::Duration;
+
+use gpui::{Entity, TestAppContext};
+use serde_json::{json, Value};
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::annotations::{get_annotations, upsert_annotations};
+use zn_db::db::libraries::{upsert_group_library, GroupInfo};
+use zn_ui_reader::{ReaderAnnotation, ReaderView};
+use zn_ui_tests::{
+    find_repo_demo_pdf, seed_keys, EnvIsolationGuard, TempLibraryFixture, ZnTestHarness,
+};
+
+const GROUP_ATTACHMENT: &str = "GRPATT01";
+const GROUP_ANNOTATION: &str = "GRPANN01";
+
+/// A reader on one attachment. Dropping it closes the reader.
+struct OpenReader {
+    reader: Entity<ReaderView>,
+    _harness: ZnTestHarness,
+}
+
+fn demo_pdf() -> String {
+    find_repo_demo_pdf()
+        .expect("demo-article.pdf must exist in the repository")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Let the reader's background work and any delayed save run.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..12 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+    }
+    cx.run_until_parked();
+}
+
+/// Open the attachment in a reader backed by a fresh `AppState` on the fixture's library file,
+/// and wait until the PDF and its stored annotations are loaded.
+fn open_reader(cx: &mut TestAppContext, fixture: &TempLibraryFixture, att_key: &str) -> OpenReader {
+    cx.executor().allow_parking();
+    let harness = cx
+        .update(|cx| ZnTestHarness::from_fixture(fixture, cx))
+        .expect("harness opens the temp library");
+    let pdf = demo_pdf();
+    let reader = cx.update(|cx| harness.mount_reader(att_key, "Full Text PDF", Some(pdf), cx));
+    for _ in 0..50 {
+        cx.run_until_parked();
+        if cx.read(|cx| reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    assert!(
+        cx.read(|cx| reader.read(cx).is_ready_for_test()),
+        "the PDF should finish loading"
+    );
+    settle(cx);
+    OpenReader {
+        reader,
+        _harness: harness,
+    }
+}
+
+fn shown(cx: &mut TestAppContext, open: &OpenReader) -> Vec<ReaderAnnotation> {
+    cx.read(|cx| open.reader.read(cx).annotations_for_test())
+}
+
+fn shown_by_id(cx: &mut TestAppContext, open: &OpenReader, id: &str) -> Option<ReaderAnnotation> {
+    shown(cx, open).into_iter().find(|a| a.id == id)
+}
+
+fn add_annotation(
+    cx: &mut TestAppContext,
+    open: &OpenReader,
+    page_index: usize,
+    text: &str,
+    comment: &str,
+) -> String {
+    let id = open.reader.update(cx, |v, cx| {
+        v.add_annotation_for_test(page_index, text, comment, cx)
+    });
+    settle(cx);
+    id
+}
+
+fn set_comment(cx: &mut TestAppContext, open: &OpenReader, id: &str, comment: &str) {
+    open.reader.update(cx, |v, cx| {
+        v.set_annotation_comment_for_test(id, comment, cx)
+    });
+    settle(cx);
+}
+
+fn delete_annotation(cx: &mut TestAppContext, open: &OpenReader, id: &str) {
+    open.reader
+        .update(cx, |v, cx| v.delete_annotation_for_test(id, cx));
+    settle(cx);
+}
+
+/// What the library file holds for one attachment, read through a separate connection.
+fn stored(fixture: &TempLibraryFixture, att_key: &str) -> Vec<Value> {
+    let db = fixture.open_db().expect("open fixture");
+    get_annotations(&db, att_key).expect("read stored annotations")
+}
+
+fn stored_by_id(fixture: &TempLibraryFixture, att_key: &str, id: &str) -> Option<Value> {
+    stored(fixture, att_key)
+        .into_iter()
+        .find(|a| a["id"].as_str() == Some(id))
+}
+
+fn exec(db: &dyn SqlBackend, sql: &str, params: &[SqlValue]) {
+    db.execute(sql, params).expect("execute SQL");
+}
+
+/// An annotation as Zotero writes it: PDF-point rectangles with the origin at the bottom left,
+/// tag objects, a page label, a sort index, and fields this app does not use.
+fn zotero_highlight(id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "highlight",
+        "color": "#ff6666",
+        "text": "Pooled sensitivity reached 0.93",
+        "comment": "Check against table 2",
+        "pageLabel": "1",
+        "sortIndex": "00000|000412|00172",
+        "position": { "pageIndex": 0, "rects": [[72.0, 600.0, 300.0, 614.0]] },
+        "tags": [{ "name": "methods" }, { "name": "to-cite" }],
+        "authorName": "Dr Zotero",
+        "dateCreated": "2026-03-01T09:00:00Z",
+        "dateModified": "2026-03-01T09:30:00Z"
+    })
+}
+
+fn zotero_underline(id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "underline",
+        "color": "#2ea8e5",
+        "text": "site-level calibration",
+        "comment": "",
+        "pageLabel": "2",
+        "sortIndex": "00001|000090|00300",
+        "position": { "pageIndex": 1, "rects": [[100.0, 480.0, 260.0, 494.0]] },
+        "tags": [],
+        "authorName": "Dr Zotero",
+        "dateCreated": "2026-03-02T10:00:00Z",
+        "dateModified": "2026-03-02T10:00:00Z"
+    })
+}
+
+#[gpui::test]
+fn annotation_created_in_the_reader_is_there_after_reopening(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("reader-annotations-create").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let att = seed_keys::ATT_LANCET_PDF;
+
+    let id = {
+        let first = open_reader(cx, &fixture, att);
+        let id = add_annotation(
+            cx,
+            &first,
+            0,
+            "Prospective multi-centre calibration",
+            "first comment",
+        );
+        assert!(!id.is_empty(), "the new annotation gets an id");
+
+        let live = shown_by_id(cx, &first, &id).expect("the new annotation shows in the reader");
+        assert_eq!(live.comment, "first comment");
+        assert_eq!(live.page_index, 0);
+        id
+    };
+
+    // The library file holds it, in Zotero's annotation format.
+    let row = stored_by_id(&fixture, att, &id).expect("annotation saved to the library");
+    assert_eq!(row["comment"], "first comment");
+    assert_eq!(row["text"], "Prospective multi-centre calibration");
+    assert_eq!(row["position"]["pageIndex"], 0);
+    assert!(
+        row["sortIndex"].as_str().is_some_and(|s| !s.is_empty()),
+        "a sort index is stored: {row}"
+    );
+
+    // Closing and reopening the reader shows it again.
+    let second = open_reader(cx, &fixture, att);
+    let again = shown_by_id(cx, &second, &id).expect("annotation is shown after reopening");
+    assert_eq!(again.comment, "first comment");
+    assert_eq!(
+        again.text.as_deref(),
+        Some("Prospective multi-centre calibration")
+    );
+    assert_eq!(again.page_index, 0);
+    assert!(
+        shown(cx, &second).iter().filter(|a| a.id == id).count() == 1,
+        "the annotation is not duplicated by reopening"
+    );
+}
+
+#[gpui::test]
+fn edit_and_delete_in_the_reader_persist_across_reopening(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("reader-annotations-edit-delete").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let att = seed_keys::ATT_LANCET_PDF;
+
+    let (keep, drop_id, sort_index_before) = {
+        let first = open_reader(cx, &fixture, att);
+        let keep = add_annotation(cx, &first, 0, "alpha passage", "alpha comment");
+        let drop_id = add_annotation(cx, &first, 1, "beta passage", "beta comment");
+        assert_ne!(keep, drop_id, "each annotation gets its own id");
+        let sort_index =
+            stored_by_id(&fixture, att, &keep).expect("alpha saved")["sortIndex"].clone();
+        assert!(
+            stored_by_id(&fixture, att, &drop_id).is_some(),
+            "beta saved"
+        );
+        (keep, drop_id, sort_index)
+    };
+
+    // In a reopened reader: edit one annotation that came from the library, delete the other.
+    {
+        let second = open_reader(cx, &fixture, att);
+        assert!(shown_by_id(cx, &second, &keep).is_some());
+        assert!(shown_by_id(cx, &second, &drop_id).is_some());
+
+        set_comment(cx, &second, &keep, "alpha comment, edited");
+        delete_annotation(cx, &second, &drop_id);
+
+        let live = shown_by_id(cx, &second, &keep).expect("edited annotation still shows");
+        assert_eq!(live.comment, "alpha comment, edited");
+        assert!(
+            shown_by_id(cx, &second, &drop_id).is_none(),
+            "the deleted annotation disappears from the reader"
+        );
+    }
+
+    // The library file reflects both changes, and the edit kept the original sort index.
+    let edited =
+        stored_by_id(&fixture, att, &keep).expect("edited annotation stays in the library");
+    assert_eq!(edited["comment"], "alpha comment, edited");
+    assert_eq!(edited["text"], "alpha passage");
+    assert_eq!(edited["sortIndex"], sort_index_before);
+    assert!(
+        stored_by_id(&fixture, att, &drop_id).is_none(),
+        "the deleted annotation is removed from the library"
+    );
+
+    // A third reader shows the final state.
+    let third = open_reader(cx, &fixture, att);
+    let kept = shown_by_id(cx, &third, &keep).expect("edited annotation is shown after reopening");
+    assert_eq!(kept.comment, "alpha comment, edited");
+    assert_eq!(kept.text.as_deref(), Some("alpha passage"));
+    assert!(
+        shown_by_id(cx, &third, &drop_id).is_none(),
+        "the deleted annotation stays deleted after reopening"
+    );
+}
+
+#[gpui::test]
+fn annotations_written_by_zotero_appear_and_keep_their_fields_when_edited(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("reader-annotations-zotero").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let att = seed_keys::ATT_LANCET_PDF;
+
+    {
+        let db = fixture.open_db().expect("open fixture");
+        upsert_annotations(
+            &db,
+            att,
+            &[zotero_highlight("ZOTHL001"), zotero_underline("ZOTUL002")],
+        )
+        .expect("store annotations as Zotero wrote them");
+    }
+
+    let open = open_reader(cx, &fixture, att);
+
+    let highlight = shown_by_id(cx, &open, "ZOTHL001").expect("Zotero highlight appears");
+    assert_eq!(highlight.annotation_type, "highlight");
+    assert_eq!(highlight.color, "#ff6666");
+    assert_eq!(highlight.comment, "Check against table 2");
+    assert_eq!(
+        highlight.text.as_deref(),
+        Some("Pooled sensitivity reached 0.93")
+    );
+    assert_eq!(highlight.page_index, 0);
+    assert_eq!(highlight.author_name, "Dr Zotero");
+    assert_eq!(
+        highlight.tags,
+        vec!["methods".to_owned(), "to-cite".to_owned()]
+    );
+    assert_eq!(highlight.rects.len(), 1, "one highlighted line");
+    let rect = highlight.rects[0];
+    assert!(
+        (0.0..=1.0).contains(&rect.x)
+            && (0.0..=1.0).contains(&rect.y)
+            && rect.w > 0.0
+            && rect.h > 0.0,
+        "the rectangle is placed on the page: {rect:?}"
+    );
+
+    let underline = shown_by_id(cx, &open, "ZOTUL002").expect("Zotero underline appears");
+    assert_eq!(underline.annotation_type, "underline");
+    assert_eq!(underline.color, "#2ea8e5");
+    assert_eq!(underline.page_index, 1);
+    assert!(underline.comment.is_empty());
+
+    // Editing a Zotero annotation here changes the comment and keeps what Zotero stored.
+    set_comment(cx, &open, "ZOTHL001", "Checked against table 2");
+    let row = stored_by_id(&fixture, att, "ZOTHL001").expect("Zotero annotation still stored");
+    assert_eq!(row["comment"], "Checked against table 2");
+    assert_eq!(row["sortIndex"], "00000|000412|00172");
+    assert_eq!(row["pageLabel"], "1");
+    assert_eq!(row["dateCreated"], "2026-03-01T09:00:00Z");
+    assert_eq!(row["authorName"], "Dr Zotero");
+    assert_eq!(row["color"], "#ff6666");
+    assert_eq!(row["text"], "Pooled sensitivity reached 0.93");
+    let tags: Vec<&str> = row["tags"]
+        .as_array()
+        .expect("tags stay a list")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tags, ["methods", "to-cite"]);
+
+    // The other Zotero annotation was not touched.
+    let other = stored_by_id(&fixture, att, "ZOTUL002").expect("second annotation still stored");
+    assert_eq!(other["dateModified"], "2026-03-02T10:00:00Z");
+    assert_eq!(other["comment"], "");
+}
+
+#[gpui::test]
+fn read_only_group_library_annotations_cannot_be_changed(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("reader-annotations-readonly").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+
+    // A PDF attachment in a group library. The group allowed edits when the annotation was
+    // saved and then became read-only.
+    {
+        let db = fixture.open_db().expect("open fixture");
+        let group = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 77,
+                name: "Lab group".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .expect("add group library");
+        let data = json!({
+            "key": GROUP_ATTACHMENT,
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "title": "Group paper.pdf"
+        });
+        exec(
+            &db,
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+             VALUES(?, 'attachment', 'Group paper.pdf', ?, '2024-03-09T00:00:00Z', '2024-03-09T00:00:00Z', ?)",
+            &[
+                SqlValue::Text(GROUP_ATTACHMENT.to_owned()),
+                SqlValue::Text(data.to_string()),
+                SqlValue::Integer(group.id),
+            ],
+        );
+        exec(
+            &db,
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'imported_file', 'application/pdf', ?)",
+            &[
+                SqlValue::Text(GROUP_ATTACHMENT.to_owned()),
+                SqlValue::Text(demo_pdf()),
+            ],
+        );
+        upsert_annotations(
+            &db,
+            GROUP_ATTACHMENT,
+            &[json!({
+                "id": GROUP_ANNOTATION,
+                "type": "highlight",
+                "color": "#ffd400",
+                "text": "shared finding",
+                "comment": "group comment",
+                "sortIndex": "00000|000010|00100",
+                "position": { "pageIndex": 0, "rects": [[72.0, 500.0, 220.0, 514.0]] },
+                "tags": [],
+                "authorName": "Group member",
+                "dateModified": "2026-01-01T00:00:00Z"
+            })],
+        )
+        .expect("store the group annotation while the group is editable");
+        upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 77,
+                name: "Lab group".into(),
+                editable: false,
+                files_editable: false,
+                version: 2,
+            },
+        )
+        .expect("make the group read-only");
+    }
+
+    let first = open_reader(cx, &fixture, GROUP_ATTACHMENT);
+    let group_ann =
+        shown_by_id(cx, &first, GROUP_ANNOTATION).expect("the group annotation is shown");
+    assert_eq!(group_ann.comment, "group comment");
+
+    // The storage layer refuses every kind of change.
+    let state = first._harness.state.clone();
+    let refused = state.update(cx, |s, _| {
+        (
+            s.save_reader_annotations(
+                GROUP_ATTACHMENT,
+                &[json!({
+                    "id": "NEWANN01",
+                    "type": "highlight",
+                    "color": "#ffd400",
+                    "sortIndex": "00000|000020|00200",
+                    "position": { "pageIndex": 0 },
+                    "dateModified": "2026-01-02T00:00:00Z"
+                })],
+                &[],
+            ),
+            s.save_reader_annotations(
+                GROUP_ATTACHMENT,
+                &[json!({
+                    "id": GROUP_ANNOTATION,
+                    "type": "highlight",
+                    "comment": "overwritten",
+                    "sortIndex": "00000|000010|00100",
+                    "position": { "pageIndex": 0 },
+                    "dateModified": "2026-01-02T00:00:00Z"
+                })],
+                &[],
+            ),
+            s.save_reader_annotations(GROUP_ATTACHMENT, &[], &[GROUP_ANNOTATION.to_owned()]),
+        )
+    });
+    assert!(
+        refused.0.is_err(),
+        "adding to a read-only library is refused"
+    );
+    assert!(
+        refused.1.is_err(),
+        "editing in a read-only library is refused"
+    );
+    assert!(
+        refused.2.is_err(),
+        "deleting in a read-only library is refused"
+    );
+
+    // The reader's own create, edit and delete actions leave the library unchanged.
+    add_annotation(cx, &first, 0, "should not be saved", "new comment");
+    set_comment(cx, &first, GROUP_ANNOTATION, "edited by mistake");
+    delete_annotation(cx, &first, GROUP_ANNOTATION);
+
+    let rows = stored(&fixture, GROUP_ATTACHMENT);
+    assert_eq!(
+        rows.len(),
+        1,
+        "no annotation was added or removed: {rows:?}"
+    );
+    assert_eq!(rows[0]["id"], GROUP_ANNOTATION);
+    assert_eq!(rows[0]["comment"], "group comment");
+    assert_eq!(rows[0]["dateModified"], "2026-01-01T00:00:00Z");
+
+    // Reopening shows the library's annotation as it was.
+    let second = open_reader(cx, &fixture, GROUP_ATTACHMENT);
+    let after = shown(cx, &second);
+    let reopened = after
+        .iter()
+        .find(|a| a.id == GROUP_ANNOTATION)
+        .expect("the group annotation is still shown after reopening");
+    assert_eq!(reopened.comment, "group comment");
+    assert!(
+        !after
+            .iter()
+            .any(|a| a.comment == "new comment" || a.comment == "edited by mistake"),
+        "no refused change comes back after reopening"
+    );
+}

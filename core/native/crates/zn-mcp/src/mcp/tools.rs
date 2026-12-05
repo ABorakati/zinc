@@ -1759,6 +1759,8 @@ mod tests {
     use zn_base::traits::FsBackend;
     use std::collections::BTreeMap;
 
+    mod parity;
+
     struct MemFs {
         files: BTreeMap<String, Vec<u8>>,
     }

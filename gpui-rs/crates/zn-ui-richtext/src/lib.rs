@@ -15,8 +15,10 @@
 mod bidi;
 mod color;
 mod editor;
+mod images;
 mod keymap;
 mod render;
+mod table_ui;
 mod text;
 #[cfg(test)]
 mod test_shaping;
@@ -26,7 +28,10 @@ mod tests;
 use serde_json::Value;
 
 pub use editor::{RichTextEditor, command_allowed};
-pub use keymap::{KEY_CONTEXT, bindings, ensure_bound as bind_richtext_keys, rebind as rebind_richtext_keys};
+pub use images::ImageResolver;
+pub use keymap::{
+    KEY_CONTEXT, bindings, ensure_bound as bind_richtext_keys, rebind as rebind_richtext_keys,
+};
 pub use zn_richtext;
 
 /// Events the editor emits to its host.

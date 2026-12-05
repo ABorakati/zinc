@@ -479,11 +479,11 @@ impl<O: ReplaceOps> MacAppReplace<O> {
         join_str(&self.parent(), &[".zinc-update"])
     }
 
-    fn script(&self) -> String {
+    pub fn script(&self) -> String {
         join_str(&self.stage(), &["apply.sh"])
     }
 
-    fn marker(&self) -> String {
+    pub fn marker(&self) -> String {
         join_str(&self.stage(), &["prepared.sha256"])
     }
 

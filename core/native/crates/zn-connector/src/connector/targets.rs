@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::connector::state::ConnectorState;
+use zn_base::error::CoreResult;
+use zn_base::traits::SqlBackend;
 use zn_db::db::collections::{get_collection, list_collections, Collection};
 use zn_db::db::libraries::{get_library, library_of_collection, USER_LIBRARY};
 use zn_db::db::tags::list_tags;
-use zn_base::error::CoreResult;
-use zn_base::traits::SqlBackend;
 
 pub const LIBRARY_ID: i64 = 1;
 pub const LIBRARY_TARGET: &str = "L1";
@@ -168,10 +168,7 @@ pub fn selected_collection_response(
     let all_keys: HashSet<&str> = all.iter().map(|c| c.key.as_str()).collect();
     let mut children: HashMap<Option<&str>, Vec<&Collection>> = HashMap::new();
     for c in &all {
-        let p = c
-            .parent_key
-            .as_deref()
-            .filter(|pk| all_keys.contains(pk));
+        let p = c.parent_key.as_deref().filter(|pk| all_keys.contains(pk));
         children.entry(p).or_default().push(c);
     }
 
@@ -208,7 +205,14 @@ pub fn selected_collection_response(
                 level,
                 recent: is_recent,
             });
-            walk(Some(c.key.as_str()), level + 1, children, recent, seen, targets);
+            walk(
+                Some(c.key.as_str()),
+                level + 1,
+                children,
+                recent,
+                seen,
+                targets,
+            );
         }
     }
 
@@ -216,8 +220,8 @@ pub fn selected_collection_response(
     walk(None, 1, &children, &recent, &mut seen, &mut targets);
 
     let group = group_selection(db, state)?;
-    let notice = group
-        .map(|g| format!("\"{g}\" is a group library: items are saved to {LIBRARY_NAME}."));
+    let notice =
+        group.map(|g| format!("\"{g}\" is a group library: items are saved to {LIBRARY_NAME}."));
     let mut tags = BTreeMap::new();
     let tag_list = list_tags(db, USER_LIBRARY)?
         .into_iter()
@@ -243,13 +247,16 @@ pub fn selected_collection_response(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::connector::state::SelectionKind;
+    use zn_base::traits::SqlValue;
     use zn_db::db::collections::{create_collection, CreateCollectionOptions};
     use zn_db::db::libraries::{upsert_group_library, GroupInfo};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
-    use zn_base::traits::SqlValue;
 
     #[test]
     fn tree_and_target_resolution() {
@@ -332,10 +339,7 @@ mod tests {
         )
         .unwrap();
         state.set_selection(&serde_json::json!({ "kind": "collection", "key": "GROUPCOL1" }));
-        assert_eq!(
-            state.get_selection().kind,
-            SelectionKind::Collection
-        );
+        assert_eq!(state.get_selection().kind, SelectionKind::Collection);
         let grp = selected_collection_response(&db, &state).unwrap();
         assert_eq!(grp.id, None);
         assert!(grp.notice.unwrap().contains("Read-only group"));

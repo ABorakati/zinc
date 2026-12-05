@@ -9,12 +9,87 @@ use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{icon, item_type_icon, item_type_label, with_alpha, ThemeTokens};
 
 use crate::util::{
-    build_crossref_url, build_doi_url, build_google_scholar_url, build_item_url, build_openurl,
-    build_pubmed_url, build_semantic_scholar_url, container_venue, data_str, has_pdf_attachment,
-    header_authors, open_external_url, primary_attachment, reader_button_label, venue_rest_parts,
-    MAX_HEADER_AUTHORS,
+    container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
+    reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
 };
 use crate::ItemPaneView;
+
+/// "Duplicate Item" and "Create Parent Item…" for the More (...) menu, with the same rules as the item list's
+/// right-click menu: nothing for an item in the Trash, a child item or an annotation; Create Parent Item only for a
+/// standalone attachment or note.
+pub fn item_copy_menu_items(detail: &ItemDetail) -> Vec<PopupMenuItem> {
+    let key = data_str(detail, "key");
+    let item_type = data_str(detail, "itemType");
+    // The library stores the Trash flag as `1`; a synced or imported record may carry `true`.
+    let in_trash = match detail.data.get("deleted") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        _ => false,
+    };
+    let is_child = !data_str(detail, "parentItem").is_empty();
+    if key.is_empty() || in_trash || is_child || item_type == "annotation" {
+        return Vec::new();
+    }
+    let mut out = vec![PopupMenuItem::Action {
+        label: "Duplicate Item".into(),
+        icon: Some("copy".into()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled: false,
+        action: MenuAction::DuplicateItems(vec![key.to_owned()]),
+    }];
+    if matches!(item_type, "attachment" | "note") {
+        out.push(PopupMenuItem::Action {
+            label: "Create Parent Item…".into(),
+            icon: Some("corner-left-up".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::OpenCreateParentDialog(key.to_owned()),
+        });
+    }
+    out
+}
+
+/// A "More actions" (...) button for the standalone note pane, which has no action row of its own.
+pub(crate) fn note_more_button(
+    items: Vec<PopupMenuItem>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement {
+    let hover_bg = theme.muted;
+    div()
+        .id("ip-action-more")
+        .flex()
+        .flex_none()
+        .size(px(30.))
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme.input)
+        .bg(theme.background)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(text_tooltip("More actions"))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
+                cx.stop_propagation();
+                let pos = point(
+                    (ev.position.x - px(212.)).max(px(8.)),
+                    ev.position.y + px(12.),
+                );
+                let items = items.clone();
+                this.state.update(cx, |s, cx| {
+                    s.open_popup_menu(pos, 236.0, items, cx);
+                });
+            }),
+        )
+        .child(icon("ellipsis", 14., theme.foreground))
+}
 
 struct SimpleTooltip(SharedString);
 
@@ -84,11 +159,10 @@ pub fn render_header(
     let reader_att = primary_attachment(&detail.children).cloned();
     let has_pdf = has_pdf_attachment(&detail.children);
 
-    let (editing_title, openurl_resolver, is_retrievable_pdf) = {
+    let (editing_title, is_retrievable_pdf) = {
         let st = view.state.read(cx);
         (
             st.editing_field.as_deref() == Some("header:title"),
-            st.openurl_resolver.clone(),
             item_type == "attachment" && st.is_retrievable_pdf_attachment(&item_key),
         )
     };
@@ -564,6 +638,7 @@ pub fn render_header(
     let more_btn = {
         let more_key = item_key.clone();
         let more_doi = doi.clone();
+        let copy_items = item_copy_menu_items(detail);
         let hover_bg = theme.muted;
 
         div()
@@ -626,6 +701,10 @@ pub fn render_header(
                             action: MenuAction::FindFullText(more_key.clone()),
                         },
                     ]);
+                    if !copy_items.is_empty() {
+                        menu_items.push(PopupMenuItem::Separator);
+                        menu_items.extend(copy_items.iter().cloned());
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if this.state.read(cx).can_find_pdf_via_library(&more_key) {
                         menu_items.push(PopupMenuItem::Action {
@@ -716,67 +795,10 @@ pub fn render_header(
         );
     }
 
-    // Inline Locate / OpenURL Engine dropdown panel
+    // Inline Locate dropdown: View Online, Library Lookup, Search Google Scholar, Show File, then
+    // the engines chosen in Settings (the old app's Locate menu).
     let locate_panel = if locate_open {
-        let engines: Vec<(&str, &str, &str, Option<String>, Option<&str>)> = vec![
-            (
-                "doi",
-                "Open DOI",
-                "external-link",
-                build_doi_url(detail),
-                if doi.is_empty() {
-                    Some("No DOI")
-                } else {
-                    Some(doi.as_str())
-                },
-            ),
-            (
-                "url",
-                "Open URL",
-                "globe",
-                build_item_url(detail),
-                None,
-            ),
-            (
-                "gscholar",
-                "Google Scholar",
-                "graduation-cap",
-                build_google_scholar_url(detail),
-                None,
-            ),
-            (
-                "s2",
-                "Semantic Scholar",
-                "sparkles",
-                build_semantic_scholar_url(detail),
-                None,
-            ),
-            (
-                "pubmed",
-                "PubMed",
-                "heart-pulse",
-                build_pubmed_url(detail),
-                None,
-            ),
-            (
-                "crossref",
-                "Crossref",
-                "search",
-                build_crossref_url(detail),
-                None,
-            ),
-            (
-                "openurl",
-                "OpenURL Resolver",
-                "library",
-                build_openurl(detail, &openurl_resolver),
-                if openurl_resolver.trim().is_empty() {
-                    Some("Set in Settings")
-                } else {
-                    Some(openurl_resolver.trim())
-                },
-            ),
-        ];
+        let (entries, engines_from) = view.state.read(cx).locate_entries_for(detail);
 
         let mut panel = div()
             .mt(px(8.))
@@ -793,8 +815,19 @@ pub fn render_header(
             .p(px(4.))
             .gap(px(2.));
 
-        for (slug, label, ic, url_opt, hint) in engines {
-            let enabled = url_opt.is_some();
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if idx == engines_from && idx > 0 {
+                panel = panel.child(
+                    div()
+                        .flex_none()
+                        .my(px(3.))
+                        .h(px(1.))
+                        .w_full()
+                        .bg(theme.border_soft),
+                );
+            }
+            let target = entry.target.clone();
+            let enabled = target.is_some();
             let hover_bg = theme.accent;
             let row_fg = if enabled {
                 theme.foreground
@@ -806,18 +839,10 @@ pub fn render_header(
             } else {
                 with_alpha(theme.muted_foreground, 0.45)
             };
-            let hint_str = hint.map(str::to_owned);
-            let hint_tooltip = if slug == "doi" && !doi.is_empty() {
-                Some(doi.clone())
-            } else if slug == "openurl" && !openurl_resolver.trim().is_empty() {
-                Some(openurl_resolver.trim().to_owned())
-            } else {
-                None
-            };
-            let eng_label = label.to_owned();
+            let eng_label = entry.label.clone();
 
             let mut row = div()
-                .id(SharedString::from(format!("ip-locate-{slug}")))
+                .id(SharedString::from(format!("ip-locate-{idx}")))
                 .flex()
                 .items_center()
                 .w_full()
@@ -827,16 +852,16 @@ pub fn render_header(
                 .rounded(px(5.))
                 .px(px(8.))
                 .gap(px(8.))
-                .child(icon(ic, 13., ic_fg))
+                .child(icon(entry.icon, 13., ic_fg))
                 .child(
                     div()
                         .flex_none()
                         .whitespace_nowrap()
                         .text_size(px(12. * theme.scale))
                         .text_color(row_fg)
-                        .child(label),
+                        .child(entry.label.clone()),
                 )
-                .when_some(hint_str, |d, h| {
+                .when_some(entry.hint.clone(), |d, h| {
                     d.child(
                         div()
                             .flex_1()
@@ -847,37 +872,31 @@ pub fn render_header(
                             .text_color(theme.muted_foreground)
                             .child(h),
                     )
-                })
-                .when_some(hint_tooltip, |d, tip| d.tooltip(text_tooltip(tip)));
+                });
 
-            if let Some(url) = url_opt {
+            if let Some(target) = target {
                 row = row
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.locate_menu_open = false;
-                        match open_external_url(&url) {
-                            Ok(()) => {
-                                this.state.update(cx, |s, cx| {
+                        let target = target.clone();
+                        let label = eng_label.clone();
+                        this.state.update(cx, |s, cx| match target {
+                            zn_ui_state::locate::LocateTarget::Url(url) => {
+                                if s.open_link(&url, cx) {
                                     s.toast(
-                                        format!("Opened in {eng_label}"),
-                                        Some(url.clone()),
+                                        format!("Opened in {label}"),
+                                        Some(url),
                                         ToastKind::Info,
                                         cx,
                                     );
-                                });
+                                }
                             }
-                            Err(e) => {
-                                this.state.update(cx, |s, cx| {
-                                    s.toast(
-                                        format!("Could not launch {eng_label}"),
-                                        Some(e),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                });
+                            zn_ui_state::locate::LocateTarget::ShowFile(key) => {
+                                s.run_menu_action(MenuAction::ShowAttachmentFile(vec![key]), cx);
                             }
-                        }
+                        });
                         cx.notify();
                     }));
             }

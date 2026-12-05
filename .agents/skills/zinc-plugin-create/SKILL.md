@@ -18,11 +18,11 @@ Paths below are relative to the Zinc checkout (the folder holding `plugin-api/`)
    ```
    `--with` takes: `menu column section prefs dialog notifier library reader net toast mcp` (`mcp`: a read-only tool for AI agents, declared in the manifest). The script writes `manifest.json`, `locale/en-US/plugin.ftl`, the entry file (`src/main.js` or `Cargo.toml` + `src/lib.rs`), picks the smallest world and the fewest permissions the parts need, and prints both. Put the plugin outside the Zinc tree (a scratch dir or its own repo); the script writes relative or absolute SDK paths as needed.
 3. **Write the logic** with the recipes: `references/recipes-js.md` or `references/recipes-rust.md`. Every snippet there was built and run.
-4. **Build**: `bun plugin-api/sdk/js/scripts/build.ts <dir> --out <out>` (JS, ~6 s) or `bun plugin-host/scripts/build-plugin.ts <dir> --out <out>` (Rust, ~40 s cold, ~15 s warm).
-5. **Test** through the supervisor with stub imports: `bun .agents/skills/zinc-plugin-create/scripts/smoke.ts <out>` shows what startup registered; add `--call iface.fn '<json args>'` to drive callbacks, or copy `assets/plugin.test.ts` for assertions. UI trees are checked against `ui-tree.schema.json`. Details: `references/build-test-install.md`.
+4. **Build**: `bun plugin-api/sdk/js/scripts/build.ts <dir> --out <out>` (JS, ~6 s) or `bun tools/plugin-kit/scripts/build-plugin.ts <dir> --out <out>` (Rust, ~40 s cold, ~15 s warm). The JS build needs `bun install` once in `tools/plugin-kit` (it installs `componentize-qjs`).
+5. **Test** in Zinc's own plugin runtime (the Rust crate `zn-wasm-runtime`, the Wasmtime host the app uses) with stub imports: `bun .agents/skills/zinc-plugin-create/scripts/smoke.ts <out>` shows what startup registered; add `--call iface.fn '<json args>'` to drive callbacks, or copy `assets/plugin.test.ts` for assertions. UI trees are checked with the rules the app applies. Build the runner once, in the debug profile: `cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run` (or set `ZN_PLUGIN_RUN` to the built binary; without either, the first run does a `cargo run`). Details: `references/build-test-install.md`.
 6. **Package**: `bun .agents/skills/zinc-plugin-create/scripts/pack.ts <out>` writes `<id>-<version>.zplugin`; add `--wasm` for one self-contained `<id>-<version>.wasm` instead. The user installs either with Settings > Plugins > Install from file... (Zinc 0.2.3+). Installing and in-app dev loading are in `references/build-test-install.md`.
 
-If a build or test step fails for reasons outside the plugin (a missing `plugin-host/node_modules`, a `zhw` binary that is not built, an SDK that lags the WIT), say so and report it; do not patch `plugin-host/`, `plugin-host-wasmtime/` or the SDKs from a plugin task.
+If a build or test step fails for reasons outside the plugin (a missing `tools/plugin-kit/node_modules`, a runner that does not build, an SDK that lags the WIT), say so and report it; do not patch `tools/plugin-kit/`, `gpui-rs/crates/zn-wasm-runtime/` or the SDKs from a plugin task.
 
 ## Decide
 
@@ -54,7 +54,7 @@ World `plugin-mcp` (= `plugin-library` + mcp; Rust feature `mcp`). It has no men
 - JS: `defineTool({ name, description, input, output?, annotations }, handler)` with a JSON Schema `input` and a **synchronous** handler returning a JSON-able value; `definePlugin({ tools: [...] })` writes `mcpHandler.onMcpCall`, so export `mcpHandler` next to the other exports. Run-time tools: `registerTools(mcp, [tool])` in `startup` (`import mcp from "zinc:plugin/mcp@0.1.0"`); `mcpManifest(tools)` builds the static block. Fail with `fail("not-found", "...")`; it becomes a tool error with that message.
 - Rust: `mcp::Tool::new(name, description, schema).read_only().destructive(false).idempotent().output(schema)`; `mcp::register_all(&tools())` in `startup`; implement `Plugin::on_mcp_call(tool, args_json) -> Result<String, Error>`, parse with `mcp::args::<T>(&args)` and answer with `mcp::ok(&value)`; `mcp::manifest` gives the manifest block. Unknown tool: `err::not_found`.
 - Rules: tool name 1 to 48 of `[A-Za-z0-9_.-]` (agents see `<plugin>__<name>`), at most 64 tools, schemas are objects up to 64 KiB, results over 100000 characters are cut. Say `destructive: false` for add-only tools (MCP's default is destructive). Arguments are validated against `input` before your code runs. A call is a normal plugin call: queued with the others, time-limited, with the plugin's own permissions.
-- Test with the `mcp-tools` section of `plugin-api/samples/test.ts`: switch off lists nothing, switch on lists the tools, calls return results, revoking `mcp.expose` removes them.
+- Test with the `mcp-tools` section of `plugin-api/samples/test.ts`: it registers the run-time tool, calls both tools through `mcp-handler.on-mcp-call` against a stubbed library and checks the not-found error. The consent switch, tool listing and grant revocation belong to the runtime (`cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime`).
 
 ## Rules that save a debugging round
 
@@ -68,6 +68,6 @@ World `plugin-mcp` (= `plugin-library` + mcp; Rust feature `mcp`). It has no men
 
 - `references/choose-and-manifest.md`: worlds, permission table, manifest fields, locale files, default prefs.
 - `references/recipes-js.md` and `references/recipes-rust.md`: menus and commands, columns, item pane sections, dialogs, preferences and panes, notifier, library queries and writes, reader hooks, network, l10n, timers.
-- `references/build-test-install.md`: build commands and output, supervisor testing, packaging, installing, dev loading.
+- `references/build-test-install.md`: build commands and output, runtime testing, packaging, installing, dev loading.
 - `references/pitfalls.md`: what broke in phases 2 and 3.
 - Contract when you need more: `plugin-api/wit/*.wit` (doc comments are the spec), `plugin-api/manifest.schema.json`, `plugin-api/ui-schema/ui-tree.schema.json`, `docs/developer-guide/wasm-plugins/writing-a-plugin.md`, and the samples in `plugin-api/samples/`.

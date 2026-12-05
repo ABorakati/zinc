@@ -1,4 +1,4 @@
-//! Formatting toolbar for the built-in note editor (the "Edit notes natively" experimental setting).
+//! Formatting toolbar for the built-in rich note editor.
 //!
 //! The toolbar is a plain GPUI component: every button runs a named command on the editor through
 //! `ItemPaneView::native_command`, and its pressed state comes from the editor's selection state
@@ -51,6 +51,11 @@ pub(crate) const BLOCK_CHOICES: &[(&str, &str)] = &[
     ("Heading 1", "heading1"),
     ("Heading 2", "heading2"),
     ("Heading 3", "heading3"),
+    ("Heading 4", "heading4"),
+    ("Heading 5", "heading5"),
+    ("Heading 6", "heading6"),
+    ("Code block", "code"),
+    ("Math block", "math"),
 ];
 
 /// A readable copy of the editor's selection state.
@@ -100,7 +105,9 @@ impl ToolbarState {
             "heading1" => "Heading 1",
             "heading2" => "Heading 2",
             "heading3" => "Heading 3",
-            "heading4" | "heading5" | "heading6" => "Heading",
+            "heading4" => "Heading 4",
+            "heading5" => "Heading 5",
+            "heading6" => "Heading 6",
             "code" => "Code block",
             "math" => "Math",
             _ => "Text style",
@@ -267,7 +274,7 @@ pub(crate) fn render_note_toolbar(
         format!("ip-nt-heading-{note_key}"),
         "heading",
         st.block_label(),
-        panel == NotePanel::Heading || st.block.starts_with("heading"),
+        panel == NotePanel::Heading || st.block.starts_with("heading") || matches!(st.block.as_str(), "code" | "math"),
         theme,
     )
     .on_click(toggle_panel(NotePanel::Heading));
@@ -325,6 +332,24 @@ pub(crate) fn render_note_toolbar(
         .child(cmd_btn!("ul", "list", st.block == "bullet", "toggleBulletList"))
         .child(cmd_btn!("ol", "list-ordered", st.block == "ordered", "toggleOrderedList"))
         .child(cmd_btn!("quote", "quote", st.block == "quote", "toggleQuote"))
+        .child(
+            wide_btn(format!("ip-nt-inline-math-{note_key}"), "code", "Inline math", false, theme)
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.native_command("insertMath", json!({ "display": false }), window, cx);
+                })),
+        )
+        .child(
+            wide_btn(format!("ip-nt-table-{note_key}"), "table", "Table", false, theme)
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.native_command("insertTable", json!({ "rows": 2, "cols": 2 }), window, cx);
+                })),
+        )
+        .child(
+            wide_btn(format!("ip-nt-rule-{note_key}"), "minus", "Rule", false, theme)
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.native_command("insertHorizontalRule", json!({}), window, cx);
+                })),
+        )
         .child(separator(theme))
         .child(
             tool_btn(format!("ip-nt-clear-{note_key}"), "eraser", false, true, theme)

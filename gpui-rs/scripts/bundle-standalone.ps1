@@ -67,7 +67,6 @@ New-Item -ItemType Directory -Path $IconsDst -Force | Out-Null
 $IconCandidates = @(
     $env:ZN_ICONS_DIR,
     (Join-Path $GpuiRsRoot "assets\icons"),
-    (Join-Path $RepoRoot "gpui-ui\node_modules\lucide-static\icons"),
     (Join-Path $RepoRoot "website\node_modules\lucide-static\icons")
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 
@@ -86,8 +85,7 @@ $FontsDst = Join-Path $VendorDir "fonts"
 New-Item -ItemType Directory -Path $FontsDst -Force | Out-Null
 $FontsSrcCandidates = @(
     $env:ZN_FONTS_DIR,
-    (Join-Path $GpuiRsRoot "assets\fonts"),
-    (Join-Path $RepoRoot "gpui-ui\assets\fonts")
+    (Join-Path $GpuiRsRoot "assets\fonts")
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 
 $FontsSrc = $FontsSrcCandidates | Select-Object -First 1
@@ -136,15 +134,19 @@ Write-Host "[bundle-standalone] Staged $StagedFonts TTF fonts from $FontsSrc"
 # 6. Copy citeproc_commonjs.js
 $CiteprocCandidates = @(
     $env:ZN_CITEPROC_JS,
-    (Join-Path $RepoRoot "core\node_modules\citeproc\citeproc_commonjs.js")
+    (Join-Path $GpuiRsRoot "assets\vendor\citeproc\citeproc_commonjs.js")
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
 
 $CiteprocSrc = $CiteprocCandidates | Select-Object -First 1
 if (-not $CiteprocSrc) {
-    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check core/node_modules/citeproc)."
+    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check gpui-rs/assets/vendor/citeproc)."
 }
 Copy-Item -LiteralPath $CiteprocSrc -Destination (Join-Path $VendorDir "citeproc_commonjs.js") -Force
 Write-Host "[bundle-standalone] Staged citeproc_commonjs.js"
+$CiteprocLicense = Join-Path (Split-Path -Parent $CiteprocSrc) "LICENSE"
+if (Test-Path -LiteralPath $CiteprocLicense -PathType Leaf) {
+    Copy-Item -LiteralPath $CiteprocLicense -Destination (Join-Path $VendorDir "citeproc-LICENSE.txt") -Force
+}
 
 # 7. Copy CSL styles (if present)
 $StylesSrc = Join-Path $RepoRoot "data\styles"
@@ -193,15 +195,14 @@ if (-not (Test-Path -LiteralPath (Join-Path $VendorDir "citeproc_commonjs.qbc") 
 
 # 9. Copy window icon (icon.ico)
 $IconIcoCandidates = @(
-    (Join-Path $GpuiRsRoot "assets\icon.ico"),
-    (Join-Path $RepoRoot "gpui-ui\assets\icon.ico")
+    (Join-Path $GpuiRsRoot "assets\icon.ico")
 ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
 $IconIcoSrc = $IconIcoCandidates | Select-Object -First 1
 if ($IconIcoSrc) {
     Copy-Item -LiteralPath $IconIcoSrc -Destination (Join-Path $VendorDir "icon.ico") -Force
     Write-Host "[bundle-standalone] Staged vendor/icon.ico from $IconIcoSrc"
 } else {
-    Write-Warning "[bundle-standalone] icon.ico not found in gpui-rs/assets or gpui-ui/assets"
+    Write-Warning "[bundle-standalone] icon.ico not found in gpui-rs/assets"
 }
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

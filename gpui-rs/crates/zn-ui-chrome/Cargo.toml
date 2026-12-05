@@ -8,3 +8,7 @@ license.workspace = true
 gpui.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-plugin-sup.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

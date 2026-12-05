@@ -90,7 +90,6 @@ ICONS_SRC=""
 for candidate in \
   "${ZN_ICONS_DIR:-}" \
   "$GPUI_RS_ROOT/assets/icons" \
-  "$REPO_ROOT/gpui-ui/node_modules/lucide-static/icons" \
   "$REPO_ROOT/website/node_modules/lucide-static/icons"; do
   if [ -n "$candidate" ] && [ -d "$candidate" ]; then
     ICONS_SRC="$candidate"
@@ -115,8 +114,7 @@ echo "[bundle-standalone] Staged $ICON_COUNT icons from $ICONS_SRC"
 FONTS_SRC=""
 for candidate in \
   "${ZN_FONTS_DIR:-}" \
-  "$GPUI_RS_ROOT/assets/fonts" \
-  "$REPO_ROOT/gpui-ui/assets/fonts"; do
+  "$GPUI_RS_ROOT/assets/fonts"; do
   if [ -n "$candidate" ] && [ -d "$candidate" ]; then
     FONTS_SRC="$candidate"
     break
@@ -172,7 +170,7 @@ echo "[bundle-standalone] Staged $FONT_COUNT TTF fonts from $FONTS_SRC"
 CITEPROC_SRC=""
 for candidate in \
   "${ZN_CITEPROC_JS:-}" \
-  "$REPO_ROOT/core/node_modules/citeproc/citeproc_commonjs.js"; do
+  "$GPUI_RS_ROOT/assets/vendor/citeproc/citeproc_commonjs.js"; do
   if [ -n "$candidate" ] && [ -f "$candidate" ]; then
     CITEPROC_SRC="$candidate"
     break
@@ -180,11 +178,14 @@ for candidate in \
 done
 
 if [ -z "$CITEPROC_SRC" ]; then
-  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check core/node_modules/citeproc)." >&2
+  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check gpui-rs/assets/vendor/citeproc)." >&2
   exit 1
 fi
 cp "$CITEPROC_SRC" "$VENDOR_DIR/citeproc_commonjs.js"
 echo "[bundle-standalone] Staged citeproc_commonjs.js"
+if [ -f "$(dirname "$CITEPROC_SRC")/LICENSE" ]; then
+  cp "$(dirname "$CITEPROC_SRC")/LICENSE" "$VENDOR_DIR/citeproc-LICENSE.txt"
+fi
 
 # 7. Copy CSL styles (if present)
 STYLES_SRC="$REPO_ROOT/data/styles"
@@ -228,8 +229,7 @@ fi
 # 9. Copy window icon (icon.ico)
 ICON_ICO_SRC=""
 for candidate in \
-  "$GPUI_RS_ROOT/assets/icon.ico" \
-  "$REPO_ROOT/gpui-ui/assets/icon.ico"; do
+  "$GPUI_RS_ROOT/assets/icon.ico"; do
   if [ -f "$candidate" ]; then
     ICON_ICO_SRC="$candidate"
     break
@@ -239,7 +239,7 @@ if [ -n "$ICON_ICO_SRC" ]; then
   cp "$ICON_ICO_SRC" "$VENDOR_DIR/icon.ico"
   echo "[bundle-standalone] Staged vendor/icon.ico from $ICON_ICO_SRC"
 else
-  echo "[bundle-standalone] Warning: icon.ico not found in gpui-rs/assets or gpui-ui/assets" >&2
+  echo "[bundle-standalone] Warning: icon.ico not found in gpui-rs/assets" >&2
 fi
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

@@ -10,7 +10,7 @@ use thiserror::Error;
 use zn_db::db::attachments::resolve_stored_path_with_base;
 use zn_base::error::CoreError;
 use zn_base::html::extract_html_text;
-use crate::search::fts::index_item;
+use crate::search::fts::{index_item_inner, with_tx};
 use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
 
 /// Maximum attachment file size accepted for extraction (300 MiB).
@@ -103,6 +103,8 @@ pub struct ExtractOptions {
 enum Kind {
     Pdf,
     Html,
+    Epub,
+    Text,
 }
 
 /// Node `path.extname` equivalent (lowercase) over `/` or `\` separators.
@@ -126,14 +128,21 @@ fn kind_of(content_type: Option<&str>, path: &str) -> Option<Kind> {
         .trim()
         .to_ascii_lowercase();
     let ext = extname_lower(path);
-    if ct == "application/pdf" || (ct.is_empty() && ext == ".pdf") {
+    let generic_type = ct.is_empty() || ct == "application/octet-stream";
+    if ct == "application/pdf" || (generic_type && ext == ".pdf") {
         return Some(Kind::Pdf);
     }
     if ct == "text/html"
         || ct == "application/xhtml+xml"
-        || (ct.is_empty() && matches!(ext.as_str(), ".html" | ".htm" | ".xhtml"))
+        || (generic_type && matches!(ext.as_str(), ".html" | ".htm" | ".xhtml"))
     {
         return Some(Kind::Html);
+    }
+    if ct == "application/epub+zip" || ext == ".epub" {
+        return Some(Kind::Epub);
+    }
+    if ct.starts_with("text/") || (generic_type && matches!(ext.as_str(), ".txt" | ".md" | ".csv")) {
+        return Some(Kind::Text);
     }
     None
 }
@@ -279,46 +288,85 @@ pub fn extract_fulltext_with(
         return Err(ExtractError::too_large(format!("{size} bytes")));
     }
 
-    let bytes = fs.read_bytes(&file_path)?;
-    let (raw_text, pages) = match kind {
-        Kind::Pdf => {
-            #[cfg(feature = "pdf-hayro")]
-            {
-                let res = zn_pdf::pdf_hayro::extract_pdf_text(&bytes, None, None)
+    let limits = super::limits::read(db)?;
+    let disabled = limits.characters == 0 || (kind == Kind::Pdf && limits.pdf_pages == 0);
+    if disabled && !opts.force {
+        return Ok(ExtractResult {
+            attachment_key: attachment_key.to_owned(),
+            chars: 0,
+            pages: None,
+            skipped: Some(ExtractSkip::Unsupported),
+        });
+    }
+
+    let (raw_text, pages) = if disabled {
+        (String::new(), None)
+    } else {
+        let bytes = fs.read_bytes(&file_path)?;
+        match kind {
+            Kind::Pdf => {
+                #[cfg(feature = "pdf-hayro")]
+                {
+                    let result = zn_pdf::pdf_hayro::extract_pdf_text(
+                        &bytes,
+                        Some(limits.pdf_pages),
+                        Some(limits.characters),
+                    )
                     .map_err(classify_pdf_error)?;
-                (res.text, Some(res.total_pages))
+                    (result.text, Some(result.total_pages))
+                }
+                #[cfg(not(feature = "pdf-hayro"))]
+                {
+                    return Err(ExtractError::worker("pdf-hayro feature is disabled"));
+                }
             }
-            #[cfg(not(feature = "pdf-hayro"))]
-            {
-                return Err(ExtractError::worker("pdf-hayro feature is disabled"));
-            }
-        }
-        Kind::Html => {
-            let html = String::from_utf8_lossy(&bytes);
-            (extract_html_text(&html, None), None)
+            Kind::Html => (extract_html_text(&String::from_utf8_lossy(&bytes), None), None),
+            Kind::Epub => (super::epub::extract_text(&bytes, limits.characters)?, None),
+            Kind::Text => (String::from_utf8_lossy(&bytes).into_owned(), None),
         }
     };
-
-    let text = clean_extracted_text_exact(&raw_text);
+    let mut text = clean_extracted_text_exact(&raw_text);
+    if let Some((byte, _)) = text.char_indices().nth(limits.characters) {
+        text.truncate(byte);
+    }
     let chars = text.chars().count();
     let indexed_at = clock.now_iso();
 
-    db.execute(
-        "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'document-worker', ?)
-         ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
-        &[
-            SqlValue::Text(attachment_key.to_owned()),
-            SqlValue::Text(text),
-            SqlValue::Text(indexed_at),
-        ],
-    )?;
-    index_item(db, attachment_key)?;
+    // If an attachment was replaced or removed during extraction, leave that new state alone.
+    let stored = with_tx(db, || {
+        let changed = db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
+             SELECT item_key, ?1, 'document-worker', ?2 FROM attachments
+             WHERE item_key = ?3 AND path = ?4 AND content_type IS ?5
+             ON CONFLICT(attachment_key) DO UPDATE SET
+               content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+            &[
+                SqlValue::Text(text),
+                SqlValue::Text(indexed_at),
+                SqlValue::Text(attachment_key.to_owned()),
+                SqlValue::Text(raw_path.unwrap_or_default().to_owned()),
+                row.get_str("content_type")
+                    .map(|s| SqlValue::Text(s.to_owned()))
+                    .unwrap_or(SqlValue::Null),
+            ],
+        )?;
+        if changed > 0 {
+            index_item_inner(db, attachment_key)?;
+        }
+        Ok(changed > 0)
+    })?;
 
     Ok(ExtractResult {
         attachment_key: attachment_key.to_owned(),
-        chars,
+        chars: if stored { chars } else { 0 },
         pages,
-        skipped: None,
+        skipped: if !stored {
+            Some(ExtractSkip::NoFile)
+        } else if disabled {
+            Some(ExtractSkip::Unsupported)
+        } else {
+            None
+        },
     })
 }
 

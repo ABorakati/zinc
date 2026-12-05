@@ -1,0 +1,377 @@
+//! Settings > Sync: the zotero.org account (API key, account name, permissions), removing the
+//! key, switching accounts, and the sync settings that survive a restart.
+//!
+//! Every key check talks to a loopback `tiny_http` server, so no test touches zotero.org, and the
+//! key is kept in memory, so no test touches the real system keychain.
+
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use gpui::{AppContext as _, Entity, TestAppContext};
+use serde_json::{json, Value};
+use zn_ui_state::{
+    AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZoteroKeyStore as _,
+};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+
+/// A loopback `/keys/current` server: one reply per expected request, and the requests it saw.
+struct KeysServer {
+    port: u16,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+    _thread: JoinHandle<()>,
+}
+
+impl KeysServer {
+    fn start(replies: Vec<(u16, Value)>) -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind loopback server");
+        let port = server.server_addr().to_ip().expect("ip address").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let thread = thread::spawn(move || {
+            // Bounded: the thread always ends, even when a test fails before every reply is used.
+            for (status, body) in replies {
+                let Ok(request) = server.recv() else {
+                    break;
+                };
+                let key = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Zotero-API-Key"))
+                    .map(|header| header.value.as_str().to_owned())
+                    .unwrap_or_default();
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((request.url().to_owned(), key));
+                let content_type =
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .expect("header");
+                let _ = request.respond(
+                    tiny_http::Response::from_string(body.to_string())
+                        .with_status_code(status)
+                        .with_header(content_type),
+                );
+            }
+        });
+        Self {
+            port,
+            seen,
+            _thread: thread,
+        }
+    }
+
+    fn requests(&self) -> Vec<(String, String)> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// What `/keys/current` says about a key: its account and what the key may do.
+fn key_of(user_id: i64, write: bool, files: bool, writable_group: Option<u64>) -> Value {
+    let mut groups = serde_json::Map::new();
+    if let Some(group) = writable_group {
+        groups.insert(group.to_string(), json!({ "library": true, "write": true }));
+    }
+    json!({
+        "key": "ABCDEFGHIJKLMNOP",
+        "userID": user_id,
+        "username": "Ada Lovelace",
+        "access": {
+            "user": { "library": true, "write": write, "files": files },
+            "groups": groups,
+        }
+    })
+}
+
+fn open_state(
+    cx: &mut TestAppContext,
+    fixture: &TempLibraryFixture,
+    store: &Arc<MemoryZoteroKeyStore>,
+    server: &KeysServer,
+) -> Entity<AppState> {
+    let mut state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    // The key is kept in memory: the real system keychain is never read or written.
+    state.set_zotero_key_store(store.clone());
+    // The key check goes to the loopback server.
+    state.set_zotero_api_base(format!("http://127.0.0.1:{}", server.port));
+    cx.update(|cx| cx.new(|_| state))
+}
+
+fn connect(cx: &mut TestAppContext, state: &Entity<AppState>, key: &str, switch: bool) {
+    state.update(cx, |st, cx| {
+        st.connect_zotero_sync_account(key.to_owned(), switch, cx)
+    });
+    wait_until_idle(cx, state);
+}
+
+/// Run the loopback key check to its end: the account control stops being busy.
+fn wait_until_idle(cx: &mut TestAppContext, state: &Entity<AppState>) {
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if !cx.read(|cx| state.read(cx).zotero_sync_account().busy) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the key check did not finish");
+}
+
+fn saved_account(fixture: &TempLibraryFixture) -> String {
+    std::fs::read_to_string(fixture.appdata_dir.join("sync-account.json")).unwrap_or_default()
+}
+
+/// A valid key links the library to its account: the name and what the key may do are shown, the key
+/// goes to the key store, and the saved file names the account but never the key.
+#[gpui::test]
+fn valid_key_links_the_account_and_shows_permissions(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-valid").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![(200, key_of(1001, true, true, Some(7)))]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+
+    assert!(
+        !cx.read(|cx| state.read(cx).zotero_sync_account().key_set),
+        "nothing is linked before a key is entered"
+    );
+    connect(cx, &state, "  secret-key-1  ", false);
+
+    let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+    assert!(
+        account.busy == false && account.error.is_none(),
+        "{:?}",
+        account.error
+    );
+    assert!(account.key_set, "the key is kept");
+    assert_eq!(account.user_id, 1001);
+    assert_eq!(account.username, "Ada Lovelace");
+    assert_eq!(account.account_label(), "Ada Lovelace (user 1001)");
+    assert!(account.can_write, "zotero.org said this key may write");
+    assert!(account.files_access);
+    assert_eq!(
+        account.writable_groups, 1,
+        "one group library may be written"
+    );
+    assert!(account.permission_notes().is_empty());
+
+    assert_eq!(
+        store.value().as_deref(),
+        Some("secret-key-1"),
+        "trimmed key stored"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).zotero_api_key()).as_deref(),
+        Some("secret-key-1")
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "one check: {requests:?}");
+    let (path, header) = &requests[0];
+    assert_eq!(
+        path, "/keys/current",
+        "the key is checked with /keys/current"
+    );
+    assert_eq!(header, "secret-key-1", "the key travels in Zotero-API-Key");
+
+    // The account name is saved; the key itself is never written to the file.
+    let saved = saved_account(&fixture);
+    assert!(saved.contains("\"userId\": 1001"), "{saved}");
+    assert!(saved.contains("Ada Lovelace"), "{saved}");
+    assert!(
+        !saved.contains("secret-key-1"),
+        "the key is not in a file: {saved}"
+    );
+}
+
+/// A read-only key without file access is kept, and says in plain words what it cannot do.
+#[gpui::test]
+fn read_only_key_is_kept_with_a_plain_permission_note(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-read-only").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![(200, key_of(1002, false, false, None))]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+
+    connect(cx, &state, "read-only-key", false);
+
+    let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+    assert!(account.key_set, "a read-only key still links the account");
+    assert_eq!(account.user_id, 1002);
+    assert!(!account.can_write);
+    assert!(!account.files_access);
+    assert_eq!(account.writable_groups, 0);
+    assert_eq!(
+        account.permission_notes(),
+        [
+            "This key can only read the library; sending changes needs write access.",
+            "This key has no file access; attachment files cannot be synced.",
+        ]
+    );
+    assert_eq!(store.value().as_deref(), Some("read-only-key"));
+}
+
+/// A rejected key links nothing: a plain error is shown, no key is kept, and an account that was
+/// linked before is left alone.
+#[gpui::test]
+fn rejected_key_links_nothing_and_says_so(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-rejected").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![(403, json!({ "error": "denied" }))]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+    assert!(!cx.read(|cx| state.read(cx).zotero_sync_account().key_set));
+
+    connect(cx, &state, "wrong-key", false);
+
+    let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+    assert!(!account.key_set, "a rejected key is not kept");
+    assert_eq!(account.user_id, 0);
+    assert_eq!(
+        account.error.as_deref(),
+        Some("zotero.org rejected that API key"),
+        "the error says what happened, and cannot echo the key"
+    );
+    assert!(
+        !account
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("wrong-key"),
+        "the error never repeats the key"
+    );
+    assert_eq!(store.value(), None, "nothing reaches the key store");
+    assert!(saved_account(&fixture).is_empty(), "nothing is saved");
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// Removing the key clears the key store and the account name; the sync settings stay.
+#[gpui::test]
+fn remove_key_clears_the_key_and_keeps_the_settings(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-remove").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![(200, key_of(1003, true, true, None))]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+
+    connect(cx, &state, "key-to-remove", false);
+    state.update(cx, |st, cx| {
+        st.set_zotero_sync_files(SyncFilesMode::Off, cx);
+    });
+    assert!(cx.read(|cx| state.read(cx).zotero_sync_account().key_set));
+
+    state.update(cx, |st, cx| st.remove_zotero_sync_account_key(cx));
+
+    let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+    assert!(!account.key_set, "the key was removed");
+    assert_eq!(account.user_id, 0);
+    assert!(account.username.is_empty());
+    assert_eq!(store.value(), None, "the key store is empty");
+    assert_eq!(
+        account.settings.files,
+        SyncFilesMode::Off,
+        "the sync settings stay after the key is removed"
+    );
+    // The saved file no longer names the account.
+    let saved = saved_account(&fixture);
+    assert!(saved.contains("\"userId\": 0"), "{saved}");
+    assert!(!saved.contains("Ada Lovelace"), "{saved}");
+}
+
+/// The sync settings survive a restart, and a key that is gone elsewhere means the account is not
+/// linked, whatever the saved file still says.
+#[gpui::test]
+fn settings_survive_a_restart_and_a_missing_key_unlinks(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-restart").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![(200, key_of(1004, true, true, None))]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+
+    connect(cx, &state, "kept-key", false);
+    state.update(cx, |st, cx| {
+        st.set_zotero_sync_push(false, cx);
+        st.set_zotero_sync_files(SyncFilesMode::Sync, cx);
+        st.set_zotero_sync_automatically(false, cx);
+        st.set_zotero_sync_full_text(false, cx);
+        st.set_zotero_sync_conflicts(SyncConflictChoice::Both, cx);
+    });
+
+    // Reopen the library with the same key store: the account and every setting come back.
+    let reopened = open_state(cx, &fixture, &store, &server);
+    let account = cx.read(|cx| reopened.read(cx).zotero_sync_account());
+    assert!(account.key_set, "the saved key is still there");
+    assert_eq!(account.user_id, 1004);
+    assert_eq!(account.username, "Ada Lovelace");
+    assert!(!account.settings.push);
+    assert_eq!(account.settings.files, SyncFilesMode::Sync);
+    assert!(!account.settings.automatically);
+    assert!(!account.settings.full_text);
+    assert_eq!(account.settings.conflicts, SyncConflictChoice::Both);
+
+    // A key that is gone (removed elsewhere) means nothing is linked; the settings stay.
+    store.delete().unwrap();
+    let third = open_state(cx, &fixture, &store, &server);
+    let account = cx.read(|cx| third.read(cx).zotero_sync_account());
+    assert!(!account.key_set, "no key, nothing linked");
+    assert_eq!(account.user_id, 0);
+    assert!(
+        !account.settings.automatically,
+        "the settings the person saved are still there"
+    );
+}
+
+/// A key of another zotero.org account is refused until the person confirms the switch; confirming
+/// links the new account and nothing in the library is deleted.
+#[gpui::test]
+fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-account-switch").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(vec![
+        (200, key_of(2001, true, true, None)),
+        (200, key_of(2002, true, true, None)),
+        // Confirming the switch checks the second key again.
+        (200, key_of(2002, true, true, None)),
+    ]);
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = open_state(cx, &fixture, &store, &server);
+
+    connect(cx, &state, "first-account-key", false);
+    assert_eq!(
+        cx.read(|cx| state.read(cx).zotero_sync_account().user_id),
+        2001
+    );
+
+    // The second key is valid, but it belongs to another account: one more step is needed.
+    connect(cx, &state, "second-account-key", false);
+    {
+        let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+        assert_eq!(account.user_id, 2001, "the linked account is unchanged");
+        assert!(account.other_account, "the switch is offered");
+        assert!(
+            account
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Switching accounts takes one more step"),
+            "{:?}",
+            account.error
+        );
+        assert_eq!(
+            store.value().as_deref(),
+            Some("first-account-key"),
+            "the old key is untouched"
+        );
+    }
+
+    // The person confirms: the library is linked to the new account.
+    state.update(cx, |st, cx| st.switch_zotero_sync_account(cx));
+    wait_until_idle(cx, &state);
+    let account = cx.read(|cx| state.read(cx).zotero_sync_account());
+    assert_eq!(account.user_id, 2002, "the new account is linked");
+    assert!(!account.other_account);
+    assert!(account.error.is_none());
+    assert_eq!(store.value().as_deref(), Some("second-account-key"));
+}

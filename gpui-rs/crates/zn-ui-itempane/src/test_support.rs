@@ -299,3 +299,206 @@ impl ItemPaneView {
         self.rendered_header_more_label.borrow().clone()
     }
 }
+
+// Schema-driven Info rows, the item type list, collections, tag suggestions and related items.
+impl ItemPaneView {
+    /// The Info rows the last draw showed (field names, top to bottom).
+    pub fn test_rendered_info_fields(&self) -> Vec<String> {
+        self.rendered_info_fields.borrow().clone()
+    }
+
+    /// The tag suggestions the last draw showed under the tag box, each with whether it got a color dot.
+    pub fn test_rendered_tag_suggestions(&self) -> Vec<(String, bool)> {
+        self.rendered_tag_suggestions.borrow().clone()
+    }
+
+    /// The collections the last draw listed in the "Add to collection" picker (keys).
+    pub fn test_rendered_collection_choices(&self) -> Vec<String> {
+        self.rendered_collection_choices.borrow().clone()
+    }
+
+    /// Click the Item Type button.
+    pub fn test_toggle_type_picker(&mut self, cx: &mut Context<Self>) {
+        self.toggle_type_picker(cx);
+    }
+
+    pub fn test_type_picker_open(&self) -> bool {
+        self.type_picker_open
+    }
+
+    /// Choose an item type in the list under the Item Type row.
+    pub fn test_choose_item_type(&mut self, item_key: &str, to: &str, cx: &mut Context<Self>) {
+        self.request_item_type_change(item_key, to, cx);
+    }
+
+    /// The item type change waiting for the user: the new type and the names of the fields it removes.
+    pub fn test_pending_type_change(&self) -> Option<(String, Vec<String>)> {
+        self.pending_type_change
+            .as_ref()
+            .map(|p| (p.plan.to.clone(), p.plan.lost.clone()))
+    }
+
+    /// Click "Change Item Type" in the warning.
+    pub fn test_confirm_item_type_change(&mut self, cx: &mut Context<Self>) {
+        self.confirm_item_type_change(cx);
+    }
+
+    /// Click "Cancel" in the warning.
+    pub fn test_cancel_item_type_change(&mut self, cx: &mut Context<Self>) {
+        self.cancel_item_type_change(cx);
+    }
+
+    /// Open an Info field for editing (a click on its value) and leave it open.
+    pub fn test_begin_field_edit(
+        &mut self,
+        field: &str,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_field_edit(field, initial.to_owned(), 13.0, window, cx);
+    }
+
+    /// Edit an Info field as the user does: open it, type `value`, press Enter.
+    pub fn test_edit_field(
+        &mut self,
+        field: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_field_edit(field, String::new(), 13.0, window, cx);
+        self.field_input.update(cx, |i, cx| i.set_text(value, cx));
+        self.commit_field_edit(cx);
+    }
+
+    /// Whether the box of the field being edited takes several lines.
+    pub fn test_field_input_multiline(&self, cx: &gpui::App) -> bool {
+        self.field_input.read(cx).is_multiline()
+    }
+
+    /// The text in the box of the field being edited.
+    pub fn test_field_input_text(&self, cx: &gpui::App) -> String {
+        self.field_input.read(cx).text().to_owned()
+    }
+
+    /// Click the "Add" button of the Libraries and Collections section.
+    pub fn test_toggle_collection_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_collection_picker(window, cx);
+    }
+
+    pub fn test_collection_picker_open(&self) -> bool {
+        self.adding_collection
+    }
+
+    /// Type into the "Add to collection" picker.
+    pub fn test_type_collection_query(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.collection_search_input.update(cx, |inp, cx| {
+            inp.set_text(text, cx);
+            cx.emit(zn_ui_theme::TextInputEvent::Changed(text.to_owned()));
+        });
+    }
+
+    /// Press Enter in the "Add to collection" picker.
+    pub fn test_submit_collection_picker(&mut self, cx: &mut Context<Self>) {
+        let text = self.collection_search_input.read(cx).text().to_owned();
+        self.collection_search_input
+            .update(cx, |_, cx| cx.emit(zn_ui_theme::TextInputEvent::Submit(text)));
+    }
+
+    /// What the picker lists now, as full names (`Parent › Child`) in listed order.
+    pub fn test_collection_choices(&self, cx: &gpui::App) -> Vec<String> {
+        self.collection_choices_now(cx)
+            .into_iter()
+            .map(|c| c.label())
+            .collect()
+    }
+
+    /// Click a collection in the picker.
+    pub fn test_add_to_collection(
+        &mut self,
+        item_key: &str,
+        collection_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_collection_choice(item_key, collection_key, cx);
+    }
+
+    /// Click the remove button on a collection row.
+    pub fn test_remove_from_collection(
+        &mut self,
+        item_key: &str,
+        collection_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_from_collection(item_key, collection_key, cx);
+    }
+
+    /// Type into the tag box.
+    pub fn test_type_tag(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.tag_input.update(cx, |inp, cx| {
+            inp.set_text(text, cx);
+            cx.emit(zn_ui_theme::TextInputEvent::Changed(text.to_owned()));
+        });
+    }
+
+    /// Press Enter in the tag box.
+    pub fn test_submit_tag_box(&mut self, cx: &mut Context<Self>) {
+        let text = self.tag_input.read(cx).text().to_owned();
+        self.tag_input
+            .update(cx, |_, cx| cx.emit(zn_ui_theme::TextInputEvent::Submit(text)));
+    }
+
+    /// The suggestions under the tag box now, best first.
+    pub fn test_tag_suggestions(&self, cx: &gpui::App) -> Vec<String> {
+        self.tag_suggestions(cx).into_iter().map(|t| t.tag).collect()
+    }
+
+    /// Press `down`, `up` or `tab` in the tag box.
+    pub fn test_press_tag_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        match key {
+            "down" => self.move_tag_suggestion(true, cx),
+            "up" => self.move_tag_suggestion(false, cx),
+            "tab" => {
+                self.accept_tag_suggestion(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Click suggestion number `index` under the tag box.
+    pub fn test_click_tag_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(tag) = self.tag_suggestions(cx).into_iter().nth(index) {
+            self.add_tag_to_open_item(&tag.tag, cx);
+        }
+    }
+
+    /// Click "Add Related" so its search box shows.
+    pub fn test_open_related_picker(&mut self, cx: &mut Context<Self>) {
+        self.adding_related = true;
+        cx.notify();
+    }
+
+    /// Type into the "Add Related" search box.
+    pub fn test_type_related_query(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.related_search_input.update(cx, |inp, cx| {
+            inp.set_text(text, cx);
+            cx.emit(zn_ui_theme::TextInputEvent::Changed(text.to_owned()));
+        });
+    }
+
+    /// Keys of the items the "Add Related" search found.
+    pub fn test_related_results(&self) -> Vec<String> {
+        self.related_results_now().iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// Click an item in the "Add Related" list.
+    pub fn test_add_related(&mut self, parent_key: &str, target_key: &str, cx: &mut Context<Self>) {
+        self.add_related_item(parent_key, target_key, "", cx);
+    }
+
+    /// Click the remove button on a related item.
+    pub fn test_remove_related(&mut self, parent_key: &str, related_key: &str, cx: &mut Context<Self>) {
+        self.remove_related_item(parent_key, related_key, cx);
+    }
+}

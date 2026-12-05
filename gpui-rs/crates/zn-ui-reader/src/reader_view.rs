@@ -18,6 +18,7 @@ use zn_ui_theme::{
     parse_hex_color, v_divider, with_alpha,
 };
 
+use crate::annotation_store::AnnotationStore;
 use crate::annotation_popup::{
     ANNOTATION_POPUP_EST_HEIGHT, ANNOTATION_POPUP_WIDTH, AnnotationPopupAction,
     anchor_rect_for_annotation, render_annotation_popup,
@@ -34,6 +35,9 @@ use crate::ink_and_area::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pdf_engine::rasterize_page_bgra;
+use crate::controls::{
+    self, ScrollMode, SpreadMode, delete_pages_in_pdf, print_command, rotate_pages_in_pdf,
+};
 use crate::pdf_engine::{
     NormalizedRect, OutlineEntry, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch,
     TextWord, crop_figure_thumbnails_batch, extract_page_to_file,
@@ -395,12 +399,6 @@ enum ZoomMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpreadMode {
-    Single,
-    Spread,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnnotationTool {
     Highlight,
     Note,
@@ -449,6 +447,13 @@ struct ThumbKey {
     appearance: PageAppearance,
 }
 
+/// A pending page operation that writes the PDF file, shown as a modal over the page.
+#[derive(Debug, Clone, Copy)]
+enum PageOpConfirm {
+    Rotate { turns: i16 },
+    Delete,
+}
+
 /// Native pure-Rust GPUI PDF Reader tab view.
 pub struct ReaderView {
     pub attachment_key: String,
@@ -459,6 +464,7 @@ pub struct ReaderView {
     pub(crate) doc: Option<Arc<PdfDocumentData>>,
     loading: bool,
     pub(crate) annotations: Vec<ReaderAnnotation>,
+    annotation_store: AnnotationStore,
     next_user_ann_id: usize,
 
     pub(crate) sidebar_open: bool,
@@ -471,6 +477,15 @@ pub struct ReaderView {
     pub(crate) rotation: u16,
     pub(crate) appearance: PageAppearance,
     spread_mode: SpreadMode,
+    scroll_mode: ScrollMode,
+    /// Main-axis fraction under the cursor and its local cross offset, kept across a zoom.
+    pending_scroll_anchor: Option<(f32, f32)>,
+    /// Main-axis length of the last layout, for the wheel-zoom anchor.
+    last_layout_total: f32,
+    pending_page_op: Option<PageOpConfirm>,
+    page_op_busy: bool,
+    last_viewport_main: f32,
+    last_persisted_scroll: f32,
     reading_view: bool,
     pub(crate) reading_font_size: f32,
 
@@ -567,8 +582,14 @@ impl ReaderView {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|view, cx| {
+            view.persist_session();
+            view.annotation_store
+                .flush(&view.state, &view.attachment_key, cx);
+        });
+
         let saved_session = load_reader_session(&attachment_key);
-        let (appearance, spread_mode, zoom_mode, reading_view) = {
+        let (appearance, spread_mode, scroll_mode, zoom_mode, reading_view) = {
             let st = state.read(cx);
             let app = saved_session
                 .as_ref()
@@ -577,16 +598,21 @@ impl ReaderView {
             let spread = saved_session
                 .as_ref()
                 .map(|s| {
-                    if s.spread_two_up {
-                        SpreadMode::Spread
+                    if s.spread_mode.is_empty() {
+                        if s.spread_two_up {
+                            SpreadMode::Odd
+                        } else {
+                            SpreadMode::None
+                        }
                     } else {
-                        SpreadMode::Single
+                        SpreadMode::from_pref(&s.spread_mode)
                     }
                 })
-                .unwrap_or_else(|| match st.reader_spread_mode.as_str() {
-                    "odd" | "even" | "spread" => SpreadMode::Spread,
-                    _ => SpreadMode::Single,
-                });
+                .unwrap_or_else(|| SpreadMode::from_pref(&st.reader_spread_mode));
+            let scroll_mode = saved_session
+                .as_ref()
+                .map(|s| ScrollMode::from_pref(&s.scroll_mode))
+                .unwrap_or_else(|| ScrollMode::from_pref(&st.reader_scroll_mode));
             let zm = saved_session
                 .as_ref()
                 .map(|s| match s.zoom_mode.as_str() {
@@ -596,7 +622,7 @@ impl ReaderView {
                 })
                 .unwrap_or_else(|| match st.reader_default_zoom.as_str() {
                     "fit-page" => ZoomMode::FitPage,
-                    "100" | "100%" => ZoomMode::Custom,
+                    "100" | "100%" | "125" | "125%" | "150" | "150%" => ZoomMode::Custom,
                     _ => ZoomMode::FitWidth,
                 });
             let rv = st.reader_open_reading_view
@@ -604,12 +630,18 @@ impl ReaderView {
                     .as_ref()
                     .map(|s| s.reading_view)
                     .unwrap_or(false);
-            (app, spread, zm, rv)
+            (app, spread, scroll_mode, zm, rv)
+        };
+        // A fixed default zoom (100%, 125%, 150%) sets the starting scale for a PDF with no saved place.
+        let default_scale = match state.read(cx).reader_default_zoom.as_str() {
+            "125" | "125%" => 1.25,
+            "150" | "150%" => 1.5,
+            _ => 1.0,
         };
         let initial_zoom = saved_session
             .as_ref()
             .map(|s| s.zoom_scale.clamp(MIN_ZOOM, MAX_ZOOM))
-            .unwrap_or(1.0);
+            .unwrap_or(default_scale);
         let initial_rotation = saved_session.as_ref().map(|s| s.rotation).unwrap_or(0);
         let (initial_sidebar_open, initial_sidebar_tab) = saved_session
             .as_ref()
@@ -627,6 +659,21 @@ impl ReaderView {
             })
             .unwrap_or_default();
         let restore_page = saved_session.as_ref().map(|s| s.current_page).unwrap_or(0);
+        let saved_rotations: Vec<(usize, u16)> = saved_session
+            .as_ref()
+            .map(|s| {
+                s.page_rotations
+                    .iter()
+                    .map(|&(raw, deg)| (raw, deg % 360))
+                    .filter(|&(_, deg)| deg != 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved_order: Vec<usize> = saved_session
+            .as_ref()
+            .map(|s| s.page_order.clone())
+            .unwrap_or_default();
+        let saved_scroll_y = saved_session.as_ref().map(|s| s.scroll_y).unwrap_or(0.0);
 
         let find_input = cx.new(|cx| {
             ZnTextInput::new("Find in document", cx)
@@ -779,6 +826,7 @@ impl ReaderView {
             match_references_to_library(&mut this.doc_analysis.references, &items);
             match_cited_by_to_library(&mut this.doc_analysis.cited_by, &items);
             this.apply_pending_reader_jump(cx);
+            this.apply_pending_sidebar_tab(cx);
             cx.notify();
         });
 
@@ -829,11 +877,52 @@ impl ReaderView {
                 };
                 view.doc_intel = intel;
                 view.figure_thumbs = fig_thumbs;
-                view.annotations = doc.annotations.clone();
-                view.page_order = (0..doc.page_count()).collect();
-                let max_p = view.page_order.len().saturating_sub(1);
+                let stored_annotations = view
+                    .state
+                    .read(cx)
+                    .reader_annotations(&view.attachment_key)
+                    .unwrap_or_default();
+                view.annotations = view.annotation_store.load(
+                    &doc.annotations,
+                    &stored_annotations,
+                    &doc.page_dims,
+                );
+                view.next_user_ann_id = view
+                    .annotations
+                    .iter()
+                    .filter_map(|annotation| {
+                        ["USER_ANN_", "USER_INK_", "USER_AREA_"]
+                            .iter()
+                            .find_map(|prefix| annotation.id.strip_prefix(prefix))
+                            .and_then(|suffix| suffix.parse::<usize>().ok())
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let page_count = doc.page_count();
+                let mut seen = vec![false; page_count];
+                let order_is_valid = saved_order.len() == page_count
+                    && saved_order.iter().all(|&page| {
+                        if page >= page_count || seen[page] {
+                            false
+                        } else {
+                            seen[page] = true;
+                            true
+                        }
+                    });
+                view.page_order = if order_is_valid {
+                    saved_order.clone()
+                } else {
+                    (0..page_count).collect()
+                };
+                view.page_rotations = saved_rotations.iter().copied().collect();
+                view.last_scroll_y = saved_scroll_y.max(0.0);
                 view.doc = Some(doc);
+                view.canvas_scroll
+                    .set_offset(point(px(0.), px(-view.last_scroll_y)));
                 view.loading = false;
+                let max_p = view.page_order.len().saturating_sub(1);
+                view.apply_pending_sidebar_tab(cx);
                 if !view.apply_pending_reader_jump(cx) {
                     view.current_page = restore_page.min(max_p);
                     if view.current_page > 0 {
@@ -857,6 +946,7 @@ impl ReaderView {
             doc: None,
             loading: true,
             annotations: Vec::new(),
+            annotation_store: AnnotationStore::default(),
             next_user_ann_id: 1,
             sidebar_open: initial_sidebar_open,
             sidebar_tab: initial_sidebar_tab,
@@ -867,6 +957,13 @@ impl ReaderView {
             rotation: initial_rotation,
             appearance,
             spread_mode,
+            scroll_mode,
+            pending_scroll_anchor: None,
+            last_layout_total: 0.0,
+            pending_page_op: None,
+            page_op_busy: false,
+            last_viewport_main: 800.0,
+            last_persisted_scroll: 0.0,
             reading_view,
             reading_font_size: initial_reading_options.font_size,
             active_tool: None,
@@ -1030,6 +1127,30 @@ impl ReaderView {
         true
     }
 
+    /// Show the sidebar tab a menu asked for (the item menu's "References…" opens the
+    /// document on its References tab).
+    fn apply_pending_sidebar_tab(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.state.update(cx, |st, _cx| {
+            let hit = st
+                .extra
+                .pending_reader_sidebar
+                .as_ref()
+                .is_some_and(|(key, _)| *key == self.attachment_key);
+            if hit {
+                st.extra.pending_reader_sidebar.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, id)) = wanted {
+            if let Some(tab) = SidebarTab::from_id(&id) {
+                self.sidebar_open = true;
+                self.sidebar_tab = tab;
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn page_count(&self) -> usize {
         if !self.page_order.is_empty() {
             self.page_order.len()
@@ -1086,21 +1207,29 @@ impl ReaderView {
     }
 
     fn step_page(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.page_count();
-        if count == 0 {
+        let starts = controls::unit_starts(self.page_count(), self.spread_mode);
+        let Some(current) = starts.iter().rposition(|&page| page <= self.current_page) else {
             return;
-        }
-        let step = match self.spread_mode {
-            SpreadMode::Spread => delta * 2,
-            SpreadMode::Single => delta,
         };
-        let next = (self.current_page as isize + step).clamp(0, (count - 1) as isize) as usize;
-        self.go_to_display_page(next, cx);
+        let next = (current as isize + delta).clamp(0, starts.len().saturating_sub(1) as isize);
+        self.go_to_display_page(starts[next as usize], cx);
     }
+
+
+    fn set_scroll_mode(&mut self, mode: ScrollMode, cx: &mut Context<Self>) {
+        if self.scroll_mode != mode {
+            self.scroll_mode = mode;
+            self.pending_scroll_target = Some((self.current_page, 0.0));
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
 
     fn zoom_by(&mut self, factor: f32, current_effective: f32, cx: &mut Context<Self>) {
         self.zoom_mode = ZoomMode::Custom;
         self.zoom = (current_effective * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.persist_session();
         cx.notify();
     }
 
@@ -1109,6 +1238,7 @@ impl ReaderView {
             ZoomMode::FitWidth => ZoomMode::FitPage,
             ZoomMode::FitPage | ZoomMode::Custom => ZoomMode::FitWidth,
         };
+        self.persist_session();
         cx.notify();
     }
 
@@ -1122,6 +1252,7 @@ impl ReaderView {
                 self.zoom_mode = ZoomMode::FitWidth;
             }
         }
+        self.persist_session();
         cx.notify();
     }
 
@@ -1134,6 +1265,7 @@ impl ReaderView {
         if self.spread_mode != mode {
             self.spread_mode = mode;
             self.pending_scroll_target = Some((self.current_page, 0.0));
+            self.persist_session();
             cx.notify();
         }
     }
@@ -1163,6 +1295,30 @@ impl ReaderView {
         ]
         .iter()
         .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn print_document(&mut self, cx: &mut Context<Self>) {
+        let is_demo = self.doc.as_ref().is_some_and(|doc| doc.is_demo);
+        let Some(command) = print_command(self.file_path.as_deref(), is_demo) else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = std::process::Command::new(command.program)
+            .args(&command.args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string());
+        #[cfg(target_arch = "wasm32")]
+        let result: Result<(), String> = Err("Printing is unavailable in the browser".into());
+        self.state.update(cx, |state, cx| match result {
+            Ok(()) => state.toast(command.description, None, ToastKind::Info, cx),
+            Err(err) => state.toast(
+                "Could not open the print dialog",
+                Some(err),
+                ToastKind::Info,
+                cx,
+            ),
+        });
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1210,7 +1366,11 @@ impl ReaderView {
         }
 
         if key == "escape" {
-            if self.page_ops_menu_open {
+            if self.pending_page_op.is_some() {
+                self.pending_page_op = None;
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.page_ops_menu_open {
                 self.page_ops_menu_open = false;
                 cx.stop_propagation();
                 cx.notify();
@@ -1239,6 +1399,39 @@ impl ReaderView {
             return;
         }
 
+        if let Some(action) = controls::reader_key(
+            key,
+            mods.control || mods.platform,
+            mods.shift,
+            mods.alt,
+        ) {
+            match action {
+                controls::ReaderKey::ScrollPages(delta)
+                | controls::ReaderKey::ScrollStep(delta)
+                | controls::ReaderKey::StepPage(delta) => self.step_page(delta, cx),
+                controls::ReaderKey::FirstRow => self.go_to_display_page(0, cx),
+                controls::ReaderKey::LastRow => {
+                    let last = self.page_count().saturating_sub(1);
+                    self.go_to_display_page(last, cx);
+                }
+                controls::ReaderKey::ZoomIn => self.zoom_by(1.15, self.zoom, cx),
+                controls::ReaderKey::ZoomOut => self.zoom_by(1.0 / 1.15, self.zoom, cx),
+                controls::ReaderKey::FitWidth => {
+                    self.zoom_mode = ZoomMode::FitWidth;
+                    self.persist_session();
+                    cx.notify();
+                }
+                controls::ReaderKey::NextPage => self.step_page(1, cx),
+                controls::ReaderKey::PreviousPage => self.step_page(-1, cx),
+                controls::ReaderKey::RotateDoc(turns) | controls::ReaderKey::RotatePage(turns) => {
+                    self.rotate_current_page(turns, cx)
+                }
+                controls::ReaderKey::Print => self.print_document(cx),
+                controls::ReaderKey::Copy => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         if key == "pagedown" {
             cx.stop_propagation();
             self.step_page(1, cx);
@@ -1315,34 +1508,21 @@ impl ReaderView {
         .detach();
     }
 
-    fn rotate_current_page(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
-        if self.page_count() == 0 {
+    fn request_page_op(&mut self, op: PageOpConfirm, cx: &mut Context<Self>) {
+        if self.page_op_busy || self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
+            self.state.update(cx, |state, cx| {
+                state.toast(
+                    "This document cannot be changed",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            });
             return;
         }
-        let raw_page = self.raw_page_index(self.current_page);
-        let prev = self.page_rotations.get(&raw_page).copied().unwrap_or(0) as i16;
-        let next = (prev + delta_deg).rem_euclid(360) as u16;
-        if next == 0 {
-            self.page_rotations.remove(&raw_page);
-        } else {
-            self.page_rotations.insert(raw_page, next);
-        }
-        let eff = self.effective_page_rotation(raw_page);
-        self.state.update(cx, |s, cx| {
-            s.toast(
-                format!("Rotated page {} to {eff}°", self.current_page + 1),
-                None,
-                ToastKind::Info,
-                cx,
-            );
-        });
-        cx.notify();
-    }
-
-    fn delete_current_page(&mut self, cx: &mut Context<Self>) {
-        if self.page_order.len() <= 1 {
-            self.state.update(cx, |s, cx| {
-                s.toast(
+        if matches!(op, PageOpConfirm::Delete) && self.page_order.len() <= 1 {
+            self.state.update(cx, |state, cx| {
+                state.toast(
                     "Cannot delete last page",
                     Some("A PDF document must keep at least one page.".into()),
                     ToastKind::Info,
@@ -1351,24 +1531,102 @@ impl ReaderView {
             });
             return;
         }
-        let disp = self.current_page.min(self.page_order.len() - 1);
-        let removed_raw = self.page_order.remove(disp);
-        self.annotations.retain(|a| a.page_index != removed_raw);
-        if self.current_page >= self.page_order.len() {
-            self.current_page = self.page_order.len().saturating_sub(1);
-        }
-        self.selected_annotation_id = None;
-        self.active_popover = None;
-        self.pending_scroll_target = Some((self.current_page, 0.0));
-        self.state.update(cx, |s, cx| {
-            s.toast(
-                format!("Deleted page {}", disp + 1),
-                Some(format!("{} page(s) remaining in view.", self.page_order.len())),
-                ToastKind::Success,
-                cx,
-            );
-        });
+        self.pending_page_op = Some(op);
         cx.notify();
+    }
+
+    fn rotate_current_page(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
+        self.request_page_op(
+            PageOpConfirm::Rotate {
+                turns: (delta_deg / 90) as i16,
+            },
+            cx,
+        );
+    }
+
+    fn delete_current_page(&mut self, cx: &mut Context<Self>) {
+        self.request_page_op(PageOpConfirm::Delete, cx);
+    }
+
+    fn confirm_page_op(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.pending_page_op.take() else {
+            return;
+        };
+        let (Some(path), Some(doc)) = (self.file_path.clone(), self.doc.clone()) else {
+            self.page_op_busy = false;
+            return;
+        };
+        let title = self.title.clone();
+        let raw_page = self.raw_page_index(self.current_page);
+        self.page_op_busy = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = doc.bytes.to_vec();
+                    let (updated, mapping) = match op {
+                        PageOpConfirm::Rotate { turns } => (
+                            rotate_pages_in_pdf(&bytes, &[raw_page], turns as i32)?,
+                            Vec::new(),
+                        ),
+                        PageOpConfirm::Delete => delete_pages_in_pdf(&bytes, &[raw_page])?,
+                    };
+                    let _backup = controls::FileSwap::replace(&path, &updated)
+                        .map_err(|err| err.to_string())?;
+                    let reloaded = Arc::new(PdfDocumentData::load(Some(&path), &title));
+                    Ok::<_, String>((reloaded, mapping))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.page_op_busy = false;
+                match result {
+                    Ok((doc, mapping)) => {
+                        if !mapping.is_empty() {
+                            view.annotations.retain_mut(|annotation| {
+                                let Some(Some(page)) = mapping.get(annotation.page_index) else {
+                                    return false;
+                                };
+                                annotation.page_index = *page;
+                                true
+                            });
+                            view.schedule_annotation_save(cx);
+                            view.current_page = mapping
+                                .get(raw_page)
+                                .and_then(|page| *page)
+                                .unwrap_or_else(|| raw_page.saturating_sub(1));
+                        }
+                        view.page_order = (0..doc.page_count()).collect();
+                        view.page_rotations.clear();
+                        view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
+                        view.doc = Some(doc);
+                        view.rendered_pages.clear();
+                        view.pending_pages.clear();
+                        view.thumb_cache.clear();
+                        view.pending_thumbs.clear();
+                        view.pending_scroll_target = Some((view.current_page, 0.0));
+                        view.persist_session();
+                        view.state.update(cx, |state, cx| {
+                            state.toast("Updated the PDF file", None, ToastKind::Success, cx);
+                        });
+                    }
+                    Err(err) => {
+                        view.state.update(cx, |state, cx| {
+                            state.toast("Could not update the PDF file", Some(err), ToastKind::Info, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.page_op_busy = false;
+            self.state.update(cx, |state, cx| {
+                state.toast("PDF editing is unavailable in the browser", None, ToastKind::Info, cx);
+            });
+        }
     }
 
     fn extract_current_page(&mut self, cx: &mut Context<Self>) {
@@ -1411,38 +1669,10 @@ impl ReaderView {
 
     fn save_popup_annotation_comment(&mut self, ann_id: String, cx: &mut Context<Self>) {
         let new_comment = self.popup_comment_input.read(cx).text().trim().to_owned();
-        let mut persist_info: Option<(usize, &'static str, &'static str, String)> = None;
-        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-            ann.comment = new_comment.clone();
-            let kind = match ann.annotation_type.as_str() {
-                "note" => "Note",
-                "underline" => "Underline",
-                "image" | "area" => "Area",
-                "ink" => "Ink",
-                _ => "Highlight",
-            };
-            let color_name = color_name_for_hex(&ann.color);
-            let quote = ann
-                .text
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| format!("Annotation on page {}", ann.page_index + 1));
-            persist_info = Some((ann.page_index, kind, color_name, quote));
+        if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == ann_id) {
+            annotation.comment = new_comment;
         }
-        if let Some((page_idx, kind, color_name, quote)) = persist_info {
-            let item_key = self.parent_item_key(cx);
-            self.state.update(cx, |s, cx| {
-                s.save_pdf_annotation_note(
-                    &item_key,
-                    page_idx,
-                    kind,
-                    color_name,
-                    &quote,
-                    &new_comment,
-                    cx,
-                );
-            });
-        }
+        self.schedule_annotation_save(cx);
         self.popup_editing_comment = false;
         cx.notify();
     }
@@ -1537,6 +1767,7 @@ impl ReaderView {
                 if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
                     ann.color = color;
                 }
+                self.schedule_annotation_save(cx);
                 cx.notify();
             }
             AnnotationPopupAction::StartEditComment(id) => {
@@ -1732,6 +1963,7 @@ impl ReaderView {
             if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
                 if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
                     cx.notify();
+                    self.schedule_annotation_save(cx);
                 }
             }
             return;
@@ -1783,6 +2015,7 @@ impl ReaderView {
                     tags: Vec::new(),
                     ink_paths: paths,
                 });
+                self.schedule_annotation_save(cx);
                 cx.notify();
             }
             return;
@@ -1804,6 +2037,7 @@ impl ReaderView {
                     tags: Vec::new(),
                     ink_paths: Vec::new(),
                 });
+                self.schedule_annotation_save(cx);
                 self.state.update(cx, |s, cx| {
                     s.toast(
                         "Created area annotation",
@@ -1885,15 +2119,15 @@ impl ReaderView {
         let Some(sel) = self.selection.clone() else {
             return;
         };
-        let (color_name, color_hex) = ZOTERO_COLORS[color_idx % ZOTERO_COLORS.len()];
+        let (_, color_hex) = ZOTERO_COLORS[color_idx % ZOTERO_COLORS.len()];
         self.tool_color_idx = color_idx % ZOTERO_COLORS.len();
 
-        let (ann_type, kind_title) = if sel.is_note_pin {
-            ("note", "Note")
+        let ann_type = if sel.is_note_pin {
+            "note"
         } else if let Some(tool) = self.active_tool {
-            (tool.as_type_str(), tool.as_kind_title())
+            tool.as_type_str()
         } else {
-            ("highlight", "Highlight")
+            "highlight"
         };
 
         let comment = self.selection_comment_input.read(cx).text().trim().to_owned();
@@ -1914,23 +2148,7 @@ impl ReaderView {
             ink_paths: Vec::new(),
         });
 
-        let item_key = self.parent_item_key(cx);
-        let note_quote = if selected_text.is_empty() {
-            format!("Sticky note on page {}", sel.page_index + 1)
-        } else {
-            selected_text
-        };
-        self.state.update(cx, |s, cx| {
-            s.save_pdf_annotation_note(
-                &item_key,
-                sel.page_index,
-                kind_title,
-                color_name,
-                &note_quote,
-                &comment,
-                cx,
-            );
-        });
+        self.schedule_annotation_save(cx);
 
         self.selection = None;
         self.selection_comment_open = false;
@@ -1993,36 +2211,10 @@ impl ReaderView {
             return;
         };
         let new_comment = self.annot_comment_input.read(cx).text().trim().to_owned();
-        let mut persist_info: Option<(usize, &'static str, &'static str, String)> = None;
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-            ann.comment = new_comment.clone();
-            let kind = match ann.annotation_type.as_str() {
-                "note" => "Note",
-                "underline" => "Underline",
-                _ => "Highlight",
-            };
-            let color_name = color_name_for_hex(&ann.color);
-            let quote = ann
-                .text
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| format!("Annotation on page {}", ann.page_index + 1));
-            persist_info = Some((ann.page_index, kind, color_name, quote));
+            ann.comment = new_comment;
         }
-        if let Some((page_idx, kind, color_name, quote)) = persist_info {
-            let item_key = self.parent_item_key(cx);
-            self.state.update(cx, |s, cx| {
-                s.save_pdf_annotation_note(
-                    &item_key,
-                    page_idx,
-                    kind,
-                    color_name,
-                    &quote,
-                    &new_comment,
-                    cx,
-                );
-            });
-        }
+        self.schedule_annotation_save(cx);
         cx.notify();
     }
 
@@ -2049,7 +2241,12 @@ impl ReaderView {
                 PageAppearance::Dark => "dark".into(),
                 PageAppearance::Sepia => "sepia".into(),
             },
-            spread_two_up: self.spread_mode == SpreadMode::Spread,
+            spread_two_up: self.spread_mode.is_two_up(),
+            scroll_mode: self.scroll_mode.as_str().to_owned(),
+            spread_mode: self.spread_mode.as_str().to_owned(),
+            page_rotations: self.page_rotations.iter().map(|(&page, &deg)| (page, deg)).collect(),
+            page_order: self.page_order.clone(),
+            scroll_y: self.last_scroll_y,
             sidebar_open: self.sidebar_open,
             sidebar_tab: Some(self.sidebar_tab.id().to_owned()),
             right_panel_open: false,
@@ -2075,6 +2272,7 @@ impl ReaderView {
             if !ann.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
                 ann.tags.push(tag);
             }
+        self.schedule_annotation_save(cx);
         }
         cx.notify();
     }
@@ -2082,6 +2280,7 @@ impl ReaderView {
     fn remove_annotation_tag(&mut self, ann_id: String, tag: String, cx: &mut Context<Self>) {
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
             ann.tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
+        self.schedule_annotation_save(cx);
         }
         cx.notify();
     }
@@ -2094,7 +2293,115 @@ impl ReaderView {
         if self.tagging_annotation_id.as_deref() == Some(ann_id.as_str()) {
             self.tagging_annotation_id = None;
         }
+        self.schedule_annotation_save(cx);
         cx.notify();
+    }
+
+    fn schedule_annotation_save(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_ref().filter(|doc| !doc.is_demo) else {
+            return;
+        };
+        self.annotation_store.schedule(
+            cx,
+            self.state.clone(),
+            self.attachment_key.clone(),
+            &self.annotations,
+            &doc.page_dims,
+        );
+    }
+
+    fn create_note_from_annotations(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let annotations: Vec<ReaderAnnotation> = self
+            .annotations
+            .iter()
+            .filter(|annotation| ids.iter().any(|id| id == &annotation.id))
+            .cloned()
+            .collect();
+        if annotations.is_empty() {
+            self.state.update(cx, |state, cx| {
+                state.toast("No annotations to add", None, ToastKind::Info, cx);
+            });
+            return;
+        }
+        let count = annotations.len();
+        let parent_item_key = self.parent_item_key(cx);
+        let note_html = crate::annotation_model::notes_html(&annotations);
+        self.state.update(cx, |state, cx| {
+            match state.create_reader_annotation_note(&parent_item_key, &note_html, cx) {
+                Ok(()) => state.toast(
+                    format!(
+                        "Added a note with {count} annotation{} to the item",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    None,
+                    ToastKind::Success,
+                    cx,
+                ),
+                Err(error) => state.toast(
+                    "Could not create the note",
+                    Some(error),
+                    ToastKind::Error,
+                    cx,
+                ),
+            }
+        });
+    }
+
+    pub fn annotations_for_test(&self) -> Vec<ReaderAnnotation> {
+        self.annotations.clone()
+    }
+
+    pub fn add_annotation_for_test(
+        &mut self,
+        page_index: usize,
+        text: &str,
+        comment: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let page_index = page_index.min(
+            self.doc
+                .as_ref()
+                .map_or(0, |doc| doc.page_count().saturating_sub(1)),
+        );
+        let id = format!("USER_ANN_{}", self.next_user_ann_id);
+        self.next_user_ann_id = self.next_user_ann_id.saturating_add(1);
+        self.annotations.push(ReaderAnnotation {
+            id: id.clone(),
+            annotation_type: "highlight".to_owned(),
+            text: (!text.is_empty()).then(|| text.to_owned()),
+            comment: comment.to_owned(),
+            color: "#ffd400".to_owned(),
+            page_index,
+            rects: vec![NormalizedRect {
+                x: 0.12,
+                y: 0.24,
+                w: 0.34,
+                h: 0.018,
+            }],
+            author_name: "You".to_owned(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        });
+        self.schedule_annotation_save(cx);
+        cx.notify();
+        id
+    }
+
+    pub fn set_annotation_comment_for_test(
+        &mut self,
+        id: &str,
+        comment: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == id) {
+            annotation.comment = comment.to_owned();
+            self.schedule_annotation_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_annotation_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.delete_annotation(id.to_owned(), cx);
     }
 
     fn save_all_annotations_to_pdf(&mut self, cx: &mut Context<Self>) {
@@ -2958,63 +3265,6 @@ impl ReaderView {
             .collect()
     }
 
-    fn print_document(&mut self, cx: &mut Context<Self>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let is_demo = self.doc.as_ref().is_some_and(|d| d.is_demo);
-            if !is_demo {
-                if let Some(ref path) = self.file_path {
-                    if std::path::Path::new(path).is_file() {
-                        #[cfg(target_os = "windows")]
-                        let spawn_res = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", path.as_str()])
-                            .spawn();
-                        #[cfg(target_os = "macos")]
-                        let spawn_res = std::process::Command::new("open").arg(path).spawn();
-                        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-                        let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
-
-                        match spawn_res {
-                            Ok(_) => {
-                                let name = std::path::Path::new(path)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| self.title.clone());
-                                self.state.update(cx, |s, cx| {
-                                    s.toast(
-                                        "Opened PDF for printing",
-                                        Some(name),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            }
-                            Err(err) => {
-                                self.state.update(cx, |s, cx| {
-                                    s.toast(
-                                        "Could not open PDF for printing",
-                                        Some(err.to_string()),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-        self.state.update(cx, |s, cx| {
-            s.toast(
-                "Print PDF",
-                Some("Sample document — attach a local PDF file to print.".into()),
-                ToastKind::Info,
-                cx,
-            );
-        });
-    }
-
     fn run_find(&mut self, query: String, cx: &mut Context<Self>) {
         self.find_query = query.clone();
         self.active_match_idx = 0;
@@ -3085,19 +3335,21 @@ impl ReaderView {
         match self.zoom_mode {
             ZoomMode::Custom => self.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             ZoomMode::FitWidth => {
-                let target_pts = match self.spread_mode {
-                    SpreadMode::Single => pw,
-                    SpreadMode::Spread => pw * 2.0 + SPREAD_GAP / CSS_PER_PT,
+                let target_pts = if self.spread_mode.is_two_up() {
+                    pw * 2.0 + SPREAD_GAP / CSS_PER_PT
+                } else {
+                    pw
                 };
                 ((avail_w / (target_pts * CSS_PER_PT)).clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round()
                     / 100.0
             }
             ZoomMode::FitPage => {
                 let zw = avail_w
-                    / (match self.spread_mode {
-                        SpreadMode::Single => pw,
-                        SpreadMode::Spread => pw * 2.0 + SPREAD_GAP / CSS_PER_PT,
-                    } * CSS_PER_PT);
+                    / ((if self.spread_mode.is_two_up() {
+                        pw * 2.0 + SPREAD_GAP / CSS_PER_PT
+                    } else {
+                        pw
+                    }) * CSS_PER_PT);
                 let zh = avail_h / (ph * CSS_PER_PT);
                 ((zw.min(zh)).clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0
             }
@@ -3224,28 +3476,33 @@ impl ReaderView {
         self.thumb_cache.get(&key).cloned()
     }
 
-    fn build_rows(&self) -> Vec<Vec<usize>> {
+    fn build_rows(&self, view_w: f32, zoom: f32) -> Vec<Vec<usize>> {
         let count = self.page_count();
-        if count == 0 {
+        let Some(doc) = self.doc.as_ref() else {
             return Vec::new();
-        }
-        match self.spread_mode {
-            SpreadMode::Single => (0..count).map(|i| vec![i]).collect(),
-            SpreadMode::Spread => {
-                let mut rows = Vec::with_capacity(count.div_ceil(2));
-                let mut i = 0;
-                while i < count {
-                    if i + 1 < count {
-                        rows.push(vec![i, i + 1]);
-                        i += 2;
-                    } else {
-                        rows.push(vec![i]);
-                        i += 1;
-                    }
-                }
-                rows
-            }
-        }
+        };
+        let dims: Vec<(f32, f32)> = (0..doc.page_count())
+            .map(|raw| {
+                let (w, h) = doc.rotated_dims(raw, self.effective_page_rotation(raw));
+                (
+                    (w * CSS_PER_PT * zoom).round().max(120.0),
+                    (h * CSS_PER_PT * zoom).round().max(160.0),
+                )
+            })
+            .collect();
+        controls::build_layout(
+            count,
+            self.scroll_mode,
+            self.spread_mode,
+            view_w,
+            CANVAS_PAD_X,
+            PAGE_GAP,
+            SPREAD_GAP,
+            |display| self.raw_page_index(display),
+            |raw| dims.get(raw).map_or(120.0, |d| d.0),
+            |raw| dims.get(raw).map_or(160.0, |d| d.1),
+        )
+        .rows
     }
 
     fn render_toolbar(
@@ -3347,7 +3604,7 @@ impl ReaderView {
             );
 
         // Spread segmented toggle: Single | Spread (2-up)
-        let is_single = self.spread_mode == SpreadMode::Single;
+        let is_single = self.spread_mode == SpreadMode::None;
         let spread_toggle = div()
             .flex()
             .flex_none()
@@ -3374,7 +3631,7 @@ impl ReaderView {
                     .when(is_single, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
                     .when(!is_single, |d| d.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_spread_mode(SpreadMode::Single, cx);
+                        this.set_spread_mode(SpreadMode::None, cx);
                     }))
                     .child(icon(
                         "rectangle-vertical",
@@ -3416,7 +3673,7 @@ impl ReaderView {
                     .when(!is_single, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
                     .when(is_single, |d| d.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_spread_mode(SpreadMode::Spread, cx);
+                        this.set_spread_mode(SpreadMode::Odd, cx);
                     }))
                     .child(icon(
                         "columns-2",
@@ -3557,6 +3814,25 @@ impl ReaderView {
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx))),
             )
             .child(spread_toggle)
+            .child(
+                icon_button(
+                    "reader-scroll-mode",
+                    if self.scroll_mode.is_horizontal() { "columns-2" } else { "rows-3" },
+                    28.,
+                    15.,
+                    self.scroll_mode != ScrollMode::Vertical,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = match this.scroll_mode {
+                        ScrollMode::Vertical => ScrollMode::Horizontal,
+                        ScrollMode::Horizontal => ScrollMode::Wrapped,
+                        ScrollMode::Wrapped => ScrollMode::Vertical,
+                    };
+                    this.set_scroll_mode(next, cx);
+                })),
+            )
             .child(v_divider(18., theme))
             .child(
                 icon_button(
@@ -4125,18 +4401,18 @@ impl ReaderView {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let rows = self.build_rows();
+        let rows = self.build_rows(viewport_w, eff_zoom);
         let paper_bg = self.appearance.paper_color();
         let render_scale = (eff_zoom * CSS_PER_PT * dpr).clamp(0.4, 4.0);
 
-        // Compute Y offset & height of each row for scroll tracking, jump-to-page, and anchored popovers.
+        let horizontal = self.scroll_mode.is_horizontal();
         let mut row_tops: Vec<f32> = Vec::with_capacity(rows.len());
         let mut row_heights: Vec<f32> = Vec::with_capacity(rows.len());
-        let mut page_layout: HashMap<usize, (f32, f32, f32)> = HashMap::new(); // raw_page -> (row_top, disp_w, disp_h)
-        let mut y_acc = CANVAS_PAD_Y;
+        let mut page_layout: HashMap<usize, (f32, f32, f32)> = HashMap::new();
+        let mut y_acc = if horizontal { CANVAS_PAD_X } else { CANVAS_PAD_Y };
         for row in &rows {
             row_tops.push(y_acc);
-            let mut max_h = 0.0f32;
+            let mut max_main = 0.0f32;
             for &disp_idx in row {
                 let raw_p = self.raw_page_index(disp_idx);
                 let rot = self.effective_page_rotation(raw_p);
@@ -4148,10 +4424,10 @@ impl ReaderView {
                 let disp_w = (pw * CSS_PER_PT * eff_zoom).round().max(120.0);
                 let disp_h = (ph * CSS_PER_PT * eff_zoom).round().max(160.0);
                 page_layout.insert(raw_p, (y_acc, disp_w, disp_h));
-                max_h = max_h.max(disp_h);
+                max_main = max_main.max(if horizontal { disp_w } else { disp_h });
             }
-            row_heights.push(max_h);
-            y_acc += max_h + PAGE_GAP;
+            row_heights.push(max_main);
+            y_acc += max_main + PAGE_GAP;
         }
 
         // Apply pending programmatic jump-to-page / search-match scroll (supports vertical fraction).
@@ -4162,23 +4438,37 @@ impl ReaderView {
                     .get(&raw_p)
                     .map(|(_, _, h)| *h)
                     .unwrap_or(row_heights[row_idx]);
-                let target_y = pdf_scroll_offset_for_destination(
-                    row_tops[row_idx],
-                    page_h,
-                    Some(y_frac),
-                    CANVAS_PAD_Y,
-                );
-                self.canvas_scroll.set_offset(point(px(0.), px(-target_y)));
-                self.last_scroll_y = target_y;
+                let target_main = if horizontal {
+                    row_tops[row_idx] - CANVAS_PAD_X
+                } else {
+                    pdf_scroll_offset_for_destination(
+                        row_tops[row_idx],
+                        page_layout.get(&raw_p).map(|(_, _, h)| *h).unwrap_or(row_heights[row_idx]),
+                        Some(y_frac),
+                        CANVAS_PAD_Y,
+                    )
+                };
+                self.canvas_scroll.set_offset(if horizontal {
+                    point(px(-target_main), px(0.))
+                } else {
+                    point(px(0.), px(-target_main))
+                });
+                self.last_scroll_y = target_main;
             }
         } else {
             // Track user scroll to update `current_page` naturally.
-            let scroll_y = (-f32::from(self.canvas_scroll.offset().y)).max(0.0);
-            if (scroll_y - self.last_scroll_y).abs() > 4.0 {
-                self.last_scroll_y = scroll_y;
-                let probe_y = scroll_y + 80.0;
-                for (row_idx, (&top, &h)) in row_tops.iter().zip(row_heights.iter()).enumerate() {
-                    if probe_y <= top + h + PAGE_GAP * 0.5 || row_idx + 1 == rows.len() {
+            let scroll_main = if horizontal {
+                (-f32::from(self.canvas_scroll.offset().x)).max(0.0)
+            } else {
+                (-f32::from(self.canvas_scroll.offset().y)).max(0.0)
+            };
+            if (scroll_main - self.last_scroll_y).abs() > 4.0 {
+                self.last_scroll_y = scroll_main;
+                let probe_main = scroll_main + 80.0;
+                for (row_idx, (&top, &extent)) in
+                    row_tops.iter().zip(row_heights.iter()).enumerate()
+                {
+                    if probe_main <= top + extent + PAGE_GAP * 0.5 || row_idx + 1 == rows.len() {
                         if let Some(&first_disp_page) = rows[row_idx].first() {
                             self.current_page = first_disp_page;
                         }
@@ -4188,10 +4478,15 @@ impl ReaderView {
             }
         }
 
-        // Request background rasterization for visible + adjacent pages.
+        let scroll_main = if horizontal {
+            (-f32::from(self.canvas_scroll.offset().x)).max(0.0)
+        } else {
+            (-f32::from(self.canvas_scroll.offset().y)).max(0.0)
+        };
+        let viewport_main = if horizontal { viewport_w } else { viewport_h };
         let scroll_y = (-f32::from(self.canvas_scroll.offset().y)).max(0.0);
-        let vis_lo = (scroll_y - 500.0).max(0.0);
-        let vis_hi = scroll_y + viewport_h + 700.0;
+        let vis_lo = (scroll_main - 500.0).max(0.0);
+        let vis_hi = scroll_main + viewport_main + 700.0;
         let mut to_render = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
             let top = row_tops[row_idx];
@@ -4212,18 +4507,34 @@ impl ReaderView {
         let mut canvas = div()
             .id("reader-pdf-canvas")
             .flex()
-            .flex_1()
-            .flex_col()
+            .when(!horizontal, |d| d.flex_col())
+            .when(horizontal, |d| d.flex_row())
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(theme.muted)
-            .overflow_y_scroll()
+            .when(horizontal, |d| d.overflow_x_scroll())
+            .when(!horizontal, |d| d.overflow_y_scroll())
             .track_scroll(&self.canvas_scroll)
             .items_center()
             .py(px(CANVAS_PAD_Y))
             .px(px(CANVAS_PAD_X))
             .gap(px(PAGE_GAP))
+            .on_scroll_wheel(cx.listener(
+                move |this, ev: &gpui::ScrollEvent, _, cx| {
+                    if ev.modifiers.control || ev.modifiers.platform {
+                        let delta_y = match ev.delta {
+                            gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                            gpui::ScrollDelta::Lines(delta) => delta.y,
+                        };
+                        if delta_y != 0.0 {
+                            let factor = if delta_y < 0.0 { 1.1 } else { 1.0 / 1.1 };
+                            this.zoom_by(factor, eff_zoom, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                },
+            ))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.update_drag_selection(ev.position, cx);
             }))
@@ -4276,10 +4587,9 @@ impl ReaderView {
         for (row_idx, row) in rows.iter().enumerate() {
             let mut row_div = div()
                 .id(SharedString::from(format!("reader-row-{row_idx}")))
-                .flex()
-                .flex_none()
-                .flex_row()
-                .items_start()
+                .when(!horizontal, |d| d.flex_row())
+                .when(horizontal, |d| d.flex_col())
+                .items_center()
                 .justify_center()
                 .gap(px(SPREAD_GAP));
 
@@ -5449,6 +5759,9 @@ impl ReaderView {
                     on_delete_annotation: Rc::new(|this, ann_id, cx| {
                         this.delete_annotation(ann_id, cx);
                     }),
+                    on_note_from_annotations: Rc::new(|this, ids, cx| {
+                        this.create_note_from_annotations(&ids, cx);
+                    }),
                     on_save_to_pdf: Rc::new(|this, cx| {
                         this.save_all_annotations_to_pdf(cx);
                     }),
@@ -5499,7 +5812,75 @@ impl ReaderView {
             row
         };
 
-        div()
+        let page_op_prompt = self.pending_page_op.map(|op| {
+            let message = match op {
+                PageOpConfirm::Rotate { .. } => "Rotate this page in the PDF file?",
+                PageOpConfirm::Delete => "Delete this page from the PDF file?",
+            };
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(with_alpha(theme.foreground, 0.24))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .p(px(20.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow(theme.raised_shadow())
+                        .child(
+                            div()
+                                .text_size(px(14. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(message),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("reader-page-op-cancel")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_page_op = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("reader-page-op-confirm")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(theme.primary)
+                                        .text_color(theme.primary_foreground)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_page_op(cx);
+                                        }))
+                                        .child(if self.page_op_busy { "Working…" } else { "Confirm" }),
+                                ),
+                        ),
+                )
+        });
+        let mut root = div()
             .id("reader-view-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -5519,7 +5900,11 @@ impl ReaderView {
             .bg(theme.muted)
             .font_family(theme.font_sans.clone())
             .child(toolbar)
-            .child(body)
+            .child(body);
+        if let Some(prompt) = page_op_prompt {
+            root = root.child(prompt);
+        }
+        root
     }
 }
 

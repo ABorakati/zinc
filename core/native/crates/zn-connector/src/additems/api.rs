@@ -1242,4 +1242,53 @@ mod tests {
             405
         );
     }
+
+    /// The local API (not the browser connector host, which refuses every `path`) accepts a linked file by absolute
+    /// path: 201 when the file is there, 400 for a relative path, 404 for a missing file or an unknown parent.
+    #[test]
+    fn add_file_route_links_an_absolute_local_path_and_keeps_the_path_checks() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let fs = MemFs::new();
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+        fs.write_bytes("/mem/paper.pdf", b"%PDF-1.4").unwrap();
+        let post = |body: Value| {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            let req = ApiRequest {
+                method: "POST".into(),
+                path: "/api/add/file".into(),
+                query: BTreeMap::new(),
+                headers,
+                body: Some(serde_json::to_vec(&body).unwrap()),
+            };
+            handle_add_items_api(&db, &EmptyHttp, &fs, &req, &env, &NetOptions::default(), None)
+                .unwrap()
+        };
+
+        let ok = post(json!({ "mode": "linked_file", "path": "/mem/paper.pdf" }));
+        assert_eq!(ok.status, 201);
+        let detail: Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(detail["data"]["linkMode"], "linked_file");
+        assert_eq!(detail["data"]["path"], "/mem/paper.pdf");
+        assert!(!fs.exists(&format!(
+            "/mem/storage/{}/paper.pdf",
+            detail["data"]["key"].as_str().unwrap()
+        )));
+
+        assert_eq!(
+            post(json!({ "mode": "linked_file", "path": "relative.pdf" })).status,
+            400
+        );
+        assert_eq!(
+            post(json!({ "mode": "linked_file", "path": "/mem/missing.pdf" })).status,
+            404
+        );
+        assert_eq!(
+            post(json!({ "name": "a.txt", "dataBase64": "AA==", "parentKey": "NOPE0000" })).status,
+            404
+        );
+    }
 }

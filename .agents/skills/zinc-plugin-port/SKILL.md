@@ -1,6 +1,6 @@
 ---
 name: zinc-plugin-port
-description: Port an existing Zotero plugin (Zotero 7 to 10, bootstrap.js + Firefox/Zotero internals) to Zinc, whose plugins are WebAssembly components with a WIT API. Use whenever the user says "port this Zotero plugin to Zinc", "will X work in Zinc", "does Zinc support Zotero.ItemTreeManager / MenuManager / Notifier / ItemPaneManager / Zotero.DB", hands over an .xpi, a plugin repo or a GitHub link, or asks what a Zotero plugin would need to run on Zinc, even if they never say "WASM". It inventories the plugin's APIs against the 580-row Zotero-to-Zinc parity tables, produces a go/no-go report before any code, then rewrites by pattern (lifecycle, prefs, Fluent, menus, columns, item pane sections, notifier, library/DB, HTTP, dialogs, reader, files, timers, clipboard, monkey-patching) and verifies on a throwaway core. For building a Zinc plugin from scratch use zinc-plugin-create instead.
+description: Port an existing Zotero plugin (Zotero 7 to 10, bootstrap.js + Firefox/Zotero internals) to Zinc, whose plugins are WebAssembly components with a WIT API. Use whenever the user says "port this Zotero plugin to Zinc", "will X work in Zinc", "does Zinc support Zotero.ItemTreeManager / MenuManager / Notifier / ItemPaneManager / Zotero.DB", hands over an .xpi, a plugin repo or a GitHub link, or asks what a Zotero plugin would need to run on Zinc, even if they never say "WASM". It inventories the plugin's APIs against the 580-row Zotero-to-Zinc parity tables, produces a go/no-go report before any code, then rewrites by pattern (lifecycle, prefs, Fluent, menus, columns, item pane sections, notifier, library/DB, HTTP, dialogs, reader, files, timers, clipboard, monkey-patching) and verifies in Zinc's plugin runtime on a throwaway in-memory library. For building a Zinc plugin from scratch use zinc-plugin-create instead.
 ---
 
 # Port a Zotero plugin to Zinc
@@ -47,13 +47,14 @@ the smallest end-to-end feature (a menu command that writes through `library.app
 
 ## 4. Verify
 
-`references/verification.md`. Build (`bun plugin-api/sdk/js/scripts/build.ts <dir> --out <scratch>`), then run through the supervisor on a **throwaway core and a temporary library**:
+`references/verification.md`. Build (`bun plugin-api/sdk/js/scripts/build.ts <dir> --out <scratch>`), then run it in Zinc's own plugin runtime (the Rust crate `zn-wasm-runtime`, the Wasmtime host the app uses) on a **throwaway in-memory library**:
 
 ```bash
+cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run      # once, debug profile
 bun .agents/skills/zinc-plugin-port/scripts/verify-port.ts <plugin dir> --scenario <scenario.ts>      # see scripts/scenario.example.ts
 ```
 
-Never the user's real library, `data/library.sqlite`, the Zotero data folder, or ports 23119 / 23120. Then compare behaviour with the original feature by feature (same inputs, same data written, same
+Never the user's real library, `data/library.sqlite`, the Zotero data folder, the user's installed plugins, or ports 23119 / 23120: the runtime installs the plugin into a temp folder and the library lives in memory. Then compare behaviour with the original feature by feature (same inputs, same data written, same
 settings and strings) and finish with a table of what was verified and how. The runner code changes often: if the harness fails for reasons outside your plugin, say so and fall back to a stub test
 (`plugin-api/samples/test.ts`); a build alone is not verification. Delete your scratch when done.
 
@@ -68,6 +69,6 @@ disagree (it happens), report both and ask. No licence found = all rights reserv
 - `references/api-map.md`: the cheat sheet, Zotero API -> Zinc call -> status -> parity row, by area, with the Zotero 8/9/10 differences. Read it for any "does X work".
 - `references/patterns.md`: the rewrite cookbook with before/after code for 15 patterns, plus the traps found in practice.
 - `references/go-no-go.md`: report template, classification rules, JS vs Rust.
-- `references/verification.md`: build, supervisor run, comparing behaviour.
+- `references/verification.md`: build, runtime run, comparing behaviour.
 - `references/worked-example.md`: a complete dry run on Zotero Reading List (GPL-3.0 / AGPL-3.0): inventory, report, port, what went wrong.
-- `scripts/scan.ts` (inventory), `scripts/verify-port.ts` (throwaway-core harness), `scripts/scenario.example.ts`.
+- `scripts/scan.ts` (inventory), `scripts/verify-port.ts` (in-memory-library harness), `scripts/scenario.example.ts`.

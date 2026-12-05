@@ -1298,4 +1298,6 @@ mod tests {
         assert!(probe_writable(&db_str));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    include!("names_parity_tests.rs");
 }

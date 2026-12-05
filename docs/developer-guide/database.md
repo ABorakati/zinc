@@ -23,7 +23,7 @@ Files next to the database file:
 | File or folder | Purpose |
 | --- | --- |
 | `storage/<KEY>/` | Imported attachment files (for example a PDF saved by Find Full Text) |
-| `translators/` | A translators folder written by `update-translators.ts`; see [Translators](translators.md) |
+| `translators/` | A translators folder written by `zinc-vendor update-translators`; see [Translators](translators.md) |
 | `library.backup-v<from>-to-v<to>-<time>.sqlite` | Pre-upgrade backups (below) |
 | `library.backup-gpui-<date>.sqlite` | One backup made by the packaged app before it first writes to a library (skipped if one exists) |
 | `connector-host-state.json` | Connector-host state: the last chosen collection and in-flight save sessions |

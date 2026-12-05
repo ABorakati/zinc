@@ -1062,4 +1062,131 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "\u{fffd}bcd.txt");
     }
+
+    /// Writes every entry that `entry_target` accepts below `dir`, the way the snapshot
+    /// downloader does. Returns how many files were written.
+    fn extract_below(dir: &std::path::Path, files: &[ZipFile]) -> usize {
+        let dir_text = dir.to_string_lossy().into_owned();
+        let mut written = 0;
+        for f in files {
+            let Some(target) = entry_target(&dir_text, &f.name) else {
+                continue;
+            };
+            let target = std::path::PathBuf::from(target);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&target, &f.data).unwrap();
+            written += 1;
+        }
+        written
+    }
+
+    #[test]
+    fn hostile_names_never_create_a_file_outside_the_target_folder() {
+        const HOSTILE: &[&str] = &[
+            "../canary.txt",
+            "..\\canary.txt",
+            "a/../../canary.txt",
+            "a/./../../canary.txt",
+            "snap/../../canary.txt",
+            "/canary.txt",
+            "\\canary.txt",
+            "C:\\canary.txt",
+            "C:canary.txt",
+            "//server/share/canary.txt",
+            "con.txt",
+            "..",
+            ".",
+            "x\0y/../../canary.txt",
+            "ok/../../canary.txt",
+        ];
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "zn-zip-canary-{}-{nanos}",
+            std::process::id()
+        ));
+        let snap = root.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        let canary = root.join("canary.txt");
+        std::fs::write(&canary, b"canary").unwrap();
+
+        let mut entries = vec![ZipWriteEntry {
+            name: "ok/page.html",
+            data: b"fine",
+            deflate: false,
+        }];
+        for name in HOSTILE {
+            entries.push(ZipWriteEntry {
+                name,
+                data: b"owned",
+                deflate: false,
+            });
+        }
+        let zip = write_zip(&entries).unwrap();
+        let files = read_zip(&zip).unwrap();
+        let written = extract_below(&snap, &files);
+        assert!(written >= 1, "the good entry was not written");
+
+        // The check itself, on the raw names: a target is always strictly inside the folder.
+        let snap_text = snap.to_string_lossy().into_owned();
+        for name in HOSTILE {
+            if let Some(target) = entry_target(&snap_text, name) {
+                let target = std::path::PathBuf::from(&target);
+                assert!(
+                    target.starts_with(&snap) && target != snap,
+                    "{name:?} resolves outside the folder: {}",
+                    target.display()
+                );
+            }
+        }
+
+        assert_eq!(std::fs::read(&canary).unwrap(), b"canary", "the canary was overwritten");
+        let mut top: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        top.sort();
+        assert_eq!(top, ["canary.txt", "snap"], "a file appeared beside the target folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_archives_never_unpack_to_more_than_64_mib() {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let seed = valid_seed();
+        let mut rng: u64 = 0x0bad_5eed_1234_5678;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let total = |files: &[ZipFile]| files.iter().map(|f| f.data.len()).sum::<usize>();
+        for n in 0..=seed.len() {
+            if let Ok(files) = read_zip(&seed[..n]) {
+                assert!(total(&files) <= LIMIT, "a truncation to {n} bytes unpacked too much");
+            }
+        }
+        for _ in 0..400 {
+            let mut mutated = seed.clone();
+            for _ in 0..(next() % 8 + 1) {
+                let idx = (next() as usize) % mutated.len();
+                mutated[idx] = (next() & 0xff) as u8;
+            }
+            if let Ok(files) = read_zip(&mutated) {
+                assert!(total(&files) <= LIMIT, "a mutated archive unpacked too much");
+            }
+        }
+        for _ in 0..200 {
+            let len = (next() % 400) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+            if let Ok(files) = read_zip(&bytes) {
+                assert!(total(&files) <= LIMIT, "random bytes unpacked too much");
+            }
+        }
+    }
 }

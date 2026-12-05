@@ -25,11 +25,11 @@ import { join } from "node:path";
 import { App, type Pick } from "../src/app";
 import { type CitationData, keysOfCitationItem, parseFieldCode } from "../src/fields";
 import { HARNESS_EXE, WordHarnessHost } from "./word-e2e-harness";
+import { buildTestLibrary, type LibraryItem } from "./test-library";
 const ENABLED = process.env.ZN_WORD_E2E === "1" && !!process.env.ZN_CITE_API;
 const d = ENABLED ? describe : describe.skip;
 const ROOT = join(import.meta.dir, "..", "..", "..");
-const CORE = join(ROOT, "core");
-const CORE_FIX = join(CORE, "test", "cite", "fixtures");
+const CORE_FIX = join(ROOT, "word", "shared", "fixtures", "cite");
 const RT_FIX = join(ROOT, "gpui-rs", "crates", "zn-cite-runtime", "tests", "fixtures");
 const STYLES: { id: string; file: string }[] = [
 	// ids Zinc does not have built in, so it formats with exactly these files (the add-in sends them)
@@ -314,7 +314,8 @@ async function zoteroReference(
 	cslItems: Map<string, any>,
 	clusters: { citationID: string; noteIndex: number; items: any[] }[],
 ): Promise<{ citations: Map<string, Run[]>; bibliography: Run[][]; trailing: string[]; params: Record<string, unknown> | null }> {
-	const mod = await import(join(CORE, "node_modules", "citeproc", "citeproc_commonjs.js"));
+	// citeproc-js, as the sidebar itself depends on it (word/sidebar/package.json)
+	const mod = await import(join(import.meta.dir, "..", "node_modules", "citeproc", "citeproc_commonjs.js"));
 	const CSL = mod.default ?? mod;
 	// the locale the style asks for (citeproc-js uses a style's default-locale over the requested one), as Zotero has them all
 	const sys = {
@@ -487,15 +488,9 @@ d("real Word shows exactly what Zotero's formatter produces", () => {
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
-		const { openDb } = await import(join(CORE, "src", "db.ts"));
-		const { rebuildSearchIndex } = await import(join(CORE, "src", "search.ts"));
-		const { insertItem } = await import(join(CORE, "test", "fixture.ts"));
 		tmp = mkdtempSync(join(tmpdir(), "zn-word-iden-"));
 		templateDb = join(tmp, "template-lib.sqlite");
-		const db = openDb(templateDb);
-		for (const it of ITEMS) insertItem(db, it);
-		rebuildSearchIndex(db);
-		db.close();
+		buildTestLibrary(templateDb, { items: ITEMS as LibraryItem[] });
 		templateCache = join(tmp, "template-cache");
 		mkdirSync(join(templateCache, "styles"), { recursive: true });
 		mkdirSync(join(templateCache, "locales"), { recursive: true });

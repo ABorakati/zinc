@@ -1,6 +1,6 @@
 //! Zotero Web API item JSON -> CSL-JSON conversion and BBT normalization helpers.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 /// Map a Zotero `itemType` string to its CSL 1.0.2 `type`.
 pub fn zotero_type_to_csl(item_type: &str) -> &'static str {
@@ -137,7 +137,11 @@ fn str_val(v: Option<&Value>) -> Option<String> {
 fn first_str(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
     for &field in fields {
         if let Some(mut s) = str_val(obj.get(field)) {
-            if s.len() > 1 && s.starts_with('"') && s.ends_with('"') && s[1..s.len() - 1].find('"').is_none() {
+            if s.len() > 1
+                && s.starts_with('"')
+                && s.ends_with('"')
+                && s[1..s.len() - 1].find('"').is_none()
+            {
                 s = s[1..s.len() - 1].to_owned();
             }
             if !s.is_empty() {
@@ -194,10 +198,7 @@ fn parse_single_date(raw: &str) -> Option<Vec<i32>> {
     }
 
     // Zotero multipart "YYYY-MM-DD <original text>" or ISO timestamp "YYYY-MM-DDTHH:MM:SSZ"
-    let iso_head = s
-        .split(['T', ' '])
-        .next()
-        .unwrap_or(s.as_str());
+    let iso_head = s.split(['T', ' ']).next().unwrap_or(s.as_str());
     if let Some(parts) = parse_iso_date(iso_head) {
         if iso_head.len() == s.len()
             || s.as_bytes().get(iso_head.len()) == Some(&b'T')
@@ -210,7 +211,9 @@ fn parse_single_date(raw: &str) -> Option<Vec<i32>> {
     // Slash or dot numeric: MM/DD/YYYY or DD/MM/YYYY
     let sep_tokens: Vec<&str> = s.split(['/', '.']).collect();
     if sep_tokens.len() == 3
-        && sep_tokens.iter().all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        && sep_tokens
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
     {
         if sep_tokens[2].len() == 4 {
             let a: i32 = sep_tokens[0].parse().ok()?;
@@ -370,8 +373,14 @@ fn has_four_digit_year(s: &str) -> bool {
 fn js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -413,7 +422,8 @@ fn particle_match(chars: &[char], given: bool) -> Option<usize> {
         let after = if given {
             if c == ' ' {
                 k + 1
-            } else if matches!(c, '\u{02bb}' | '\u{2019}' | '\'') && chars.get(k + 1) == Some(&' ') {
+            } else if matches!(c, '\u{02bb}' | '\u{2019}' | '\'') && chars.get(k + 1) == Some(&' ')
+            {
                 k + 2
             } else {
                 continue;
@@ -451,11 +461,18 @@ fn particle_first_char(m1: &[char]) -> String {
 /// particles removed, in name order.
 fn split_particles(name: &str, first_name: bool) -> (String, Vec<String>) {
     let mut orig: Vec<char> = name.chars().collect();
-    let mut value: Vec<char> = if first_name { orig.iter().rev().copied().collect() } else { orig.clone() };
+    let mut value: Vec<char> = if first_name {
+        orig.iter().rev().copied().collect()
+    } else {
+        orig.clone()
+    };
     let mut list: Vec<String> = Vec::new();
     while let Some(rest) = particle_match(&value, first_name) {
-        let m1: Vec<char> =
-            if first_name { value[..rest].iter().rev().copied().collect() } else { value[..rest].to_vec() };
+        let m1: Vec<char> = if first_name {
+            value[..rest].iter().rev().copied().collect()
+        } else {
+            value[..rest].to_vec()
+        };
         let first = particle_first_char(&m1);
         if first.to_uppercase() == first {
             break;
@@ -542,7 +559,10 @@ fn parse_particles(family: &str, given: &str) -> Map<String, Value> {
     out.insert("family".to_owned(), Value::String(family));
     out.insert("given".to_owned(), Value::String(given));
     if !non_dropping.is_empty() {
-        out.insert("non-dropping-particle".to_owned(), Value::String(non_dropping));
+        out.insert(
+            "non-dropping-particle".to_owned(),
+            Value::String(non_dropping),
+        );
     }
     if let Some(suffix) = suffix {
         if comma_suffix {
@@ -552,7 +572,10 @@ fn parse_particles(family: &str, given: &str) -> Map<String, Value> {
     }
     if let Some(et_al) = dropping_et_al {
         out.insert("dropping-particle".to_owned(), Value::String(et_al));
-        out.insert("comma-dropping-particle".to_owned(), Value::String(",".to_owned()));
+        out.insert(
+            "comma-dropping-particle".to_owned(),
+            Value::String(",".to_owned()),
+        );
     }
     // As in Zotero, a dropping particle found in the given name replaces the "et al." one
     if !dropping.is_empty() {
@@ -586,16 +609,26 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
         _ => false,
     };
     if single_field {
-        let literal = if given.is_empty() { family } else { format!("{given} {family}") };
+        let literal = if given.is_empty() {
+            family
+        } else {
+            format!("{given} {family}")
+        };
         return Some(json!({ "literal": literal }));
     }
     // Zotero splits particles and suffixes itself (itemToCSLJSON -> parseParticles) because it turns
     // citeproc-js's parse_names off. A creator that already carries explicit particles, a suffix or a
     // parse-names flag is CSL-JSON that someone already parsed (or chose not to): keep it as it is.
-    let pre_parsed = ["non-dropping-particle", "dropping-particle", "suffix", "parse-names"]
-        .iter()
-        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
-    let quoted_family = family.chars().count() > 1 && family.starts_with('"') && family.ends_with('"');
+    let pre_parsed = [
+        "non-dropping-particle",
+        "dropping-particle",
+        "suffix",
+        "parse-names",
+    ]
+    .iter()
+    .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    let quoted_family =
+        family.chars().count() > 1 && family.starts_with('"') && family.ends_with('"');
     let mut out = if pre_parsed || family.is_empty() || given.is_empty() {
         let mut out = serde_json::Map::new();
         out.insert("family".to_owned(), Value::String(family));
@@ -604,14 +637,24 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
     } else if quoted_family {
         // A quoted family name is never parsed
         let mut out = serde_json::Map::new();
-        out.insert("family".to_owned(), Value::String(family[1..family.len() - 1].to_owned()));
+        out.insert(
+            "family".to_owned(),
+            Value::String(family[1..family.len() - 1].to_owned()),
+        );
         out.insert("given".to_owned(), Value::String(given));
         out
     } else {
         parse_particles(&family, &given)
     };
     // CSL-JSON creators can carry name particles and suffixes; keep them so both engines see them.
-    for key in ["non-dropping-particle", "dropping-particle", "suffix", "comma-suffix", "static-ordering", "parse-names"] {
+    for key in [
+        "non-dropping-particle",
+        "dropping-particle",
+        "suffix",
+        "comma-suffix",
+        "static-ordering",
+        "parse-names",
+    ] {
         if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
             out.insert(key.to_owned(), v.clone());
         }
@@ -627,36 +670,54 @@ mod creator_tests {
     #[test]
     fn single_field_creator_becomes_a_literal_name() {
         let c = json!({ "creatorType": "author", "lastName": "World Health Organization", "fieldMode": 1 });
-        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "World Health Organization" })));
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "literal": "World Health Organization" }))
+        );
         let c = json!({ "creatorType": "author", "lastName": "WHO", "fieldMode": "1" });
         assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "WHO" })));
         let c = json!({ "creatorType": "author", "name": "Cochrane" });
-        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "Cochrane" })));
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "literal": "Cochrane" }))
+        );
     }
 
     #[test]
     fn two_field_creator_keeps_names_and_particles() {
         let c = json!({ "creatorType": "author", "lastName": "Smith", "firstName": "Jane" });
-        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "family": "Smith", "given": "Jane" })));
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "family": "Smith", "given": "Jane" }))
+        );
         let c = json!({ "family": "Beethoven", "given": "Ludwig", "dropping-particle": "van", "suffix": "Jr." });
         assert_eq!(
             zotero_creator_to_csl(&c),
-            Some(json!({ "family": "Beethoven", "given": "Ludwig", "dropping-particle": "van", "suffix": "Jr." }))
+            Some(
+                json!({ "family": "Beethoven", "given": "Ludwig", "dropping-particle": "van", "suffix": "Jr." })
+            )
         );
         let c = json!({ "lastName": "Smith", "fieldMode": 0 });
-        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "family": "Smith", "given": "" })));
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "family": "Smith", "given": "" }))
+        );
         assert_eq!(zotero_creator_to_csl(&json!({ "lastName": "" })), None);
     }
 
     fn name(last: &str, first: &str) -> Option<serde_json::Value> {
-        zotero_creator_to_csl(&json!({ "creatorType": "author", "lastName": last, "firstName": first }))
+        zotero_creator_to_csl(
+            &json!({ "creatorType": "author", "lastName": last, "firstName": first }),
+        )
     }
 
     #[test]
     fn family_particles_are_split_like_zotero() {
         assert_eq!(
             name("van der Berg", "Pieter"),
-            Some(json!({ "family": "Berg", "given": "Pieter", "non-dropping-particle": "van der" }))
+            Some(
+                json!({ "family": "Berg", "given": "Pieter", "non-dropping-particle": "van der" })
+            )
         );
         assert_eq!(
             name("van Gogh", "Vincent"),
@@ -668,8 +729,14 @@ mod creator_tests {
             Some(json!({ "family": "Alembert", "given": "Jean", "non-dropping-particle": "d'" }))
         );
         // Uppercase first letter: not a particle
-        assert_eq!(name("Van Gogh", "Vincent"), Some(json!({ "family": "Van Gogh", "given": "Vincent" })));
-        assert_eq!(name("Smith", "Jane"), Some(json!({ "family": "Smith", "given": "Jane" })));
+        assert_eq!(
+            name("Van Gogh", "Vincent"),
+            Some(json!({ "family": "Van Gogh", "given": "Vincent" }))
+        );
+        assert_eq!(
+            name("Smith", "Jane"),
+            Some(json!({ "family": "Smith", "given": "Jane" }))
+        );
     }
 
     #[test]
@@ -689,10 +756,15 @@ mod creator_tests {
             }))
         );
         // A comma in the given name splits off the suffix; ",!" marks a comma before it
-        assert_eq!(name("Smith", "John, Jr."), Some(json!({ "family": "Smith", "given": "John", "suffix": "Jr." })));
+        assert_eq!(
+            name("Smith", "John, Jr."),
+            Some(json!({ "family": "Smith", "given": "John", "suffix": "Jr." }))
+        );
         assert_eq!(
             name("Smith", "John,! Jr."),
-            Some(json!({ "family": "Smith", "given": "John", "suffix": "Jr.", "comma-suffix": true }))
+            Some(
+                json!({ "family": "Smith", "given": "John", "suffix": "Jr.", "comma-suffix": true })
+            )
         );
         // An explicit "et al." becomes a dropping particle
         assert_eq!(
@@ -710,9 +782,18 @@ mod creator_tests {
             Some(json!({ "family": "van der Berg", "given": "Pieter" }))
         );
         let c = json!({ "creatorType": "author", "lastName": "van der Berg", "fieldMode": 1 });
-        assert_eq!(zotero_creator_to_csl(&c), Some(json!({ "literal": "van der Berg" })));
-        assert_eq!(name("van der Berg", ""), Some(json!({ "family": "van der Berg", "given": "" })));
-        assert_eq!(name("", "Pieter van"), Some(json!({ "family": "", "given": "Pieter van" })));
+        assert_eq!(
+            zotero_creator_to_csl(&c),
+            Some(json!({ "literal": "van der Berg" }))
+        );
+        assert_eq!(
+            name("van der Berg", ""),
+            Some(json!({ "family": "van der Berg", "given": "" }))
+        );
+        assert_eq!(
+            name("", "Pieter van"),
+            Some(json!({ "family": "", "given": "Pieter van" }))
+        );
     }
 
     #[test]
@@ -730,23 +811,60 @@ mod creator_tests {
     }
 }
 
+#[cfg(test)]
+mod parity_tests;
+
+/// CSL name variables a `Variable: Family || Given` line in Extra may set (Zotero extractExtraFields).
+const EXTRA_NAME_VARS: &[&str] = &[
+    "author",
+    "editor",
+    "translator",
+    "contributor",
+    "container-author",
+    "collection-editor",
+    "director",
+    "composer",
+    "interviewer",
+    "recipient",
+    "reviewed-author",
+];
+
 struct ParsedExtra {
     text: Vec<(String, String)>,
     dates: Vec<(String, String)>,
+    names: Vec<(String, Value)>,
     csl_type: Option<String>,
     rest: String,
+}
+
+/// `Family || Given` is a two-field name, a lone value is a literal (one-field) name.
+fn parse_extra_name(v: &str) -> Option<Value> {
+    let mut parts = v.split("||");
+    let family = parts.next()?.trim();
+    if family.is_empty() {
+        return None;
+    }
+    Some(match parts.next() {
+        Some(given) => json!({ "family": family, "given": given.trim() }),
+        None => json!({ "literal": family }),
+    })
 }
 
 fn parse_extra_field(extra: &str) -> ParsedExtra {
     let mut text = Vec::new();
     let mut dates = Vec::new();
+    let mut names = Vec::new();
     let mut csl_type = None;
     let mut rest_lines = Vec::new();
 
     for line in extra.lines() {
         if let Some((raw_key, raw_val)) = line.split_once(':') {
             let val = raw_val.trim();
-            if !val.is_empty() && raw_key.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '_') {
+            if !val.is_empty()
+                && raw_key
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '_')
+            {
                 let canon = raw_key
                     .trim()
                     .to_ascii_lowercase()
@@ -783,10 +901,25 @@ fn parse_extra_field(extra: &str) -> ParsedExtra {
                         text.push(("URL".to_owned(), val.to_owned()));
                         continue;
                     }
-                    "citation-key" | "publisher" | "publisher-place" | "volume" | "issue"
-                    | "page" | "edition" | "container-title" | "container-title-short"
-                    | "title-short" | "language" | "status" | "version" | "event-title"
-                    | "event-place" | "archive" | "call-number" | "genre" | "number" => {
+                    "citation-key"
+                    | "publisher"
+                    | "publisher-place"
+                    | "volume"
+                    | "issue"
+                    | "page"
+                    | "edition"
+                    | "container-title"
+                    | "container-title-short"
+                    | "title-short"
+                    | "language"
+                    | "status"
+                    | "version"
+                    | "event-title"
+                    | "event-place"
+                    | "archive"
+                    | "call-number"
+                    | "genre"
+                    | "number" => {
                         text.push((canon, val.to_owned()));
                         continue;
                     }
@@ -799,6 +932,12 @@ fn parse_extra_field(extra: &str) -> ParsedExtra {
                         dates.push((canon, val.to_owned()));
                         continue;
                     }
+                    _ if EXTRA_NAME_VARS.contains(&canon.as_str()) => {
+                        if let Some(name) = parse_extra_name(val) {
+                            names.push((canon.clone(), name));
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -809,6 +948,7 @@ fn parse_extra_field(extra: &str) -> ParsedExtra {
     ParsedExtra {
         text,
         dates,
+        names,
         csl_type,
         rest: rest_lines.join("\n").trim().to_owned(),
     }
@@ -853,9 +993,10 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
 
     // Support both flat Zotero `data` objects and `{ key, data: { ... } }` envelopes.
     let (obj, envelope_key) = match root.get("data").and_then(Value::as_object) {
-        Some(data_obj) if !root.contains_key("itemType") && !root.contains_key("type") => {
-            (data_obj, str_val(root.get("key")).or_else(|| str_val(root.get("id"))))
-        }
+        Some(data_obj) if !root.contains_key("itemType") && !root.contains_key("type") => (
+            data_obj,
+            str_val(root.get("key")).or_else(|| str_val(root.get("id"))),
+        ),
         _ => (root, None),
     };
 
@@ -864,6 +1005,7 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
         .unwrap_or(ParsedExtra {
             text: Vec::new(),
             dates: Vec::new(),
+            names: Vec::new(),
             csl_type: None,
             rest: String::new(),
         });
@@ -917,12 +1059,21 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
             "container-title-short",
             &["journalAbbreviation", "container-title-short"],
         ),
-        ("collection-title", &["seriesTitle", "series", "collection-title"]),
+        (
+            "collection-title",
+            &["seriesTitle", "series", "collection-title"],
+        ),
         ("collection-number", &["seriesNumber", "collection-number"]),
-        ("volume", &["volume", "codeNumber", "codeVolume", "reporterVolume"]),
+        (
+            "volume",
+            &["volume", "codeNumber", "codeVolume", "reporterVolume"],
+        ),
         ("issue", &["issue", "priorityNumbers"]),
         ("page", &["pages", "page", "firstPage", "codePages"]),
-        ("number-of-volumes", &["numberOfVolumes", "number-of-volumes"]),
+        (
+            "number-of-volumes",
+            &["numberOfVolumes", "number-of-volumes"],
+        ),
         ("number-of-pages", &["numPages", "number-of-pages"]),
         ("edition", &["edition"]),
         ("version", &["versionNumber", "version"]),
@@ -941,8 +1092,14 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
             ],
         ),
         ("publisher-place", &["place", "publisher-place"]),
-        ("authority", &["authority", "court", "legislativeBody", "issuingAuthority"]),
-        ("event-title", &["conferenceName", "meetingName", "event-title"]),
+        (
+            "authority",
+            &["authority", "court", "legislativeBody", "issuingAuthority"],
+        ),
+        (
+            "event-title",
+            &["conferenceName", "meetingName", "event-title"],
+        ),
         ("event-place", &["eventPlace", "event-place"]),
         ("DOI", &["DOI", "doi"]),
         ("URL", &["url", "URL"]),
@@ -953,7 +1110,10 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
         ("abstract", &["abstractNote", "abstract"]),
         ("language", &["language"]),
         ("citation-key", &["citationKey", "citation-key"]),
-        ("call-number", &["callNumber", "applicationNumber", "call-number"]),
+        (
+            "call-number",
+            &["callNumber", "applicationNumber", "call-number"],
+        ),
         ("archive", &["archive"]),
         ("archive_location", &["archiveLocation", "archive_location"]),
         ("source", &["libraryCatalog", "source"]),
@@ -1010,7 +1170,10 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
     }
 
     // Event-place handling for conference papers & presentations.
-    if matches!(item_type.as_str(), "audioRecording" | "presentation" | "videoRecording") {
+    if matches!(
+        item_type.as_str(),
+        "audioRecording" | "presentation" | "videoRecording"
+    ) {
         if let Some(place) = out.remove("publisher-place") {
             out.entry("event-place".to_owned()).or_insert(place);
         }
@@ -1071,7 +1234,10 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
 
     // Dates -> CSL date objects (`issued`, `accessed`, `submitted`, `original-date`).
     const DATE_MAPPINGS: &[(&str, &[&str])] = &[
-        ("issued", &["date", "dateDecided", "dateEnacted", "issueDate"]),
+        (
+            "issued",
+            &["date", "dateDecided", "dateEnacted", "issueDate"],
+        ),
         ("accessed", &["accessDate"]),
         ("submitted", &["filingDate"]),
         ("original-date", &["originalDate"]),
@@ -1104,6 +1270,18 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
         if let Some(parsed) = to_csl_date(&v) {
             out.insert(k, parsed);
         }
+    }
+    let mut extra_names: Map<String, Value> = Map::new();
+    for (k, v) in extra.names {
+        extra_names
+            .entry(k)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("name variable must be array")
+            .push(v);
+    }
+    for (k, v) in extra_names {
+        out.insert(k, v);
     }
     if !include_paper_urls
         && matches!(
@@ -1196,7 +1374,9 @@ pub(crate) fn normalize_item_for_bbt(item: &Value) -> Value {
                 if let Some(date_str) = formatted {
                     obj.insert("date".to_owned(), Value::String(date_str));
                 }
-            } else if let Some(raw) = str_val(issued.get("raw")).or_else(|| str_val(issued.get("literal"))) {
+            } else if let Some(raw) =
+                str_val(issued.get("raw")).or_else(|| str_val(issued.get("literal")))
+            {
                 obj.insert("date".to_owned(), Value::String(raw));
             }
         }

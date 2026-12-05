@@ -90,7 +90,7 @@ Every member of `gpui-rs/Cargo.toml` was audited at the module level to separate
 
 ## 5. How `gpui_web` and `zn-core-wasm` Fit Together
 
-Browser Edition preserves the proven **"one owner for SQLite in OPFS + one library per computer"** architecture from [`docs/design/browser-edition.md`](../../docs/design/browser-edition.md) and [`gpui-ui/web/browser-db/CONTRACT.md`](../../gpui-ui/web/browser-db/CONTRACT.md), while replacing the SolidJS/GPUIX UI and TypeScript core with Rust WASM:
+Browser Edition preserves the proven **"one owner for SQLite in OPFS + one library per computer"** architecture from [`docs/design/browser-edition.md`](../../docs/design/browser-edition.md) and [`crates/zn-gpui-web/extension/CONTRACT.md`](../crates/zn-gpui-web/extension/CONTRACT.md) (the wire protocol, moved here from `gpui-ui/web/browser-db/`), while replacing the SolidJS/GPUIX UI and TypeScript core with Rust WASM:
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐

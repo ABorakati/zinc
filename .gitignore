@@ -3,6 +3,8 @@ vendor/
 # ...except native/pdf/vendor: the PDFium fetch script and PDFium's licence files are committed (the fetched library itself is
 # ignored by gpui-ui/native/pdf/.gitignore)
 !gpui-ui/native/pdf/vendor/
+# ...and the vendored citeproc-js (gpui-rs/assets/vendor/citeproc), which the desktop and browser builds read
+!gpui-rs/assets/vendor/
 
 node_modules/
 dist/
@@ -12,6 +14,9 @@ dist-*/
 data/
 # ...except the Zotero compatibility tests' upstream fixture
 !core/test/zotero-compat/data/
+# ...and the zn-io crate's test fixtures
+!core/native/crates/zn-io/tests/data/
+!core/native/crates/zn-connector-host/tests/data/
 
 # Agent verification screenshots (mock data)
 note-host/*.png

@@ -1,5 +1,4 @@
-//! Open-access PDF resolver and landing-page scraper powered by `zn-connector::fulltext::scrape`
-//! and `ureq` (Unpaywall -> OpenAlex -> landing page `<meta name="citation_pdf_url">` & link scoring).
+//! Ordered open-access PDF lookup and landing-page scraping.
 
 use std::collections::BTreeMap;
 
@@ -13,10 +12,13 @@ use zn_connector::references::ids::normalize_doi;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::UreqHttpBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::fulltext_sources::PublicFullTextHttp;
+use crate::fulltext_sources::{self, FullTextSettings, FullTextSource};
 use crate::http_client::percent_encode;
 use crate::proxies::ProxyConfig;
 
-/// Default email sent to Unpaywall / OpenAlex polite pools when none is customized.
+/// Contact sent with OpenAlex lookups.
 const POLITE_EMAIL: &str = "zinc@zotero-next.local";
 
 /// Snapshot of a background Find-Full-Text batch job's progress.
@@ -38,6 +40,16 @@ pub fn run_fulltext_batch_with(
     items: Vec<(String, String, Option<String>, Option<String>)>,
     progress: &std::sync::Mutex<FullTextJobProgress>,
 ) -> Vec<(String, FullTextMatch)> {
+    run_fulltext_batch(items, progress, |doi, title, url| {
+        find_open_access_pdf_with(http, doi, title, url)
+    })
+}
+
+pub(crate) fn run_fulltext_batch(
+    items: Vec<(String, String, Option<String>, Option<String>)>,
+    progress: &std::sync::Mutex<FullTextJobProgress>,
+    mut resolve: impl FnMut(Option<&str>, &str, Option<&str>) -> Result<FullTextMatch>,
+) -> Vec<(String, FullTextMatch)> {
     let total = items.len();
     if let Ok(mut guard) = progress.lock() {
         *guard = FullTextJobProgress {
@@ -55,7 +67,7 @@ pub fn run_fulltext_batch_with(
         if let Ok(mut guard) = progress.lock() {
             guard.current_title = title.clone();
         }
-        let outcome = find_open_access_pdf_with(http, doi.as_deref(), &title, url.as_deref());
+        let outcome = resolve(doi.as_deref(), &title, url.as_deref());
         let (matched, found_pdf) = match outcome {
             Ok(m) => {
                 let ok = m.pdf_url.is_some();
@@ -152,18 +164,14 @@ pub fn extract_pdf_from_html(html: &str, base_url: &str) -> FullTextMatch {
 
 /// Resolve an open-access PDF URL for an item given its optional DOI, title, and landing URL.
 ///
-/// Resolution waterfall:
-/// 1. Unpaywall API (when a valid DOI is provided)
-/// 2. OpenAlex Works API (by DOI, or by title search fallback)
-/// 3. Direct landing page fetch + `zn-connector::fulltext::scrape` (`citation_pdf_url` & link scoring)
+/// Tries enabled sources in their default order and verifies the returned PDF.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn find_open_access_pdf(
     doi: Option<&str>,
     title: &str,
     url: Option<&str>,
 ) -> Result<FullTextMatch> {
-    let http = UreqHttpBackend::web();
-    find_open_access_pdf_with(&http, doi, title, url)
+    Ok(download_open_access_pdf(&FullTextSettings::default(), doi, title, url).0)
 }
 
 /// Resolve an open-access PDF URL for an item (unavailable on `wasm32` without a native HTTP client).
@@ -183,52 +191,113 @@ pub fn find_open_access_pdf_with(
     title: &str,
     url: Option<&str>,
 ) -> Result<FullTextMatch> {
+    Ok(resolve_open_access(http, &FullTextSettings::default(), doi, title, url, |_| true))
+}
+
+fn resolve_open_access(
+    http: &dyn HttpBackend,
+    settings: &FullTextSettings,
+    doi: Option<&str>,
+    title: &str,
+    url: Option<&str>,
+    mut accept: impl FnMut(&str) -> bool,
+) -> FullTextMatch {
     let norm_doi = doi.and_then(normalize_doi);
-    let mut best_landing = url
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .map(str::to_owned);
+    let doi_landing = norm_doi.as_deref()
+        .map(|doi| format!("https://doi.org/{}", fulltext_sources::doi_path(doi)));
+    let mut landing = url.map(str::trim).filter(|url| {
+        url.starts_with("https://") || url.starts_with("http://")
+    }).map(str::to_owned);
 
-    // 1. Unpaywall (DOI required)
-    if let Some(ref d) = norm_doi {
-        if let Some(m) = query_unpaywall(http, d) {
-            if m.pdf_url.is_some() {
-                return Ok(m);
+    for source in settings.ordered_sources() {
+        if settings.disabled.contains(&source) {
+            continue;
+        }
+        let matched = match source {
+            FullTextSource::Unpaywall => {
+                let email = settings.unpaywall_email.trim();
+                norm_doi.as_deref().filter(|_| !email.is_empty())
+                    .and_then(|doi| query_unpaywall(http, doi, email))
             }
-            if best_landing.is_none() {
-                best_landing = m.landing_url;
+            FullTextSource::OpenAlex => query_openalex(http, norm_doi.as_deref(), title),
+            FullTextSource::ItemPage => landing.as_deref().or(doi_landing.as_deref())
+                .and_then(|page| fetch_and_scrape_landing(http, page)),
+            _ => fulltext_sources::query(source, http, settings, norm_doi.as_deref(), title, url),
+        };
+        let Some(mut matched) = matched else { continue };
+        if landing.is_none() {
+            landing = matched.landing_url.clone();
+        }
+        let mut selected = matched.candidates.iter().find(|url| accept(url)).cloned();
+        if selected.is_none()
+            && source == FullTextSource::PubMedCentral
+            && let Some(root) = matched.candidates.first().cloned()
+            && let Some(article) = root.strip_suffix("pdf/")
+            && let Some(page) = fetch_and_scrape_landing(http, article)
+        {
+            // Some PMC articles publish a named PDF link instead of redirecting /pdf/.
+            let links = page.candidates.into_iter().filter(|url| *url != root && url.starts_with(&root));
+            for url in links {
+                let valid = accept(&url);
+                matched.candidates.push(url.clone());
+                if valid {
+                    selected = Some(url);
+                    break;
+                }
             }
         }
-    }
-
-    // 2. OpenAlex (by DOI or title search)
-    if let Some(m) = query_openalex(http, norm_doi.as_deref(), title) {
-        if m.pdf_url.is_some() {
-            return Ok(m);
-        }
-        if best_landing.is_none() {
-            best_landing = m.landing_url;
+        if let Some(pdf) = selected {
+            matched.pdf_url = Some(pdf);
+            matched.landing_url = matched.landing_url.or(landing);
+            return matched;
         }
     }
 
-    // 3. Landing page fetch + HTML scraper / PDF sniffer
-    let target_url = best_landing
-        .clone()
-        .or_else(|| norm_doi.as_ref().map(|d| format!("https://doi.org/{d}")));
-
-    if let Some(page_url) = &target_url {
-        if let Some(m) = fetch_and_scrape_landing(http, page_url) {
-            return Ok(m);
-        }
-    }
-
-    Ok(FullTextMatch {
+    FullTextMatch {
         pdf_url: None,
         source: "none".to_owned(),
-        landing_url: target_url,
+        landing_url: landing.or(doi_landing),
         candidates: Vec::new(),
-        message: "No open-access PDF found across Unpaywall, OpenAlex, or landing page".to_owned(),
-    })
+        message: "No open-access PDF found".to_owned(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_open_access_pdf(
+    settings: &FullTextSettings,
+    doi: Option<&str>,
+    title: &str,
+    url: Option<&str>,
+) -> (FullTextMatch, Option<Vec<u8>>) {
+    download_open_access_pdf_with(&PublicFullTextHttp::new(), settings, doi, title, url)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn download_open_access_pdf_with(
+    http: &dyn HttpBackend,
+    settings: &FullTextSettings,
+    doi: Option<&str>,
+    title: &str,
+    url: Option<&str>,
+) -> (FullTextMatch, Option<Vec<u8>>) {
+    let mut bytes = None;
+    let matched = resolve_open_access(http, settings, doi, title, url, |candidate| {
+        let response = http.send(HttpRequest {
+            method: "GET".to_owned(),
+            url: candidate.to_owned(),
+            headers: BTreeMap::from([("Accept".to_owned(), "application/pdf".to_owned())]),
+            body: None,
+            timeout_ms: None,
+        });
+        match response {
+            Ok(response) if response.status == 200 && response.body.starts_with(b"%PDF-") => {
+                bytes = Some(response.body);
+                true
+            }
+            _ => false,
+        }
+    });
+    (matched, bytes)
 }
 
 fn http_get_json(http: &dyn HttpBackend, url: &str) -> Option<Value> {
@@ -249,11 +318,11 @@ fn http_get_json(http: &dyn HttpBackend, url: &str) -> Option<Value> {
     serde_json::from_slice(&resp.body).ok()
 }
 
-fn query_unpaywall(http: &dyn HttpBackend, doi: &str) -> Option<FullTextMatch> {
+fn query_unpaywall(http: &dyn HttpBackend, doi: &str, email: &str) -> Option<FullTextMatch> {
     let url = format!(
         "https://api.unpaywall.org/v2/{}?email={}",
         percent_encode(doi),
-        percent_encode(POLITE_EMAIL)
+        percent_encode(email)
     );
     let data = http_get_json(http, &url)?;
     let mut candidates = Vec::new();
@@ -412,7 +481,8 @@ fn fetch_and_scrape_landing(http: &dyn HttpBackend, url: &str) -> Option<FullTex
     }
 
     let html = String::from_utf8_lossy(&resp.body);
-    let matched = extract_pdf_from_html(&html, url);
+    let final_url = resp.headers.get("x-zinc-final-url").map_or(url, String::as_str);
+    let matched = extract_pdf_from_html(&html, final_url);
     if matched.pdf_url.is_some() {
         Some(matched)
     } else {

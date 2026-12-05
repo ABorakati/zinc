@@ -148,6 +148,7 @@ mod tests {
 
         let mut r2 = req("POST", "/api/collections");
         r2.headers.insert("Content-Type".into(), "text/plain".into());
+        r2.body = Some(br#"{"name":"x"}"#.to_vec());
         assert_eq!(route_core_api(&db, &r2).unwrap().status, 415);
     }
 
@@ -158,6 +159,9 @@ mod tests {
         assert_eq!(res.status, 200);
 
         let mut create = req("POST", "/api/collections");
+        create
+            .headers
+            .insert("Content-Type".into(), "application/json".into());
         create.body = Some(br#"{"name":"Reading List"}"#.to_vec());
         let created = route_core_api(&db, &create).unwrap();
         assert_eq!(created.status, 201);

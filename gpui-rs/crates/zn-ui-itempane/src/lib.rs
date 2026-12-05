@@ -1,15 +1,18 @@
 mod header;
+mod info_actions;
 mod native_note;
 mod note_toolbar;
 pub mod plugin_view;
 mod previews;
 pub mod rich_note;
+pub mod schema_fields;
 mod sections;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod util;
 mod views;
 
+pub use header::item_copy_menu_items;
 pub use native_note::NoteSaveOutcome;
 pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
@@ -105,6 +108,17 @@ pub struct ItemPaneView {
     pub(crate) locate_menu_open: bool,
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
+    /// Library items found for what is typed in the "Add Related" picker.
+    pub(crate) related_results: Vec<zn_ui_state::RelatedItem>,
+    /// The list of item types under the Item Type row is open.
+    pub(crate) type_picker_open: bool,
+    /// An item type change that loses text and waits for the user to confirm.
+    pub(crate) pending_type_change: Option<info_actions::PendingTypeChange>,
+    /// The "Add to collection" picker is open.
+    pub(crate) adding_collection: bool,
+    pub(crate) collection_search_input: Entity<ZnTextInput>,
+    /// The tag suggestion the arrow keys moved to.
+    pub(crate) tag_suggest_index: Option<usize>,
     pub(crate) bulk_collection_picker_open: bool,
     /// Built-in rich editor state (only used when "Edit notes natively" is on); see `native_note.rs`.
     pub(crate) native: native_note::NativeNote,
@@ -125,6 +139,11 @@ pub struct ItemPaneView {
     pub(crate) rendered_abstract: Option<String>,
     pub(crate) rendered_header_authors: RefCell<Option<String>>,
     pub(crate) rendered_header_more_label: RefCell<Option<String>>,
+    /// The Info rows (field names, top to bottom), the tag suggestions (with whether each got a
+    /// color dot) and the collection choices the last draw showed.
+    pub(crate) rendered_info_fields: RefCell<Vec<String>>,
+    pub(crate) rendered_tag_suggestions: RefCell<Vec<(String, bool)>>,
+    pub(crate) rendered_collection_choices: RefCell<Vec<String>>,
     pub(crate) action_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// Last scroll offset processed by section-tab scroll-spy, and a one-shot guard while
     /// a tab click's `scroll_to_top_of_item` is waiting to apply during prepaint.
@@ -174,6 +193,13 @@ impl ItemPaneView {
                 .with_bordered()
                 .with_font_size(12.0)
         });
+        let collection_search_input = cx.new(|cx| {
+            ZnTextInput::new("Add to collection…", cx)
+                .with_bordered()
+                .with_font_size(12.0)
+        });
+        let sub_collection =
+            cx.subscribe(&collection_search_input, Self::on_collection_input_event);
         let bulk_tag_input = cx.new(|cx| {
             ZnTextInput::new("Add tag to all selected…", cx)
                 .with_bordered()
@@ -228,6 +254,12 @@ impl ItemPaneView {
             locate_menu_open: false,
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
+            related_results: Vec::new(),
+            type_picker_open: false,
+            pending_type_change: None,
+            adding_collection: false,
+            collection_search_input,
+            tag_suggest_index: None,
             bulk_collection_picker_open: false,
             native: native_note::NativeNote::default(),
             native_panel: NotePanel::None,
@@ -241,6 +273,9 @@ impl ItemPaneView {
             rendered_abstract: None,
             rendered_header_authors: RefCell::new(None),
             rendered_header_more_label: RefCell::new(None),
+            rendered_info_fields: RefCell::new(Vec::new()),
+            rendered_tag_suggestions: RefCell::new(Vec::new()),
+            rendered_collection_choices: RefCell::new(Vec::new()),
             action_row_bounds: Rc::new(RefCell::new(Vec::new())),
             scroll_spy_last_y: Rc::new(Cell::new(None)),
             scroll_spy_jump_pending: Rc::new(Cell::new(false)),
@@ -257,6 +292,7 @@ impl ItemPaneView {
                 sub_rel,
                 sub_bulk_tag,
                 sub_link,
+                sub_collection,
                 sub_quit,
             ],
         }
@@ -302,6 +338,11 @@ impl ItemPaneView {
             self.scroll_spy_jump_pending.set(false);
             self.attach_form_mode = AttachFormMode::None;
             self.adding_related = false;
+            self.related_results.clear();
+            self.type_picker_open = false;
+            self.pending_type_change = None;
+            self.adding_collection = false;
+            self.tag_suggest_index = None;
 
             if let Some((edit_item_key, edit_field, initial_val)) = pending {
                 if prev_key.as_deref() == Some(edit_item_key.as_str()) {
@@ -345,7 +386,16 @@ impl ItemPaneView {
         match event {
             TextInputEvent::Submit(_) => self.commit_field_edit(cx),
             TextInputEvent::Cancel => self.cancel_field_edit(cx),
-            TextInputEvent::Changed(_) => {}
+            TextInputEvent::Changed(_) => {
+                // The year, month and day found in a date show up as it is typed.
+                if self
+                    .active_edit
+                    .as_ref()
+                    .is_some_and(|(_, field, _)| field == "date")
+                {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -357,22 +407,42 @@ impl ItemPaneView {
     ) {
         match event {
             TextInputEvent::Submit(raw) => {
-                let tag = raw.trim().to_owned();
+                // Enter takes the suggestion the arrow keys moved to, else what was typed.
+                let highlighted = self
+                    .tag_suggest_index
+                    .and_then(|i| self.tag_suggestions(cx).into_iter().nth(i))
+                    .map(|t| t.tag);
+                let tag = highlighted.unwrap_or_else(|| raw.trim().to_owned());
                 if tag.is_empty() {
                     return;
                 }
-                let item_key = self.state.read(cx).primary_selected.clone();
-                if let Some(key) = item_key {
-                    self.state.update(cx, |s, cx| {
-                        s.add_tag_to_item(&key, &tag, cx);
-                    });
-                }
-                input.update(cx, |inp, cx| inp.set_text("", cx));
+                self.add_tag_to_open_item(&tag, cx);
             }
             TextInputEvent::Cancel => {
+                self.tag_suggest_index = None;
                 input.update(cx, |inp, cx| inp.set_text("", cx));
+                cx.notify();
             }
-            TextInputEvent::Changed(_) => {}
+            TextInputEvent::Changed(_) => {
+                self.tag_suggest_index = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_collection_input_event(
+        &mut self,
+        _input: Entity<ZnTextInput>,
+        event: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TextInputEvent::Changed(_) => cx.notify(),
+            TextInputEvent::Submit(_) => self.add_first_collection_choice(cx),
+            TextInputEvent::Cancel => {
+                self.adding_collection = false;
+                cx.notify();
+            }
         }
     }
 
@@ -425,7 +495,7 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TextInputEvent::Changed(_) => cx.notify(),
+            TextInputEvent::Changed(query) => self.search_related_candidates(query, cx),
             TextInputEvent::Cancel => {
                 self.adding_related = false;
                 cx.notify();
@@ -480,7 +550,9 @@ impl ItemPaneView {
             .or_else(|| self.state.read(cx).primary_selected.clone());
         self.active_edit = item_key.map(|k| (k, field.to_owned(), initial.clone()));
 
+        let multiline = schema_fields::FieldEditor::of(field) == schema_fields::FieldEditor::Multiline;
         self.field_input.update(cx, |inp, cx| {
+            inp.set_multiline(multiline, cx);
             inp.font_size = font_size;
             inp.set_placeholder(placeholder, cx);
             inp.set_text(initial, cx);
@@ -609,6 +681,7 @@ impl ItemPaneView {
     fn set_creator_inputs(&mut self, two_field: bool, last: String, first: String, cx: &mut Context<Self>) {
         self.creator_two_field = two_field;
         self.field_input.update(cx, |inp, cx| {
+            inp.set_multiline(false, cx);
             inp.font_size = 13.0;
             inp.set_placeholder(if two_field { "Last name" } else { "Name" }, cx);
             inp.set_text(last, cx);
@@ -979,6 +1052,44 @@ impl ItemPaneView {
         self.body_scroll.scroll_to_top_of_item(idx);
     }
 
+    /// After Duplicate Item or Create Parent Item the pane opens the new item's title for editing, once it shows
+    /// that item. A request for an item that is no longer the selected one is dropped.
+    fn open_pending_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.only_section.is_some() {
+            return;
+        }
+        let (pending, selected, title, is_note) = {
+            let s = self.state.read(cx);
+            let Some(pending) = s.pending_title_edit.clone() else {
+                return;
+            };
+            let shown = s
+                .selected_detail
+                .as_ref()
+                .filter(|d| s.selected_keys.len() <= 1 && data_str(d, "key") == pending);
+            (
+                pending,
+                s.primary_selected.clone(),
+                shown.map(|d| data_str(d, "title").to_owned()),
+                shown.is_some_and(|d| data_str(d, "itemType") == "note"),
+            )
+        };
+        match title {
+            Some(title) => {
+                self.state.update(cx, |s, _| s.pending_title_edit = None);
+                if !is_note {
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.begin_field_edit("header:title", title, 17.0, window, cx);
+                    });
+                }
+            }
+            None if selected.as_deref() != Some(pending.as_str()) => {
+                self.state.update(cx, |s, _| s.pending_title_edit = None);
+            }
+            None => {}
+        }
+    }
+
     pub(crate) fn load_note_html(&self, note_key: &str, cx: &Context<Self>) -> String {
         let s = self.state.read(cx);
         zn_db::db::items::get_item_detail(s.db(), note_key)
@@ -1331,6 +1442,7 @@ impl ItemPaneView {
             }
         });
         self.adding_related = false;
+        self.related_results.clear();
         self.related_search_input
             .update(cx, |inp, cx| inp.set_text("", cx));
         cx.notify();
@@ -1487,6 +1599,7 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.ensure_native_editor(window, cx);
+        self.open_pending_title_edit(window, cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let (multi_count, detail_opt) = {
             let s = self.state.read(cx);

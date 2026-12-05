@@ -4,7 +4,7 @@
 // format; 409 for a session it does not have), but formats the whole document on every call: it is a test double, not an
 // engine. The add-ins never load it (they format through the app); only demo-host.ts and the tests import it.
 import CSL from "citeproc";
-import { type ResolvedStyle, effectiveLocale, resolveStyle } from "../../../core/src/cite/docformat";
+import { type ResolvedStyle, effectiveLocale, resolveStyle } from "../../shared/src/cite/docformat";
 import type { CiteTransport } from "./cite-client";
 import { trailingSpaces } from "./fields";
 

@@ -1,0 +1,1356 @@
+//! Two-way sync with the Zotero desktop app's library on this computer (`zotero.sqlite` and its
+//! `storage/` folder). No Zotero add-on and no account are involved.
+//!
+//! What the person gets:
+//! - Reading is the whole point of the switch: Zotero's changes appear in Zinc. While Zotero is open,
+//!   Zinc reads from a copy of its database, so Zotero is never disturbed.
+//! - Writing into Zotero is a second, separate switch (off by default). Edits made in Zinc are written
+//!   into `zotero.sqlite` only while Zotero is closed, after a backup of the database, in one
+//!   transaction that is rolled back if anything fails (the sync then pauses until "Sync now").
+//! - A change made on both sides since the last sync keeps the newer one and records the other in the
+//!   conflict list.
+//!
+//! The engine (reading, applying, queueing, writing, conflicts) lives in `zn-sync`
+//! (`core/native/crates/zn-sync/src/sync`); this module runs it. One background thread owns its own
+//! connection to the library and does the work: a read when the app starts, one every 30 seconds, one
+//! two seconds after `zotero.sqlite` changes, a write two seconds after an edit is queued, and a write
+//! when Zotero closes. "Sync now" is a command to the same thread, so the screen never waits on the
+//! database or on Zotero's files.
+//!
+//! The settings are kept in the library file itself (`sync_state`) and in the Files & Storage settings
+//! file next to it (`zotero_data_dir`), so they survive a restart and travel with the library.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use gpui::{AsyncApp, Context, SharedString, WeakEntity};
+use zn_base::error::{CoreError, CoreResult};
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::rusqlite_backend::RusqliteBackend;
+use zn_db::files::storage::{
+    DataDirInfo, FilesConfigPatch, LocateOptions, LocateResult, NativeFs, inspect_data_dir,
+    locate_zotero, read_config, update_config,
+};
+use zn_sync::sync::api::{SyncConflict, SyncOptions, SyncService, SyncStatusEx};
+use zn_sync::sync::build::pending_count;
+use zn_sync::sync::protocol::ZoteroAppState;
+use zn_sync::websync::state::{SyncModeName, get_state, set_state, set_sync_mode, sync_mode};
+use zn_sync::zotero_db::load::create_zotero_backends;
+use zn_sync::zotero_db::names::{ZoteroDbOptions, find_zotero_data_dir, is_zotero_process_running};
+
+use crate::types::{SyncState, ToastKind};
+
+use super::AppState;
+
+/// `sync_state` row: the person turned "Sync with Zotero on this computer" on for this library.
+const KEY_ON: &str = "zotero_local_on";
+/// A read of Zotero's library at least this often (skipped while its files have not changed).
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Wait this long after Zotero's files or the queue of local edits change, so a burst is one run.
+const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// How often the background thread looks for commands and changes.
+const LOOP_TICK: Duration = Duration::from_millis(500);
+/// A write that keeps failing quietly (Zotero open, locked file) is tried again this often.
+const PUSH_RETRY: Duration = Duration::from_secs(300);
+/// Backups of `zotero.sqlite` kept next to it (`zotero-next-backups`); each is as big as the library.
+const KEEP_BACKUPS: usize = 2;
+
+// ------------------------------------------------------------------------------------ view types
+
+/// What the settings page and the sync indicator say about the Zotero library on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoteroLocalState {
+    /// Syncing with Zotero on this computer is switched off.
+    Off,
+    /// Switched on; the first read has not finished yet.
+    Starting,
+    /// Zotero is closed: Zinc can read and (if allowed) write.
+    Closed,
+    /// Zotero is open: Zinc reads a copy and waits to write.
+    Running,
+    /// The Zotero data folder has no `zotero.sqlite`.
+    Missing,
+    /// The last read failed.
+    Error,
+}
+
+/// Counts and times for the status row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroLocalStatus {
+    pub state: ZoteroLocalState,
+    /// Edits made here are written into Zotero (needs Zotero closed).
+    pub write_enabled: bool,
+    pub data_dir: String,
+    /// Objects changed here that wait to be written into Zotero.
+    pub pending: i64,
+    /// Changes made on both sides; one version was kept, the other is listed.
+    pub conflicts: i64,
+    pub last_read_at: Option<String>,
+    pub last_written_at: Option<String>,
+    pub last_backup: Option<String>,
+    pub last_error: Option<String>,
+    /// A read or write is running right now.
+    pub busy: bool,
+    /// How many reads brought changes in so far (the lists reload when this goes up).
+    pub changes_brought_in: u64,
+}
+
+impl ZoteroLocalStatus {
+    /// The status while syncing is off.
+    pub fn off(data_dir: &str) -> Self {
+        Self {
+            state: ZoteroLocalState::Off,
+            write_enabled: false,
+            data_dir: data_dir.to_owned(),
+            pending: 0,
+            conflicts: 0,
+            last_read_at: None,
+            last_written_at: None,
+            last_backup: None,
+            last_error: None,
+            busy: false,
+            changes_brought_in: 0,
+        }
+    }
+
+    fn starting(data_dir: &str) -> Self {
+        Self {
+            state: ZoteroLocalState::Starting,
+            ..Self::off(data_dir)
+        }
+    }
+
+    fn from_engine(ex: &SyncStatusEx) -> Self {
+        let state = match ex.zotero {
+            ZoteroAppState::Closed => ZoteroLocalState::Closed,
+            ZoteroAppState::Running => ZoteroLocalState::Running,
+            ZoteroAppState::Missing => ZoteroLocalState::Missing,
+            ZoteroAppState::Error => ZoteroLocalState::Error,
+        };
+        Self {
+            state,
+            write_enabled: ex.enabled,
+            data_dir: ex.data_dir.clone(),
+            pending: ex.pending,
+            conflicts: ex.conflicts,
+            last_read_at: ex.last_pull_at.clone(),
+            last_written_at: ex.last_push_at.clone(),
+            last_backup: ex.last_backup.clone(),
+            last_error: ex.last_error.clone(),
+            busy: false,
+            changes_brought_in: ex.change_count,
+        }
+    }
+}
+
+/// One conflict: both sides changed the same object since the last sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroLocalConflict {
+    pub id: i64,
+    /// `item`, `collection` or `annotation`.
+    pub kind: String,
+    pub key: String,
+    /// Title, name or the start of the text, whichever the object has.
+    pub title: String,
+    /// True when Zotero's version was kept (it was newer), false when the version made here was kept.
+    pub kept_zotero: bool,
+    pub at: String,
+}
+
+impl From<SyncConflict> for ZoteroLocalConflict {
+    fn from(c: SyncConflict) -> Self {
+        Self {
+            id: c.id,
+            kind: c.entity_type,
+            key: c.key,
+            title: c.title,
+            kept_zotero: c.resolved == "remote",
+            at: c.at,
+        }
+    }
+}
+
+/// Where the folder in use came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoteroFolderSource {
+    /// Set outside the app (`ZN_ZOTERO_DIR`); it wins over the choice made in Settings.
+    Environment,
+    /// Chosen in Settings.
+    Chosen,
+    /// Found from Zotero's own settings (or Zotero's usual folder).
+    Automatic,
+}
+
+/// The answer to "is this a Zotero data folder?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroFolderCheck {
+    pub dir: String,
+    pub has_database: bool,
+    pub readable: bool,
+    /// One plain sentence: what is there, or why it cannot be used.
+    pub summary: String,
+    /// "12 attachments, 4 collections, 180 MB, has a storage folder" when readable.
+    pub details: Option<String>,
+}
+
+/// One Zotero data folder found by "Find Zotero".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroFolderCandidate {
+    pub dir: String,
+    pub summary: String,
+    pub has_database: bool,
+    /// The folder Zotero itself uses.
+    pub recommended: bool,
+    pub in_use: bool,
+}
+
+/// Result of "Find Zotero".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroLocated {
+    pub running: bool,
+    pub installed_exe: Option<String>,
+    pub base_attachment_path: Option<String>,
+    pub candidates: Vec<ZoteroFolderCandidate>,
+}
+
+/// Everything the settings rows draw, copied out of the app state in one go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoteroLocalView {
+    /// False for the demo and in-memory libraries: there is no library file to sync into.
+    pub supported: bool,
+    /// "Sync with Zotero on this computer" is on.
+    pub on: bool,
+    pub status: ZoteroLocalStatus,
+    pub conflicts: Vec<ZoteroLocalConflict>,
+    pub data_dir: String,
+    pub folder_source: ZoteroFolderSource,
+    /// `zotero.sqlite` exists in the folder in use.
+    pub folder_found: bool,
+    pub finding: bool,
+    pub located: Option<ZoteroLocated>,
+    pub checked: Option<ZoteroFolderCheck>,
+}
+
+// ----------------------------------------------------------------------------- folder helpers
+
+/// The Zotero data folder in use and where it came from: `ZN_ZOTERO_DIR`, else the folder chosen in
+/// Settings, else the one Zotero's own settings name (Zotero's usual folder when it names none).
+pub fn zotero_local_dir_in_use(db_file: Option<&str>) -> (String, ZoteroFolderSource) {
+    if let Ok(dir) = std::env::var("ZN_ZOTERO_DIR")
+        && !dir.trim().is_empty()
+    {
+        return (dir, ZoteroFolderSource::Environment);
+    }
+    if let Some(dir) = read_config(db_file)
+        .zotero_data_dir
+        .filter(|d| !d.trim().is_empty())
+    {
+        return (dir, ZoteroFolderSource::Chosen);
+    }
+    (find_zotero_data_dir(None), ZoteroFolderSource::Automatic)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    norm(a) == norm(b)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn plural(n: i64, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+/// "2026-10-30T11:15:00Z" as "2026-10-30 11:15".
+fn short_time(iso: &str) -> String {
+    iso.get(..16).unwrap_or(iso).replace('T', " ")
+}
+
+/// "Zotero library: 12,419 items, last modified …" or why the folder cannot be read.
+pub fn describe_data_dir(info: &DataDirInfo) -> String {
+    if !info.has_database {
+        return "No Zotero library (zotero.sqlite) in this folder.".to_owned();
+    }
+    let modified = info
+        .last_modified
+        .as_deref()
+        .map(short_time)
+        .unwrap_or_else(|| "unknown".to_owned());
+    if !info.readable {
+        let size = info.size_bytes.map(human_bytes).unwrap_or_default();
+        return format!(
+            "zotero.sqlite found ({size}). {}",
+            info.error.as_deref().unwrap_or("It could not be read.")
+        )
+        .trim()
+        .to_owned();
+    }
+    format!(
+        "Zotero library: {}, last modified {modified}",
+        plural(info.item_count.unwrap_or(0), "item")
+    )
+}
+
+fn check_from(info: &DataDirInfo) -> ZoteroFolderCheck {
+    let details = info.readable.then(|| {
+        format!(
+            "{}, {}, {}, {}",
+            plural(info.attachment_count.unwrap_or(0), "attachment"),
+            plural(info.collection_count.unwrap_or(0), "collection"),
+            info.size_bytes.map(human_bytes).unwrap_or_default(),
+            if info.has_storage_folder {
+                "has a storage folder"
+            } else {
+                "no storage folder"
+            }
+        )
+    });
+    ZoteroFolderCheck {
+        dir: info.dir.clone(),
+        has_database: info.has_database,
+        readable: info.readable,
+        summary: describe_data_dir(info),
+        details,
+    }
+}
+
+fn located_from(found: LocateResult, in_use: &str) -> ZoteroLocated {
+    let recommended = found.recommended.clone();
+    let candidates = found
+        .candidates
+        .iter()
+        .map(|c| ZoteroFolderCandidate {
+            dir: c.info.dir.clone(),
+            summary: describe_data_dir(&c.info),
+            has_database: c.info.has_database,
+            recommended: recommended.as_deref() == Some(c.info.dir.as_str()),
+            in_use: same_path(&c.info.dir, in_use),
+        })
+        .collect();
+    ZoteroLocated {
+        running: found.running,
+        installed_exe: found.installed_exe,
+        base_attachment_path: found.base_attachment_path,
+        candidates,
+    }
+}
+
+/// "Find Zotero" without the screen: looks in Zotero's own settings and the usual places. A folder
+/// chosen before (`configured`) is always listed, so the person sees it next to the others.
+pub fn locate_zotero_folders(
+    configured: Option<String>,
+    in_use: &str,
+    running: Option<fn() -> bool>,
+) -> ZoteroLocated {
+    locate_zotero_folders_under(configured, in_use, running, None, None)
+}
+
+/// [`locate_zotero_folders`] looking under another home folder and Zotero profiles folder instead of
+/// the real ones (the environment and the usual install places are then left out too).
+pub fn locate_zotero_folders_under(
+    configured: Option<String>,
+    in_use: &str,
+    running: Option<fn() -> bool>,
+    home: Option<String>,
+    profiles_dir: Option<String>,
+) -> ZoteroLocated {
+    let isolated = home.is_some() || profiles_dir.is_some();
+    let found = locate_zotero(
+        &LocateOptions {
+            configured,
+            profiles_dir,
+            home,
+            env: isolated.then(BTreeMap::new),
+            exe_candidates: isolated.then(Vec::new),
+        },
+        run_probe(running),
+    );
+    located_from(found, in_use)
+}
+
+/// "Validate" without the screen: what is in this folder.
+pub fn check_zotero_folder(dir: &str) -> ZoteroFolderCheck {
+    check_from(&inspect_data_dir(dir.trim()))
+}
+
+/// Plain wording for the errors people actually meet.
+fn friendly_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("locked") || lower.contains("busy") {
+        "Zotero has its database locked. Close Zotero to let Zinc write changes into it.".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+// ----------------------------------------------------------------------------- the engine runner
+
+#[derive(Default)]
+struct Snapshot {
+    status: Option<ZoteroLocalStatus>,
+    conflicts: Vec<ZoteroLocalConflict>,
+    /// Goes up with every change of the snapshot, so the screen knows to look.
+    revision: u64,
+    busy: bool,
+    /// Something outside the engine's own bookkeeping went wrong in the last run.
+    op_error: Option<String>,
+    /// The thread could not start or has stopped.
+    fatal: Option<String>,
+}
+
+#[derive(Clone)]
+struct SnapshotCopy {
+    status: Option<ZoteroLocalStatus>,
+    conflicts: Vec<ZoteroLocalConflict>,
+    revision: u64,
+    busy: bool,
+    op_error: Option<String>,
+    fatal: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    snap: Mutex<Snapshot>,
+    stopped: AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Snapshot> {
+        self.snap.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn copy(&self) -> SnapshotCopy {
+        let s = self.lock();
+        SnapshotCopy {
+            status: s.status.clone(),
+            conflicts: s.conflicts.clone(),
+            revision: s.revision,
+            busy: s.busy,
+            op_error: s.op_error.clone(),
+            fatal: s.fatal.clone(),
+        }
+    }
+
+    fn set_busy(&self, busy: bool) {
+        let mut s = self.lock();
+        s.busy = busy;
+        s.revision += 1;
+    }
+
+    fn note_error(&self, error: Option<String>) {
+        let mut s = self.lock();
+        s.op_error = error;
+        s.revision += 1;
+    }
+
+    fn fail(&self, message: String) {
+        let mut s = self.lock();
+        s.fatal = Some(message);
+        s.busy = false;
+        s.revision += 1;
+    }
+
+    /// Store what the engine reports now.
+    fn publish(&self, svc: &SyncService, db: &dyn SqlBackend, busy: bool) {
+        let status = svc.status(db).ok().map(|ex| ZoteroLocalStatus::from_engine(&ex));
+        let conflicts = svc
+            .conflicts(db)
+            .map(|v| v.into_iter().map(ZoteroLocalConflict::from).collect())
+            .unwrap_or_default();
+        let mut s = self.lock();
+        if let Some(mut st) = status {
+            st.busy = busy;
+            s.status = Some(st);
+        }
+        s.conflicts = conflicts;
+        s.busy = busy;
+        s.revision += 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified_ns: u128,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(Stamp {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+/// `zotero.sqlite` and its write-ahead log: Zotero keeps new changes in the log while it runs.
+fn zotero_stamps(dir: &str) -> (Option<Stamp>, Option<Stamp>) {
+    let base = Path::new(dir);
+    (
+        stamp(&base.join("zotero.sqlite")),
+        stamp(&base.join("zotero.sqlite-wal")),
+    )
+}
+
+/// Newest queue entry and number of entries of My Library: changes when something is edited or sent.
+fn outbox_stamp(db: &dyn SqlBackend) -> (i64, i64) {
+    db.query_rows(
+        "SELECT coalesce(max(seq), 0) AS s, count(*) AS n FROM sync_outbox WHERE library_id = 1",
+        &[],
+    )
+    .ok()
+    .and_then(|rows| {
+        rows.first()
+            .map(|r| (r.get_i64("s").unwrap_or(0), r.get_i64("n").unwrap_or(0)))
+    })
+    .unwrap_or((0, 0))
+}
+
+fn run_probe(probe: Option<fn() -> bool>) -> bool {
+    match probe {
+        Some(f) => f(),
+        None => is_zotero_process_running(),
+    }
+}
+
+fn build_service(db: &dyn SqlBackend, data_dir: &str, probe: Option<fn() -> bool>) -> SyncService {
+    let opts = ZoteroDbOptions {
+        data_dir: Some(data_dir.to_owned()),
+        is_running: probe,
+        keep_backups: Some(KEEP_BACKUPS),
+        ..Default::default()
+    };
+    let (reader, writer) = create_zotero_backends(Some(data_dir), opts);
+    let is_running: Option<Box<dyn Fn() -> bool>> =
+        probe.map(|f| Box::new(f) as Box<dyn Fn() -> bool>);
+    SyncService::new(
+        db,
+        SyncOptions::new(data_dir),
+        Box::new(reader),
+        Box::new(writer),
+        is_running,
+        Some(Box::new(NativeFs)),
+        None,
+    )
+}
+
+/// True when the last read left nothing behind: no error and no object waiting for its parent.
+fn last_read_was_clean(db: &dyn SqlBackend) -> bool {
+    matches!(get_state(db, "pull_error"), Ok(None))
+        && matches!(get_state(db, "pull_incomplete"), Ok(None))
+}
+
+enum Command {
+    SyncNow,
+    SetWrite(bool),
+    Refresh,
+    Stop,
+}
+
+#[derive(Clone)]
+struct WorkerConfig {
+    db_path: String,
+    data_dir: String,
+    probe: Option<fn() -> bool>,
+}
+
+/// The background thread that keeps the library and Zotero in step.
+struct Worker {
+    tx: mpsc::Sender<Command>,
+    shared: Arc<Shared>,
+}
+
+impl Worker {
+    fn start(cfg: WorkerConfig) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::default());
+        let thread_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("zn-zotero-local-sync".to_owned())
+            .spawn(move || run_worker(cfg, rx, thread_shared))
+            .map_err(|e| format!("Could not start syncing with Zotero: {e}"))?;
+        Ok(Self { tx, shared })
+    }
+
+    fn send(&self, command: Command) {
+        let _ = self.tx.send(command);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        let _ = self.tx.send(Command::Stop);
+    }
+}
+
+fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
+    let db = match RusqliteBackend::open_existing(&cfg.db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            shared.fail(format!("Could not open the library to sync it: {e}"));
+            return;
+        }
+    };
+    let svc = build_service(&db, &cfg.data_dir, cfg.probe);
+    let zotero_db = Path::new(&cfg.data_dir).join("zotero.sqlite");
+
+    let mut seen_files = zotero_stamps(&cfg.data_dir);
+    let mut seen_outbox = outbox_stamp(&db);
+    let mut pulled_files: Option<(Option<Stamp>, Option<Stamp>)> = None;
+    let mut pull_due = Some(Instant::now()); // reading right away is "sync on start"
+    let mut push_due: Option<Instant> = None;
+    let mut next_poll = Instant::now() + POLL_INTERVAL;
+    let mut last_running: Option<bool> = None;
+    let mut last_push_try = Instant::now();
+    shared.publish(&svc, &db, false);
+
+    loop {
+        match rx.recv_timeout(LOOP_TICK) {
+            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Command::Refresh) => {
+                shared.publish(&svc, &db, false);
+                continue;
+            }
+            Ok(Command::SyncNow) => {
+                shared.set_busy(true);
+                let result = svc.sync_now(&db).map(|_| ());
+                shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
+                shared.publish(&svc, &db, false);
+                pulled_files = last_read_was_clean(&db).then(|| zotero_stamps(&cfg.data_dir));
+                seen_files = zotero_stamps(&cfg.data_dir);
+                seen_outbox = outbox_stamp(&db);
+                pull_due = None;
+                push_due = None;
+                last_push_try = Instant::now();
+                next_poll = Instant::now() + POLL_INTERVAL;
+                continue;
+            }
+            Ok(Command::SetWrite(on)) => {
+                shared.set_busy(true);
+                let result = svc.set_enabled(&db, on).map(|_| ());
+                shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
+                shared.publish(&svc, &db, false);
+                pulled_files = last_read_was_clean(&db).then(|| zotero_stamps(&cfg.data_dir));
+                seen_files = zotero_stamps(&cfg.data_dir);
+                seen_outbox = outbox_stamp(&db);
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let now = Instant::now();
+        let files = zotero_stamps(&cfg.data_dir);
+        if files != seen_files {
+            seen_files = files;
+            pull_due = Some(now + CHANGE_DEBOUNCE);
+        }
+        let outbox = outbox_stamp(&db);
+        if outbox != seen_outbox {
+            seen_outbox = outbox;
+            push_due = Some(now + CHANGE_DEBOUNCE);
+            // the "waiting to be written" count follows edits at once
+            shared.publish(&svc, &db, false);
+        }
+
+        let poll_due = now >= next_poll;
+        let pulling = poll_due || pull_due.is_some_and(|t| now >= t);
+        let pushing = push_due.is_some_and(|t| now >= t);
+        if !(pulling || pushing) {
+            continue;
+        }
+        pull_due = None;
+        push_due = None;
+        if poll_due {
+            next_poll = now + POLL_INTERVAL;
+        }
+        if !zotero_db.exists() {
+            // nothing to read; the status row says "Zotero not found"
+            shared.publish(&svc, &db, false);
+            continue;
+        }
+
+        shared.set_busy(true);
+        let result = (|| -> CoreResult<()> {
+            let files = zotero_stamps(&cfg.data_dir);
+            let running = run_probe(cfg.probe);
+            if pulling && pulled_files != Some(files) {
+                svc.pull(&db)?;
+                pulled_files = last_read_was_clean(&db).then_some(files);
+            }
+            // Zotero closing is a reason to try writing again; so is an edit and the retry timer.
+            let closed_now = last_running == Some(true) && !running;
+            last_running = Some(running);
+            let try_push = pushing
+                || closed_now
+                || (poll_due && last_push_try.elapsed() >= PUSH_RETRY);
+            if try_push && !running && svc.enabled(&db)? && pending_count(&db, 1)? > 0 {
+                last_push_try = Instant::now();
+                svc.push(&db)?;
+            }
+            Ok(())
+        })();
+        shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
+        shared.publish(&svc, &db, false);
+        seen_files = zotero_stamps(&cfg.data_dir);
+        seen_outbox = outbox_stamp(&db);
+    }
+    shared.stopped.store(true, Ordering::Release);
+}
+
+// ------------------------------------------------------------------------------- app-state side
+
+/// The screen-side half: what the settings page shows and what is waiting on a background job.
+pub(crate) struct LocalSyncUi {
+    worker: Option<Worker>,
+    on: bool,
+    data_dir: String,
+    folder_source: ZoteroFolderSource,
+    folder_found: bool,
+    status: ZoteroLocalStatus,
+    conflicts: Vec<ZoteroLocalConflict>,
+    revision: u64,
+    seen_changes: u64,
+    seen_written_at: Option<String>,
+    error_shown: Option<String>,
+    /// The person pressed "Sync now" and wants to hear how it went.
+    awaiting_manual: bool,
+    located: Option<ZoteroLocated>,
+    finding: bool,
+    checked: Option<ZoteroFolderCheck>,
+    running_probe: Option<fn() -> bool>,
+}
+
+impl Default for LocalSyncUi {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            on: false,
+            data_dir: String::new(),
+            folder_source: ZoteroFolderSource::Automatic,
+            folder_found: false,
+            status: ZoteroLocalStatus::off(""),
+            conflicts: Vec::new(),
+            revision: 0,
+            seen_changes: 0,
+            seen_written_at: None,
+            error_shown: None,
+            awaiting_manual: false,
+            located: None,
+            finding: false,
+            checked: None,
+            running_probe: None,
+        }
+    }
+}
+
+/// What the person asked a job to do (used by the app's own thread and by tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoteroLocalJob {
+    /// Read Zotero's changes, then write ours if writing is on and Zotero is closed.
+    SyncNow,
+    /// Turn writing into Zotero on or off (turning it on also syncs once).
+    SetWrite(bool),
+    /// Only report where things stand.
+    Status,
+}
+
+/// The state after a [`ZoteroLocalJob`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoteroLocalReport {
+    pub status: ZoteroLocalStatus,
+    pub conflicts: Vec<ZoteroLocalConflict>,
+}
+
+impl AppState {
+    /// Library file to sync into; `None` for the demo and in-memory libraries.
+    fn zotero_local_db_file(&self) -> Option<&str> {
+        Some(self.db_path.as_str())
+            .filter(|p| !self.is_demo && !p.is_empty() && *p != ":memory:")
+    }
+
+    /// Everything the Settings > Sync rows draw about Zotero on this computer.
+    pub fn zotero_local_view(&self) -> ZoteroLocalView {
+        let ui = &self.zotero_local;
+        let mut status = ui.status.clone();
+        if !ui.on {
+            status = ZoteroLocalStatus::off(&ui.data_dir);
+        }
+        ZoteroLocalView {
+            supported: self.zotero_local_db_file().is_some(),
+            on: ui.on,
+            status,
+            conflicts: ui.conflicts.clone(),
+            data_dir: ui.data_dir.clone(),
+            folder_source: ui.folder_source,
+            folder_found: ui.folder_found,
+            finding: ui.finding,
+            located: ui.located.clone(),
+            checked: ui.checked.clone(),
+        }
+    }
+
+    /// The Zotero stand-in for tests: tells the sync whether Zotero is open without looking at the
+    /// computer's processes.
+    #[doc(hidden)]
+    pub fn set_zotero_running_probe(&mut self, probe: fn() -> bool) {
+        self.zotero_local.running_probe = Some(probe);
+    }
+
+    fn refresh_zotero_local_dir(&mut self) {
+        let (dir, source) = zotero_local_dir_in_use(self.zotero_local_db_file());
+        self.zotero_local.folder_found = Path::new(&dir).join("zotero.sqlite").exists();
+        self.zotero_local.data_dir = dir;
+        self.zotero_local.folder_source = source;
+    }
+
+    fn start_zotero_local_worker(&mut self) {
+        self.stop_zotero_local_worker();
+        let cfg = WorkerConfig {
+            db_path: self.db_path.clone(),
+            data_dir: self.zotero_local.data_dir.clone(),
+            probe: self.zotero_local.running_probe,
+        };
+        match Worker::start(cfg) {
+            Ok(worker) => {
+                self.zotero_local.worker = Some(worker);
+                self.zotero_local.status = ZoteroLocalStatus::starting(&self.zotero_local.data_dir);
+                self.zotero_local.revision = 0;
+                self.zotero_local.seen_changes = 0;
+                self.zotero_local.seen_written_at = None;
+                self.sync_status = SyncState::Syncing;
+            }
+            Err(message) => {
+                let mut status = ZoteroLocalStatus::off(&self.zotero_local.data_dir);
+                status.state = ZoteroLocalState::Error;
+                status.last_error = Some(message.clone());
+                self.zotero_local.status = status;
+                self.sync_status = SyncState::Error(message);
+            }
+        }
+    }
+
+    fn stop_zotero_local_worker(&mut self) {
+        // Dropping the worker tells its thread to finish the run it is in and leave.
+        self.zotero_local.worker = None;
+    }
+
+    /// Start syncing when the library opens, if the person turned it on before.
+    pub(super) fn start_zotero_local_sync_on_open(&mut self) {
+        self.refresh_zotero_local_dir();
+        if self.zotero_local_db_file().is_none() {
+            return;
+        }
+        if std::env::var("ZN_SYNC").ok().as_deref() == Some("0") {
+            return;
+        }
+        let switched_on = matches!(get_state(&*self.db, KEY_ON), Ok(Some(v)) if v == "1");
+        let route_is_local = matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroLocal));
+        self.zotero_local.on = switched_on && route_is_local;
+        if self.zotero_local.on {
+            self.start_zotero_local_worker();
+        }
+    }
+
+    /// "Sync with Zotero on this computer": on starts reading Zotero's library at once and keeps
+    /// reading; off stops. Only one sync route runs, so turning this on makes it the route.
+    pub fn set_zotero_local_sync(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.zotero_local_db_file().is_none() {
+            self.toast(
+                "Open a saved library to sync with Zotero",
+                Some("The demo library has no file to keep in step with Zotero.".to_owned()),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        if on == self.zotero_local.on {
+            return;
+        }
+        let previous_route = sync_mode(&*self.db).ok();
+        let saved = if on {
+            set_state(&*self.db, KEY_ON, Some("1"))
+                .and_then(|_| set_sync_mode(&*self.db, SyncModeName::ZoteroLocal))
+        } else {
+            set_state(&*self.db, KEY_ON, None).and_then(|_| {
+                if matches!(previous_route, Some(SyncModeName::ZoteroLocal)) {
+                    set_sync_mode(&*self.db, SyncModeName::Off)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        if let Err(e) = saved {
+            self.toast(
+                "Could not change the Zotero sync setting",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        self.zotero_local.on = on;
+        if on {
+            self.refresh_zotero_local_dir();
+            self.start_zotero_local_worker();
+            let mut note = "Changes you make in Zotero appear here.".to_owned();
+            if matches!(previous_route, Some(SyncModeName::ZoteroOrg)) {
+                note.push_str(" Syncing with zotero.org is now off: only one runs at a time.");
+            }
+            if !self.zotero_local.folder_found {
+                note = "Zinc could not find Zotero's library. Choose the Zotero data folder below."
+                    .to_owned();
+            }
+            self.toast(
+                "Syncing with Zotero on this computer",
+                Some(note),
+                ToastKind::Info,
+                cx,
+            );
+        } else {
+            self.stop_zotero_local_worker();
+            self.zotero_local.status = ZoteroLocalStatus::off(&self.zotero_local.data_dir);
+            self.zotero_local.conflicts.clear();
+            self.zotero_local.awaiting_manual = false;
+            self.zotero_local.error_shown = None;
+            self.sync_status = SyncState::Idle;
+            self.toast(
+                "Stopped syncing with Zotero on this computer",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Writing into Zotero's database on or off. Needs "Sync with Zotero on this computer".
+    pub fn set_zotero_local_write(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(worker) = self.zotero_local.worker.as_ref() else {
+            self.toast(
+                "Turn on syncing with Zotero first",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        worker.send(Command::SetWrite(on));
+        self.zotero_local.status.write_enabled = on;
+        self.zotero_local.awaiting_manual = false;
+        self.sync_status = SyncState::Syncing;
+        cx.notify();
+    }
+
+    /// Read Zotero now and write waiting changes. Returns false when syncing with Zotero on this
+    /// computer is off (the caller then does whatever "Sync now" did before).
+    pub fn zotero_local_sync_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(worker) = self.zotero_local.worker.as_ref() else {
+            return false;
+        };
+        worker.send(Command::SyncNow);
+        self.zotero_local.awaiting_manual = true;
+        self.sync_status = SyncState::Syncing;
+        cx.notify();
+        true
+    }
+
+    /// Forget one conflict (or all of them) once the person has looked at it.
+    pub fn zotero_local_dismiss_conflict(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        let done = match id {
+            Some(id) => self.db.execute(
+                "DELETE FROM sync_conflicts WHERE id = ?",
+                &[SqlValue::Integer(id)],
+            ),
+            None => self.db.execute("DELETE FROM sync_conflicts", &[]),
+        };
+        if let Err(e) = done {
+            self.toast(
+                "Could not dismiss the conflict",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        match id {
+            Some(id) => self.zotero_local.conflicts.retain(|c| c.id != id),
+            None => self.zotero_local.conflicts.clear(),
+        }
+        self.zotero_local.status.conflicts = self.zotero_local.conflicts.len() as i64;
+        if let Some(worker) = self.zotero_local.worker.as_ref() {
+            worker.send(Command::Refresh);
+        }
+        cx.notify();
+    }
+
+    /// "Find Zotero": look for Zotero's data folders in Zotero's own settings and the usual places.
+    pub fn zotero_local_find(&mut self, cx: &mut Context<Self>) {
+        if self.zotero_local.finding {
+            return;
+        }
+        self.zotero_local.finding = true;
+        cx.notify();
+        let configured = self
+            .zotero_local_db_file()
+            .and_then(|f| read_config(Some(f)).zotero_data_dir);
+        let in_use = self.zotero_local.data_dir.clone();
+        let probe = self.zotero_local.running_probe;
+        let job = cx
+            .background_executor()
+            .spawn(async move { locate_zotero_folders(configured, &in_use, probe) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let located = job.await;
+            let _ = this.update(cx, |state, cx| {
+                state.zotero_local.finding = false;
+                state.zotero_local.located = Some(located);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Look inside a folder and say whether it is a usable Zotero data folder.
+    pub fn zotero_local_validate(&mut self, dir: String, cx: &mut Context<Self>) {
+        let dir = dir.trim().to_owned();
+        if dir.is_empty() {
+            return;
+        }
+        let job = cx
+            .background_executor()
+            .spawn(async move { check_zotero_folder(&dir) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let check = job.await;
+            let _ = this.update(cx, |state, cx| {
+                state.zotero_local.checked = Some(check);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Hide the result of the last folder check.
+    pub fn zotero_local_clear_check(&mut self, cx: &mut Context<Self>) {
+        self.zotero_local.checked = None;
+        cx.notify();
+    }
+
+    /// "Browse…": pick a folder, then check it (the person confirms with "Use this folder").
+    pub fn zotero_local_choose_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose the Zotero data folder")),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let chosen = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let _ = this.update(cx, |state, cx| match chosen {
+                Some(dir) => state.zotero_local_validate(dir.to_string_lossy().into_owned(), cx),
+                None => state.toast("Folder not changed", None, ToastKind::Info, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Use this folder as the Zotero data folder (`None`: go back to the one Zotero itself uses).
+    /// Needs a `zotero.sqlite` in it.
+    pub fn zotero_local_use_folder(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        let Some(db_file) = self.zotero_local_db_file().map(str::to_owned) else {
+            return;
+        };
+        let dir = dir.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
+        if let Some(d) = &dir
+            && !Path::new(d).join("zotero.sqlite").exists()
+        {
+            self.toast(
+                "That folder has no Zotero library",
+                Some(format!("There is no zotero.sqlite in {d}.")),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        let saved = update_config(
+            Some(&db_file),
+            &FilesConfigPatch {
+                zotero_data_dir: Some(dir.clone()),
+                ..Default::default()
+            },
+        );
+        if let Err(e) = saved {
+            self.toast(
+                "Could not save the Zotero folder",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        self.refresh_zotero_local_dir();
+        self.zotero_local.checked = None;
+        self.zotero_local.located = None;
+        if self.zotero_local.on {
+            self.start_zotero_local_worker();
+        }
+        let (title, note) = match (&dir, self.zotero_local.folder_source) {
+            (_, ZoteroFolderSource::Environment) => (
+                "Zotero data folder saved",
+                "A folder set outside the app (ZN_ZOTERO_DIR) is still the one in use.".to_owned(),
+            ),
+            (Some(d), _) => (
+                "Zotero data folder changed",
+                format!("Sync now reads from {d}."),
+            ),
+            (None, _) => (
+                "Using the folder Zotero itself uses",
+                format!("Sync now reads from {}.", self.zotero_local.data_dir),
+            ),
+        };
+        self.toast(title, Some(note), ToastKind::Success, cx);
+        cx.notify();
+    }
+
+    /// Pick up what the background thread has done. Called from the app's regular poll.
+    pub fn poll_zotero_local_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(worker) = self.zotero_local.worker.as_ref() else {
+            return;
+        };
+        let snap = worker.shared.copy();
+        // The thread writes into the library file; that is not an outside change to reload for.
+        if snap.busy || snap.revision != self.zotero_local.revision {
+            self.services.acknowledge_db_self_write();
+        }
+        if snap.revision == self.zotero_local.revision {
+            return;
+        }
+        self.zotero_local.revision = snap.revision;
+
+        if let Some(fatal) = snap.fatal {
+            let mut status = ZoteroLocalStatus::off(&self.zotero_local.data_dir);
+            status.state = ZoteroLocalState::Error;
+            status.last_error = Some(fatal.clone());
+            self.zotero_local.status = status;
+            self.sync_status = SyncState::Error(fatal.clone());
+            if self.zotero_local.error_shown.as_deref() != Some(fatal.as_str()) {
+                self.zotero_local.error_shown = Some(fatal.clone());
+                self.toast(
+                    "Syncing with Zotero stopped",
+                    Some(fatal),
+                    ToastKind::Error,
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let mut status = match snap.status {
+            Some(s) => s,
+            None => self.zotero_local.status.clone(),
+        };
+        status.busy = snap.busy;
+        if status.last_error.is_none() {
+            status.last_error = snap.op_error.clone();
+        }
+        let brought_in = status.changes_brought_in > self.zotero_local.seen_changes;
+        let wrote = status.last_written_at != self.zotero_local.seen_written_at;
+        self.zotero_local.seen_changes = status.changes_brought_in;
+        self.zotero_local.seen_written_at = status.last_written_at.clone();
+        self.zotero_local.folder_found = status.state != ZoteroLocalState::Missing;
+        self.zotero_local.conflicts = snap.conflicts;
+        self.zotero_local.status = status.clone();
+
+        if brought_in || wrote {
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+        }
+
+        self.sync_status = if status.busy {
+            SyncState::Syncing
+        } else if let Some(err) = &status.last_error {
+            SyncState::Error(err.clone())
+        } else {
+            SyncState::Synced("Zotero library is up to date".to_owned())
+        };
+
+        // Say so once when something goes wrong, and again only when the problem changes.
+        match &status.last_error {
+            Some(err) if !status.busy => {
+                if self.zotero_local.error_shown.as_deref() != Some(err.as_str()) {
+                    self.zotero_local.error_shown = Some(err.clone());
+                    self.toast(
+                        "Syncing with Zotero ran into a problem",
+                        Some(err.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            }
+            None if !status.busy => self.zotero_local.error_shown = None,
+            _ => {}
+        }
+
+        // The answer to "Sync now".
+        if self.zotero_local.awaiting_manual && !status.busy {
+            self.zotero_local.awaiting_manual = false;
+            if status.last_error.is_none() {
+                let (title, note) = match (status.state, status.write_enabled, status.pending) {
+                    (ZoteroLocalState::Running, true, n) if n > 0 => (
+                        "Zotero library read",
+                        Some(format!(
+                            "{} wait until you close Zotero.",
+                            plural(n, "change")
+                        )),
+                    ),
+                    (_, _, n) if n > 0 && !status.write_enabled => (
+                        "Zotero library read",
+                        Some(format!(
+                            "{} here are not written into Zotero (writing is off).",
+                            plural(n, "change")
+                        )),
+                    ),
+                    _ => ("Zotero library is up to date", None),
+                };
+                self.toast(title, note, ToastKind::Success, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Runs one job against a library file and a Zotero data folder on the calling thread and
+    /// reports the result. Used by the app's own thread and by tests.
+    pub fn zotero_local_sync_job(
+        db_path: &str,
+        data_dir: &str,
+        job: ZoteroLocalJob,
+        running: Option<fn() -> bool>,
+    ) -> CoreResult<ZoteroLocalReport> {
+        if db_path.is_empty() || db_path == ":memory:" {
+            return Err(CoreError::InvalidInput(
+                "open a saved library to sync with Zotero".to_owned(),
+            ));
+        }
+        let db = RusqliteBackend::open_existing(db_path)?;
+        let svc = build_service(&db, data_dir, running);
+        let engine = match job {
+            ZoteroLocalJob::SyncNow => svc.sync_now(&db)?,
+            ZoteroLocalJob::SetWrite(on) => svc.set_enabled(&db, on)?,
+            ZoteroLocalJob::Status => svc.status(&db)?,
+        };
+        let conflicts = svc
+            .conflicts(&db)?
+            .into_iter()
+            .map(ZoteroLocalConflict::from)
+            .collect();
+        Ok(ZoteroLocalReport {
+            status: ZoteroLocalStatus::from_engine(&engine),
+            conflicts,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(has_database: bool, readable: bool) -> DataDirInfo {
+        DataDirInfo {
+            dir: "C:/Users/me/Zotero".to_owned(),
+            exists: true,
+            database_path: "C:/Users/me/Zotero/zotero.sqlite".to_owned(),
+            has_database,
+            size_bytes: Some(3 * 1024 * 1024),
+            item_count: Some(12),
+            collection_count: Some(1),
+            attachment_count: Some(4),
+            last_modified: Some("2026-10-30T11:15:42Z".to_owned()),
+            has_storage_folder: true,
+            readable,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn folder_descriptions_say_what_is_there_in_plain_words() {
+        assert_eq!(
+            describe_data_dir(&info(false, false)),
+            "No Zotero library (zotero.sqlite) in this folder."
+        );
+        assert_eq!(
+            describe_data_dir(&info(true, true)),
+            "Zotero library: 12 items, last modified 2026-10-30 11:15"
+        );
+        let mut locked = info(true, false);
+        locked.error = Some("Zotero has the database locked. Close Zotero to read it.".to_owned());
+        assert_eq!(
+            describe_data_dir(&locked),
+            "zotero.sqlite found (3.0 MB). Zotero has the database locked. Close Zotero to read it."
+        );
+        let check = check_from(&info(true, true));
+        assert_eq!(
+            check.details.as_deref(),
+            Some("4 attachments, 1 collection, 3.0 MB, has a storage folder")
+        );
+        assert!(check_from(&info(false, false)).details.is_none());
+    }
+
+    #[test]
+    fn folders_compare_without_regard_to_slashes_case_or_a_trailing_separator() {
+        assert!(same_path("C:\\Users\\Me\\Zotero\\", "c:/users/me/zotero"));
+        assert!(!same_path("C:/Users/Me/Zotero", "C:/Users/Me/Zotero2"));
+    }
+
+    #[test]
+    fn a_locked_database_is_explained_without_jargon() {
+        assert!(
+            friendly_error("Zotero is running; zotero.sqlite is locked").starts_with("Zotero has its database locked")
+        );
+        assert_eq!(friendly_error("disk full"), "disk full");
+    }
+
+    #[test]
+    fn the_status_wording_follows_the_engine() {
+        let engine = SyncStatusEx {
+            enabled: true,
+            zotero: ZoteroAppState::Running,
+            data_dir: "D".to_owned(),
+            pending: 3,
+            last_pull_at: Some("t1".to_owned()),
+            last_push_at: None,
+            last_backup: None,
+            last_error: None,
+            conflicts: 2,
+            change_count: 5,
+            busy: false,
+        };
+        let status = ZoteroLocalStatus::from_engine(&engine);
+        assert_eq!(status.state, ZoteroLocalState::Running);
+        assert!(status.write_enabled);
+        assert_eq!((status.pending, status.conflicts, status.changes_brought_in), (3, 2, 5));
+        assert_eq!(ZoteroLocalStatus::off("D").state, ZoteroLocalState::Off);
+    }
+}

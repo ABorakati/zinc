@@ -13,7 +13,7 @@ const exe = (name: string) => join(LO_PROGRAM, process.platform === "win32" ? na
 export const LO_PYTHON = exe("python");
 export const LO_SOFFICE = exe("soffice");
 export const HARNESS_PY = join(import.meta.dir, "..", "..", "..", "libreoffice", "test", "harness.py");
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 
 export function loAvailable(): boolean {
 	return !!LO_PROGRAM && existsSync(LO_PYTHON) && existsSync(LO_SOFFICE);

@@ -579,27 +579,28 @@ fn parse_host_and_port(authority_host: &str, scheme: &str) -> Result<(String, Op
     Ok((hostname, port))
 }
 
+/// Resolves `.` and `..` segments as WHATWG URL parsing does. Empty segments stay, so a path such as
+/// `/works/https://doi.org/x` keeps its `//`.
 fn remove_dot_segments(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == "..";
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    let body = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<&str> = body.split('/').collect();
+    let last = segments.len() - 1;
+    let mut stack: Vec<&str> = Vec::with_capacity(segments.len());
+    for (i, seg) in segments.into_iter().enumerate() {
         match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
+            "." | ".." => {
+                if seg == ".." {
+                    stack.pop();
+                }
+                // A final `.` or `..` leaves the path ending in a slash.
+                if i == last {
+                    stack.push("");
+                }
             }
             other => stack.push(other),
         }
     }
-    if stack.is_empty() {
-        "/".to_string()
-    } else {
-        let mut out = format!("/{}", stack.join("/"));
-        if trailing_slash && !out.ends_with('/') {
-            out.push('/');
-        }
-        out
-    }
+    format!("/{}", stack.join("/"))
 }
 
 fn split_scheme(input: &str) -> Option<(&str, &str)> {
@@ -1248,6 +1249,21 @@ mod tests {
         assert_eq!(p_lit.url.href(), "https://8.8.8.8/");
         assert_eq!(p_lit.host, None);
         assert_eq!(p_lit.server_name, None);
+    }
+
+    #[test]
+    fn paths_keep_empty_segments_and_resolve_dots_like_whatwg() {
+        let href = |s: &str| ParsedUrl::parse(s).unwrap().href();
+        assert_eq!(
+            href("https://api.openalex.org/works/https://doi.org/10.1234%2Fx"),
+            "https://api.openalex.org/works/https://doi.org/10.1234%2Fx"
+        );
+        assert_eq!(href("https://a.test/x/./y/../z"), "https://a.test/x/z");
+        assert_eq!(href("https://a.test/x/y/.."), "https://a.test/x/");
+        assert_eq!(href("https://a.test/x/."), "https://a.test/x/");
+        assert_eq!(href("https://a.test/../.."), "https://a.test/");
+        assert_eq!(href("https://a.test"), "https://a.test/");
+        assert_eq!(href("https://a.test/a/"), "https://a.test/a/");
     }
 
     #[test]

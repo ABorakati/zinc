@@ -95,50 +95,159 @@ pub fn is_js_compat_route(path: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let bare = if let Some(rest) = h.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+    let host = host.trim().to_ascii_lowercase();
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((address, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (address, port)
+    } else if let Some((name, port)) = host.split_once(':') {
+        if port.contains(':') {
+            return false;
+        }
+        (name, Some(port))
     } else {
-        h.split(':').next().unwrap_or("")
+        (host.as_str(), None)
     };
-    matches!(bare, "localhost" | "127.0.0.1" | "::1")
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
+        && port.map_or(true, |port| !port.is_empty() && port.parse::<u16>().is_ok())
+}
+
+fn is_guarded_route(path: &str) -> bool {
+    path == "/api"
+        || path.starts_with("/api/")
+        || path == "/mcp"
+        || path.starts_with("/connector/")
+        || path == "/connector"
+        || path == "/better-bibtex"
+        || path.starts_with("/better-bibtex/")
 }
 
 /// CSRF / Host / Origin guard matching Zinc's local API server (`core/src/server.ts`).
 pub fn api_request_rejected(req: &ApiRequest) -> Option<ApiResponse> {
+    if !is_guarded_route(&req.path) {
+        return None;
+    }
     if let Some(host) = header(req, "host")
         && !is_loopback_host(host)
     {
         return Some(json_response(403, &json!({ "error": "forbidden host" })));
     }
+
+    // Connector handlers apply their stricter extension-origin browser guard after this
+    // host check. Keep their supported extension origins available to that guard.
+    if req.path == "/connector" || req.path.starts_with("/connector/") {
+        return None;
+    }
+
+    let method = req.method.to_ascii_uppercase();
+    let safe_method = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if let Some(origin) = header(req, "origin") {
-        let lower = origin.to_ascii_lowercase();
-        let ok = lower.starts_with("http://localhost:")
-            || lower.starts_with("http://127.0.0.1:")
-            || lower.starts_with("http://[::1]:")
-            || lower == "http://localhost"
-            || lower == "http://127.0.0.1"
-            || lower.starts_with("chrome-extension://")
-            || lower.starts_with("moz-extension://")
-            || is_task_pane_origin(Some(origin));
-        if !ok {
+        let same_origin = header(req, "host")
+            .map(|host| format!("http://{host}").eq_ignore_ascii_case(origin.trim()))
+            .unwrap_or(false);
+        let task_pane_post = method == "POST"
+            && (req.path == "/api" || req.path.starts_with("/api/"))
+            && is_task_pane_origin(Some(origin));
+        if !safe_method && !same_origin && !task_pane_post {
             return Some(json_response(403, &json!({ "error": "forbidden origin" })));
         }
     }
-    let method = req.method.to_ascii_uppercase();
-    if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-        if let Some(ct) = header(req, "content-type") {
-            let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            if matches!(
-                media.as_str(),
-                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-            ) {
-                return Some(json_response(
-                    415,
-                    &json!({ "error": "unsupported content type" }),
-                ));
-            }
+
+    if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        && req.body.is_some()
+    {
+        let media = header(req, "content-type")
+            .and_then(|value| value.split(';').next())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if media != "application/json" {
+            return Some(json_response(
+                415,
+                &json!({ "error": "unsupported content type" }),
+            ));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: &str, host: &str, origin: Option<&str>, content_type: Option<&str>) -> ApiRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("host".to_owned(), host.to_owned());
+        if let Some(origin) = origin {
+            headers.insert("origin".to_owned(), origin.to_owned());
+        }
+        if let Some(content_type) = content_type {
+            headers.insert("content-type".to_owned(), content_type.to_owned());
+        }
+        ApiRequest {
+            method: method.to_owned(),
+            path: "/api/items".to_owned(),
+            query: BTreeMap::new(),
+            headers,
+            body: (method != "GET").then(|| b"{}".to_vec()),
+        }
+    }
+    #[test]
+    fn rejects_lookalike_hosts_on_each_protected_route_family() {
+        for path in [
+            "/api/items",
+            "/mcp",
+            "/connector/saveItems",
+            "/better-bibtex/rpc",
+        ] {
+            let mut req = request("GET", "localhost.evil.example:23120", None, None);
+            req.path = path.to_owned();
+            assert_eq!(
+                api_request_rejected(&req).unwrap().status,
+                403,
+                "route family {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_lookalike_hosts_and_foreign_origin_ports() {
+        let lookalike = request("GET", "localhost.evil.example:23120", None, None);
+        assert_eq!(api_request_rejected(&lookalike).unwrap().status, 403);
+
+        let foreign_port = request(
+            "POST",
+            "127.0.0.1:23120",
+            Some("http://127.0.0.1:3000"),
+            Some("application/json"),
+        );
+        assert_eq!(api_request_rejected(&foreign_port).unwrap().status, 403);
+    }
+
+    #[test]
+    fn requires_json_for_mutating_bodies_and_allows_same_origin() {
+        let form = request(
+            "POST",
+            "127.0.0.1:23120",
+            Some("http://127.0.0.1:23120"),
+            Some("application/x-www-form-urlencoded"),
+        );
+        assert_eq!(api_request_rejected(&form).unwrap().status, 415);
+
+        let json = request(
+            "POST",
+            "127.0.0.1:23120",
+            Some("http://127.0.0.1:23120"),
+            Some("application/json; charset=utf-8"),
+        );
+        assert!(api_request_rejected(&json).is_none());
+    }
 }

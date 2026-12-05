@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
 
-const RAW_SCHEMA_JSON: &str = include_str!("../../../../src/schema-data/schema.json");
+const RAW_SCHEMA_JSON: &str = include_str!("../schema/schema.json");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,8 +102,12 @@ static CACHE: OnceLock<SchemaCache> = OnceLock::new();
 
 fn cache() -> &'static SchemaCache {
     CACHE.get_or_init(|| {
-        let raw: RawSchema = serde_json::from_str(RAW_SCHEMA_JSON).expect("embedded schema.json must be valid JSON");
-        let loc = raw.locales.get("en-US").expect("schema.json must contain en-US locale");
+        let raw: RawSchema =
+            serde_json::from_str(RAW_SCHEMA_JSON).expect("embedded schema.json must be valid JSON");
+        let loc = raw
+            .locales
+            .get("en-US")
+            .expect("schema.json must contain en-US locale");
 
         let mut api_types = Vec::with_capacity(raw.item_types.len());
         let mut lookup = HashMap::with_capacity(raw.item_types.len());
@@ -138,13 +142,19 @@ fn cache() -> &'static SchemaCache {
 
             for f in &t.fields {
                 if let Some(bf) = &f.base_field {
-                    base_to_field.entry(bf.clone()).or_insert_with(|| f.field.clone());
+                    base_to_field
+                        .entry(bf.clone())
+                        .or_insert_with(|| f.field.clone());
                     field_to_base.insert(f.field.clone(), bf.clone());
                 }
                 direct_fields.insert(f.field.clone());
                 api_fields.push(ZoteroSchemaField {
                     field: f.field.clone(),
-                    label: loc.fields.get(&f.field).cloned().unwrap_or_else(|| f.field.clone()),
+                    label: loc
+                        .fields
+                        .get(&f.field)
+                        .cloned()
+                        .unwrap_or_else(|| f.field.clone()),
                     base_field: f.base_field.clone(),
                 });
             }
@@ -179,7 +189,13 @@ fn cache() -> &'static SchemaCache {
         for k in loc.fields.keys() {
             canonical_fields.insert(k.to_ascii_lowercase(), k.clone());
         }
-        for f in ["itemType", "dateAdded", "dateModified", "accessDate", "extra"] {
+        for f in [
+            "itemType",
+            "dateAdded",
+            "dateModified",
+            "accessDate",
+            "extra",
+        ] {
             canonical_fields.insert(f.to_ascii_lowercase(), f.to_owned());
         }
 
@@ -253,11 +269,17 @@ pub fn creator_type_for<'a>(item_type: &str, wanted: &'a str, fallbacks: &[&'a s
     if let Some((ct, _)) = t.creator_types.iter().find(|(_, p)| *p) {
         return ct.as_str();
     }
-    t.creator_types.first().map(|(ct, _)| ct.as_str()).unwrap_or(wanted)
+    t.creator_types
+        .first()
+        .map(|(ct, _)| ct.as_str())
+        .unwrap_or(wanted)
 }
 
 /// Convert an item's metadata map to another Zotero `itemType`, matching `convertItemType` in `core/src/schema-data/index.ts`.
-pub fn convert_item_type(data: &Map<String, Value>, item_type: &str) -> CoreResult<(Map<String, Value>, Vec<String>)> {
+pub fn convert_item_type(
+    data: &Map<String, Value>,
+    item_type: &str,
+) -> CoreResult<(Map<String, Value>, Vec<String>)> {
     let raw = &cache().raw.item_types;
     let from_type = data.get("itemType").and_then(Value::as_str).unwrap_or("");
     let is_fixed = |s: &str| matches!(s, "note" | "attachment" | "annotation");
@@ -303,7 +325,11 @@ pub fn convert_item_type(data: &Map<String, Value>, item_type: &str) -> CoreResu
     }
 
     if let Some(Value::Array(creators)) = data.get("creators") {
-        let allowed: HashSet<&str> = to.creator_types.iter().map(|c| c.creator_type.as_str()).collect();
+        let allowed: HashSet<&str> = to
+            .creator_types
+            .iter()
+            .map(|c| c.creator_type.as_str())
+            .collect();
         let primary = to
             .creator_types
             .iter()
@@ -321,7 +347,10 @@ pub fn convert_item_type(data: &Map<String, Value>, item_type: &str) -> CoreResu
                     c.clone()
                 } else {
                     let mut m = obj.clone();
-                    m.insert("creatorType".to_owned(), Value::String(primary.unwrap().to_owned()));
+                    m.insert(
+                        "creatorType".to_owned(),
+                        Value::String(primary.unwrap().to_owned()),
+                    );
                     Value::Object(m)
                 }
             })
@@ -340,7 +369,19 @@ mod tests {
     fn embedded_schema_loads_journal_article() {
         assert!(has_item_type("journalArticle"));
         assert!(!has_item_type("annotation"));
-        assert_eq!(field_for("bookSection", "publicationTitle"), Some("bookTitle"));
-        assert_eq!(canonical_field("publicationtitle"), Some("publicationTitle"));
+        assert_eq!(
+            field_for("bookSection", "publicationTitle"),
+            Some("bookTitle")
+        );
+        assert_eq!(
+            canonical_field("publicationtitle"),
+            Some("publicationTitle")
+        );
     }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    include!("schema_parity_tests.rs");
 }

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?><xml><records>
+<record><ref-type name="Journal Article">17</ref-type>
+<contributors><authors><author><style face="normal">Smith, Jane</style></author><author>Lee, Ann</author></authors></contributors>
+<titles><title>Cells &amp; tissues</title><secondary-title>Journal of Cells</secondary-title></titles>
+<periodical><full-title>Journal of Cells</full-title></periodical>
+<pages>11-19</pages><volume>4</volume><number>2</number>
+<keywords><keyword>cell</keyword><keyword>tissue</keyword></keywords>
+<dates><year>2019</year></dates>
+<abstract>About cells.</abstract>
+<electronic-resource-num>10.5555/cells.1</electronic-resource-num>
+<urls><related-urls><url>https://example.org/cells</url></related-urls></urls>
+<notes>Remember this</notes></record>
+<record><ref-type name="Book">6</ref-type><contributors><authors><author>Doe, John</author></authors></contributors><titles><title>A book</title></titles><dates><year>2000</year></dates><publisher>Pub</publisher></record>
+</records></xml>

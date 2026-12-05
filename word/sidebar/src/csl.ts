@@ -1,6 +1,6 @@
 // Formatting is done by Zinc (cite-client.ts); this module keeps the names the sidebar has always imported.
-import type { ZoteroItemData } from "../../../core/src/api-types";
-import { itemToCsl } from "../../../core/src/cite/csl";
+import type { ZoteroItemData } from "../../shared/src/api-types";
+import { itemToCsl } from "../../shared/src/cite/csl";
 import type { CslItem } from "./fields";
 
 export * from "./cite-client";

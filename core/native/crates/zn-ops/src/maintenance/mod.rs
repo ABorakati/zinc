@@ -686,129 +686,9 @@ pub(crate) fn derive_columns(data: &Map<String, Value>) -> DerivedColumns {
     }
 }
 
-/// Re-index one item in the FTS5 `search` table (a child attachment/note re-indexes its parent).
+/// Refresh search within the caller's maintenance transaction.
 pub fn index_item(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
-    let rows = db.query_rows(
-        "SELECT rowid, key, title, publication, data, parent_key, item_type FROM items WHERE key = ?",
-        &[SqlValue::Text(key.to_owned())],
-    )?;
-    let Some(mut row) = rows.into_iter().next() else {
-        return Ok(());
-    };
-    if let Some(parent) = row.get_str("parent_key").map(str::to_owned) {
-        let parents = db.query_rows(
-            "SELECT rowid, key, title, publication, data, parent_key, item_type FROM items WHERE key = ?",
-            &[SqlValue::Text(parent)],
-        )?;
-        let Some(p) = parents.into_iter().next() else {
-            return Ok(());
-        };
-        row = p;
-    }
-    let Some(rowid) = row.get_i64("rowid") else {
-        return Ok(());
-    };
-    db.execute(
-        "DELETE FROM search WHERE rowid = ?",
-        &[SqlValue::Integer(rowid)],
-    )?;
-    let item_type = row.get_str("item_type").unwrap_or("");
-    if matches!(item_type, "attachment" | "note" | "annotation") {
-        return Ok(());
-    }
-    let item_key = row.get_str("key").unwrap_or("");
-    let title = row.get_str("title").unwrap_or("");
-    let publication = row.get_str("publication").unwrap_or("");
-    let data_str = row.get_str("data").unwrap_or("{}");
-    let data: Map<String, Value> = serde_json::from_str(data_str).unwrap_or_default();
-
-    let val_str = |v: Option<&Value>| -> String {
-        match v {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        }
-    };
-
-    let creators = data
-        .get("creators")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .filter_map(|c| {
-                    let n = val_str(c.get("name"));
-                    if !n.is_empty() {
-                        Some(n)
-                    } else {
-                        let first = val_str(c.get("firstName"));
-                        let last = val_str(c.get("lastName"));
-                        let parts: Vec<&str> = [first.as_str(), last.as_str()]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if parts.is_empty() {
-                            None
-                        } else {
-                            Some(parts.join(" "))
-                        }
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-
-    let abstract_note = val_str(data.get("abstractNote"));
-
-    let tags = db
-        .query_rows(
-            "SELECT tag FROM item_tags WHERE item_key = ?",
-            &[SqlValue::Text(item_key.to_owned())],
-        )?
-        .into_iter()
-        .filter_map(|r| r.get_str("tag").map(str::to_owned))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let notes = db
-        .query_rows(
-            "SELECT data FROM items WHERE parent_key = ? AND item_type = 'note' AND deleted = 0",
-            &[SqlValue::Text(item_key.to_owned())],
-        )?
-        .into_iter()
-        .filter_map(|r| {
-            let s = r.get_str("data")?;
-            let m: Map<String, Value> = serde_json::from_str(s).ok()?;
-            Some(strip_html(&val_str(m.get("note"))))
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let fulltext = db
-        .query_rows(
-            "SELECT group_concat(f.content, ' ') AS t FROM items a JOIN fulltext f ON f.attachment_key = a.key WHERE a.parent_key = ? AND a.deleted = 0",
-            &[SqlValue::Text(item_key.to_owned())],
-        )?
-        .first()
-        .and_then(|r| r.get_str("t"))
-        .unwrap_or("")
-        .to_owned();
-
-    db.execute(
-        "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-        &[
-            SqlValue::Integer(rowid),
-            SqlValue::Text(title.to_owned()),
-            SqlValue::Text(creators),
-            SqlValue::Text(abstract_note),
-            SqlValue::Text(publication.to_owned()),
-            SqlValue::Text(tags),
-            SqlValue::Text(notes),
-            SqlValue::Text(fulltext),
-        ],
-    )?;
-    Ok(())
+    zn_search::search::fts::index_item_in_transaction(db, key)
 }
 
 // -----------------------------------------------------------------------------
@@ -2815,5 +2695,73 @@ mod tests {
             again[0].reason.as_deref(),
             Some("already named from parent metadata")
         );
+    }
+
+    #[test]
+    fn tag_rename_merge_covers_items_that_already_have_both_tags() {
+        let fx = build_fixture();
+        set_tag_colors(
+            &fx.db,
+            &[
+                ("ml".into(), "#FF6666".into()),
+                ("imaging".into(), "#0000FF".into()),
+            ],
+        )
+        .unwrap();
+        // AAAAAAA1 has both "ml" and "imaging"; BBBBBBB2 only has "imaging".
+        let r = rename_tag(&fx.db, "ml", "imaging", USER_LIBRARY).unwrap();
+        assert!(r.merged);
+        assert_eq!(row_tags(&fx.db, "AAAAAAA1"), vec!["imaging"]);
+        assert_eq!(data_tags(&fx.db, "AAAAAAA1"), vec!["imaging"]);
+        assert_eq!(row_tags(&fx.db, "BBBBBBB2"), vec!["imaging"]);
+        // the target's own colour wins, the old colour is dropped
+        assert_eq!(
+            get_tag_colors(&fx.db).unwrap(),
+            vec![TagColor {
+                name: "imaging".into(),
+                color: "#0000FF".into(),
+                position: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn tag_rename_rejects_a_blank_name_and_allows_a_case_only_change() {
+        let fx = build_fixture();
+        let err = rename_tag(&fx.db, "ml", "  ", USER_LIBRARY).unwrap_err();
+        assert!(matches!(err, CoreError::Http { status: 400, .. }), "{err}");
+        let err = rename_tag(&fx.db, "", "x", USER_LIBRARY).unwrap_err();
+        assert!(matches!(err, CoreError::Http { status: 400, .. }), "{err}");
+        // nothing changed
+        assert_eq!(row_tags(&fx.db, "AAAAAAA1"), vec!["imaging", "ml"]);
+
+        rename_tag(&fx.db, "ml", "ML", USER_LIBRARY).unwrap();
+        assert_eq!(row_tags(&fx.db, "AAAAAAA1"), vec!["ML", "imaging"]);
+        assert_eq!(data_tags(&fx.db, "AAAAAAA1"), vec!["ML", "imaging"]);
+    }
+
+    #[test]
+    fn rename_files_never_touches_files_outside_zincs_own_storage() {
+        let fx = build_fixture();
+        let storage = fx.dir.path().join("storage");
+        // ATT00002 points at paper.pdf in the temp folder, outside the storage folder.
+        let results = rename_files(
+            &fx.db,
+            &["ATT00002".into()],
+            Some(&storage.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, RenameStatus::Skipped);
+        assert!(
+            results[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("own storage")),
+            "{:?}",
+            results[0].reason
+        );
+        assert!(fx.pdf_path.exists(), "the file stays where it was");
+        assert!(!has_outbox(&fx.db, "item", "ATT00002", "upsert"));
     }
 }

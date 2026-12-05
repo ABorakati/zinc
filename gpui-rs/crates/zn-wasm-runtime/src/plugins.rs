@@ -19,33 +19,48 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use wasmtime::component::Component;
+use serde_json::{json, Value};
 use wasmtime::component::types::ComponentItem;
+use wasmtime::component::Component;
 use wasmtime::{Linker, Module};
 use zn_plugin_sup::{
-    ApprovalDiff, DeclaredPermissions, Grants, NetHostMatch, PermissionState, PluginManifest,
-    PromptGroup, WireError, WireResult, declared_permissions, describe_permissions,
-    diff_install_permissions, evaluate_permission_check, is_known_capability, list_permissions,
-    match_net_host, permission_state,
+    declared_permissions, describe_permissions, diff_install_permissions,
+    diff_install_permissions_with_seen, evaluate_permission_check, is_known_capability,
+    list_permissions, match_net_host, permission_state, permission_tier, required_ids,
+    ApprovalDiff, DeclaredPermissions, Grants, InstallAction, NetHostMatch, PermissionState,
+    PluginManifest, PromptGroup, RiskTier, WireError, WireResult,
 };
 
 use crate::host_bridge::{
-    HostCallMeta, PluginHostContext, dispatch_host_import, is_supported_host_capability,
+    dispatch_host_import, is_supported_host_capability, HostCallMeta, PluginHostContext,
 };
+use crate::host_extend::SharedExtendRegistry;
+use crate::host_ui::{dispatch_ui_import, PluginUiHost};
+use crate::plugin_grants::GrantRecord;
 use crate::plugin_ui::{
-    MAX_MCP_TOOLS_PER_PLUGIN, PluginMcpToolAnnotations, PluginMcpToolDef, PluginReaderHookEvent,
-    PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate, WitMcpToolDef, WitPatchSet,
-    WitRenderResult, WitUiTree, build_manifest_fallback_tree, default_mcp_input_schema,
-    normalize_reader_event_kind, prefixed_mcp_tool_name, validate_mcp_tool_def,
+    build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
+    prefixed_mcp_tool_name, validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
+    PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate,
+    WitMcpToolDef, WitPatchSet, WitRenderResult, WitUiTree, MAX_MCP_TOOLS_PER_PLUGIN,
 };
 use crate::sandbox::{
-    ComponentImportDispatcher, ComponentImportError, ComponentInstanceHandle, SandboxPolicy,
-    WasmArtifactKind, WasmSandboxEngine, ZhwBridge, default_cwasm_cache_dir, kebab_case,
-    short_iface_name,
+    default_cwasm_cache_dir, kebab_case, short_iface_name, ComponentImportDispatcher,
+    ComponentImportError, ComponentInstanceHandle, SandboxPolicy, WasmArtifactKind,
+    WasmSandboxEngine, ZhwBridge,
 };
+
+use crate::events::{LifecycleReason, PluginEvent, PluginEventBus, PrefScope, TimerKind};
+
+mod plugin_events;
+pub use plugin_events::{
+    install_reason, EventOutcome, PluginEventReport, APP_SHUTDOWN_DEADLINE_MS,
+    EVENT_CALL_DEADLINE_MS, LIFECYCLE_CALL_DEADLINE_MS,
+};
+
+mod plugin_install;
+pub use plugin_install::PluginInstallPlan;
 
 /// Maximum user-set preference keys per plugin (`lifecycle.wit`).
 pub const MAX_PREF_KEYS: usize = 1_000;
@@ -123,6 +138,10 @@ pub struct PluginSummary {
     pub cwasm_path: Option<PathBuf>,
     pub plugin_dir: PathBuf,
     pub is_sample: bool,
+    /// Required permissions the user has not approved yet. A plugin with any of these stays off
+    /// (`enabled` is false) until `approve_pending_plugin_permissions` allows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approval: Vec<String>,
 }
 
 /// Detailed Wasmtime inspection of a plugin's `.wasm` component or core module.
@@ -135,6 +154,28 @@ pub struct WasmInspection {
     pub imports: Vec<String>,
     pub exports: Vec<String>,
     pub aot_cached: bool,
+}
+
+/// Answers an import before the built-in handlers: `Some(result)` replaces them, `None` lets them run. The arguments are the plugin
+/// id, the short interface name (`extend`), the kebab-case function (`register-menu`) and the call's JSON arguments. Test harnesses
+/// use it to stub imports (`PluginHostRuntime::set_import_interceptor`).
+pub type ImportInterceptor = Arc<
+    dyn Fn(&str, &str, &str, &[Value]) -> Option<std::result::Result<Value, ComponentImportError>>
+        + Send
+        + Sync,
+>;
+
+/// One import call a plugin made, recorded while tracing is on (`PluginHostRuntime::set_import_trace`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ImportTraceEntry {
+    pub plugin_id: String,
+    /// Short interface name: `extend`, `library`, `log`, ...
+    pub iface: String,
+    /// Kebab-case function name: `register-menu`, `get-items`, ...
+    pub func: String,
+    pub args: Vec<Value>,
+    /// The value the import returned, or the typed error (`{"tag":..,"val":..}`) / trap text as a string.
+    pub result: std::result::Result<Value, Value>,
 }
 
 /// Shared host-side state visible to in-process `zinc:plugin@0.1.0` component imports.
@@ -150,6 +191,8 @@ struct SharedImportState {
     prefs_dir: Option<PathBuf>,
     secrets_dir: Option<PathBuf>,
     host_context: Option<PluginHostContext>,
+    ui_host: PluginUiHost,
+    extend_registry: SharedExtendRegistry,
     logs: Vec<(String, String, String)>,
     runtime_contributions: Vec<PluginContribution>,
     runtime_mcp_tools: HashMap<String, BTreeMap<String, WitMcpToolDef>>,
@@ -157,6 +200,12 @@ struct SharedImportState {
     static_mcp_tools: HashMap<String, Vec<WitMcpToolDef>>,
     reader_subscriptions: HashMap<String, Vec<String>>,
     next_timer_id: u32,
+    /// Event subscriptions, timers, failures and queued events of the running plugins.
+    event_bus: Arc<Mutex<PluginEventBus>>,
+    /// Stubs for imports (see [`ImportInterceptor`]); `None` runs the built-in handlers only.
+    import_interceptor: Option<ImportInterceptor>,
+    /// Calls recorded since tracing was switched on; `None` while it is off.
+    import_trace: Option<Vec<ImportTraceEntry>>,
 }
 
 struct InProcessHostDispatcher {
@@ -164,7 +213,11 @@ struct InProcessHostDispatcher {
 }
 
 impl InProcessHostDispatcher {
-    fn check_cap(st: &SharedImportState, plugin_id: &str, cap: &str) -> std::result::Result<(), ComponentImportError> {
+    fn check_cap(
+        st: &SharedImportState,
+        plugin_id: &str,
+        cap: &str,
+    ) -> std::result::Result<(), ComponentImportError> {
         let granted = st
             .grants
             .get(plugin_id)
@@ -186,8 +239,76 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
         func: &str,
         args: &[Value],
     ) -> std::result::Result<Value, ComponentImportError> {
+        let (interceptor, tracing) = match self.state.lock() {
+            Ok(st) => (st.import_interceptor.clone(), st.import_trace.is_some()),
+            Err(_) => (None, false),
+        };
+        if interceptor.is_none() && !tracing {
+            return self.dispatch_import(plugin_id, iface, func, args);
+        }
         let sh = short_iface_name(iface);
         let fk = kebab_case(func);
+        let result = match interceptor.and_then(|f| f(plugin_id, &sh, &fk, args)) {
+            Some(stubbed) => stubbed,
+            None => self.dispatch_import(plugin_id, iface, func, args),
+        };
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(trace) = st.import_trace.as_mut() {
+                trace.push(ImportTraceEntry {
+                    plugin_id: plugin_id.to_owned(),
+                    iface: sh,
+                    func: fk,
+                    args: args.to_vec(),
+                    result: match &result {
+                        Ok(v) => Ok(v.clone()),
+                        Err(ComponentImportError::Wit(v)) => Err(v.clone()),
+                        Err(ComponentImportError::Trap(msg)) => Err(Value::String(msg.clone())),
+                    },
+                });
+            }
+        }
+        result
+    }
+}
+
+impl InProcessHostDispatcher {
+    /// The built-in handlers: UI and extend registries, the host bridge (library, net, secrets, ...) and the state arms below.
+    fn dispatch_import(
+        &self,
+        plugin_id: &str,
+        iface: &str,
+        func: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, ComponentImportError> {
+        let sh = short_iface_name(iface);
+        let fk = kebab_case(func);
+        if sh == "ui" || sh == "extend" {
+            let (ui_host, extend_registry, capabilities) = {
+                let st = self.state.lock().map_err(|_| {
+                    ComponentImportError::Trap("host import state poisoned".to_owned())
+                })?;
+                (
+                    st.ui_host.clone(),
+                    st.extend_registry.clone(),
+                    st.grants
+                        .get(plugin_id)
+                        .map(flatten_grants)
+                        .unwrap_or_default(),
+                )
+            };
+            let has_permission =
+                |capability: &str| evaluate_permission_check(&capabilities, capability);
+            if sh == "ui" {
+                if let Some(value) =
+                    dispatch_ui_import(&ui_host, plugin_id, &fk, args, &has_permission)?
+                {
+                    return Ok(value);
+                }
+            } else if let Some(result) = extend_registry.call(plugin_id, &fk, args, &has_permission)
+            {
+                return result;
+            }
+        }
 
         // Route live host-bridge interfaces outside the SharedImportState mutex so DB / HTTP /
         // citeproc / filesystem I/O never holds the shared state lock.
@@ -209,10 +330,9 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
 
         if is_host_bridge_call {
             let (ctx, grants, manifest, plugin_dir, fallback_secrets_dir) = {
-                let mut st = self
-                    .state
-                    .lock()
-                    .map_err(|_| ComponentImportError::Trap("host import state poisoned".to_owned()))?;
+                let mut st = self.state.lock().map_err(|_| {
+                    ComponentImportError::Trap("host import state poisoned".to_owned())
+                })?;
                 if st.host_context.is_none() {
                     let mut default_ctx = PluginHostContext::in_memory();
                     if default_ctx.secrets_dir.is_none() {
@@ -221,7 +341,9 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                     st.host_context = Some(default_ctx);
                 }
                 (
-                    st.host_context.clone().unwrap_or_else(PluginHostContext::in_memory),
+                    st.host_context
+                        .clone()
+                        .unwrap_or_else(PluginHostContext::in_memory),
                     st.grants.get(plugin_id).cloned(),
                     st.manifests.get(plugin_id).cloned(),
                     st.plugin_dirs.get(plugin_id).cloned(),
@@ -250,12 +372,14 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
             ("log", "write") => {
                 let level = args.first().and_then(Value::as_str).unwrap_or("info");
                 let msg = args.get(1).and_then(Value::as_str).unwrap_or("");
-                st.logs.push((plugin_id.to_owned(), level.to_owned(), msg.to_owned()));
+                st.logs
+                    .push((plugin_id.to_owned(), level.to_owned(), msg.to_owned()));
                 Ok(Value::Null)
             }
             ("log", "write-error") => {
                 let msg = args.first().and_then(Value::as_str).unwrap_or("");
-                st.logs.push((plugin_id.to_owned(), "error".to_owned(), msg.to_owned()));
+                st.logs
+                    .push((plugin_id.to_owned(), "error".to_owned(), msg.to_owned()));
                 Ok(Value::Null)
             }
             ("log", "debug-enabled") => Ok(json!(false)),
@@ -284,27 +408,37 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
             ("app", "main-windows") => Ok(json!([1])),
             ("app", "active-window") => Ok(json!(1)),
 
-            // ---- timers (free) ----
+            // ---- timers (free): the bus schedules them and the app pump fires them ----
             ("timers", "now") => {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                Ok(json!({ "$big": ms.to_string() }))
+                Ok(json!({ "$big": crate::events::wall_clock_now_ms().to_string() }))
             }
             ("timers", "monotonic-ms") => {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                Ok(json!({ "$big": ms.to_string() }))
+                Ok(json!({ "$big": crate::events::monotonic_now_ms().to_string() }))
             }
             ("timers", "sleep") => Ok(Value::Null),
             ("timers", "set-timeout" | "set-interval" | "request-idle") => {
-                st.next_timer_id = st.next_timer_id.saturating_add(1).max(1);
-                Ok(json!(st.next_timer_id))
+                let kind = match fk.as_str() {
+                    "set-timeout" => TimerKind::Timeout,
+                    "set-interval" => TimerKind::Interval,
+                    _ => TimerKind::Idle,
+                };
+                let ms = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+                let now = crate::events::monotonic_now_ms();
+                let mut bus = st.event_bus.lock().map_err(|_| {
+                    ComponentImportError::Trap("plugin event bus poisoned".to_owned())
+                })?;
+                let id = bus
+                    .set_timer(plugin_id, kind, ms, now)
+                    .map_err(|err| ComponentImportError::limit_exceeded(err.to_string()))?;
+                Ok(json!(id))
             }
-            ("timers", "clear") => Ok(Value::Null),
+            ("timers", "clear") => {
+                let id = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.clear_timer(plugin_id, id);
+                }
+                Ok(Value::Null)
+            }
 
             // ---- prefs (own branch free; get-app requires prefs.app-read) ----
             ("prefs", "get") => {
@@ -349,16 +483,24 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                     .and_then(Value::as_str)
                     .ok_or_else(|| ComponentImportError::invalid_argument("missing pref key"))?;
                 let raw_val = args.get(1).unwrap_or(&Value::Null);
-                let val = wit_pref_to_value(raw_val)
-                    .map_err(ComponentImportError::invalid_argument)?;
+                let val =
+                    wit_pref_to_value(raw_val).map_err(ComponentImportError::invalid_argument)?;
                 let defs = st.default_prefs.get(plugin_id).cloned().unwrap_or_default();
                 let prefs_dir = st.prefs_dir.clone();
                 let users = st.user_prefs.entry(plugin_id.to_owned()).or_default();
                 validate_pref_write(key, &val, &defs, users)
                     .map_err(|(tag, msg)| ComponentImportError::wit(tag, msg))?;
+                let changed = val.clone();
                 users.insert(key.to_owned(), val);
                 if let Some(dir) = prefs_dir.as_deref() {
                     let _ = persist_plugin_prefs_file(dir, plugin_id, users);
+                }
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.enqueue(PluginEvent::pref_changed(
+                        Some(plugin_id),
+                        key,
+                        Some(changed),
+                    ));
                 }
                 Ok(Value::Null)
             }
@@ -371,14 +513,37 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                         let _ = persist_plugin_prefs_file(dir, plugin_id, users);
                     }
                 }
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.enqueue(PluginEvent::pref_changed(Some(plugin_id), key, None));
+                }
                 Ok(Value::Null)
             }
             ("prefs", "get-app") => {
                 Self::check_cap(&st, plugin_id, "prefs.app-read")?;
                 Ok(Value::Null)
             }
-            ("prefs", "observe") => Ok(json!(1)),
-            ("prefs", "unobserve") => Ok(Value::Null),
+            ("prefs", "observe") => {
+                let scope = match args.first().and_then(Value::as_str) {
+                    Some("app") => PrefScope::App,
+                    _ => PrefScope::PluginOwn,
+                };
+                if scope == PrefScope::App {
+                    Self::check_cap(&st, plugin_id, "prefs.app-read")?;
+                }
+                let key = args.get(1).and_then(Value::as_str).unwrap_or("");
+                let prefix = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                let mut bus = st.event_bus.lock().map_err(|_| {
+                    ComponentImportError::Trap("plugin event bus poisoned".to_owned())
+                })?;
+                Ok(json!(bus.observe_prefs(plugin_id, scope, key, prefix)))
+            }
+            ("prefs", "unobserve") => {
+                let id = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.unobserve_prefs(plugin_id, id);
+                }
+                Ok(Value::Null)
+            }
 
             // ---- permissions ----
             ("permissions", "check") => {
@@ -421,7 +586,8 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                     .or_default();
                 let mut total_names: HashSet<String> = static_names;
                 total_names.extend(mine.keys().cloned());
-                if !total_names.contains(&tool.name) && total_names.len() >= MAX_MCP_TOOLS_PER_PLUGIN
+                if !total_names.contains(&tool.name)
+                    && total_names.len() >= MAX_MCP_TOOLS_PER_PLUGIN
                 {
                     return Err(ComponentImportError::limit_exceeded(format!(
                         "at most {MAX_MCP_TOOLS_PER_PLUGIN} tools per plugin"
@@ -485,6 +651,21 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
                     })
                     .collect();
                 Ok(Value::Array(wire))
+            }
+
+            // ---- plugins: lifecycle hooks of every plugin (`events.on-plugin-event`) ----
+            ("plugins", "observe-plugins") => {
+                Self::check_cap(&st, plugin_id, "plugins.read")?;
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.observe_plugin_hooks(plugin_id);
+                }
+                Ok(Value::Null)
+            }
+            ("plugins", "stop-observing-plugins") => {
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.stop_observing_plugin_hooks(plugin_id);
+                }
+                Ok(Value::Null)
             }
 
             // ---- extend registrations (free except open-tab/side-panel/navigate/drop) ----
@@ -663,6 +844,8 @@ struct LoadedPluginRecord {
     ui_instances: BTreeMap<String, u64>,
     last_status_note: Option<String>,
     component: Option<ComponentInstanceHandle>,
+    /// The user's on/off choice, which survives a pending permission approval (`state.json`).
+    requested_enabled: bool,
 }
 
 /// Host runtime managing discovered Zinc WASM plugins, their `zn-plugin-sup` permissions &
@@ -678,12 +861,18 @@ pub struct PluginHostRuntime {
     cache_dir: PathBuf,
     state_file: Option<PathBuf>,
     grants_file: Option<PathBuf>,
+    /// `grants.json` contents: what the user allowed and what they were shown, per plugin.
+    grant_records: crate::plugin_grants::GrantMap,
     prefs_dir: Option<PathBuf>,
     mcp_exposure_file: Option<PathBuf>,
     plugins: BTreeMap<String, LoadedPluginRecord>,
     runtime_contributions: Vec<PluginContribution>,
     shared_imports: Arc<Mutex<SharedImportState>>,
     next_ui_instance_id: u64,
+    /// Reason of the next lifecycle plan of a plugin (`install`, `startup`, ...).
+    next_lifecycle_reason: BTreeMap<String, (LifecycleReason, Option<String>)>,
+    /// Reason of the next stop of a plugin (`addon-disable` unless set).
+    next_stop_reason: BTreeMap<String, LifecycleReason>,
 }
 
 impl std::fmt::Debug for PluginHostRuntime {
@@ -713,6 +902,9 @@ impl PluginHostRuntime {
             runtime_contributions: Vec::new(),
             shared_imports: Arc::new(Mutex::new(SharedImportState::default())),
             next_ui_instance_id: 1,
+            next_lifecycle_reason: BTreeMap::new(),
+            next_stop_reason: BTreeMap::new(),
+            grant_records: Default::default(),
         }
     }
 
@@ -753,7 +945,10 @@ impl PluginHostRuntime {
         cache_dir: PathBuf,
         state_file: Option<PathBuf>,
     ) -> Result<Self> {
-        let base_dir = state_file.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let base_dir = state_file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         let grants_file = base_dir.as_ref().map(|d| d.join("grants.json"));
         let prefs_dir = base_dir.as_ref().map(|d| d.join("prefs"));
         let mcp_exposure_file = base_dir.as_ref().map(|d| d.join("mcp-exposure.json"));
@@ -762,9 +957,9 @@ impl PluginHostRuntime {
             .as_deref()
             .and_then(load_enabled_map)
             .unwrap_or_default();
-        let saved_grants = grants_file
+        let saved_grants: crate::plugin_grants::GrantMap = grants_file
             .as_deref()
-            .and_then(load_grants_map)
+            .and_then(crate::plugin_grants::load_grants_file)
             .unwrap_or_default();
         let saved_mcp_exposure = mcp_exposure_file
             .as_deref()
@@ -864,12 +1059,15 @@ impl PluginHostRuntime {
             cache_dir,
             state_file,
             grants_file,
+            grant_records: saved_grants,
             prefs_dir,
             mcp_exposure_file,
             plugins,
             runtime_contributions: Vec::new(),
             shared_imports: Arc::new(Mutex::new(shared)),
             next_ui_instance_id: 1,
+            next_lifecycle_reason: BTreeMap::new(),
+            next_stop_reason: BTreeMap::new(),
         })
     }
 
@@ -920,6 +1118,21 @@ impl PluginHostRuntime {
             .ok()
             .and_then(|st| st.host_context.clone())
     }
+    /// Returns the shared host for plugin UI imports and GPUI action delivery.
+    pub fn plugin_ui_host(&self) -> PluginUiHost {
+        self.shared_imports
+            .lock()
+            .map(|st| st.ui_host.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the shared registry for `extend` imports and UI reads.
+    pub fn extend_registry(&self) -> SharedExtendRegistry {
+        self.shared_imports
+            .lock()
+            .map(|st| st.extend_registry.clone())
+            .unwrap_or_default()
+    }
 
     /// Directly invokes an in-process `zinc:plugin@0.1.0` host-import handler (using the exact same
     /// [`ComponentImportDispatcher`] path as live Wasmtime components) for `plugin_id`.
@@ -934,6 +1147,33 @@ impl PluginHostRuntime {
             state: self.shared_imports.clone(),
         };
         dispatcher.call_import(plugin_id, iface, func, args)
+    }
+
+    /// Installs (or removes, with `None`) a hook that may answer plugin imports before the built-in handlers run: the way a test
+    /// harness stubs `extend`, `timers`, `library`, ... with its own values. See [`ImportInterceptor`].
+    pub fn set_import_interceptor(&self, interceptor: Option<ImportInterceptor>) {
+        if let Ok(mut st) = self.shared_imports.lock() {
+            st.import_interceptor = interceptor;
+        }
+    }
+
+    /// Starts (`true`, with an empty list) or stops (`false`) recording every import call the plugins make.
+    pub fn set_import_trace(&self, on: bool) {
+        if let Ok(mut st) = self.shared_imports.lock() {
+            st.import_trace = on.then(Vec::new);
+        }
+    }
+
+    /// The import calls recorded since the last call (or since tracing started); empty while tracing is off.
+    pub fn take_import_trace(&self) -> Vec<ImportTraceEntry> {
+        match self.shared_imports.lock() {
+            Ok(mut st) => st
+                .import_trace
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Starts every enabled plugin that has a compiled `.wasm` Component binary on disk and is not
@@ -979,6 +1219,15 @@ impl PluginHostRuntime {
     /// Enables or disables a plugin by ID, persisting the state if a state file is configured.
     /// Disabling unloads any live component instance and clears its runtime registrations.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<bool> {
+        if enabled {
+            if let Some(rec) = self.plugins.get(id) {
+                if !rec.summary.pending_approval.is_empty() {
+                    // The old `setEnabled`: a plugin whose update adds permissions cannot be
+                    // switched on before those permissions are approved.
+                    bail!("'{id}' needs its new permissions approved before it can be turned on");
+                }
+            }
+        }
         if !enabled {
             let _ = self.stop_plugin(id);
         }
@@ -987,330 +1236,27 @@ impl PluginHostRuntime {
             .get_mut(id)
             .with_context(|| format!("unknown plugin id: {id}"))?;
         rec.summary.enabled = enabled;
+        rec.requested_enabled = enabled;
+        if enabled {
+            // Enabling an installed plugin runs `startup` with `addon-enable`, not `app-startup`.
+            self.set_next_lifecycle_reason(id, LifecycleReason::AddonEnable, None);
+            self.with_event_bus(|bus| bus.clear_failure(id));
+        }
         self.persist_enabled_state();
         Ok(enabled)
     }
 
-    /// Installs (or upgrades) a Zinc plugin from:
-    /// - a plugin directory containing `manifest.json` and its entry `.wasm` file,
-    /// - a `manifest.json` file inside a plugin directory, or
-    /// - a `.znplugin`, `.zplugin`, or `.zip` archive containing `manifest.json`.
-    ///
-    /// Validates the manifest and entry binary strictly (preventing path traversal),
-    /// copies the package into `plugins_dir/<safe_id>`, registers it in runtime state,
-    /// persists `state.json` and `grants.json`, starts it if enabled, and returns its summary.
+    /// Installs (or upgrades) a package with no prompt shown: only the low-risk required ids of a
+    /// fresh install are granted, and an update that adds permissions stays off until the user
+    /// approves them (see `plugin_install::PluginHostRuntime::plan_plugin_install` and
+    /// `install_plugin_with_approval`).
     pub fn install_plugin_from_path(&mut self, source: &Path) -> Result<PluginSummary> {
-        if !source.exists() {
-            bail!("plugin source does not exist: {}", source.display());
-        }
-
-        let plugins_dir = self
-            .plugins_dir
-            .clone()
-            .or_else(user_plugins_dir)
-            .ok_or_else(|| anyhow::anyhow!("plugin install directory is not configured"))?;
-        fs::create_dir_all(&plugins_dir).with_context(|| {
-            format!(
-                "failed to create plugins directory {}",
-                plugins_dir.display()
-            )
-        })?;
-        self.plugins_dir = Some(plugins_dir.clone());
-        if self.state_file.is_none() {
-            self.state_file = Some(plugins_dir.join("state.json"));
-        }
-        if self.grants_file.is_none() {
-            self.grants_file = Some(plugins_dir.join("grants.json"));
-        }
-        if self.prefs_dir.is_none() {
-            self.prefs_dir = Some(plugins_dir.join("prefs"));
-        }
-        if self.mcp_exposure_file.is_none() {
-            self.mcp_exposure_file = Some(plugins_dir.join("mcp-exposure.json"));
-        }
-        if let Ok(mut st) = self.shared_imports.lock() {
-            if st.data_root.is_none() {
-                st.data_root = Some(plugins_dir.join("data"));
-            }
-            if st.temp_root.is_none() {
-                st.temp_root = Some(plugins_dir.join("temp"));
-            }
-            if st.prefs_dir.is_none() {
-                st.prefs_dir = self.prefs_dir.clone();
-            }
-            if st.secrets_dir.is_none() {
-                st.secrets_dir = Some(plugins_dir.join("secrets"));
-            }
-        }
-
-        // Resolve source to a validated package root directory (extracting ZIP archives to a temp staging dir).
-        let mut temp_staging: Option<PathBuf> = None;
-        let source_root: PathBuf = if source.is_dir() {
-            source.to_path_buf()
-        } else if source.is_file() {
-            let file_name = source
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if file_name.eq_ignore_ascii_case("manifest.json") {
-                source
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .ok_or_else(|| anyhow::anyhow!("manifest.json has no parent directory"))?
-            } else {
-                let ext = source
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                let bytes = fs::read(source)
-                    .with_context(|| format!("failed to read {}", source.display()))?;
-                let looks_zip = matches!(ext.as_str(), "zip" | "znplugin" | "zplugin")
-                    || is_zip_archive(&bytes);
-                if !looks_zip {
-                    bail!(
-                        "unsupported plugin file '{}': expected a plugin folder, manifest.json, or .znplugin / .zip package",
-                        source.display()
-                    );
-                }
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                let staging = std::env::temp_dir().join(format!(
-                    "zinc-plugin-install-{}-{nanos}",
-                    std::process::id()
-                ));
-                fs::create_dir_all(&staging).with_context(|| {
-                    format!("failed to create staging directory {}", staging.display())
-                })?;
-                temp_staging = Some(staging.clone());
-                if let Err(err) = extract_plugin_zip(&bytes, &staging) {
-                    let _ = fs::remove_dir_all(&staging);
-                    return Err(err);
-                }
-                staging
-            }
-        } else {
-            bail!(
-                "plugin source must be a directory, manifest.json, or .znplugin/.zip archive: {}",
-                source.display()
-            );
-        };
-
-        let result = (|| -> Result<PluginSummary> {
-            let manifest_path = source_root.join("manifest.json");
-            if !manifest_path.is_file() {
-                bail!("manifest.json not found in plugin package");
-            }
-            let raw_manifest = fs::read_to_string(&manifest_path)
-                .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-            let (manifest, _full_json, _wasm_rel) =
-                validate_plugin_manifest_json(&raw_manifest, &source_root)?;
-            let id = manifest.id.clone();
-
-            let dest_dir = plugins_dir.join(safe_plugin_filename(&id));
-            let same_dir = fs::canonicalize(&source_root)
-                .ok()
-                .zip(fs::canonicalize(&dest_dir).ok())
-                .is_some_and(|(a, b)| a == b);
-
-            let prev_grants = self.plugins.get(&id).map(|r| r.grants.clone());
-            let prev_mcp_exposed = self.plugins.get(&id).is_some_and(|r| r.mcp_exposed);
-
-            if self.plugins.contains_key(&id) {
-                let _ = self.stop_plugin(&id);
-            }
-
-            // Clear stale AOT cache on install/upgrade so new .wasm binaries recompile cleanly.
-            let stale_cwasm = cwasm_path_for(&self.cache_dir, &id);
-            if stale_cwasm.is_file() {
-                let _ = fs::remove_file(&stale_cwasm);
-            }
-
-            if !same_dir {
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                let copy_staging = plugins_dir.join(format!(
-                    ".install-{}-{nanos}",
-                    safe_plugin_filename(&id)
-                ));
-                if let Err(err) = copy_plugin_dir_safe(&source_root, &copy_staging) {
-                    let _ = fs::remove_dir_all(&copy_staging);
-                    return Err(err);
-                }
-                if dest_dir.exists() {
-                    fs::remove_dir_all(&dest_dir).with_context(|| {
-                        format!(
-                            "failed to replace existing plugin directory {}",
-                            dest_dir.display()
-                        )
-                    })?;
-                }
-                if let Err(rename_err) = fs::rename(&copy_staging, &dest_dir) {
-                    let _ = fs::remove_dir_all(&copy_staging);
-                    return Err(rename_err).with_context(|| {
-                        format!(
-                            "failed to finalize plugin install at {}",
-                            dest_dir.display()
-                        )
-                    });
-                }
-            }
-
-            let mut saved_enabled = HashMap::new();
-            saved_enabled.insert(id.clone(), true);
-
-            let mut saved_grants = HashMap::new();
-            let declared = declared_permissions(&manifest);
-            let merged_grants = if let Some(mut existing) = prev_grants {
-                for cap in &declared.capabilities {
-                    if !existing.capabilities.iter().any(|c| c == cap) {
-                        existing.capabilities.push(cap.clone());
-                    }
-                }
-                for host in &declared.net_hosts {
-                    if !existing.net_hosts.iter().any(|h| h == host) {
-                        existing.net_hosts.push(host.clone());
-                    }
-                }
-                existing
-            } else {
-                Grants {
-                    capabilities: declared.capabilities.clone(),
-                    net_hosts: declared.net_hosts.clone(),
-                }
-            };
-            saved_grants.insert(id.clone(), merged_grants);
-
-            let mut saved_mcp_exposure = HashMap::new();
-            saved_mcp_exposure.insert(id.clone(), prev_mcp_exposed);
-
-            let installed_manifest = dest_dir.join("manifest.json");
-            let record = load_plugin_record(
-                &dest_dir,
-                &installed_manifest,
-                &self.cache_dir,
-                self.prefs_dir.as_deref(),
-                false,
-                &saved_enabled,
-                &saved_grants,
-                &saved_mcp_exposure,
-            )?;
-
-            if let Ok(mut st) = self.shared_imports.lock() {
-                st.grants.insert(id.clone(), record.grants.clone());
-                st.manifests.insert(id.clone(), record.manifest.clone());
-                st.default_prefs
-                    .insert(id.clone(), record.default_prefs.clone());
-                st.user_prefs.insert(id.clone(), record.user_prefs.clone());
-                st.plugin_dirs
-                    .insert(id.clone(), record.summary.plugin_dir.clone());
-                st.static_mcp_tools
-                    .insert(id.clone(), record.static_mcp_tools.clone());
-            }
-
-            let should_start = record.summary.enabled
-                && record
-                    .summary
-                    .wasm_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file());
-            self.plugins.insert(id.clone(), record);
-
-            self.persist_enabled_state();
-            self.persist_grants();
-            self.persist_mcp_exposure();
-
-            if should_start {
-                if let Err(err) = self.start_plugin(&id) {
-                    log::warn!("installed plugin '{id}' could not start immediately: {err:#}");
-                }
-            }
-
-            Ok(self
-                .plugins
-                .get(&id)
-                .expect("just-inserted plugin record")
-                .summary
-                .clone())
-        })();
-
-        if let Some(staging) = temp_staging {
-            let _ = fs::remove_dir_all(&staging);
-        }
-
-        result
+        self.install_plugin_with_approval(source, None)
     }
 
-    /// Uninstalls a plugin by ID, returning its display name.
-    ///
-    /// Stops any live instance, removes it from runtime state, grants, enabled state,
-    /// deletes its `prefs/<id>.json` and `.cwasm` cache file, and removes its package
-    /// directory on disk ONLY when strictly inside `self.plugins_dir`.
+    /// Uninstalls a plugin by ID and removes its data unless the caller requests otherwise.
     pub fn uninstall_plugin(&mut self, id: &str) -> Result<String> {
-        let (plugin_name, plugin_dir) = {
-            let rec = self
-                .plugins
-                .get(id)
-                .with_context(|| format!("unknown plugin id: {id}"))?;
-            (rec.summary.name.clone(), rec.summary.plugin_dir.clone())
-        };
-
-        let _ = self.stop_plugin(id);
-        self.plugins.remove(id);
-        self.runtime_contributions.retain(|c| c.plugin_id != id);
-
-        if let Ok(mut st) = self.shared_imports.lock() {
-            st.grants.remove(id);
-            st.manifests.remove(id);
-            st.default_prefs.remove(id);
-            st.user_prefs.remove(id);
-            st.plugin_dirs.remove(id);
-            st.static_mcp_tools.remove(id);
-            st.runtime_mcp_tools.remove(id);
-            st.removed_static_mcp_tools.remove(id);
-            st.reader_subscriptions.remove(id);
-            st.runtime_contributions.retain(|c| c.plugin_id != id);
-        }
-
-        // Delete package files ONLY if the plugin directory lives strictly inside `self.plugins_dir`.
-        if let Some(ref root_dir) = self.plugins_dir {
-            if root_dir.exists() && plugin_dir.exists() {
-                if let (Ok(canon_root), Ok(canon_plugin)) =
-                    (fs::canonicalize(root_dir), fs::canonicalize(&plugin_dir))
-                {
-                    if canon_plugin.starts_with(&canon_root) && canon_plugin != canon_root {
-                        fs::remove_dir_all(&canon_plugin).with_context(|| {
-                            format!(
-                                "failed to delete installed plugin directory {}",
-                                canon_plugin.display()
-                            )
-                        })?;
-                    }
-                }
-            }
-        }
-
-        if let Some(ref prefs_dir) = self.prefs_dir {
-            let prefs_file = prefs_file_for(prefs_dir, id);
-            if prefs_file.is_file() {
-                let _ = fs::remove_file(&prefs_file);
-            }
-        }
-
-        let cwasm_file = cwasm_path_for(&self.cache_dir, id);
-        if cwasm_file.is_file() {
-            let _ = fs::remove_file(&cwasm_file);
-        }
-
-        self.persist_enabled_state();
-        self.persist_grants();
-        self.persist_mcp_exposure();
-
-        Ok(plugin_name)
+        self.uninstall_plugin_keeping_data(id, false)
     }
 
     // =========================================================================
@@ -1332,6 +1278,7 @@ impl PluginHostRuntime {
         if let Ok(mut st) = self.shared_imports.lock() {
             st.grants.insert(id.to_owned(), grants);
         }
+        self.sync_grant_record(id);
         self.persist_grants();
         Ok(())
     }
@@ -1361,6 +1308,7 @@ impl PluginHostRuntime {
         if let Ok(mut st) = self.shared_imports.lock() {
             st.grants.insert(id.to_owned(), updated);
         }
+        self.sync_grant_record(id);
         self.persist_grants();
         Ok(())
     }
@@ -1380,6 +1328,7 @@ impl PluginHostRuntime {
         if let Ok(mut st) = self.shared_imports.lock() {
             st.grants.insert(id.to_owned(), updated);
         }
+        self.sync_grant_record(id);
         self.persist_grants();
         Ok(())
     }
@@ -1586,93 +1535,13 @@ impl PluginHostRuntime {
     /// Instantiates a plugin's `zinc:plugin@0.1.0` WebAssembly Component in-process (reusing
     /// its `.cwasm` AOT cache when fresh) and invokes `lifecycle.startup(data, "app-startup")`.
     pub fn start_plugin(&mut self, id: &str) -> Result<WireResult> {
-        let (wasm_path, version, grants) = {
-            let rec = self
-                .plugins
-                .get(id)
-                .with_context(|| format!("unknown plugin id: {id}"))?;
-            if !rec.summary.enabled {
-                bail!("cannot start disabled plugin '{id}'");
-            }
-            let path = rec
-                .summary
-                .wasm_path
-                .clone()
-                .with_context(|| format!("plugin '{id}' has no .wasm binary on disk"))?;
-            (path, rec.summary.version.clone(), rec.grants.clone())
-        };
-
-        let bytes = fs::read(&wasm_path)
-            .with_context(|| format!("failed to read {}", wasm_path.display()))?;
-        if WasmSandboxEngine::detect_wasm_kind(&bytes)? != WasmArtifactKind::Component {
-            bail!(
-                "plugin '{id}' binary at {} is a core Wasm module, not a zinc:plugin@0.1.0 component",
-                wasm_path.display()
-            );
-        }
-
-        let cwasm_path = cwasm_path_for(&self.cache_dir, id);
-        let sandbox = self.sandbox_try()?;
-        let comp = sandbox.load_component_cached(&wasm_path, &cwasm_path)?;
-        let mut policy = SandboxPolicy::default();
-        policy.allow_network = !grants.net_hosts.is_empty();
-        policy.allowed_hosts = grants.net_hosts.clone();
-        let dispatcher: Arc<dyn ComponentImportDispatcher> = Arc::new(InProcessHostDispatcher {
-            state: self.shared_imports.clone(),
-        });
-        let mut handle = sandbox.instantiate_component(id, &comp, policy, dispatcher)?;
-        let res = handle.call_export(
-            "lifecycle",
-            "startup",
-            &[
-                json!({
-                    "id": id,
-                    "version": version,
-                    "previousVersion": Value::Null
-                }),
-                json!("app-startup"),
-            ],
-        );
-        if let Some(rec) = self.plugins.get_mut(id) {
-            rec.summary.aot_cached = cwasm_path.is_file();
-            if rec.summary.aot_cached {
-                rec.summary.cwasm_path = Some(cwasm_path);
-            }
-            rec.component = Some(handle);
-        }
-        self.sync_shared_runtime_contributions();
-        Ok(res)
+        self.start_plugin_lifecycle(id)
     }
 
     /// Stops a running plugin component (`lifecycle.shutdown`), drops its instance, and clears
     /// all runtime contributions/MCP tools registered by that plugin.
     pub fn stop_plugin(&mut self, id: &str) -> Result<()> {
-        if let Some(rec) = self.plugins.get_mut(id) {
-            let version = rec.summary.version.clone();
-            if let Some(mut handle) = rec.component.take() {
-                let _ = handle.call_export(
-                    "lifecycle",
-                    "shutdown",
-                    &[
-                        json!({
-                            "id": id,
-                            "version": version,
-                            "previousVersion": Value::Null
-                        }),
-                        json!("addon-disable"),
-                    ],
-                );
-            }
-            rec.ui_instances.clear();
-        }
-        self.runtime_contributions.retain(|c| c.plugin_id != id);
-        if let Ok(mut st) = self.shared_imports.lock() {
-            st.runtime_contributions.retain(|c| c.plugin_id != id);
-            st.runtime_mcp_tools.remove(id);
-            st.removed_static_mcp_tools.remove(id);
-            st.reader_subscriptions.remove(id);
-        }
-        Ok(())
+        self.stop_plugin_lifecycle(id)
     }
 
     /// Invokes any exported `zinc:plugin@0.1.0` component function dynamically (e.g.
@@ -1684,6 +1553,10 @@ impl PluginHostRuntime {
         func: &str,
         args: &[Value],
     ) -> Result<WireResult> {
+        let engine = self
+            .is_sandbox_initialized()
+            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
+            .flatten();
         let rec = self
             .plugins
             .get_mut(id)
@@ -1693,7 +1566,13 @@ impl PluginHostRuntime {
                 plugin: id.to_owned(),
             }));
         };
-        let res = handle.call_export(iface, func, args);
+        let res = match engine {
+            // One call may not hold the UI thread forever.
+            Some(engine) => {
+                handle.call_export_within(iface, func, args, &engine, EVENT_CALL_DEADLINE_MS)
+            }
+            None => handle.call_export(iface, func, args),
+        };
         self.sync_shared_runtime_contributions();
         Ok(res)
     }
@@ -1703,7 +1582,7 @@ impl PluginHostRuntime {
         self.runtime_contributions.push(contribution);
     }
 
-    /// Lists all contributions from currently enabled plugins (both manifest-declared and runtime-registered).
+    /// Lists all contributions from enabled plugins and shared `extend` registrations.
     pub fn contributions(&self) -> Vec<PluginContribution> {
         let mut out = Vec::new();
         for rec in self.plugins.values() {
@@ -1731,6 +1610,9 @@ impl PluginHostRuntime {
                 }
             }
         }
+        out.extend(crate::host_extend::plugin_contributions(
+            &self.extend_registry().lock(),
+        ));
         out
     }
 
@@ -1871,8 +1753,7 @@ impl PluginHostRuntime {
                 &["render_ui_json", "ui_render"],
                 &input,
             ) {
-                if let Some(tree) =
-                    parse_wasm_ui_tree_output(&output_json, plugin_id, surface_key)
+                if let Some(tree) = parse_wasm_ui_tree_output(&output_json, plugin_id, surface_key)
                 {
                     if let Some(rec) = self.plugins.get_mut(plugin_id) {
                         let wit = WitUiTree {
@@ -2144,9 +2025,9 @@ impl PluginHostRuntime {
                 c.plugin_id == rec.summary.id
                     && c.kind == ContributionKind::ReaderEvent
                     && (c.id == "*" || normalize_reader_event_kind(&c.id) == normalized_kind)
-            }) || runtime_subs.get(&rec.summary.id).is_some_and(|kinds| {
-                kinds.iter().any(|k| k == "*" || k == &normalized_kind)
-            });
+            }) || runtime_subs
+                .get(&rec.summary.id)
+                .is_some_and(|kinds| kinds.iter().any(|k| k == "*" || k == &normalized_kind));
 
             let has_reader_surface = rec
                 .static_contributions
@@ -2217,7 +2098,11 @@ impl PluginHostRuntime {
 
     /// Registers a runtime MCP tool for `plugin_id`, enforcing `mcp.expose` grant, schema
     /// validation, and the 64-tool per-plugin limit (`mcp.wit`).
-    pub fn register_mcp_tool(&mut self, plugin_id: &str, tool: WitMcpToolDef) -> Result<(), String> {
+    pub fn register_mcp_tool(
+        &mut self,
+        plugin_id: &str,
+        tool: WitMcpToolDef,
+    ) -> Result<(), String> {
         self.require_permission(plugin_id, "mcp.expose")?;
         validate_mcp_tool_def(
             &tool.name,
@@ -2397,14 +2282,28 @@ impl PluginHostRuntime {
 
         // 1. Live `zinc:plugin@0.1.0` component `mcp-handler.on-mcp-call(tool, args_json)`.
         let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned());
+        let engine = self
+            .is_sandbox_initialized()
+            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
+            .flatten();
         if let Some(rec) = self.plugins.get_mut(plugin_id) {
             if let Some(handle) = rec.component.as_mut() {
                 if handle.has_export("mcp-handler", "on-mcp-call") {
-                    match handle.call_export(
-                        "mcp-handler",
-                        "on-mcp-call",
-                        &[Value::String(tool_name.to_owned()), Value::String(args_json)],
-                    ) {
+                    let call_args = [
+                        Value::String(tool_name.to_owned()),
+                        Value::String(args_json),
+                    ];
+                    let res = match engine {
+                        Some(engine) => handle.call_export_within(
+                            "mcp-handler",
+                            "on-mcp-call",
+                            &call_args,
+                            &engine,
+                            EVENT_CALL_DEADLINE_MS,
+                        ),
+                        None => handle.call_export("mcp-handler", "on-mcp-call", &call_args),
+                    };
+                    match res {
                         WireResult::Ok(Value::String(s)) => {
                             return Ok(serde_json::from_str(&s).unwrap_or(Value::String(s)));
                         }
@@ -2512,16 +2411,25 @@ impl PluginHostRuntime {
         let _ = write_json_atomic(state_path, &map);
     }
 
+    /// Copies a plugin's live grants into its `grants.json` record, so a grant or revoke made
+    /// outside the install prompt is saved and a later update starts from it. `seen` stays as it
+    /// was: a plugin nobody approved is still pending after a restart.
+    fn sync_grant_record(&mut self, id: &str) {
+        let Some(rec) = self.plugins.get(id) else {
+            return;
+        };
+        let granted = crate::plugin_grants::flatten_permission_ids(&rec.grants);
+        self.grant_records.entry(id.to_owned()).or_default().granted = granted;
+    }
+
+    /// Writes `grants.json` in the `{granted, seen}` shape of the old app (one record per plugin
+    /// the user has decided about), so the "already shown" ids and pending approvals survive a
+    /// restart.
     fn persist_grants(&self) {
         let Some(grants_path) = self.grants_file.as_deref() else {
             return;
         };
-        let map: BTreeMap<&str, &Grants> = self
-            .plugins
-            .iter()
-            .map(|(k, v)| (k.as_str(), &v.grants))
-            .collect();
-        let _ = write_json_atomic(grants_path, &map);
+        let _ = crate::plugin_grants::save_grants_file(grants_path, &self.grant_records);
     }
 
     fn persist_mcp_exposure(&self) {
@@ -2608,7 +2516,7 @@ fn load_plugin_record(
     prefs_dir: Option<&Path>,
     is_sample: bool,
     saved_enabled: &HashMap<String, bool>,
-    saved_grants: &HashMap<String, Grants>,
+    saved_grants: &crate::plugin_grants::GrantMap,
     saved_mcp_exposure: &HashMap<String, bool>,
 ) -> Result<LoadedPluginRecord> {
     let raw = fs::read_to_string(manifest_path)
@@ -2617,14 +2525,12 @@ fn load_plugin_record(
         .with_context(|| format!("failed to parse PluginManifest {}", manifest_path.display()))?;
     let full_json: Value = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse JSON {}", manifest_path.display()))?;
-
     if manifest.id.trim().is_empty() {
         bail!("manifest missing non-empty id");
     }
 
     let declared = declared_permissions(&manifest);
     let groups = describe_permissions(&manifest, None);
-
     let description = full_json
         .get("description")
         .and_then(Value::as_str)
@@ -2648,37 +2554,32 @@ fn load_plugin_record(
         .and_then(Value::as_str)
         .unwrap_or("plugin")
         .to_owned();
-
     let wasm_rel = full_json
         .pointer("/main/wasm")
         .and_then(Value::as_str)
         .unwrap_or("plugin.wasm");
     let candidate_wasm = plugin_dir.join(wasm_rel);
-    let wasm_path = if candidate_wasm.is_file() {
-        Some(candidate_wasm)
-    } else {
-        None
-    };
-
+    let wasm_path = candidate_wasm.is_file().then_some(candidate_wasm);
     let cwasm_candidate = cwasm_path_for(cache_dir, &manifest.id);
     let aot_cached = cwasm_candidate.is_file();
     let cwasm_path = aot_cached.then_some(cwasm_candidate);
 
-    // Samples start disabled by default unless explicitly enabled in state.json;
-    // user-installed plugins default to enabled unless disabled.
-    let enabled = saved_enabled
+    let requested_enabled = saved_enabled
         .get(&manifest.id)
         .copied()
         .unwrap_or(!is_sample);
-
-    let grants = saved_grants
-        .get(&manifest.id)
-        .cloned()
-        .unwrap_or_else(|| Grants {
-            capabilities: declared.capabilities.clone(),
-            net_hosts: declared.net_hosts.clone(),
-        });
-
+    let grant_record = saved_grants.get(&manifest.id);
+    let required = required_ids(&declared);
+    let pending_approval: Vec<String> = required
+        .into_iter()
+        .filter(|id| {
+            grant_record.is_none_or(|record| !record.has_seen(id) && !record.is_granted(id))
+        })
+        .collect();
+    let grants = grant_record
+        .map(|record| record.grants_for(&declared))
+        .unwrap_or_default();
+    let enabled = requested_enabled && pending_approval.is_empty();
     let mcp_exposed = saved_mcp_exposure
         .get(&manifest.id)
         .copied()
@@ -2690,7 +2591,6 @@ fn load_plugin_record(
     let user_prefs = prefs_dir
         .and_then(|d| load_plugin_prefs_file(d, &manifest.id))
         .unwrap_or_default();
-
     let summary = PluginSummary {
         id: manifest.id.clone(),
         name: if manifest.name.is_empty() {
@@ -2711,6 +2611,7 @@ fn load_plugin_record(
         cwasm_path,
         plugin_dir: plugin_dir.to_path_buf(),
         is_sample,
+        pending_approval,
     };
 
     Ok(LoadedPluginRecord {
@@ -2728,6 +2629,7 @@ fn load_plugin_record(
         ui_instances: BTreeMap::new(),
         last_status_note: None,
         component: None,
+        requested_enabled,
     })
 }
 
@@ -2748,8 +2650,9 @@ fn enforce_net_host_rules(allowed_hosts: &[String], url: &str) -> Result<NetHost
             ));
         }
     }
-    match_net_host(allowed_hosts, url)
-        .ok_or_else(|| format!("permission-denied(net.hosts): URL '{url}' is not in granted net.hosts"))
+    match_net_host(allowed_hosts, url).ok_or_else(|| {
+        format!("permission-denied(net.hosts): URL '{url}' is not in granted net.hosts")
+    })
 }
 
 fn extract_url_port(url: &str) -> Option<u16> {
@@ -2979,7 +2882,10 @@ fn resolve_sandboxed_fs_path(
     let base = match root_tag {
         "bundled" => {
             if write {
-                return Err(ComponentImportError::wit("read-only", "bundled root is read-only"));
+                return Err(ComponentImportError::wit(
+                    "read-only",
+                    "bundled root is read-only",
+                ));
             }
             st.plugin_dirs
                 .get(plugin_id)
@@ -3088,11 +2994,7 @@ fn extract_control_value(payload: &Value, current: Option<&Value>) -> Value {
     payload.clone()
 }
 
-fn parse_wasm_ui_tree_output(
-    raw: &str,
-    plugin_id: &str,
-    surface: &str,
-) -> Option<PluginUiTree> {
+fn parse_wasm_ui_tree_output(raw: &str, plugin_id: &str, surface: &str) -> Option<PluginUiTree> {
     if let Ok(tree) = serde_json::from_str::<PluginUiTree>(raw) {
         return Some(tree);
     }
@@ -3299,11 +3201,6 @@ fn load_enabled_map(path: &Path) -> Option<HashMap<String, bool>> {
     Some(out)
 }
 
-fn load_grants_map(path: &Path) -> Option<HashMap<String, Grants>> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
 fn load_bool_map(path: &Path) -> Option<HashMap<String, bool>> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
@@ -3437,10 +3334,7 @@ fn is_valid_plugin_id(id: &str) -> bool {
 }
 
 fn is_valid_semver_basic(version: &str) -> bool {
-    let core = version
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default();
+    let core = version.split(['-', '+']).next().unwrap_or_default();
     let mut parts = core.split('.');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(a), Some(b), Some(c), None) => {
@@ -3485,8 +3379,7 @@ fn validate_plugin_manifest_json(
     raw: &str,
     plugin_root: &Path,
 ) -> Result<(PluginManifest, Value, PathBuf)> {
-    let full_json: Value =
-        serde_json::from_str(raw).context("manifest.json is not valid JSON")?;
+    let full_json: Value = serde_json::from_str(raw).context("manifest.json is not valid JSON")?;
     if !full_json.is_object() {
         bail!("manifest.json must be a JSON object");
     }
@@ -3531,10 +3424,7 @@ fn validate_plugin_manifest_json(
 
     let full_wasm = plugin_root.join(&wasm_rel);
     if !full_wasm.is_file() {
-        bail!(
-            "plugin entry '{}' not found in package",
-            wasm_rel.display()
-        );
+        bail!("plugin entry '{}' not found in package", wasm_rel.display());
     }
     let canon_root = fs::canonicalize(plugin_root).with_context(|| {
         format!(
@@ -3542,12 +3432,8 @@ fn validate_plugin_manifest_json(
             plugin_root.display()
         )
     })?;
-    let canon_wasm = fs::canonicalize(&full_wasm).with_context(|| {
-        format!(
-            "failed to resolve plugin entry {}",
-            full_wasm.display()
-        )
-    })?;
+    let canon_wasm = fs::canonicalize(&full_wasm)
+        .with_context(|| format!("failed to resolve plugin entry {}", full_wasm.display()))?;
     if !canon_wasm.starts_with(&canon_root) {
         bail!(
             "plugin entry '{}' escapes the plugin package directory",
@@ -3581,8 +3467,8 @@ fn validate_plugin_manifest_json(
 fn copy_plugin_dir_safe(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("failed to create directory {}", dst.display()))?;
-    for entry in fs::read_dir(src)
-        .with_context(|| format!("failed to read directory {}", src.display()))?
+    for entry in
+        fs::read_dir(src).with_context(|| format!("failed to read directory {}", src.display()))?
     {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -3615,8 +3501,7 @@ fn copy_plugin_dir_safe(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn is_zip_archive(bytes: &[u8]) -> bool {
-    bytes.len() >= 22
-        && (bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"))
+    bytes.len() >= 22 && (bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"))
 }
 
 struct ExtractedZipEntry {
@@ -4167,6 +4052,65 @@ mod tests {
     }
 
     #[test]
+    fn import_interceptor_stubs_an_import_and_the_trace_records_stubbed_and_built_in_calls() {
+        let tmp = temp_test_dir("import-trace");
+        let host = PluginHostRuntime::discover_with_options(
+            &[],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("empty runtime");
+        host.set_import_trace(true);
+        host.set_import_interceptor(Some(Arc::new(
+            |_plugin: &str, iface: &str, func: &str, _args: &[Value]| {
+                (iface == "timers" && func == "set-timeout")
+                    .then(|| Ok::<Value, ComponentImportError>(json!(41)))
+            },
+        )));
+
+        // the stub answers set-timeout; log.write is not stubbed and runs the built-in handler
+        let stubbed = host.call_host_import(
+            "p@x",
+            "zinc:plugin/timers@0.1.0",
+            "set-timeout",
+            &[json!(10)],
+        );
+        assert_eq!(stubbed.expect("stubbed import"), json!(41));
+        host.call_host_import(
+            "p@x",
+            "zinc:plugin/log@0.1.0",
+            "write",
+            &[json!("info"), json!("hi")],
+        )
+        .expect("built-in log.write");
+
+        let trace = host.take_import_trace();
+        assert_eq!(trace.len(), 2, "{trace:?}");
+        assert_eq!(
+            (trace[0].iface.as_str(), trace[0].func.as_str()),
+            ("timers", "set-timeout")
+        );
+        assert_eq!(trace[0].args, vec![json!(10)]);
+        assert_eq!(trace[0].result, Ok(json!(41)));
+        assert_eq!(
+            (trace[1].iface.as_str(), trace[1].func.as_str()),
+            ("log", "write")
+        );
+        assert!(host.take_import_trace().is_empty(), "the list is drained by each take");
+
+        host.set_import_trace(false);
+        host.call_host_import(
+            "p@x",
+            "zinc:plugin/log@0.1.0",
+            "write",
+            &[json!("info"), json!("again")],
+        )
+        .expect("built-in log.write");
+        assert!(host.take_import_trace().is_empty(), "nothing is recorded while tracing is off");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn discover_defers_wasmtime_sandbox_initialization_until_needed() {
         let host = PluginHostRuntime::discover();
         assert!(
@@ -4182,6 +4126,185 @@ mod tests {
         // Accessing sandbox() lazily initializes Wasmtime on demand.
         let _engine = host.sandbox();
         assert!(host.is_sandbox_initialized());
+    }
+
+    fn runtime_without_plugins(tmp: &Path) -> PluginHostRuntime {
+        PluginHostRuntime::discover_with_options(
+            &[],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("empty runtime")
+    }
+
+    #[test]
+    fn import_interceptor_stubs_answer_before_the_built_in_handlers() {
+        let tmp = temp_test_dir("import-stub");
+        let host = runtime_without_plugins(&tmp);
+        host.set_import_interceptor(Some(Arc::new(
+            |plugin: &str,
+             iface: &str,
+             func: &str,
+             args: &[Value]|
+             -> Option<std::result::Result<Value, ComponentImportError>> {
+                match (iface, func) {
+                    ("timers", "set-timeout") => {
+                        Some(Ok(json!({ "plugin": plugin, "ms": args[0].clone() })))
+                    }
+                    ("library", "count-items") => Some(Err(ComponentImportError::unavailable(
+                        "no library in tests",
+                    ))),
+                    ("shell", "open-external") => {
+                        Some(Err(ComponentImportError::Trap("stub trap".to_owned())))
+                    }
+                    _ => None,
+                }
+            },
+        )));
+
+        // the stub sees the plugin id, the short interface and the kebab-case function, however the caller spelled them
+        assert_eq!(
+            host.call_host_import(
+                "p@x",
+                "zinc:plugin/timers@0.1.0",
+                "setTimeout",
+                &[json!(10)]
+            ),
+            Ok(json!({ "plugin": "p@x", "ms": 10 }))
+        );
+        // a stub may answer with a typed error the plugin sees, or with a trap
+        assert_eq!(
+            host.call_host_import("p@x", "library", "count-items", &[json!({})]),
+            Err(ComponentImportError::unavailable("no library in tests"))
+        );
+        assert_eq!(
+            host.call_host_import(
+                "p@x",
+                "shell",
+                "open-external",
+                &[json!("https://example.org")]
+            ),
+            Err(ComponentImportError::Trap("stub trap".to_owned()))
+        );
+        // `None` lets the built-in handler answer
+        let info = host
+            .call_host_import("p@x", "app", "get-info", &[])
+            .expect("built-in app.get-info");
+        assert_eq!(info["name"], json!("Zinc"));
+
+        // removing the interceptor restores the built-in handler for a stubbed import
+        host.set_import_interceptor(Some(Arc::new(
+            |_plugin: &str,
+             iface: &str,
+             func: &str,
+             _args: &[Value]|
+             -> Option<std::result::Result<Value, ComponentImportError>> {
+                (iface == "app" && func == "get-info").then(|| Ok(json!("stubbed")))
+            },
+        )));
+        assert_eq!(
+            host.call_host_import("p@x", "app", "get-info", &[]),
+            Ok(json!("stubbed"))
+        );
+        host.set_import_interceptor(None);
+        let restored = host
+            .call_host_import("p@x", "app", "get-info", &[])
+            .expect("built-in app.get-info");
+        assert_eq!(restored["name"], json!("Zinc"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_trace_records_stubbed_and_built_in_calls_in_order_and_clears() {
+        let tmp = temp_test_dir("import-trace");
+        let host = runtime_without_plugins(&tmp);
+
+        // off by default: nothing is recorded
+        host.call_host_import("p@x", "log", "write", &[json!("info"), json!("quiet")])
+            .expect("built-in log.write");
+        assert!(host.take_import_trace().is_empty());
+
+        host.set_import_trace(true);
+        host.set_import_interceptor(Some(Arc::new(
+            |_plugin: &str,
+             iface: &str,
+             func: &str,
+             _args: &[Value]|
+             -> Option<std::result::Result<Value, ComponentImportError>> {
+                match (iface, func) {
+                    ("timers", "set-timeout") => Some(Ok(json!(41))),
+                    ("library", "count-items") => {
+                        Some(Err(ComponentImportError::unavailable("nothing here")))
+                    }
+                    ("shell", "open-external") => {
+                        Some(Err(ComponentImportError::Trap("stub trap".to_owned())))
+                    }
+                    _ => None,
+                }
+            },
+        )));
+
+        let _ = host.call_host_import("p@x", "timers", "set-timeout", &[json!(10)]);
+        let _ = host.call_host_import("p@x", "log", "write", &[json!("info"), json!("hi")]);
+        let _ = host.call_host_import("p@x", "library", "count-items", &[json!({})]);
+        let _ = host.call_host_import("q@y", "shell", "open-external", &[json!("u")]);
+
+        let trace = host.take_import_trace();
+        let order: Vec<(&str, &str, &str)> = trace
+            .iter()
+            .map(|e| (e.plugin_id.as_str(), e.iface.as_str(), e.func.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("p@x", "timers", "set-timeout"),
+                ("p@x", "log", "write"),
+                ("p@x", "library", "count-items"),
+                ("q@y", "shell", "open-external"),
+            ]
+        );
+        assert_eq!(trace[0].args, vec![json!(10)]);
+        assert_eq!(
+            trace[0].result,
+            Ok(json!(41)),
+            "a stub's answer is recorded"
+        );
+        assert_eq!(trace[1].args, vec![json!("info"), json!("hi")]);
+        assert_eq!(
+            trace[1].result,
+            Ok(Value::Null),
+            "a built-in answer is recorded"
+        );
+        assert_eq!(
+            trace[2].result,
+            Err(json!({ "tag": "unavailable", "val": "nothing here" })),
+            "a typed error is recorded as its JSON"
+        );
+        assert_eq!(
+            trace[3].result,
+            Err(json!("stub trap")),
+            "a trap is recorded as its text"
+        );
+
+        // taking drains the list, and tracing keeps going
+        assert!(host.take_import_trace().is_empty());
+        let _ = host.call_host_import("p@x", "timers", "set-timeout", &[json!(1)]);
+        assert_eq!(host.take_import_trace().len(), 1);
+
+        // switching tracing off drops what was recorded and stops recording, stubs keep answering
+        let _ = host.call_host_import("p@x", "timers", "set-timeout", &[json!(2)]);
+        host.set_import_trace(false);
+        assert!(host.take_import_trace().is_empty());
+        assert_eq!(
+            host.call_host_import("p@x", "timers", "set-timeout", &[json!(3)]),
+            Ok(json!(41))
+        );
+        assert!(host.take_import_trace().is_empty());
+
+        // switching it on again starts from an empty list
+        host.set_import_trace(true);
+        assert!(host.take_import_trace().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4278,6 +4401,21 @@ mod tests {
         )
         .expect("discover");
 
+        // Nobody has approved this plugin yet: its required permissions wait, nothing is granted.
+        assert_eq!(
+            host.check_permission("net-sample@zinc.test", "library.read"),
+            PermissionState::Denied
+        );
+        let pending = host
+            .get_plugin("net-sample@zinc.test")
+            .expect("plugin")
+            .pending_approval;
+        assert!(!pending.is_empty(), "an unapproved plugin has pending ids");
+        let remaining = host
+            .approve_pending_plugin_permissions("net-sample@zinc.test", &pending)
+            .expect("approve");
+        assert!(remaining.is_empty(), "everything pending was approved");
+
         // Required capability granted, optional is optional, unknown fails closed
         assert_eq!(
             host.check_permission("net-sample@zinc.test", "library.read"),
@@ -4302,13 +4440,19 @@ mod tests {
 
         // Net host checks: exact HTTPS, wildcard subdomain, explicit localhost, blocked foreign & port 23119
         assert!(host
-            .check_net_host("net-sample@zinc.test", "https://api.crossref.org/works/10.1")
+            .check_net_host(
+                "net-sample@zinc.test",
+                "https://api.crossref.org/works/10.1"
+            )
             .is_ok());
         assert!(host
             .check_net_host("net-sample@zinc.test", "https://export.arxiv.org/api/query")
             .is_ok());
         let local_match = host
-            .check_net_host("net-sample@zinc.test", "http://localhost:11434/api/generate")
+            .check_net_host(
+                "net-sample@zinc.test",
+                "http://localhost:11434/api/generate",
+            )
             .expect("explicit localhost:11434 allowed");
         assert!(local_match.private_host);
         assert!(host
@@ -4418,7 +4562,10 @@ mod tests {
         assert!(!host.has_user_pref("prefs-demo@zinc.test", "maxWords"));
 
         let prefs_file = tmp.join("prefs").join("prefs-demo@zinc.test.json");
-        assert!(prefs_file.is_file(), "expected per-plugin prefs JSON on disk");
+        assert!(
+            prefs_file.is_file(),
+            "expected per-plugin prefs JSON on disk"
+        );
         let raw_disk: Value =
             serde_json::from_str(&fs::read_to_string(&prefs_file).unwrap()).unwrap();
         // Defaults are NEVER written to disk (lifecycle.wit)
@@ -4499,6 +4646,14 @@ mod tests {
         )
         .expect("discover");
 
+        // Both consents are the user's: approve the required permissions first.
+        let pending = host
+            .get_plugin("mcp-demo@zinc.test")
+            .expect("plugin")
+            .pending_approval;
+        host.approve_pending_plugin_permissions("mcp-demo@zinc.test", &pending)
+            .expect("approve");
+
         // Exposure switch is OFF by default per mcp.wit
         assert!(!host.is_mcp_exposed("mcp-demo@zinc.test"));
         assert!(host.list_exposed_mcp_tools().is_empty());
@@ -4560,12 +4715,20 @@ mod tests {
 
         let rec = Val::Record(vec![
             ("item-key".to_owned(), Val::String("ABCD1234".to_owned())),
-            ("page-index".to_owned(), Val::Option(Some(Box::new(Val::U32(4))))),
+            (
+                "page-index".to_owned(),
+                Val::Option(Some(Box::new(Val::U32(4)))),
+            ),
             ("empty-opt".to_owned(), Val::Option(None)),
             ("epoch-ms".to_owned(), Val::U64(1_700_000_000_000)),
             (
                 "raw-bytes".to_owned(),
-                Val::List(vec![Val::U8(0xde), Val::U8(0xad), Val::U8(0xbe), Val::U8(0xef)]),
+                Val::List(vec![
+                    Val::U8(0xde),
+                    Val::U8(0xad),
+                    Val::U8(0xbe),
+                    Val::U8(0xef),
+                ]),
             ),
         ]);
         let wire = component_val_to_json(&mut store, &rec, None).expect("Val -> JSON");
@@ -4575,14 +4738,21 @@ mod tests {
         assert_eq!(wire["epochMs"]["$big"], "1700000000000");
         let b64 = wire["rawBytes"]["$bytes"].as_str().unwrap();
         assert_eq!(base64_decode(b64).unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_eq!(base64_encode(b"zinc:plugin@0.1.0"), "emluYzpwbHVnaW5AMC4xLjA=");
+        assert_eq!(
+            base64_encode(b"zinc:plugin@0.1.0"),
+            "emluYzpwbHVnaW5AMC4xLjA="
+        );
         assert_eq!(
             base64_decode("emluYzpwbHVnaW5AMC4xLjA=").unwrap(),
             b"zinc:plugin@0.1.0"
         );
     }
 
-    fn setup_bridge_test_host(tag: &str, caps: &[&str], net_hosts: &[&str]) -> (PathBuf, PluginHostRuntime, String) {
+    fn setup_bridge_test_host(
+        tag: &str,
+        caps: &[&str],
+        net_hosts: &[&str],
+    ) -> (PathBuf, PluginHostRuntime, String) {
         let tmp = temp_test_dir(tag);
         let plugin_id = format!("{tag}@zinc.test");
         let plugin_dir = tmp.join("bridge-plugin");
@@ -4772,11 +4942,21 @@ mod tests {
         .unwrap();
 
         let att_list = host
-            .call_host_import(&pid, "attachments", "list-attachments", &[json!("PLUG0001")])
+            .call_host_import(
+                &pid,
+                "attachments",
+                "list-attachments",
+                &[json!("PLUG0001")],
+            )
             .expect("attachments.list-attachments");
         assert_eq!(att_list.as_array().unwrap().len(), 1);
         let att_meta = host
-            .call_host_import(&pid, "attachments", "read-attachment-meta", &[json!("ATTPLUG1")])
+            .call_host_import(
+                &pid,
+                "attachments",
+                "read-attachment-meta",
+                &[json!("ATTPLUG1")],
+            )
             .expect("attachments.read-attachment-meta");
         assert_eq!(att_meta["exists"], true);
         assert!(att_meta["sizeBytes"].as_u64().unwrap() > 0);
@@ -4816,20 +4996,28 @@ mod tests {
         let item_types = host
             .call_host_import(&pid, "schema", "list-item-types", &[])
             .expect("schema.list-item-types");
-        assert!(
-            item_types
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["itemType"] == "journalArticle")
-        );
+        assert!(item_types
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["itemType"] == "journalArticle"));
         let fields = host
             .call_host_import(&pid, "schema", "list-fields", &[json!("journalArticle")])
             .expect("schema.list-fields");
-        assert!(fields.as_array().unwrap().iter().any(|f| f["field"] == "DOI"));
+        assert!(fields
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["field"] == "DOI"));
 
         // 4. reader.get-state & reader.control
-        ctx.set_reader_active(Some("ATTPLUG1".into()), Some("PLUG0001".into()), 2, 1.25, Some("selected text".into()));
+        ctx.set_reader_active(
+            Some("ATTPLUG1".into()),
+            Some("PLUG0001".into()),
+            2,
+            1.25,
+            Some("selected text".into()),
+        );
         let rstate = host
             .call_host_import(&pid, "reader", "get-state", &[])
             .expect("reader.get-state");
@@ -4877,15 +5065,23 @@ mod tests {
 
         let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let opened_clone = Arc::clone(&opened_urls);
-        let ctx = host.host_context().unwrap().with_shell_open_handler(move |u| {
-            opened_clone.lock().unwrap().push(u.to_owned());
-            Ok(())
-        });
+        let ctx = host
+            .host_context()
+            .unwrap()
+            .with_shell_open_handler(move |u| {
+                opened_clone.lock().unwrap().push(u.to_owned());
+                Ok(())
+            });
         host.set_host_context(ctx);
 
         // 1. cite.styles, cite.citekey, cite.format
         let styles = host
-            .call_host_import(&pid, "cite", "styles", &[json!({ "query": "apa", "limit": 5 })])
+            .call_host_import(
+                &pid,
+                "cite",
+                "styles",
+                &[json!({ "query": "apa", "limit": 5 })],
+            )
             .expect("cite.styles");
         assert!(styles.as_array().unwrap().iter().any(|s| s["id"] == "apa"));
 
@@ -4900,13 +5096,11 @@ mod tests {
         let citekey = host
             .call_host_import(&pid, "cite", "citekey", &[sample_item.clone()])
             .expect("cite.citekey");
-        assert!(
-            citekey["citekey"]
-                .as_str()
-                .unwrap()
-                .to_ascii_lowercase()
-                .contains("vaswani")
-        );
+        assert!(citekey["citekey"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("vaswani"));
 
         let formatted = host
             .call_host_import(
@@ -4922,7 +5116,10 @@ mod tests {
             )
             .expect("cite.format");
         assert!(formatted["citation"].as_str().unwrap().contains("Vaswani"));
-        assert!(formatted["bibliography"].as_str().unwrap().contains("Attention Is All You Need"));
+        assert!(formatted["bibliography"]
+            .as_str()
+            .unwrap()
+            .contains("Attention Is All You Need"));
 
         // 2. translate.export + translate.import roundtrip
         let exported = host
@@ -4940,19 +5137,28 @@ mod tests {
             .call_host_import(&pid, "translate", "import", &[json!(bib)])
             .expect("translate.import");
         assert_eq!(imported["count"], 1);
-        assert_eq!(imported["items"][0]["data"]["title"], "Attention Is All You Need");
+        assert_eq!(
+            imported["items"][0]["data"]["title"],
+            "Attention Is All You Need"
+        );
 
         // 3. secrets.set / get / delete + clean redaction
-        host.call_host_import(&pid, "secrets", "set", &[json!("api_token"), json!("sk-super-secret-999")])
-            .expect("secrets.set");
+        host.call_host_import(
+            &pid,
+            "secrets",
+            "set",
+            &[json!("api_token"), json!("sk-super-secret-999")],
+        )
+        .expect("secrets.set");
         let secret_val = host
             .call_host_import(&pid, "secrets", "get", &[json!("api_token")])
             .expect("secrets.get");
         assert_eq!(secret_val, json!("sk-super-secret-999"));
-        let redacted = host
-            .host_context()
-            .unwrap()
-            .redact_secrets(&pid, None, "header Authorization: Bearer sk-super-secret-999");
+        let redacted = host.host_context().unwrap().redact_secrets(
+            &pid,
+            None,
+            "header Authorization: Bearer sk-super-secret-999",
+        );
         assert!(!redacted.contains("sk-super-secret-999"));
         assert!(redacted.contains("[REDACTED]"));
 
@@ -4985,24 +5191,40 @@ mod tests {
         host.call_host_import(&pid, "clipboard", "write-text", &[json!("copied ref")])
             .expect("clipboard.write-text");
         assert_eq!(
-            host.call_host_import(&pid, "clipboard", "read-text", &[]).unwrap(),
+            host.call_host_import(&pid, "clipboard", "read-text", &[])
+                .unwrap(),
             json!("copied ref")
         );
 
         // 6. shell.open-external allows https/mailto and blocks file:// & executables
         let opened = host
-            .call_host_import(&pid, "shell", "open-external", &[json!("https://doi.org/10.1000/test")])
+            .call_host_import(
+                &pid,
+                "shell",
+                "open-external",
+                &[json!("https://doi.org/10.1000/test")],
+            )
             .expect("shell.open-external https");
         assert_eq!(opened["opened"], true);
         assert_eq!(opened_urls.lock().unwrap().len(), 1);
         assert!(
-            host.call_host_import(&pid, "shell", "open-external", &[json!("file:///C:/Windows/cmd.exe")])
-                .is_err(),
+            host.call_host_import(
+                &pid,
+                "shell",
+                "open-external",
+                &[json!("file:///C:/Windows/cmd.exe")]
+            )
+            .is_err(),
             "file:// must be rejected"
         );
         assert!(
-            host.call_host_import(&pid, "shell", "open-external", &[json!("javascript:alert(1)")])
-                .is_err(),
+            host.call_host_import(
+                &pid,
+                "shell",
+                "open-external",
+                &[json!("javascript:alert(1)")]
+            )
+            .is_err(),
             "javascript: must be rejected"
         );
 
@@ -5035,7 +5257,11 @@ mod tests {
             ("translate", "import", vec![json!("@article{a, title={t}}")]),
             ("annotations", "list", vec![json!("ATT1")]),
             ("reader", "get-state", vec![]),
-            ("reader", "control", vec![json!({ "action": "jump", "page": 1 })]),
+            (
+                "reader",
+                "control",
+                vec![json!({ "action": "jump", "page": 1 })],
+            ),
             ("clipboard", "read-text", vec![]),
             ("clipboard", "write-text", vec![json!("x")]),
             ("shell", "open-external", vec![json!("https://example.org")]),
@@ -5160,7 +5386,11 @@ mod tests {
         )
         .unwrap();
         fs::write(src_dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        fs::write(src_dir.join("locales").join("en-US.ftl"), "title = Folder Demo\n").unwrap();
+        fs::write(
+            src_dir.join("locales").join("en-US.ftl"),
+            "title = Folder Demo\n",
+        )
+        .unwrap();
 
         let state_file = plugins_root.join("state.json");
         let mut host = PluginHostRuntime::discover_with_options(
@@ -5182,7 +5412,11 @@ mod tests {
         assert!(summary.plugin_dir.starts_with(&plugins_root));
         assert!(summary.plugin_dir.join("manifest.json").is_file());
         assert!(summary.plugin_dir.join("plugin.wasm").is_file());
-        assert!(summary.plugin_dir.join("locales").join("en-US.ftl").is_file());
+        assert!(summary
+            .plugin_dir
+            .join("locales")
+            .join("en-US.ftl")
+            .is_file());
         assert_eq!(host.list_plugins().len(), 1);
         assert_eq!(
             host.check_permission("folder-demo@zinc.test", "library.read"),
@@ -5212,7 +5446,10 @@ mod tests {
             .install_plugin_from_path(&src_dir.join("manifest.json"))
             .expect("upgrade via manifest.json");
         assert_eq!(upgraded.version, "1.1.0");
-        assert!(!cwasm_file.exists(), "upgrade must clear stale .cwasm cache");
+        assert!(
+            !cwasm_file.exists(),
+            "upgrade must clear stale .cwasm cache"
+        );
         fs::write(&cwasm_file, b"fake-cwasm-v2").unwrap();
 
         // Uninstall and verify everything is cleanly removed
@@ -5224,10 +5461,16 @@ mod tests {
         assert!(host.list_plugins().is_empty());
         assert!(host.get_plugin("folder-demo@zinc.test").is_none());
         assert!(host.grants("folder-demo@zinc.test").is_none());
-        assert!(!installed_dir.exists(), "installed plugin dir must be deleted");
+        assert!(
+            !installed_dir.exists(),
+            "installed plugin dir must be deleted"
+        );
         assert!(!prefs_file.exists(), "plugin prefs file must be deleted");
         assert!(!cwasm_file.exists(), "plugin .cwasm cache must be deleted");
-        assert!(src_dir.is_dir(), "original source directory must remain untouched");
+        assert!(
+            src_dir.is_dir(),
+            "original source directory must remain untouched"
+        );
 
         // Persisted state.json & grants.json no longer mention the uninstalled plugin
         let saved_state = fs::read_to_string(&state_file).unwrap();
@@ -5267,7 +5510,12 @@ mod tests {
         );
 
         let zip_bytes = build_test_zip(&[
-            ("zip-demo/manifest.json", &manifest_bytes, 8, &deflated_manifest),
+            (
+                "zip-demo/manifest.json",
+                &manifest_bytes,
+                8,
+                &deflated_manifest,
+            ),
             ("zip-demo/dist/plugin.wasm", wasm_bytes, 0, wasm_bytes),
             ("zip-demo/assets/hello.txt", b"hello", 8, &fixed_huffman_abc),
         ]);
@@ -5291,9 +5539,15 @@ mod tests {
             fs::read_to_string(summary.plugin_dir.join("assets").join("hello.txt")).unwrap(),
             "hello"
         );
-        assert!(summary.plugin_dir.join("dist").join("plugin.wasm").is_file());
+        assert!(summary
+            .plugin_dir
+            .join("dist")
+            .join("plugin.wasm")
+            .is_file());
 
-        let name = host.uninstall_plugin("zip-demo@zinc.test").expect("uninstall");
+        let name = host
+            .uninstall_plugin("zip-demo@zinc.test")
+            .expect("uninstall");
         assert_eq!(name, "Zip Demo");
         assert!(!summary.plugin_dir.exists());
         assert!(host.list_plugins().is_empty());

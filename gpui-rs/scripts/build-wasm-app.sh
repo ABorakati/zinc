@@ -90,14 +90,14 @@ CITEPROC_JS_DIR="$GPUI_RS_ROOT/crates/zn-cite-runtime/js"
 CITEPROC_SRC=""
 for candidate in \
   "${ZN_CITEPROC_JS:-}" \
-  "$REPO_ROOT/core/node_modules/citeproc/citeproc_commonjs.js"; do
+  "$GPUI_RS_ROOT/assets/vendor/citeproc/citeproc_commonjs.js"; do
   if [ -n "$candidate" ] && [ -f "$candidate" ]; then
     CITEPROC_SRC="$candidate"
     break
   fi
 done
 if [ -z "$CITEPROC_SRC" ]; then
-  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or run 'bun install' in core/)." >&2
+  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS, or restore gpui-rs/assets/vendor/citeproc/)." >&2
   exit 1
 fi
 PKG_DIR="$OUT_DIR/pkg"
@@ -137,18 +137,9 @@ mkdir -p "$PKG_DIR" "$SQLITE_OUT_DIR"
 echo "[build-wasm-app] Running wasm-bindgen -> $PKG_DIR"
 wasm-bindgen --target web --no-typescript --out-dir "$PKG_DIR" "$WASM_PATH"
 
-SQLITE_SRC_DIR=""
-for candidate in \
-  "$GPUI_RS_ROOT/assets/sqlite-wasm" \
-  "$REPO_ROOT/gpui-ui/node_modules/@sqlite.org/sqlite-wasm/dist"; do
-  if [ -d "$candidate" ]; then
-    SQLITE_SRC_DIR="$candidate"
-    break
-  fi
-done
-
-if [ -z "$SQLITE_SRC_DIR" ]; then
-  echo "Error: could not find sqlite-wasm assets directory (checked gpui-rs/assets/sqlite-wasm and gpui-ui/node_modules/@sqlite.org/sqlite-wasm/dist)." >&2
+SQLITE_SRC_DIR="$GPUI_RS_ROOT/assets/sqlite-wasm"
+if [ ! -d "$SQLITE_SRC_DIR" ]; then
+  echo "Error: could not find sqlite-wasm assets directory (expected gpui-rs/assets/sqlite-wasm)." >&2
   exit 1
 fi
 
@@ -175,20 +166,80 @@ cat "$CITEPROC_JS_DIR/citeproc_wrap_head.js" "$CITEPROC_SRC" \
 echo "[build-wasm-app] Staged citeproc-web.js ($(wc -c < "$OUT_DIR/citeproc-web.js" | tr -d '[:space:]') bytes)"
 
 if [ "$TARGET" = "extension" ]; then
-  cp "$WEB_CRATE_DIR/index.html" "$OUT_DIR/library.html"
+  # The Zinc Connector's library page. Everything comes from gpui-rs (crates/zn-gpui-web/extension, assets/sqlite-wasm) and
+  # core/native (zn-core-wasm), plus the Zotero reader from reader-host/dist when it has been built. The connector (a separate
+  # repository) packs this folder with `scripts/package.ts --library <OUT_DIR>`.
+  EXT_SRC_DIR="$WEB_CRATE_DIR/extension"
 
-  EXT_DIST_SRC="$REPO_ROOT/gpui-ui/dist-extension"
-  if [ -d "$EXT_DIST_SRC" ]; then
-    for ext_file in offscreen.html offscreen.js db-worker.js sqlite3.wasm; do
-      candidate="$EXT_DIST_SRC/$ext_file"
-      if [ -f "$candidate" ]; then
-        cp "$candidate" "$OUT_DIR/$ext_file"
-      fi
+  # MV3: the page of the full-tab library has no inline script, and index.html is the same page under the name the connector uses.
+  mv -f "$OUT_DIR/index.html" "$OUT_DIR/library.html"
+
+  # the browser library's database owner: the offscreen document and the module worker it starts
+  for ext_file in offscreen.html offscreen.js db-worker.js; do
+    cp "$EXT_SRC_DIR/$ext_file" "$OUT_DIR/$ext_file"
+  done
+
+  # the Rust core the worker runs (migrations and the library's /api routes): zn-core-wasm from core/native
+  CORE_ROOT="$REPO_ROOT/core/native"
+  CORE_ARGS=(
+    build
+    --manifest-path "$CORE_ROOT/Cargo.toml"
+    --target-dir "$CORE_ROOT/target"
+    -p zn-core-wasm
+    --target wasm32-unknown-unknown
+  )
+  if [ "$RELEASE" -eq 1 ]; then
+    CORE_ARGS+=(--release)
+  fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    CORE_ARGS+=(--offline)
+  fi
+  echo "[build-wasm-app] Running: cargo ${CORE_ARGS[*]}"
+  cargo "${CORE_ARGS[@]}"
+  CORE_WASM="$CORE_ROOT/target/wasm32-unknown-unknown/$PROFILE_DIR/zn_core_wasm.wasm"
+  if [ ! -f "$CORE_WASM" ]; then
+    echo "Error: expected wasm binary not found at: $CORE_WASM" >&2
+    exit 1
+  fi
+  mkdir -p "$OUT_DIR/core-wasm"
+  wasm-bindgen --target web --no-typescript --out-dir "$OUT_DIR/core-wasm" "$CORE_WASM"
+
+  # Zotero's reader for EPUBs and web snapshots (reader-host), a page of its own: library/reader/index.html?attachment=<key>&host=<name>
+  # opens in a new tab. Copied from reader-host/dist (ZN_READER_DIST picks another build), minus the document worker (30 MB, layout
+  # analysis of PDFs), pdf/ (PDF.js, only for PDFs, which open in the app's own reader) and host.js, which is rebuilt as one
+  # classic script. zn-bridge.js is loaded first: it sends host.js's /api requests over the connector's native messaging.
+  READER_DIST="${ZN_READER_DIST:-$REPO_ROOT/reader-host/dist}"
+  READER_OUT="$OUT_DIR/reader"
+  rm -rf "$READER_OUT"
+  if [ -f "$READER_DIST/reader.js" ]; then
+    mkdir -p "$READER_OUT"
+    for entry in "$READER_DIST"/* "$READER_DIST"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      case "$(basename "$entry")" in
+        document-worker|pdf|reader.html|index.html|host.js) continue ;;
+      esac
+      cp -R "$entry" "$READER_OUT/"
     done
-    if [ -d "$EXT_DIST_SRC/reader" ]; then
-      rm -rf "$OUT_DIR/reader"
-      cp -R "$EXT_DIST_SRC/reader" "$OUT_DIR/reader"
+
+    if command -v bun >/dev/null 2>&1; then
+      bun build "$REPO_ROOT/reader-host/src/host.js" --outfile "$READER_OUT/host.js" --minify --target browser --format iife
+    else
+      cp "$READER_DIST/host.js" "$READER_OUT/host.js"
     fi
+
+    cp "$EXT_SRC_DIR/zn-bridge.js" "$READER_OUT/zn-bridge.js"
+    READER_SCRIPT='<script src="reader.js"></script>'
+    if ! grep -qF "$READER_SCRIPT" "$REPO_ROOT/reader-host/src/index.html"; then
+      echo "Error: reader-host/src/index.html changed: put zn-bridge.js before reader.js" >&2
+      exit 1
+    fi
+    awk -v needle="$READER_SCRIPT" -v bridge='<script src="zn-bridge.js"></script>' '
+      { i = index($0, needle) }
+      i { print substr($0, 1, i - 1) bridge; print "\t" needle substr($0, i + length(needle)); next }
+      { print }
+    ' "$REPO_ROOT/reader-host/src/index.html" > "$READER_OUT/index.html"
+  else
+    echo "Warning: reader-host/dist not found (build it with reader-host/build.sh, or set ZN_READER_DIST): EPUBs and snapshots will not open in a tab." >&2
   fi
 fi
 

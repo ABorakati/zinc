@@ -9,6 +9,8 @@
 // release/ (build it: cargo build --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features
 // zn-cite-runtime/v8 --bin zinc-cite-api).
 // Optional: ZN_TEST_DB=<a COPY of a library.sqlite> runs word-e2e and the MCP suite too (they skip without it).
+// The other suites make their own small library with zinc-test-library (cargo build --offline --manifest-path
+// gpui-rs/Cargo.toml -p zn-bench --bin zinc-test-library; found like zinc-cite-api, or at ZN_TEST_LIBRARY_EXE).
 // ZN_WORD_ENGINES=citeproc-rs (the default; a list runs the identical-output test once per engine). The Word path is the
 // same for both engines, and gpui-rs zn-cite-runtime tests/citeproc_parity.rs compares the engines without Word.
 // ZN_WORD_LOG_DIR=<dir> keeps each suite's output there (default: a temp folder, printed at the end).
@@ -20,6 +22,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HARNESS_EXE } from "./harness-host";
+import { testLibraryExe } from "./test-library";
 
 const SIDEBAR = join(import.meta.dir, "..");
 const ROOT = join(SIDEBAR, "..", "..");
@@ -35,6 +38,12 @@ if (!existsSync(HARNESS_EXE)) {
 }
 if (wordRunning() && process.env.ZN_HARNESS_ALLOW_OTHER_WORD !== "1") {
 	console.error("Word is already running. Close it, or set ZN_HARNESS_ALLOW_OTHER_WORD=1 to run next to it (each test closes only its own Word).");
+	process.exit(2);
+}
+// The suites that build their own library (track, coverage, same-as-Zotero) make it with zinc-test-library.
+const libraryTool = testLibraryExe();
+if (!libraryTool) {
+	console.error("zinc-test-library is not built: cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-test-library (or set ZN_TEST_LIBRARY_EXE)");
 	process.exit(2);
 }
 
@@ -89,6 +98,7 @@ const baseEnv: Record<string, string | undefined> = {
 	ZN_WORD_E2E: "1",
 	ZN_MCP_E2E: "1",
 	ZN_CITE_API: citeApi,
+	ZN_TEST_LIBRARY_EXE: libraryTool,
 	// the other suites' harness Words are running too: each harness still closes only the Word it started
 	ZN_HARNESS_ALLOW_OTHER_WORD: "1",
 };

@@ -102,8 +102,7 @@ printf '%s\n' "$BUILD_STAMP" > "$RESOURCES_DIR/version.txt"
 # Build Zinc.icns from icon.png if sips & iconutil are available
 ICON_PNG=""
 for candidate in \
-  "$GPUI_RS_ROOT/assets/icon.png" \
-  "$REPO_ROOT/gpui-ui/assets/icon.png"; do
+  "$GPUI_RS_ROOT/assets/icon.png"; do
   if [ -f "$candidate" ]; then
     ICON_PNG="$candidate"
     break

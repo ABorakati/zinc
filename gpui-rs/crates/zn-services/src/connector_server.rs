@@ -70,7 +70,9 @@ use zn_mcp::mcp::tools::McpOptions;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_zport::bbt_rpc::{NoopBbtHost, handle_bbt_request, handle_rpc, rpc_parse_error};
+use zn_zport::bbt_rpc::{handle_bbt_request, handle_rpc, rpc_parse_error};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::bbt_service::{handle_bbt_api, AppBbtHost};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::{UreqHttpBackend, percent_encode};
@@ -96,9 +98,6 @@ pub fn configured_api_port() -> u16 {
         .unwrap_or(DEFAULT_API_PORT)
 }
 
-/// Maximum incoming HTTP request body size (32 MiB).
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_REQUEST_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Live UI selection & reveal snapshot shared across GPUI and both loopback listeners (`23119` & `23120`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +253,8 @@ pub struct UiSelectionState {
     inner: Mutex<UiSelectionSnapshot>,
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
+    /// Better BibTeX selection, style and clipboard hints from the window.
+    pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// One citation engine for both servers, normally the app's own (see
     /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
     #[cfg(not(target_arch = "wasm32"))]
@@ -282,6 +283,7 @@ impl Default for UiSelectionState {
             inner: Mutex::new(UiSelectionSnapshot::default()),
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
+            bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             #[cfg(not(target_arch = "wasm32"))]
             cite_runtime: std::sync::OnceLock::new(),
         }
@@ -564,6 +566,7 @@ pub struct ConnectorServerHandle {
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     thread: Option<JoinHandle<()>>,
+    retry_thread: Option<JoinHandle<()>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -639,6 +642,18 @@ impl ConnectorServerHandle {
             })
             .context("failed to spawn zn-services HTTP server thread")?;
 
+        let retry_thread = if cfg.port == DEFAULT_CONNECTOR_PORT && port != cfg.port {
+            Some(native_impl::connector_security::retry_connector_port(
+                Arc::clone(&stop),
+                Arc::clone(&events),
+                Arc::clone(&ui_selection),
+                Arc::clone(&sessions),
+                cfg.db_path.clone(),
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             port,
             bind_addr,
@@ -648,6 +663,7 @@ impl ConnectorServerHandle {
             events,
             ui_selection,
             thread: Some(thread),
+            retry_thread,
         })
     }
 
@@ -697,6 +713,9 @@ impl ConnectorServerHandle {
         self.stop.store(true, Ordering::SeqCst);
         self.server.unblock();
         if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.retry_thread.take() {
             let _ = handle.join();
         }
     }
@@ -802,6 +821,9 @@ impl crate::ServicesManager {
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
+    pub(super) mod connector_security;
+    #[cfg(test)]
+    mod reveal_tests;
 
 fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
     match db_path {
@@ -844,7 +866,8 @@ pub(super) fn run_server_loop(
             }
         };
 
-        let response = dispatch_http_request(
+        // One request at a time on this thread: the SQLite connection is not shareable.
+        if let Err(e) = dispatch_http_request(
             &db,
             db_path.as_deref(),
             &ui_selection,
@@ -852,8 +875,7 @@ pub(super) fn run_server_loop(
             &events,
             &http_backend,
             request,
-        );
-        if let Err(e) = response {
+        ) {
             log::debug!("zn-services: failed sending HTTP response: {e}");
         }
     }
@@ -885,11 +907,10 @@ fn dispatch_http_request(
             );
     }
 
-    let mut body_bytes = Vec::new();
-    let _ = req
-        .as_reader()
-        .take(MAX_REQUEST_BODY_BYTES)
-        .read_to_end(&mut body_bytes);
+    let body_bytes = match connector_security::read_body(&mut req) {
+        Ok(body) => body,
+        Err(error) => return connector_security::respond_body_error(req, error),
+    };
 
     let api_req = ApiRequest {
         method: method.clone(),
@@ -903,7 +924,9 @@ fn dispatch_http_request(
         },
     };
 
-    let mut api_res = if let Some(preflight) = handle_cors_preflight(&api_req) {
+    let mut api_res = if let Some(rejected) = connector_security::reject_request(&api_req) {
+        rejected
+    } else if let Some(preflight) = handle_cors_preflight(&api_req) {
         preflight
     } else {
         route_request(
@@ -929,164 +952,13 @@ fn dispatch_http_request(
     req.respond(resp)
 }
 
-const DEFAULT_TASKPANE_ORIGINS: &[&str] = &[
-    "https://localhost:44321",
-    "https://127.0.0.1:44321",
-    "https://[::1]:44321",
-];
-
-const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
-const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, X-Zotero-Connector-API-Version";
-
-fn is_allowed_cors_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if DEFAULT_TASKPANE_ORIGINS.contains(&trimmed) {
-        return true;
-    }
-    if trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("https://localhost")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("https://127.0.0.1")
-        || trimmed.starts_with("http://[::1]")
-        || trimmed.starts_with("https://[::1]")
-    {
-        // Guard against origins like `http://localhost.evil.com`: host must end at EOL or `:port`.
-            let host_rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
-        let valid_loopback = host_rest == "localhost"
-            || host_rest.starts_with("localhost:")
-            || host_rest == "127.0.0.1"
-            || host_rest.starts_with("127.0.0.1:")
-            || host_rest == "[::1]"
-            || host_rest.starts_with("[::1]:");
-        if valid_loopback {
-            return true;
-        }
-    }
-    if trimmed.starts_with("chrome-extension://")
-        || trimmed.starts_with("moz-extension://")
-        || trimmed.starts_with("ms-browser-extension://")
-        || trimmed.starts_with("safari-web-extension://")
-    {
-        return true;
-    }
-    if matches!(
-        trimmed,
-        "https://zotero.github.io" | "https://docs.google.com" | "https://script.google.com"
-    ) {
-        return true;
-    }
-    for env_var in ["ZINC_TASKPANE_ORIGINS", "ZINC_INTEGRATION_ORIGINS"] {
-        if let Ok(extra) = std::env::var(env_var) {
-            if extra.split(',').any(|o| o.trim() == trimmed) {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {
-    if req.method != "OPTIONS" {
-        return None;
-    }
-    let allow_origin = match req.headers.get("origin") {
-        Some(origin) => {
-            if is_allowed_cors_origin(origin) {
-                origin.clone()
-            } else {
-                let mut headers = BTreeMap::new();
-                headers.insert("vary".to_owned(), "Origin".to_owned());
-                return Some(ApiResponse {
-                    status: 403,
-                    headers,
-                    body: Vec::new(),
-                });
-            }
-        }
-        None => DEFAULT_TASKPANE_ORIGINS[0].to_owned(),
-    };
-
-    if let Some(req_method) = req.headers.get("access-control-request-method") {
-        let m = req_method.trim().to_ascii_uppercase();
-        if !matches!(m.as_str(), "GET" | "HEAD" | "POST" | "OPTIONS") {
-            let mut headers = BTreeMap::new();
-            headers.insert("vary".to_owned(), "Origin".to_owned());
-            return Some(ApiResponse {
-                status: 403,
-                headers,
-                body: Vec::new(),
-            });
-        }
-    }
-
-    let mut headers = BTreeMap::new();
-    headers.insert("access-control-allow-origin".to_owned(), allow_origin);
-    headers.insert(
-        "access-control-allow-methods".to_owned(),
-        CORS_ALLOW_METHODS.to_owned(),
-    );
-    headers.insert(
-        "access-control-allow-headers".to_owned(),
-        CORS_ALLOW_HEADERS.to_owned(),
-    );
-    headers.insert("access-control-max-age".to_owned(), "600".to_owned());
-    headers.insert(
-        "vary".to_owned(),
-        "Origin, Access-Control-Request-Private-Network".to_owned(),
-    );
-    if req.path.starts_with("/api/")
-        || req
-            .headers
-            .get("access-control-request-private-network")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        headers.insert(
-            "access-control-allow-private-network".to_owned(),
-            "true".to_owned(),
-        );
-    }
-    Some(ApiResponse {
-        status: 204,
-        headers,
-        body: Vec::new(),
-    })
+    connector_security::handle_cors_preflight(req)
 }
 
 fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
-    if req.method == "OPTIONS" {
-        return;
-    }
-    let Some(origin) = req.headers.get("origin") else {
-        return;
-    };
-    if !is_allowed_cors_origin(origin) {
-        return;
-    }
-    res.headers
-        .entry("access-control-allow-origin".to_owned())
-        .or_insert_with(|| origin.clone());
-    res.headers
-        .entry("access-control-allow-methods".to_owned())
-        .or_insert_with(|| CORS_ALLOW_METHODS.to_owned());
-    res.headers
-        .entry("access-control-allow-headers".to_owned())
-        .or_insert_with(|| CORS_ALLOW_HEADERS.to_owned());
-    if req.path.starts_with("/api/")
-        || req
-            .headers
-            .get("access-control-request-private-network")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        res.headers
-            .entry("access-control-allow-private-network".to_owned())
-            .or_insert_with(|| "true".to_owned());
-    }
-    res.headers
-        .entry("vary".to_owned())
-        .or_insert_with(|| "Origin".to_owned());
+    connector_security::attach_cors_headers(req, res)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,7 +1011,24 @@ fn route_request(
         return handle_save_items(db, ui_selection, events, req);
     }
 
-    // 3. Other /connector/* endpoints delegated to zn-connector with live outbound HTTP
+    // 2b. Old local-API contract: Word / Office.js integration, cite, files, changes, sync and
+    // the write routes (`api_routes.rs`). Answers `None` for paths it does not own.
+    {
+        let offline = is_offline_env();
+        let disabled = DisabledHttpBackend;
+        let http_ref: &dyn HttpBackend = if offline { &disabled } else { http_backend };
+        let ctx = crate::api_routes::RouteCtx {
+            db,
+            db_path,
+            ui_selection,
+            http: http_ref,
+        };
+        if let Some(res) = crate::api_routes::handle(&ctx, req) {
+            return res;
+        }
+    }
+
+    // 3. Other /connector/* endpoints delegated to zn-connector with live outbound HTTP.
     if path.starts_with("/connector/") {
         let offline = is_offline_env();
         let disabled = DisabledHttpBackend;
@@ -1240,12 +1129,17 @@ fn route_request(
         return handle_websync_status(db);
     }
 
-    // 7. Better BibTeX JSON-RPC (`POST /api/bbt/rpc` and `/better-bibtex/*`)
+    // 7. Better BibTeX JSON-RPC and export routes.
     if path == "/api/bbt/rpc" && method == "POST" {
-        return handle_bbt_json_rpc(db, req);
+        return handle_bbt_json_rpc(db, ui_selection, req);
+    }
+    if path.starts_with("/api/bbt/") {
+        if let Some(res) = handle_bbt_api(db, req) {
+            return res;
+        }
     }
     if path.starts_with("/better-bibtex/") {
-        let mut host = NoopBbtHost;
+        let mut host = AppBbtHost::new(ui_selection);
         if let Some(res) = handle_bbt_request(db, &NativeFs, &mut host, req, raw_query) {
             return res;
         }
@@ -2763,16 +2657,20 @@ fn handle_references_lookup_with_offline(
     json_resp(200, &Value::Object(found))
 }
 
-fn handle_bbt_json_rpc(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
-    let raw_bytes = req.body.as_deref().unwrap_or(&[]);
-    let body: Value = match serde_json::from_slice(raw_bytes) {
-        Ok(v) => v,
-        Err(e) => return json_resp(200, &rpc_parse_error(&e.to_string())),
-    };
-    let mut host = NoopBbtHost;
-    let rpc_resp = handle_rpc(db, &NativeFs, &mut host, &body, false);
-    json_resp(200, &rpc_resp)
-}
+    fn handle_bbt_json_rpc(
+        db: &dyn SqlBackend,
+        ui_selection: &UiSelectionState,
+        req: &ApiRequest,
+    ) -> ApiResponse {
+        let raw_bytes = req.body.as_deref().unwrap_or(&[]);
+        let body: Value = match serde_json::from_slice(raw_bytes) {
+            Ok(v) => v,
+            Err(e) => return json_resp(200, &rpc_parse_error(&e.to_string())),
+        };
+        let mut host = AppBbtHost::new(ui_selection);
+        let rpc_resp = handle_rpc(db, &NativeFs, &mut host, &body, false);
+        json_resp(200, &rpc_resp)
+    }
 
 fn read_sqlite_data_version(db: &dyn SqlBackend) -> i64 {
     db.query_rows("PRAGMA data_version", &[])

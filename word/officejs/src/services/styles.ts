@@ -3,7 +3,7 @@
 //   - style.xml    -> GET /api/cite/styles/:id   (missing in core: documented in NOTES.md)
 //   - locale.xml   -> GET /api/cite/locales/:lang (missing in core: documented in NOTES.md)
 
-import type { CiteStyleInfo } from "../../../../core/src/cite/types";
+import type { CiteStyleInfo } from "../../../shared/src/cite/types";
 import { CoreHttpError, type HttpClient } from "./http";
 
 const STYLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/;

@@ -3,9 +3,9 @@
 // core/src/searches/api.ts, core/src/files/api.ts, and core/src/websync/api.ts.
 // Never touches data/library.sqlite, Zotero directories, or ports 23119 / 23120.
 
-import type { CiteStyleInfo } from "../../../../core/src/cite/types";
-import type { ItemDetail, ItemSummary, ReferenceDetail, SearchHit, ZoteroItemData } from "../../../../core/src/api-types";
-import { venueOf } from "../../../../core/src/venue";
+import type { CiteStyleInfo } from "../../../shared/src/cite/types";
+import type { ItemDetail, ItemSummary, ReferenceDetail, SearchHit, ZoteroItemData } from "../../../shared/src/api-types";
+import { venueOf } from "../../../shared/src/venue";
 import { identityAliases } from "../../src/services/library";
 
 export interface StoredFakeItem {

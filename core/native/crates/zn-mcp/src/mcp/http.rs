@@ -324,6 +324,9 @@ pub fn handle_mcp(db: &dyn SqlBackend, req: &ApiRequest) -> Option<ApiResponse> 
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use zn_db::db::rusqlite_backend::RusqliteBackend;

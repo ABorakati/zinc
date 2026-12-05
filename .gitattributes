@@ -20,12 +20,18 @@ gpui-ui/native/pdf/vendor/**    linguist-vendored
 # Bundled fonts
 gpui-ui/assets/fonts/**         linguist-vendored
 
+# Vendored citeproc-js (CommonJS build, CPAL/AGPL licensed upstream)
+gpui-rs/assets/vendor/**        linguist-vendored
+
 # Test fixtures (CSL styles, locale XML)
 core/test/**/fixtures/**        linguist-vendored
+gpui-rs/crates/zn-cite-runtime/tests/fixtures/** linguist-vendored
+core/native/crates/zn-cite/tests/fixtures/** linguist-vendored
 core/test/**/*.sdt.json         linguist-generated
 
 # Data generated or exported from elsewhere
 core/src/schema-data/**         linguist-generated
+core/native/crates/zn-base/schema/schema.json linguist-generated
 
 # Built bundles (git-ignored today; marked in case one is ever committed)
 **/dist/**                      linguist-generated
@@ -44,6 +50,7 @@ gpui-ui/installer/connector-howto.html   linguist-documentation
 
 # Git runs hooks with sh, which fails on CRLF line ends: keep them LF on every OS (core.autocrlf on Windows included)
 .githooks/*                     text eol=lf
+scripts/zinc-vendor.sh          text eol=lf
 
 # Byte-exact goldens: Zotero's own note HTML, compared byte for byte. No line-ending conversion on Windows checkouts.
 core/native/crates/zn-richtext/tests/fixtures/** -text

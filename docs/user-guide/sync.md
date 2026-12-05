@@ -18,7 +18,7 @@ With the source set to Local Zotero, Zinc reads your Zotero library from its dat
 
 - **Reading is always on.** Changes made in Zotero appear in Zinc. While Zotero is running, Zinc reads from a snapshot copy of its database, so it never disturbs Zotero.
 - **Writing is opt-in.** The **Write changes into Zotero** switch starts off. Turned on, edits made in Zinc are written directly into Zotero's database and storage folder, but only while Zotero is closed. While Zotero is open, your changes wait in a queue ("changes waiting to write") and are written the next time Zotero is closed and Zinc syncs.
-- **Backups.** Before every write session Zinc makes a backup of `zotero.sqlite` in a `zotero-next-backups` folder inside the Zotero data folder, and keeps the last five. When you turn writing on you are asked to confirm that you have a backup ("I have a backup, turn on"); a backup of the whole Zotero data folder of your own is still sensible.
+- **Backups.** Before every write session Zinc makes a backup of `zotero.sqlite` in a `zotero-next-backups` folder inside the Zotero data folder, and keeps the last two (each one is as big as your Zotero library). When you turn writing on you are asked to confirm that you have a backup ("I have a backup, turn on"); a backup of the whole Zotero data folder of your own is still sensible.
 - **Checks.** After a write session the database is checked for integrity, and on any error the changes are rolled back and sync pauses with a visible error.
 
 The **Zotero library** row in Settings shows the state of the data folder, when it was last read, how many changes are waiting and how many conflicts there are, and has a **Sync now** button. The **Zotero data folder** row shows which folder is in use; change it under [Files and folders](settings.md#files-and-folders) (**Find Zotero**, **Browse...**, **Validate**).
@@ -26,6 +26,15 @@ The **Zotero library** row in Settings shows the state of the data folder, when 
 The same status and a **Sync now** button are in the sync indicator in the top bar, which also lists conflicts.
 
 If another Zinc window (or a setting that turns sync off) owns the sync, the sync rows tell you so instead of showing a status.
+
+In the desktop app these rows are grouped under **Settings > Sync > Zotero on this computer**:
+
+- **Sync with Zotero on this computer** is the switch. It is off until you turn it on, and it stays on or off the next time Zinc starts. Turning it on makes Local Zotero the one sync source, so zotero.org sync stops. It needs a saved library, not the demo library.
+- **Zotero data folder** shows the folder in use and where it came from (chosen here, found from Zotero's own settings, or set outside the app). **Find Zotero** lists the folders it finds, **Browse…** picks one, **Validate** checks a folder (or a path you paste) and tells you in plain words what is in it, and **Use automatic** goes back to the folder Zotero itself uses. A folder without a `zotero.sqlite` cannot be chosen.
+- **Write changes into Zotero** is the second, separate switch described above.
+- **Zotero library status** shows the state ("Zotero closed", "Zotero open", "Zotero not found", "Zotero unreadable"), when Zotero was last read, how many changes wait to be written and how many conflicts there are. **Sync now** reads Zotero at once and writes what is waiting.
+
+Zinc reads Zotero when it starts, about every 30 seconds, and shortly after Zotero's files change. It writes shortly after you make an edit (while writing is on and Zotero is closed) and again when Zotero closes. If the same item was changed in both places, the newer change is kept and the other version is listed under the status row with a **Dismiss** button.
 
 ## zotero.org
 

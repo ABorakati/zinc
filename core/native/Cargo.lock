@@ -2008,6 +2008,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-core",
+ "zn-ops",
 ]
 
 [[package]]
@@ -2074,6 +2075,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-sync",
 ]
 
 [[package]]
@@ -2116,6 +2118,8 @@ dependencies = [
  "unicode-normalization",
  "zn-base",
  "zn-db",
+ "zn-io",
+ "zn-search",
 ]
 
 [[package]]
@@ -2167,6 +2171,7 @@ dependencies = [
 name = "zn-search"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "thiserror",

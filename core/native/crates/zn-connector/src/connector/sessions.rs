@@ -1,25 +1,28 @@
 //! Save popup session actions (`connector-host/src/sessions.ts`): `sessionItems`,
 //! `trashSession`, `cancelSession`, and `isCancelled`.
 //!
-//! A save session (`zn_core::connector::session`) records every item it created, keyed by the
+//! A save session (`crate::connector::session`) records every item it created, keyed by the
 //! extension's own IDs, so the popup can list them, move them to the Trash ("Remove"), or cancel
 //! an in-flight save ("Cancel").
 //!
 //! The only write here is a soft delete (`deleted = 1` via `patch_item`), touching only the
 //! top-level items created by the session itself and added at or after `session.created - 60_000`
 //! (a guard against a session ever pointing at an older item).
+//!
+//! Portable: shared by the native messaging host and the browser library's database worker.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use zn_core::connector::session::{global_sessions, SessionManager};
-use zn_core::connector::state::{global_state, ConnectorState};
-use zn_core::db::items::{get_item_detail, patch_item};
-use zn_core::error::CoreResult;
-use zn_core::traits::{SqlBackend, SqlValue};
-use zn_core::zotero_db::names::parse_iso_ms;
+
+use crate::connector::session::{global_sessions, SessionManager};
+use crate::connector::state::{global_state, ConnectorState};
+use crate::references::sources::parse_iso_ms;
+use zn_base::error::CoreResult;
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::items::{get_item_detail, patch_item};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionResult {
@@ -214,12 +217,12 @@ pub fn cancel_session_with(
     Ok(SessionResult { status: 200, body })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use zn_core::connector::session::SessionAction;
-    use zn_core::db::items::{create_item, CreateItemOptions};
-    use zn_core::db::rusqlite_backend::RusqliteBackend;
+    use crate::connector::session::SessionAction;
+    use zn_db::db::items::{create_item, CreateItemOptions};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
 
     fn now_ms() -> i64 {
         std::time::SystemTime::now()
@@ -356,7 +359,9 @@ mod tests {
         assert_eq!(remaining_keys, vec![old_key]);
 
         assert_eq!(
-            trash_session_with(&db, "NOPE", &mgr, &state).unwrap().status,
+            trash_session_with(&db, "NOPE", &mgr, &state)
+                .unwrap()
+                .status,
             404
         );
     }

@@ -1236,7 +1236,7 @@ fn set_if_new(m: &mut HashMap<String, String>, k: Option<&str>, key: &str) {
     }
 }
 
-fn register_known(known: &mut KnownIdentifiers, key: &str, data: &Map<String, Value>) {
+pub fn register_known(known: &mut KnownIdentifiers, key: &str, data: &Map<String, Value>) {
     let ids = identifiers_of(data);
     set_if_new(&mut known.doi, ids.doi.as_deref(), key);
     set_if_new(&mut known.pmid, ids.pmid.as_deref(), key);

@@ -1,7 +1,7 @@
 # Rewrite cookbook: Zotero pattern to Zinc pattern
 
 JS (QuickJS, the SDK in `plugin-api/sdk/js`) unless a pattern says Rust. Build/test/SDK basics: `.agents/skills/zinc-plugin-create/`.
-Snippets marked **(run)** were built and executed through the supervisor in the worked example (`worked-example.md`); the others follow the WIT and the
+Snippets marked **(run)** were built and executed in the plugin runtime in the worked example (`worked-example.md`); the others follow the WIT and the
 samples in `plugin-api/samples/` and were not run: treat them as the shape, and check field names against `plugin-api/sdk/js/types/interfaces/*.d.ts`.
 
 Contents: [0 Shape of a port](#0-the-shape-of-a-port) | [1 Lifecycle](#1-bootstrap-lifecycle-and-onmainwindowload) | [2 Prefs](#2-prefs-and-preference-panes) | [3 Fluent](#3-fluent-l10n) | [4 Menus](#4-menus-and-dom-injected-menu-items) |

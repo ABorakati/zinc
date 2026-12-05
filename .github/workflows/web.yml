@@ -17,9 +17,10 @@ on:
       - "docs/**"
       - "README.md"
       - "word/sidebar/**"
+      - "word/shared/**"
       - "core/src/cite/**"
       - ".claude/skills/**" # zipped into the website (/skills/<name>.zip)
-      - "plugin-host/src/package/zip.ts"
+      - "tools/plugin-kit/src/zip.ts"
       - ".github/workflows/web.yml"
   pull_request:
     paths:
@@ -29,9 +30,10 @@ on:
       - "docs/**"
       - "README.md"
       - "word/sidebar/**"
+      - "word/shared/**"
       - "core/src/cite/**"
       - ".claude/skills/**" # zipped into the website (/skills/<name>.zip)
-      - "plugin-host/src/package/zip.ts"
+      - "tools/plugin-kit/src/zip.ts"
       - ".github/workflows/web.yml"
   release:
     types: [published]
@@ -129,13 +131,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-website-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
+          key: bun-website-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/shared/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
           restore-keys: bun-website-${{ runner.os }}-
 
       # core + word/sidebar: needed by the website's live Word sidebar demo (citeproc)
       - name: Install core, word/sidebar and website
         run: |
           (cd core && bun install --frozen-lockfile)
+          (cd word/shared && bun install --frozen-lockfile)
           (cd word/sidebar && bun install --frozen-lockfile)
           (cd website && bun install --frozen-lockfile)
 

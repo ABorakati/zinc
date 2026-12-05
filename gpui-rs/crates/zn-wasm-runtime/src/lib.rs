@@ -19,8 +19,17 @@ pub mod host_bridge;
 #[cfg(target_arch = "wasm32")]
 #[path = "host_bridge_wasm.rs"]
 pub mod host_bridge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_extend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_ui;
 
+pub mod events;
 pub mod io_bridge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_grants;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_secrets;
 pub mod plugin_ui;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,61 +50,84 @@ pub mod translator_metadata;
 pub mod translator_vendor;
 pub mod translators;
 
-pub use host_bridge::{
-    EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS, HostCallMeta, PluginHostContext,
-    PluginReaderCommand, PluginReaderSnapshot, dispatch_host_import, is_supported_host_capability,
-    substitute_fluent_vars, validate_external_shell_url,
+pub use events::{
+    lifecycle_args, lifecycle_data, monotonic_now_ms, reason_for_hook, wall_clock_now_ms, Delivery,
+    LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PrefScope, TimerError, TimerKind,
+    DEFAULT_IDLE_DELAY_MS, DEFAULT_SUBSCRIPTION_PRIORITY, HIDDEN_WINDOW_MIN_INTERVAL_MS,
+    MAX_TIMERS_PER_PLUGIN, MIN_INTERVAL_MS,
 };
-pub use io_bridge::{
-    UreqHttpBackend, export_items, import_text_auto, resolve_identifier_online,
+pub use host_bridge::{
+    dispatch_host_import, is_supported_host_capability, substitute_fluent_vars,
+    validate_external_shell_url, HostCallMeta, PluginHostContext, PluginReaderCommand,
+    PluginReaderSnapshot, EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_ui::{
+    dispatch_ui_import, PluginUiHost, UiAction, UiAnswer, UiDelivery, UI_IMPORT_FUNCTIONS,
+};
+pub use io_bridge::{export_items, import_text_auto, resolve_identifier_online, UreqHttpBackend};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin_grants::{load_grants_file, save_grants_file, GrantMap, GrantRecord};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin_secrets::{
+    load as load_plugin_secrets, save as save_plugin_secrets, Protection as SecretsProtection,
+    SecretError, MAX_SECRETS, MAX_SECRET_BYTES,
 };
 pub use plugin_ui::{
-    MAX_MCP_SCHEMA_BYTES, MAX_MCP_TOOLS_PER_PLUGIN, MAX_UI_TREE_DEPTH, MAX_UI_TREE_NODES,
-    PluginMcpToolAnnotations, PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction,
-    PluginUiNode, PluginUiTree, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
-    WIT_UI_SURFACES, WitContentUpdate, WitMcpToolDef, WitPatchOp, WitPatchSet, WitRenderResult,
-    WitUiEvent, WitUiTree, WitViewContext, WitViewMeta, is_valid_wit_ui_event_kind,
-    is_valid_wit_ui_node_kind, normalize_reader_event_kind, prefixed_mcp_tool_name,
-    validate_mcp_tool_def,
+    is_valid_wit_ui_event_kind, is_valid_wit_ui_node_kind, normalize_reader_event_kind,
+    prefixed_mcp_tool_name, validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
+    PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate,
+    WitMcpToolDef, WitPatchOp, WitPatchSet, WitRenderResult, WitUiEvent, WitUiTree, WitViewContext,
+    WitViewMeta, MAX_MCP_SCHEMA_BYTES, MAX_MCP_TOOLS_PER_PLUGIN, MAX_UI_TREE_DEPTH,
+    MAX_UI_TREE_NODES, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
+    WIT_UI_SURFACES,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugins::{
+    install_reason, EventOutcome, ImportInterceptor, ImportTraceEntry, PluginEventReport,
+    PluginInstallPlan, APP_SHUTDOWN_DEADLINE_MS, EVENT_CALL_DEADLINE_MS,
+    LIFECYCLE_CALL_DEADLINE_MS,
 };
 pub use plugins::{
-    ContributionKind, MAX_PREF_KEYS, MAX_PREF_TEXT_BYTES, PluginContribution, PluginHostRuntime,
-    PluginPrefEntry, PluginSummary, WasmInspection,
+    ContributionKind, PluginContribution, PluginHostRuntime, PluginPrefEntry, PluginSummary,
+    WasmInspection, MAX_PREF_KEYS, MAX_PREF_TEXT_BYTES,
 };
 pub use sandbox::{
-    ComponentImportDispatcher, ComponentImportError, ComponentInstanceHandle, DEFAULT_FUEL_LIMIT,
-    DEFAULT_MAX_IMPORT_CALLS, DEFAULT_MEMORY_LIMIT_BYTES, MAX_COMPONENT_BYTES_LIST,
-    PrecompileArtifact, ResIds, SandboxPolicy, SandboxState, TranslatorExecResult,
-    WasmArtifactKind, WasmSandboxEngine, ZhwBridge, ZhwVersionInfo, camel_case, kebab_case,
-    short_iface_name, strip_iface_version,
+    camel_case, kebab_case, short_iface_name, strip_iface_version, ComponentImportDispatcher,
+    ComponentImportError, ComponentInstanceHandle, PrecompileArtifact, ResIds, SandboxPolicy,
+    SandboxState, TranslatorExecResult, WasmArtifactKind, WasmSandboxEngine, ZhwBridge,
+    ZhwVersionInfo, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_IMPORT_CALLS, DEFAULT_MEMORY_LIMIT_BYTES,
+    MAX_COMPONENT_BYTES_LIST,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sandbox::{component_val_to_json, json_to_component_val};
 #[cfg(not(target_arch = "wasm32"))]
-pub use translator_js::{PrecompileReport, precompile_translators, precompile_vendor_js};
+pub use translator_js::run_web_translator_source_at;
+pub use translator_js::{
+    extract_embedded_metadata_fallback, is_safe_public_url, run_export_translator_source,
+    run_import_translator_source, run_search_translator_source, run_web_translator_source,
+    run_web_translator_with_options, JsExportResult, JsTranslatorResult, TranslatorChoice,
+    TranslatorRunOptions, DEFAULT_MAX_HTTP_REQUESTS,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use translator_js::{precompile_translators, precompile_vendor_js, PrecompileReport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use translator_js::{CachedHttpResponse, HttpSessionState, SessionCookie};
-pub use translator_js::{
-    DEFAULT_MAX_HTTP_REQUESTS, JsExportResult, JsTranslatorResult, TranslatorChoice,
-    TranslatorRunOptions, extract_embedded_metadata_fallback, is_safe_public_url,
-    run_export_translator_source, run_import_translator_source, run_search_translator_source,
-    run_web_translator_source, run_web_translator_with_options,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use translator_js::run_web_translator_source_at;
 pub use translator_metadata::{
-    UrlIdentifiers, extract_coins_metadata, extract_json_ld_metadata, extract_url_identifiers,
-    parse_context_object_kev,
+    extract_coins_metadata, extract_json_ld_metadata, extract_url_identifiers,
+    parse_context_object_kev, UrlIdentifiers,
 };
 pub use translators::{
-    TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB, TranslatorCatalog,
-    TranslatorMeta, extract_leading_json_object, parse_translator_file, parse_translator_header,
+    extract_leading_json_object, parse_translator_file, parse_translator_header, TranslatorCatalog,
+    TranslatorMeta, TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use std::path::Path;
 
     /// Minimal valid WebAssembly core module exporting `(func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)`.
@@ -105,8 +137,7 @@ mod tests {
         // Type section (id=1): 1 type (i32, i32) -> i32
         0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
         // Function section (id=3): 1 func of type 0
-        0x03, 0x02, 0x01, 0x00,
-        // Export section (id=7): export "add" -> func 0
+        0x03, 0x02, 0x01, 0x00, // Export section (id=7): export "add" -> func 0
         0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00,
         // Code section (id=10): 1 body: 0 locals, local.get 0, local.get 1, i32.add, end
         0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
@@ -115,8 +146,8 @@ mod tests {
     #[test]
     fn translator_catalog_discovers_real_zotero_translators() {
         let catalog = TranslatorCatalog::discover();
-        let repo_translators = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../core/vendor/zotero/translators");
+        let repo_translators =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/vendor/zotero/translators");
         if repo_translators.is_dir() {
             assert!(
                 catalog.count() > 100,
@@ -153,7 +184,10 @@ mod tests {
     #[test]
     fn wasm_sandbox_engine_initializes_with_fuel_memory_limits_and_aot_cache() {
         let engine = WasmSandboxEngine::new().expect("WasmSandboxEngine::new should succeed");
-        assert_eq!(engine.policy().memory_limit_bytes, DEFAULT_MEMORY_LIMIT_BYTES);
+        assert_eq!(
+            engine.policy().memory_limit_bytes,
+            DEFAULT_MEMORY_LIMIT_BYTES
+        );
         assert_eq!(engine.policy().fuel_limit, DEFAULT_FUEL_LIMIT);
 
         let store = engine.new_store().expect("new_store should succeed");
@@ -252,7 +286,8 @@ mod tests {
         assert!(endnote.contains("<xml><records>"));
         assert!(endnote.contains("Outcomes after liver transplantation"));
         // Verify EndNote XML round-trips cleanly back through import_text_auto.
-        let roundtrip = import_text_auto(&endnote).expect("EndNote roundtrip import should succeed");
+        let roundtrip =
+            import_text_auto(&endnote).expect("EndNote roundtrip import should succeed");
         assert_eq!(roundtrip.len(), 1);
         assert_eq!(
             roundtrip[0]["data"]["title"],
@@ -263,8 +298,7 @@ mod tests {
     #[test]
     fn plugin_host_runtime_discovers_sample_manifests_via_zn_plugin_sup() {
         let host = PluginHostRuntime::discover();
-        let samples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../plugin-api/samples");
+        let samples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../plugin-api/samples");
         if samples_dir.is_dir() {
             let plugins = host.list_plugins();
             assert!(
@@ -299,7 +333,29 @@ mod tests {
                 None,
             )
             .expect("isolated discover should succeed");
-            assert!(isolated.set_enabled("mcp-tools@zinc.example", true).unwrap());
+            // A sample nobody has approved cannot be turned on: its required permissions are
+            // approved first, as the plugin manager's permission prompt does.
+            assert!(
+                isolated
+                    .set_enabled("mcp-tools@zinc.example", true)
+                    .is_err(),
+                "an unapproved plugin cannot be switched on"
+            );
+            let pending = isolated
+                .get_plugin("mcp-tools@zinc.example")
+                .expect("sample")
+                .pending_approval;
+            assert!(
+                pending.iter().any(|id| id == "mcp.expose"),
+                "the sample's required permissions wait for approval: {pending:?}"
+            );
+            assert!(isolated
+                .approve_pending_plugin_permissions("mcp-tools@zinc.example", &pending)
+                .expect("approve")
+                .is_empty());
+            assert!(isolated
+                .set_enabled("mcp-tools@zinc.example", true)
+                .unwrap());
             let contribs = isolated.contributions();
             assert!(
                 contribs
@@ -318,7 +374,9 @@ mod tests {
         // Allowed public URLs
         assert!(is_safe_public_url("https://arxiv.org/abs/2401.00001"));
         assert!(is_safe_public_url("http://doi.org/10.1000/xyz123"));
-        assert!(is_safe_public_url("https://www.nature.com/articles/s41586-024-00001-1"));
+        assert!(is_safe_public_url(
+            "https://www.nature.com/articles/s41586-024-00001-1"
+        ));
         assert!(is_safe_public_url("https://8.8.8.8/dns-query"));
         assert!(is_safe_public_url("https://[2606:4700:4700::1111]/"));
 
@@ -341,7 +399,9 @@ mod tests {
         assert!(!is_safe_public_url("http://0.0.0.0/"));
 
         // Rejected RFC1918, link-local, CGNAT, IPv6 ULA/link-local
-        assert!(!is_safe_public_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_safe_public_url(
+            "http://169.254.169.254/latest/meta-data/"
+        ));
         assert!(!is_safe_public_url("http://10.0.0.1/admin"));
         assert!(!is_safe_public_url("http://172.16.5.10/"));
         assert!(!is_safe_public_url("http://192.168.1.1/"));
@@ -430,12 +490,18 @@ mod tests {
         assert_eq!(item["publicationTitle"], "Journal of Quantum Systems");
         assert_eq!(item["date"], "2025-03-14");
         assert_eq!(item["DOI"], "10.1234/qec.2025.01");
-        assert_eq!(item["abstractNote"], "We demonstrate fault-tolerant logical qubits.");
+        assert_eq!(
+            item["abstractNote"],
+            "We demonstrate fault-tolerant logical qubits."
+        );
         assert_eq!(item["creators"][0]["firstName"], "Ada");
         assert_eq!(item["creators"][0]["lastName"], "Lovelace");
         assert_eq!(item["creators"][1]["firstName"], "Alan M.");
         assert_eq!(item["creators"][1]["lastName"], "Turing");
-        assert!(res.logs.iter().any(|l| l.contains("Scraped synthetic article")));
+        assert!(res
+            .logs
+            .iter()
+            .any(|l| l.contains("Scraped synthetic article")));
     }
 
     #[test]
@@ -469,7 +535,10 @@ mod tests {
         assert_eq!(item["creators"][0]["lastName"], "Vaswani");
         assert_eq!(item["creators"][0]["firstName"], "Ashish");
         assert_eq!(item["creators"][1]["lastName"], "Shazeer");
-        assert_eq!(item["attachments"][0]["url"], "https://arxiv.org/pdf/1706.03762.pdf");
+        assert_eq!(
+            item["attachments"][0]["url"],
+            "https://arxiv.org/pdf/1706.03762.pdf"
+        );
     }
 
     #[test]

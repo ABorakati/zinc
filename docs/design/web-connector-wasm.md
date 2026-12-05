@@ -152,8 +152,8 @@ Result of the headless check (Chrome for Testing 151): 7/7 checks passed. The fi
 
 Try it:
 
-1. In `zotero-next/gpui-ui`: `bun web/build.ts --target extension`.
-2. In the connector worktree: `bun scripts/build-win.ts --library <zotero-next>/gpui-ui/dist-extension`.
+1. In zotero-next: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (or `pwsh gpui-rs/scripts/build-wasm-app.ps1 -Target extension -Release`). The old `gpui-ui` build (`bun web/build.ts --target extension`, which wrote `gpui-ui/dist-extension/`) is retired: the Rust build writes `gpui-rs/dist/extension/`.
+2. In the connector worktree: `bun scripts/build-win.ts --library <zotero-next>/gpui-rs/dist/extension`.
 3. Rebuild and reinstall the host (`connector-host`: `bun run build`, then `install.ps1`). The installed host must have the `api` method.
 4. Load `build/manifestv3` unpacked, then right-click the toolbar button and choose **Open Zinc library**.
 5. Or headless, without touching the installed host: in `gpui-ui`, `bun web/extension-check.ts --ext <connector>/build/manifestv3`.
@@ -268,7 +268,7 @@ A snapshot's scripts do not run: the page CSP blocks inline scripts, and the rea
 
 ### Try it
 
-1. In `gpui-ui`: `bun web/build.ts --target extension`.
+1. In zotero-next: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (`gpui-rs/dist/extension`, with `reader/` when `reader-host/dist` exists). The old `gpui-ui` build (`bun web/build.ts --target extension`) is retired.
 2. Rebuild and reinstall the host (it needs the new allow-list), then rebuild the connector as in section 6.
 3. Or headless: in `gpui-ui`, `bun web/library-pdf-check.ts` (options `--modes 0,2`, `--keep`, `--host-exe`). It builds its own fixture library and host, and removes them afterwards.
 

@@ -13,7 +13,7 @@ import { HARNESS_EXE, HarnessHost } from "./harness-host";
 
 const ENABLED = process.env.ZN_WORD_E2E === "1";
 const DB = process.env.ZN_TEST_DB ?? "";
-const FIX = join(import.meta.dir, "..", "..", "..", "core", "test", "cite", "fixtures");
+const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const d = ENABLED ? describe : describe.skip;
 
 const NOTE_STYLE = `<?xml version="1.0" encoding="utf-8"?>

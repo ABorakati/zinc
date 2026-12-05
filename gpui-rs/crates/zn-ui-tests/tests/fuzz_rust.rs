@@ -16,19 +16,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hayro::hayro_syntax::Pdf;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, generate_bbt_citekey, zotero_item_to_csl_json,
+    generate_bbt_citekey, zotero_item_to_csl_json, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
 };
 use zn_notes::sanitize::{
     decode_html_entities, escape_html_attr, escape_html_text, is_safe_href, is_safe_img_src,
@@ -38,13 +38,13 @@ use zn_notes::{
     note_plain_text_and_title,
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
-use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
+use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_ui_reader::pdf_engine::{
-    PdfDocumentData, extract_single_page_pdf_bytes, register_memory_pdf, unregister_memory_pdf,
+    extract_single_page_pdf_bytes, register_memory_pdf, unregister_memory_pdf, PdfDocumentData,
 };
 use zn_ui_theme::bidi::{
-    Dir, FieldDir, auto_bidi, base_dir, bidi_isolate, block_align, block_dir, field_direction,
-    is_ltr_char, is_rtl, is_rtl_char, is_rtl_language, language_to_iso6391, safe_truncate_chars,
+    auto_bidi, base_dir, bidi_isolate, block_align, block_dir, field_direction, is_ltr_char,
+    is_rtl, is_rtl_char, is_rtl_language, language_to_iso6391, safe_truncate_chars, Dir, FieldDir,
 };
 use zn_wasm_runtime::io_bridge::{export_items, import_text_auto};
 use zn_wasm_runtime::plugins::PluginHostRuntime;
@@ -56,6 +56,10 @@ use zn_wasm_runtime::plugins::PluginHostRuntime;
 mod layout_editor;
 
 use layout_editor::{DockDropTarget, DockLayoutState, PaneLayoutPreset, PaneSlot};
+
+// Fuzz targets ported from the old TypeScript suite: per-importer fuzz, export -> import round
+// trips, import into a library and the Word field helpers (tests/fuzz_parity.rs).
+mod fuzz_parity;
 
 // =================================================================================================
 // Deterministic PRNG (`xorshift64*`) & Replayable Property Harness
@@ -199,12 +203,69 @@ impl Rng64 {
 
     fn gen_mixed_utf8(&mut self, max_tokens: usize) -> String {
         const TOKENS: &[&str] = &[
-            "a", "Z", "0", "9", " ", "\t", "\n", "\r", "\0", "-", "_", ".", ",", ";", ":", "/",
-            "\\", "<", ">", "&", "\"", "'", "{", "}", "[", "]", "(", ")", "=", "?", "#", "@", "%",
-            "Müller", "Łukasz", "Østergaard", "García", "العربية", "الذكاء", "الاصطناعي", "شלום",
-            "מחקר", "קליני", "پژوهش", "اردو", "中文", "日本語", "한국어", "👩‍🔬", "🧬", "😀",
-            "\u{0301}", "\u{064B}", "\u{05B0}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}",
-            "\u{202E}", "\u{2066}", "\u{2067}", "\u{2069}", "\u{FEFF}",
+            "a",
+            "Z",
+            "0",
+            "9",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            "\0",
+            "-",
+            "_",
+            ".",
+            ",",
+            ";",
+            ":",
+            "/",
+            "\\",
+            "<",
+            ">",
+            "&",
+            "\"",
+            "'",
+            "{",
+            "}",
+            "[",
+            "]",
+            "(",
+            ")",
+            "=",
+            "?",
+            "#",
+            "@",
+            "%",
+            "Müller",
+            "Łukasz",
+            "Østergaard",
+            "García",
+            "العربية",
+            "الذكاء",
+            "الاصطناعي",
+            "شלום",
+            "מחקר",
+            "קליני",
+            "پژوهش",
+            "اردو",
+            "中文",
+            "日本語",
+            "한국어",
+            "👩‍🔬",
+            "🧬",
+            "😀",
+            "\u{0301}",
+            "\u{064B}",
+            "\u{05B0}",
+            "\u{200E}",
+            "\u{200F}",
+            "\u{202A}",
+            "\u{202B}",
+            "\u{202E}",
+            "\u{2066}",
+            "\u{2067}",
+            "\u{2069}",
+            "\u{FEFF}",
         ];
         let count = self.gen_usize(max_tokens + 1);
         let mut out = String::new();
@@ -331,9 +392,19 @@ fn resolve_fuzz_case() -> Option<usize> {
 }
 
 fn derive_case_seed(base_seed: u64, target_hash: u64, case_idx: usize) -> u64 {
-    base_seed
-        ^ target_hash.rotate_left(17)
-        ^ (case_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    base_seed ^ target_hash.rotate_left(17) ^ (case_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Wall-clock limit for one fuzz case. A case that runs longer is a hang: the watchdog prints the
+/// replay line and ends the process (a stuck parser cannot be interrupted any other way).
+/// `ZN_FUZZ_CASE_SECS` overrides the default of 60 s (debug builds are slow).
+fn resolve_case_limit() -> Duration {
+    let secs = std::env::var("ZN_FUZZ_CASE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(60);
+    Duration::from_secs(secs)
 }
 
 fn run_fuzz_target<F>(target: &str, mut body: F)
@@ -344,6 +415,7 @@ where
     let runs = resolve_fuzz_runs();
     let single_case = resolve_fuzz_case();
     let target_hash = fnv1a_64(target.as_bytes());
+    let limit = resolve_case_limit();
 
     let (start, end) = match single_case {
         Some(idx) => (idx, idx.saturating_add(1)),
@@ -353,9 +425,24 @@ where
     for case_idx in start..end {
         let case_seed = derive_case_seed(seed, target_hash, case_idx);
         let mut rng = Rng64::new(case_seed);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog_target = target.to_owned();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                done_rx.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!(
+                    "[fuzz] FAILED {watchdog_target}\n  hang: case {case_idx} ran longer than {limit:?}\n  replay: ZN_FUZZ_SEED={seed} ZN_FUZZ_CASE={case_idx} cargo test --offline --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust {watchdog_target} -- --exact --nocapture"
+                );
+                std::process::exit(101);
+            }
+        });
         let res = catch_unwind(AssertUnwindSafe(|| {
             body(&mut rng, case_idx);
         }));
+        let _ = done_tx.send(());
+        let _ = watchdog.join();
         if let Err(payload) = res {
             eprintln!(
                 "[fuzz] FAILED {target}\n  replay: ZN_FUZZ_SEED={seed} ZN_FUZZ_CASE={case_idx} cargo test --offline --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust {target} -- --exact --nocapture"
@@ -416,9 +503,10 @@ fn repo_root() -> PathBuf {
 
 fn read_cite_fixture(name: &str) -> String {
     let path = repo_root()
-        .join("core")
-        .join("test")
-        .join("cite")
+        .join("gpui-rs")
+        .join("crates")
+        .join("zn-cite-runtime")
+        .join("tests")
         .join("fixtures")
         .join(name);
     fs::read_to_string(&path)
@@ -600,7 +688,8 @@ fn fuzz_notes_html_markdown_and_xss_sanitizer() {
         let safe_prefix = "Safe clinical note";
         let xss_a = *rng.choose(XSS_TAGS);
         let xss_b = *rng.choose(XSS_TAGS);
-        let xss_html = format!("<div data-schema-version=\"9\"><p>{safe_prefix}</p>{xss_a}{xss_b}</div>");
+        let xss_html =
+            format!("<div data-schema-version=\"9\"><p>{safe_prefix}</p>{xss_a}{xss_b}</div>");
         let sanitized_md = html_to_markdown(&xss_html);
         let sanitized_html = markdown_to_html(&sanitized_md);
         let lower = sanitized_html.to_ascii_lowercase();
@@ -613,7 +702,9 @@ fn fuzz_notes_html_markdown_and_xss_sanitizer() {
             "sanitized HTML leaked javascript:: {sanitized_html}"
         );
         assert!(
-            !lower.contains("onerror=") && !lower.contains("onload=") && !lower.contains("onclick="),
+            !lower.contains("onerror=")
+                && !lower.contains("onload=")
+                && !lower.contains("onclick="),
             "sanitized HTML leaked inline event handler: {sanitized_html}"
         );
 
@@ -667,62 +758,65 @@ fn fuzz_bbt_formula_parser_and_citekey_gen() {
         "len(title) + year + auth.capitalize",
     ];
 
-    run_fuzz_target("fuzz_bbt_formula_parser_and_citekey_gen", |rng, case_idx| {
-        let formula = if case_idx < FORMULA_SEEDS.len() {
-            FORMULA_SEEDS[case_idx].to_owned()
-        } else if rng.gen_bool() {
-            let seed = *rng.choose(FORMULA_SEEDS);
-            rng.mutate_utf8(seed, 180)
-        } else {
-            rng.gen_mixed_utf8(28)
-        };
-
-        let creator_count = rng.gen_usize(5);
-        let mut creators = Vec::with_capacity(creator_count);
-        for _ in 0..creator_count {
-            if rng.gen_bool() {
-                creators.push(json!({
-                    "creatorType": "author",
-                    "firstName": rng.gen_mixed_utf8(4),
-                    "lastName": rng.gen_mixed_utf8(5)
-                }));
+    run_fuzz_target(
+        "fuzz_bbt_formula_parser_and_citekey_gen",
+        |rng, case_idx| {
+            let formula = if case_idx < FORMULA_SEEDS.len() {
+                FORMULA_SEEDS[case_idx].to_owned()
+            } else if rng.gen_bool() {
+                let seed = *rng.choose(FORMULA_SEEDS);
+                rng.mutate_utf8(seed, 180)
             } else {
-                creators.push(json!({
-                    "creatorType": "author",
-                    "name": rng.gen_mixed_utf8(6)
-                }));
+                rng.gen_mixed_utf8(28)
+            };
+
+            let creator_count = rng.gen_usize(5);
+            let mut creators = Vec::with_capacity(creator_count);
+            for _ in 0..creator_count {
+                if rng.gen_bool() {
+                    creators.push(json!({
+                        "creatorType": "author",
+                        "firstName": rng.gen_mixed_utf8(4),
+                        "lastName": rng.gen_mixed_utf8(5)
+                    }));
+                } else {
+                    creators.push(json!({
+                        "creatorType": "author",
+                        "name": rng.gen_mixed_utf8(6)
+                    }));
+                }
             }
-        }
 
-        let extra = if rng.gen_usize(4) == 0 {
-            format!("Citation Key: {}", rng.gen_mixed_utf8(5))
-        } else {
-            rng.gen_mixed_utf8(6)
-        };
+            let extra = if rng.gen_usize(4) == 0 {
+                format!("Citation Key: {}", rng.gen_mixed_utf8(5))
+            } else {
+                rng.gen_mixed_utf8(6)
+            };
 
-        let item = json!({
-            "key": format!("BBT{:05}", case_idx % 99_999),
-            "itemType": *rng.choose(&["journalArticle", "book", "conferencePaper", "report", "preprint", ""]),
-            "title": rng.gen_mixed_utf8(12),
-            "creators": creators,
-            "date": *rng.choose(&["2026-04-12", "Spring 2020", "c. 1890", "", "????", "2025/2026", "١٤٤٧"]),
-            "publicationTitle": rng.gen_mixed_utf8(8),
-            "DOI": rng.gen_mixed_utf8(6),
-            "language": *rng.choose(&["en", "ar", "he", "fa", "zh", "de", ""]),
-            "extra": extra
-        });
+            let item = json!({
+                "key": format!("BBT{:05}", case_idx % 99_999),
+                "itemType": *rng.choose(&["journalArticle", "book", "conferencePaper", "report", "preprint", ""]),
+                "title": rng.gen_mixed_utf8(12),
+                "creators": creators,
+                "date": *rng.choose(&["2026-04-12", "Spring 2020", "c. 1890", "", "????", "2025/2026", "١٤٤٧"]),
+                "publicationTitle": rng.gen_mixed_utf8(8),
+                "DOI": rng.gen_mixed_utf8(6),
+                "language": *rng.choose(&["en", "ar", "he", "fa", "zh", "de", ""]),
+                "extra": extra
+            });
 
-        let key_custom = generate_bbt_citekey(&item, Some(&formula));
-        assert!(
-            !key_custom.is_empty(),
-            "generate_bbt_citekey with custom formula must return non-empty key"
-        );
-        let key_default = generate_bbt_citekey(&item, None);
-        assert!(
-            !key_default.is_empty(),
-            "generate_bbt_citekey with default formula must return non-empty key"
-        );
-    });
+            let key_custom = generate_bbt_citekey(&item, Some(&formula));
+            assert!(
+                !key_custom.is_empty(),
+                "generate_bbt_citekey with custom formula must return non-empty key"
+            );
+            let key_default = generate_bbt_citekey(&item, None);
+            assert!(
+                !key_default.is_empty(),
+                "generate_bbt_citekey with default formula must return non-empty key"
+            );
+        },
+    );
 }
 
 // =================================================================================================
@@ -732,8 +826,28 @@ fn fuzz_bbt_formula_parser_and_citekey_gen() {
 #[test]
 fn fuzz_bidi_and_utf8_truncation() {
     const LANGUAGES: &[&str] = &[
-        "", "en", "en-US", "ar", "ar-EG", "he", "he-IL", "fa", "fa-IR", "ur", "yi", "ps", "sd",
-        "ug", "ckb", "syr", "العربية", "עברית", "فارسی", "zh-Hans", "sr-Arab", "az-Arab-IR",
+        "",
+        "en",
+        "en-US",
+        "ar",
+        "ar-EG",
+        "he",
+        "he-IL",
+        "fa",
+        "fa-IR",
+        "ur",
+        "yi",
+        "ps",
+        "sd",
+        "ug",
+        "ckb",
+        "syr",
+        "العربية",
+        "עברית",
+        "فارسی",
+        "zh-Hans",
+        "sr-Arab",
+        "az-Arab-IR",
         "invalid_lang_tag_123",
     ];
     const LTR_ID_FIELDS: &[&str] = &["DOI", "ISBN", "ISSN", "url", "citationKey", "dateAdded"];
@@ -785,7 +899,10 @@ fn fuzz_bidi_and_utf8_truncation() {
         } else if char_count <= max_chars {
             assert_eq!(trunc, text);
         } else {
-            assert!(trunc.ends_with('…'), "truncated string must end with ellipsis: {trunc:?}");
+            assert!(
+                trunc.ends_with('…'),
+                "truncated string must end with ellipsis: {trunc:?}"
+            );
             assert!(
                 trunc.chars().count() <= max_chars + 1,
                 "truncated char count {} exceeded max_chars+1 ({})",
@@ -807,12 +924,17 @@ fn fuzz_bidi_and_utf8_truncation() {
         );
 
         let txt_field = *rng.choose(TEXT_FIELDS);
-        let fd = field_direction(txt_field, None, if lang.is_empty() { None } else { Some(lang) });
+        let fd = field_direction(
+            txt_field,
+            None,
+            if lang.is_empty() { None } else { Some(lang) },
+        );
         let _ = fd.resolve(&text);
 
         let dir_attr = *rng.choose(&[None, Some("rtl"), Some("ltr"), Some("auto"), Some("RTL")]);
         let resolved_dir = block_dir(dir_attr, &text);
-        let align_attr = *rng.choose(&[None, Some("left"), Some("right"), Some("center"), Some("")]);
+        let align_attr =
+            *rng.choose(&[None, Some("left"), Some("right"), Some("center"), Some("")]);
         let _ = block_align(align_attr, resolved_dir);
     });
 }
@@ -863,7 +985,9 @@ fn compute_responsive_panes(
     if viewport_w < NARROW_COLLAPSE_W {
         let max_side_w = (viewport_w * NARROW_SIDE_RATIO).min(NARROW_MAX_SIDE_W);
         let (eff_left, eff_right, eff_sw, eff_iw) = match narrow_override {
-            Some(PaneSlot::Sidebar) => (true, false, sidebar_w.min(max_side_w).max(0.0), inspector_w),
+            Some(PaneSlot::Sidebar) => {
+                (true, false, sidebar_w.min(max_side_w).max(0.0), inspector_w)
+            }
             Some(PaneSlot::Inspector) => {
                 (false, true, sidebar_w, inspector_w.min(max_side_w).max(0.0))
             }
@@ -1232,157 +1356,160 @@ fn fuzz_plugin_zip_manifest_and_permissions() {
     let fuzz_archive = staging_dir.join("fuzz-input.znplugin");
     let escape_sentinel = tmp.path().join("escape.txt");
 
-    run_fuzz_target("fuzz_plugin_zip_manifest_and_permissions", |rng, case_idx| {
-        let mode = rng.gen_usize(5);
-        let mut is_zip_slip = false;
+    run_fuzz_target(
+        "fuzz_plugin_zip_manifest_and_permissions",
+        |rng, case_idx| {
+            let mode = rng.gen_usize(5);
+            let mut is_zip_slip = false;
 
-        let archive_bytes = match mode {
-            // Zip-slip path traversal archive (MUST be rejected!)
-            0 => {
-                is_zip_slip = true;
-                let bad_name = *rng.choose(ZIP_SLIP_NAMES);
-                let bad_id = format!("slip-{case_idx}@zinc.test");
-                let m = serde_json::to_vec(&json!({
-                    "manifest_version": 1,
-                    "id": bad_id,
-                    "name": "Zip Slip Probe",
-                    "version": "1.0.0",
-                    "zinc": { "api_version": "0.1" },
-                    "main": { "wasm": "plugin.wasm", "world": "plugin" }
-                }))
-                .unwrap();
-                write_zip(&[
-                    ZipWriteEntry {
-                        name: "manifest.json",
-                        data: &m,
-                        deflate: true,
-                    },
-                    ZipWriteEntry {
-                        name: "plugin.wasm",
-                        data: MINIMAL_VALID_WASM,
-                        deflate: false,
-                    },
-                    ZipWriteEntry {
-                        name: bad_name,
-                        data: b"zip-slip-payload",
-                        deflate: false,
-                    },
-                ])
-                .expect("build zip-slip archive")
-            }
-            // Truncated valid `.znplugin` bytes
-            1 => {
-                let cut = rng.gen_usize(valid_zip_bytes.len());
-                valid_zip_bytes[..cut].to_vec()
-            }
-            // Bit-flipped / mutated valid `.znplugin` bytes
-            2 => rng.mutate_bytes(&valid_zip_bytes, 4096),
-            // Valid ZIP with fuzzed/malformed `manifest.json` (bad IDs, traversal wasm path, bad hosts)
-            3 => {
-                let manifest_raw = if rng.gen_bool() {
-                    let bad_id = *rng.choose(&[
-                        "../evil",
-                        "a/b@test",
-                        "",
-                        "valid-fuzzed@zinc.test",
-                        "..\\evil",
-                    ]);
-                    let bad_wasm = *rng.choose(&[
-                        "../outside.wasm",
-                        "/abs/plugin.wasm",
-                        "plugin.wasm",
-                        "",
-                    ]);
-                    let bad_host = *rng.choose(&[
-                        "127.0.0.1:23119",
-                        "localhost:23120",
-                        "[::1]:23119",
-                        "*",
-                        "http://evil.example/path",
-                        "api.crossref.org",
-                    ]);
-                    serde_json::to_vec(&json!({
-                        "manifest_version": rng.gen_usize(3),
+            let archive_bytes = match mode {
+                // Zip-slip path traversal archive (MUST be rejected!)
+                0 => {
+                    is_zip_slip = true;
+                    let bad_name = *rng.choose(ZIP_SLIP_NAMES);
+                    let bad_id = format!("slip-{case_idx}@zinc.test");
+                    let m = serde_json::to_vec(&json!({
+                        "manifest_version": 1,
                         "id": bad_id,
-                        "name": rng.gen_mixed_utf8(6),
-                        "version": rng.gen_mixed_utf8(4),
+                        "name": "Zip Slip Probe",
+                        "version": "1.0.0",
                         "zinc": { "api_version": "0.1" },
-                        "main": { "wasm": bad_wasm, "world": "plugin" },
-                        "permissions": {
-                            "capabilities": [rng.gen_mixed_utf8(4)],
-                            "net": { "hosts": [bad_host] }
-                        }
+                        "main": { "wasm": "plugin.wasm", "world": "plugin" }
                     }))
-                    .unwrap()
-                } else {
-                    rng.gen_mixed_utf8(32).into_bytes()
-                };
-                write_zip(&[
-                    ZipWriteEntry {
-                        name: "manifest.json",
-                        data: &manifest_raw,
-                        deflate: true,
-                    },
-                    ZipWriteEntry {
-                        name: "plugin.wasm",
-                        data: MINIMAL_VALID_WASM,
-                        deflate: false,
-                    },
-                ])
-                .expect("build fuzzed manifest zip")
+                    .unwrap();
+                    write_zip(&[
+                        ZipWriteEntry {
+                            name: "manifest.json",
+                            data: &m,
+                            deflate: true,
+                        },
+                        ZipWriteEntry {
+                            name: "plugin.wasm",
+                            data: MINIMAL_VALID_WASM,
+                            deflate: false,
+                        },
+                        ZipWriteEntry {
+                            name: bad_name,
+                            data: b"zip-slip-payload",
+                            deflate: false,
+                        },
+                    ])
+                    .expect("build zip-slip archive")
+                }
+                // Truncated valid `.znplugin` bytes
+                1 => {
+                    let cut = rng.gen_usize(valid_zip_bytes.len());
+                    valid_zip_bytes[..cut].to_vec()
+                }
+                // Bit-flipped / mutated valid `.znplugin` bytes
+                2 => rng.mutate_bytes(&valid_zip_bytes, 4096),
+                // Valid ZIP with fuzzed/malformed `manifest.json` (bad IDs, traversal wasm path, bad hosts)
+                3 => {
+                    let manifest_raw = if rng.gen_bool() {
+                        let bad_id = *rng.choose(&[
+                            "../evil",
+                            "a/b@test",
+                            "",
+                            "valid-fuzzed@zinc.test",
+                            "..\\evil",
+                        ]);
+                        let bad_wasm = *rng.choose(&[
+                            "../outside.wasm",
+                            "/abs/plugin.wasm",
+                            "plugin.wasm",
+                            "",
+                        ]);
+                        let bad_host = *rng.choose(&[
+                            "127.0.0.1:23119",
+                            "localhost:23120",
+                            "[::1]:23119",
+                            "*",
+                            "http://evil.example/path",
+                            "api.crossref.org",
+                        ]);
+                        serde_json::to_vec(&json!({
+                            "manifest_version": rng.gen_usize(3),
+                            "id": bad_id,
+                            "name": rng.gen_mixed_utf8(6),
+                            "version": rng.gen_mixed_utf8(4),
+                            "zinc": { "api_version": "0.1" },
+                            "main": { "wasm": bad_wasm, "world": "plugin" },
+                            "permissions": {
+                                "capabilities": [rng.gen_mixed_utf8(4)],
+                                "net": { "hosts": [bad_host] }
+                            }
+                        }))
+                        .unwrap()
+                    } else {
+                        rng.gen_mixed_utf8(32).into_bytes()
+                    };
+                    write_zip(&[
+                        ZipWriteEntry {
+                            name: "manifest.json",
+                            data: &manifest_raw,
+                            deflate: true,
+                        },
+                        ZipWriteEntry {
+                            name: "plugin.wasm",
+                            data: MINIMAL_VALID_WASM,
+                            deflate: false,
+                        },
+                    ])
+                    .expect("build fuzzed manifest zip")
+                }
+                // Pure arbitrary non-ZIP bytes
+                _ => rng.gen_bytes(512),
+            };
+
+            fs::write(&fuzz_archive, &archive_bytes).expect("write fuzz archive");
+            let install_res = host.install_plugin_from_path(&fuzz_archive);
+            if is_zip_slip {
+                assert!(
+                    install_res.is_err(),
+                    "zip-slip archive MUST be rejected by install_plugin_from_path"
+                );
+                assert!(
+                    !escape_sentinel.exists(),
+                    "zip-slip wrote file outside plugins_dir!"
+                );
+            } else if let Ok(summary) = install_res {
+                // If a mutated archive happened to be valid, verify it stayed inside plugins_dir and clean up.
+                assert!(
+                    summary.plugin_dir.starts_with(&plugins_dir),
+                    "installed plugin dir escaped plugins_dir: {:?}",
+                    summary.plugin_dir
+                );
+                if summary.id != base_plugin_id {
+                    let _ = host.uninstall_plugin(&summary.id);
+                }
             }
-            // Pure arbitrary non-ZIP bytes
-            _ => rng.gen_bytes(512),
-        };
 
-        fs::write(&fuzz_archive, &archive_bytes).expect("write fuzz archive");
-        let install_res = host.install_plugin_from_path(&fuzz_archive);
-        if is_zip_slip {
+            // Mandatory refusal of local Zinc connector/API ports 23119 & 23120 (never bypassed!)
+            let forbidden_url = *rng.choose(FORBIDDEN_ZINC_URLS);
             assert!(
-                install_res.is_err(),
-                "zip-slip archive MUST be rejected by install_plugin_from_path"
+                host.check_net_host(base_plugin_id, forbidden_url).is_err(),
+                "check_net_host MUST refuse forbidden Zinc local port URL: {forbidden_url}"
             );
+
+            // Also test dynamic URLs constructed with loopback/localhost + ports 23119/23120 + fuzzed paths
+            let scheme = *rng.choose(&["http", "https", "HTTP", "HTTPS"]);
+            let host_part = *rng.choose(&["127.0.0.1", "localhost", "[::1]", "127.0.0.1."]);
+            let port = *rng.choose(&[23119u16, 23120u16]);
+            let suffix = rng.gen_mixed_utf8(4);
+            let dyn_forbidden = format!("{scheme}://{host_part}:{port}/{suffix}");
             assert!(
-                !escape_sentinel.exists(),
-                "zip-slip wrote file outside plugins_dir!"
+                host.check_net_host(base_plugin_id, &dyn_forbidden).is_err(),
+                "check_net_host MUST refuse local port {port}: {dyn_forbidden:?}"
             );
-        } else if let Ok(summary) = install_res {
-            // If a mutated archive happened to be valid, verify it stayed inside plugins_dir and clean up.
-            assert!(
-                summary.plugin_dir.starts_with(&plugins_dir),
-                "installed plugin dir escaped plugins_dir: {:?}",
-                summary.plugin_dir
-            );
-            if summary.id != base_plugin_id {
-                let _ = host.uninstall_plugin(&summary.id);
-            }
-        }
 
-        // Mandatory refusal of local Zinc connector/API ports 23119 & 23120 (never bypassed!)
-        let forbidden_url = *rng.choose(FORBIDDEN_ZINC_URLS);
-        assert!(
-            host.check_net_host(base_plugin_id, forbidden_url).is_err(),
-            "check_net_host MUST refuse forbidden Zinc local port URL: {forbidden_url}"
-        );
-
-        // Also test dynamic URLs constructed with loopback/localhost + ports 23119/23120 + fuzzed paths
-        let scheme = *rng.choose(&["http", "https", "HTTP", "HTTPS"]);
-        let host_part = *rng.choose(&["127.0.0.1", "localhost", "[::1]", "127.0.0.1."]);
-        let port = *rng.choose(&[23119u16, 23120u16]);
-        let suffix = rng.gen_mixed_utf8(4);
-        let dyn_forbidden = format!("{scheme}://{host_part}:{port}/{suffix}");
-        assert!(
-            host.check_net_host(base_plugin_id, &dyn_forbidden).is_err(),
-            "check_net_host MUST refuse local port {port}: {dyn_forbidden:?}"
-        );
-
-        // Fuzz arbitrary URLs & permission grant strings — never panics
-        let rand_url = rng.gen_mixed_utf8(16);
-        let _ = host.check_net_host(base_plugin_id, &rand_url);
-        let rand_perm = format!("net.hosts:{}", rng.gen_mixed_utf8(8));
-        let _ = host.grant_permission(base_plugin_id, &rand_perm);
-        let _ = host.require_permission(base_plugin_id, &rand_url);
-    });
+            // Fuzz arbitrary URLs & permission grant strings — never panics
+            let rand_url = rng.gen_mixed_utf8(16);
+            let _ = host.check_net_host(base_plugin_id, &rand_url);
+            let rand_perm = format!("net.hosts:{}", rng.gen_mixed_utf8(8));
+            let _ = host.grant_permission(base_plugin_id, &rand_perm);
+            let _ = host.require_permission(base_plugin_id, &rand_url);
+        },
+    );
 }
 
 // =================================================================================================
@@ -1480,7 +1607,15 @@ fn fuzz_hayagriva_csl_and_word_clusters() {
 
     let runtime = CiteRuntime::new();
     const STYLE_IDS: &[&str] = &["apa", "vancouver", "ieee", "chicago-note-bibliography"];
-    const LABELS: &[&str] = &["page", "chapter", "section", "figure", "line", "paragraph", "unknown"];
+    const LABELS: &[&str] = &[
+        "page",
+        "chapter",
+        "section",
+        "figure",
+        "line",
+        "paragraph",
+        "unknown",
+    ];
 
     run_fuzz_target("fuzz_hayagriva_csl_and_word_clusters", |rng, case_idx| {
         let item_count = rng.gen_range_usize(1, 5);
@@ -1566,7 +1701,11 @@ fn fuzz_hayagriva_csl_and_word_clusters() {
         }
 
         // 1. Direct `zn-cite::hayagriva_format_doc_json` — never panics, returns valid JSON on Ok
-        let style_xml = if rng.gen_bool() { &apa_xml } else { &vancouver_xml };
+        let style_xml = if rng.gen_bool() {
+            &apa_xml
+        } else {
+            &vancouver_xml
+        };
         let doc_req = json!({
             "styleXml": style_xml,
             "locales": locales,
@@ -1577,8 +1716,8 @@ fn fuzz_hayagriva_csl_and_word_clusters() {
             "wantBibliography": rng.gen_bool()
         });
         if let Ok(out_str) = hayagriva_format_doc_json(&doc_req.to_string()) {
-            let parsed: Value =
-                serde_json::from_str(&out_str).expect("hayagriva_format_doc_json must emit valid JSON");
+            let parsed: Value = serde_json::from_str(&out_str)
+                .expect("hayagriva_format_doc_json must emit valid JSON");
             assert!(parsed.is_object());
         }
 

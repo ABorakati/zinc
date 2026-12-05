@@ -1,16 +1,14 @@
 // Tests the C# Word add-in library search (word/addin/Library.cs + Sqlite.cs) directly against real SQLite databases,
 // covering both FTS5 search and the non-FTS5 LIKE fallback used when winsqlite3.dll lacks FTS5 (GitHub issue #3).
-import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rebuildSearchIndex } from "../../../core/src/search";
 import { buildSearchArgs } from "../src/app";
+import { type LibraryItem, buildTestLibrary, testLibraryExe } from "./test-library";
 
 const REPO = join(import.meta.dir, "..", "..", "..");
 const ADDIN = join(REPO, "word", "addin");
-const SCHEMA = join(REPO, "core", "schema.sql");
 
 function findRoslynCsc(): { csc: string; net48: string } | null {
 	if (process.platform !== "win32") return null;
@@ -29,7 +27,12 @@ function findRoslynCsc(): { csc: string; net48: string } | null {
 }
 
 const TOOLCHAIN = findRoslynCsc();
-const d = TOOLCHAIN ? describe : describe.skip;
+// the C# add-in reads the library the Rust app writes: without a built zinc-test-library the suite cannot make one
+const LIBRARY_TOOL = testLibraryExe();
+if (TOOLCHAIN && !LIBRARY_TOOL) {
+	console.warn("library-search.test.ts skipped: build zinc-test-library (cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-test-library)");
+}
+const d = TOOLCHAIN && LIBRARY_TOOL ? describe : describe.skip;
 
 const DRIVER_CS = `
 using System;
@@ -68,178 +71,88 @@ internal static class Driver
 }
 `;
 
+/** The library the tests search: made by Zinc's own code (zinc-test-library), so its layout and search index are the app's. */
+const ITEMS: LibraryItem[] = [
+	{
+		key: "AAAA1111",
+		itemType: "journalArticle",
+		title: "Outcomes after liver transplantation in the United Kingdom",
+		creators: [
+			{ creatorType: "author", firstName: "Jane", lastName: "Smith" },
+			{ creatorType: "author", firstName: "Omar", lastName: "Haddad" },
+		],
+		publicationTitle: "Transplantation",
+		date: "2021-03-04",
+		DOI: "10.1000/tx.2021.001",
+		abstractNote: "We analysed registry data for 12,000 recipients. Five-year graft survival was 82%.",
+		tags: [{ tag: "hepatology" }, { tag: "registry" }],
+		dateAdded: "2024-01-01T00:00:00Z",
+	},
+	{
+		key: "BBBB2222",
+		itemType: "journalArticle",
+		title: "Machine perfusion for donor liver preservation",
+		creators: [
+			{ creatorType: "author", firstName: "Li", lastName: "Chen" },
+			{ creatorType: "author", firstName: "Sarah", lastName: "Patel" },
+			{ creatorType: "author", firstName: "Aditya", lastName: "Borakati" },
+		],
+		publicationTitle: "Journal of Hepatology",
+		date: "2019",
+		DOI: "10.1000/jh.2019.044",
+		abstractNote: "Systematic review comparing Smith criteria across 34 trials.",
+		dateAdded: "2024-01-02T00:00:00Z",
+	},
+	{
+		key: "CCCC3333",
+		itemType: "journalArticle",
+		title: "First-line therapy in acute rejection",
+		creators: [
+			{ creatorType: "author", firstName: "Nadia", lastName: "Al-Mansoor" },
+			{ creatorType: "author", firstName: "Seamus", lastName: "O'Brien" },
+		],
+		publicationTitle: "Lancet",
+		date: "2022",
+		dateAdded: "2024-01-03T00:00:00Z",
+	},
+	{
+		key: "DDDD4444",
+		itemType: "report",
+		title: "Global transplant guidelines",
+		creators: [{ creatorType: "author", name: "WHO" }],
+		date: "2020",
+		dateAdded: "2024-01-04T00:00:00Z",
+	},
+	{
+		key: "EEEE5555",
+		itemType: "journalArticle",
+		title: "Deleted Smith paper",
+		creators: [{ creatorType: "author", firstName: "Jane", lastName: "Smith" }],
+		publicationTitle: "Transplantation",
+		date: "2021",
+		deleted: true,
+		dateAdded: "2024-01-05T00:00:00Z",
+	},
+	{
+		key: "FFFF6666",
+		itemType: "attachment",
+		parentItem: "AAAA1111",
+		title: "Smith PDF attachment",
+		dateAdded: "2024-01-06T00:00:00Z",
+	},
+	{
+		key: "GGGG7777",
+		itemType: "journalArticle",
+		title: "100% survival_rate audit",
+		creators: [{ creatorType: "author", firstName: "Min", lastName: "Lee" }],
+		publicationTitle: "Annals",
+		date: "2023",
+		dateAdded: "2024-01-07T00:00:00Z",
+	},
+];
+
 function seedDb(path: string, withFts: boolean): void {
-	const db = new Database(path, { create: true });
-	try {
-		db.exec(readFileSync(SCHEMA, "utf8"));
-		const ins = db.query(
-			`INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		);
-		const add = (row: {
-			key: string;
-			itemType: string;
-			parentKey?: string | null;
-			title: string;
-			creatorsSummary: string;
-			year: number | null;
-			publication: string;
-			data: Record<string, unknown>;
-			dateAdded: string;
-			deleted?: number;
-			tags?: string[];
-		}) => {
-			ins.run(
-				row.key,
-				row.itemType,
-				row.parentKey ?? null,
-				row.title,
-				row.creatorsSummary,
-				row.year,
-				row.publication,
-				JSON.stringify(row.data),
-				row.dateAdded,
-				row.dateAdded,
-				row.deleted ?? 0,
-			);
-			for (const tag of row.tags ?? []) db.query("INSERT INTO item_tags(item_key, tag) VALUES(?, ?)").run(row.key, tag);
-		};
-
-		add({
-			key: "AAAA1111",
-			itemType: "journalArticle",
-			title: "Outcomes after liver transplantation in the United Kingdom",
-			creatorsSummary: "Smith and Haddad",
-			year: 2021,
-			publication: "Transplantation",
-			dateAdded: "2024-01-01T00:00:00Z",
-			tags: ["hepatology", "registry"],
-			data: {
-				key: "AAAA1111",
-				itemType: "journalArticle",
-				title: "Outcomes after liver transplantation in the United Kingdom",
-				creators: [
-					{ creatorType: "author", firstName: "Jane", lastName: "Smith" },
-					{ creatorType: "author", firstName: "Omar", lastName: "Haddad" },
-				],
-				publicationTitle: "Transplantation",
-				date: "2021-03-04",
-				DOI: "10.1000/tx.2021.001",
-				abstractNote: "We analysed registry data for 12,000 recipients. Five-year graft survival was 82%.",
-			},
-		});
-		add({
-			key: "BBBB2222",
-			itemType: "journalArticle",
-			title: "Machine perfusion for donor liver preservation",
-			creatorsSummary: "Chen et al.",
-			year: 2019,
-			publication: "Journal of Hepatology",
-			dateAdded: "2024-01-02T00:00:00Z",
-			data: {
-				key: "BBBB2222",
-				itemType: "journalArticle",
-				title: "Machine perfusion for donor liver preservation",
-				creators: [
-					{ creatorType: "author", firstName: "Li", lastName: "Chen" },
-					{ creatorType: "author", firstName: "Sarah", lastName: "Patel" },
-					{ creatorType: "author", firstName: "Aditya", lastName: "Borakati" },
-				],
-				publicationTitle: "Journal of Hepatology",
-				date: "2019",
-				DOI: "10.1000/jh.2019.044",
-				abstractNote: "Systematic review comparing Smith criteria across 34 trials.",
-			},
-		});
-		add({
-			key: "CCCC3333",
-			itemType: "journalArticle",
-			title: "First-line therapy in acute rejection",
-			creatorsSummary: "Al-Mansoor and O'Brien",
-			year: 2022,
-			publication: "Lancet",
-			dateAdded: "2024-01-03T00:00:00Z",
-			data: {
-				key: "CCCC3333",
-				itemType: "journalArticle",
-				title: "First-line therapy in acute rejection",
-				creators: [
-					{ creatorType: "author", firstName: "Nadia", lastName: "Al-Mansoor" },
-					{ creatorType: "author", firstName: "Seamus", lastName: "O'Brien" },
-				],
-				publicationTitle: "Lancet",
-				date: "2022",
-			},
-		});
-		add({
-			key: "DDDD4444",
-			itemType: "report",
-			title: "Global transplant guidelines",
-			creatorsSummary: "WHO",
-			year: 2020,
-			publication: "",
-			dateAdded: "2024-01-04T00:00:00Z",
-			data: {
-				key: "DDDD4444",
-				itemType: "report",
-				title: "Global transplant guidelines",
-				creators: [{ creatorType: "author", name: "WHO" }],
-				date: "2020",
-			},
-		});
-		add({
-			key: "EEEE5555",
-			itemType: "journalArticle",
-			title: "Deleted Smith paper",
-			creatorsSummary: "Smith",
-			year: 2021,
-			publication: "Transplantation",
-			dateAdded: "2024-01-05T00:00:00Z",
-			deleted: 1,
-			data: {
-				key: "EEEE5555",
-				itemType: "journalArticle",
-				title: "Deleted Smith paper",
-				creators: [{ creatorType: "author", firstName: "Jane", lastName: "Smith" }],
-				date: "2021",
-			},
-		});
-		add({
-			key: "FFFF6666",
-			itemType: "attachment",
-			parentKey: "AAAA1111",
-			title: "Smith PDF attachment",
-			creatorsSummary: "",
-			year: null,
-			publication: "",
-			dateAdded: "2024-01-06T00:00:00Z",
-			data: { key: "FFFF6666", itemType: "attachment", title: "Smith PDF attachment" },
-		});
-		add({
-			key: "GGGG7777",
-			itemType: "journalArticle",
-			title: "100% survival_rate audit",
-			creatorsSummary: "Lee",
-			year: 2023,
-			publication: "Annals",
-			dateAdded: "2024-01-07T00:00:00Z",
-			data: {
-				key: "GGGG7777",
-				itemType: "journalArticle",
-				title: "100% survival_rate audit",
-				creators: [{ creatorType: "author", firstName: "Min", lastName: "Lee" }],
-				date: "2023",
-			},
-		});
-
-		if (withFts) {
-			rebuildSearchIndex(db);
-		} else {
-			db.exec("DROP TABLE search");
-		}
-	} finally {
-		db.close();
-	}
+	buildTestLibrary(path, { items: ITEMS, withoutFts: !withFts });
 }
 
 d("Word add-in Library.Search (C# + winsqlite3.dll)", () => {

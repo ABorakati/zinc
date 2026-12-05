@@ -6,8 +6,11 @@ pub enum SectionId {
     Layout,
     Reader,
     Cite,
+    Bbt,
     Sync,
     Files,
+    #[cfg(not(target_arch = "wasm32"))]
+    FullText,
     Plugins,
     Integrations,
     Shortcuts,
@@ -25,8 +28,11 @@ impl SectionId {
             Self::Layout => "layout",
             Self::Reader => "reader",
             Self::Cite => "cite",
+            Self::Bbt => "bbt",
             Self::Sync => "sync",
             Self::Files => "files",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::FullText => "fulltext",
             Self::Plugins => "plugins",
             Self::Integrations => "integrations",
             Self::Shortcuts => "shortcuts",
@@ -44,8 +50,11 @@ impl SectionId {
             "layout" => Self::Layout,
             "reader" => Self::Reader,
             "cite" | "citations" => Self::Cite,
+            "bbt" | "better-bibtex" | "betterbibtex" => Self::Bbt,
             "sync" => Self::Sync,
             "files" => Self::Files,
+            #[cfg(not(target_arch = "wasm32"))]
+            "fulltext" | "find-full-text" => Self::FullText,
             "plugins" => Self::Plugins,
             "integrations" => Self::Integrations,
             "shortcuts" => Self::Shortcuts,
@@ -113,6 +122,17 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         ],
     },
     SectionMeta {
+        id: SectionId::Bbt,
+        label: "Better BibTeX",
+        icon: "key-round",
+        description: "How citation keys are made, what Copy Citation Key copies, and files that update on their own.",
+        keywords: &[
+            "better bibtex", "bibtex", "biblatex", "citation key", "citekey", "formula", "pin",
+            "latex", "pandoc", "quick copy", "automatic export", "auto-export", "bib", "csl json",
+            "yaml",
+        ],
+    },
+    SectionMeta {
         id: SectionId::Sync,
         label: "Sync",
         icon: "refresh-cw",
@@ -125,6 +145,14 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         icon: "hard-drive",
         description: "Where your library file and attachment folders are stored.",
         keywords: &["files", "storage", "library", "attachments", "path", "folder"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SectionMeta {
+        id: SectionId::FullText,
+        label: "Find Full Text",
+        icon: "search",
+        description: "Choose where Zinc looks for open-access PDFs and which sources it tries first.",
+        keywords: &["find pdf", "open access", "resolver", "attachment", "full text"],
     },
     SectionMeta {
         id: SectionId::Plugins,
@@ -183,6 +211,42 @@ pub struct SettingMeta {
 }
 
 pub const ALL_SETTINGS: &[SettingMeta] = &[
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.sources",
+        section: SectionId::FullText,
+        group: None,
+        label: "Sources",
+        description: Some("Enabled sources are tried from top to bottom."),
+        keywords: &["OpenAlex", "Europe PMC", "bioRxiv", "medRxiv", "PubMed Central", "arXiv", "Unpaywall", "Semantic Scholar", "CORE", "item page", "order"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.email",
+        section: SectionId::FullText,
+        group: None,
+        label: "Unpaywall email",
+        description: Some("Sent with Unpaywall lookups. Leave blank to skip Unpaywall."),
+        keywords: &["Unpaywall", "email"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.semantic_scholar_key",
+        section: SectionId::FullText,
+        group: None,
+        label: "Semantic Scholar API key",
+        description: Some("Optional. A key can help avoid rate limits."),
+        keywords: &["Semantic Scholar", "API key"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.core_key",
+        section: SectionId::FullText,
+        group: None,
+        label: "CORE API key",
+        description: Some("Used to search CORE when its public access is limited."),
+        keywords: &["CORE", "API key"],
+    },
     // ---- Appearance
     SettingMeta {
         id: "appearance.mode",
@@ -293,6 +357,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["locate", "library lookup", "openurl", "resolver", "sfx", "alma"],
     },
     SettingMeta {
+        id: "general.locate_engines",
+        section: SectionId::General,
+        group: Some("Locate"),
+        label: "Locate engines",
+        description: Some("The search engines in an item's Locate menu, in this order. Zotero's own list is only read, never changed."),
+        keywords: &["locate", "engines", "search engine", "opensearch", "google scholar", "worldcat", "lookup", "import", "zotero", "restore defaults"],
+    },
+    SettingMeta {
         id: "general.auto_attach_pdfs",
         section: SectionId::General,
         group: Some("Adding items"),
@@ -364,7 +436,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "sidebars.auto_tags",
         section: SectionId::Sidebars,
         group: Some("Left sidebar"),
-        label: "Show automatic tags",
+        label: "Display automatic tags",
         description: Some("Include automatically imported tags alongside manual tags in the sidebar."),
         keywords: &["automatic", "tags", "keywords", "filter"],
     },
@@ -488,13 +560,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Cite,
         group: Some("Citation Style"),
         label: "Citation style",
-        description: Some("Choose from installed styles or search over 10,000 styles online from the Zotero Style Repository."),
+        description: Some("Choose from installed styles or search over 10,000 styles online from the Zotero Style Repository. The live preview beside the list shows how citations and reference entries look; click an online style to preview it before you install it."),
         keywords: &[
             "apa", "vancouver", "chicago", "ieee", "harvard", "nature", "science", "lancet",
             "bmj", "nejm", "jama", "cell", "plos", "mla", "springer", "elsevier", "acs", "aip",
             "ams", "oscola", "bluebook", "mhra", "turabian", "pnas", "frontiers", "mdpi",
             "asa", "apsa", "aaa", "din", "abnt", "gb/t 7714", "ama", "csl", "style", "zotero",
-            "online", "repository",
+            "online", "repository", "preview", "live preview", "bibliography", "in-text",
+            "format", "sample",
         ],
     },
     SettingMeta {
@@ -505,15 +578,43 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Import a local .csl citation style file into your personal styles folder."),
         keywords: &["install", "custom", "local", "csl", "import", "style", "browse"],
     },
-    SettingMeta {
-        id: "cite.preview",
-        section: SectionId::Cite,
-        group: Some("Live Preview"),
-        label: "Live citation preview",
-        description: Some("Preview how in-text citations and bibliography entries look with your selected style."),
-        keywords: &["preview", "bibliography", "in-text", "format", "sample"],
-    },
     // ---- Sync
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "sync.local.enable",
+        section: SectionId::Sync,
+        group: Some("Zotero on this computer"),
+        label: "Sync with Zotero on this computer",
+        description: Some("Keep this library in step with the Zotero app installed here. Changes made in Zotero appear in Zinc, even while Zotero is open."),
+        keywords: &["zotero", "local", "desktop", "app", "this computer", "sync", "live", "read", "zotero.sqlite"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "sync.local.folder",
+        section: SectionId::Sync,
+        group: Some("Zotero on this computer"),
+        label: "Zotero data folder",
+        description: Some("The folder with Zotero's library (zotero.sqlite) and its storage folder. Find Zotero looks in Zotero's own settings and the usual places."),
+        keywords: &["folder", "directory", "path", "location", "zotero.sqlite", "storage", "find zotero", "browse", "validate", "detect", "automatic"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "sync.local.write",
+        section: SectionId::Sync,
+        group: Some("Zotero on this computer"),
+        label: "Write changes into Zotero",
+        description: Some("Off: Zotero's changes are still read in. On: edits made here are written into Zotero's database, only while Zotero is closed, after a backup."),
+        keywords: &["push", "write back", "zotero.sqlite", "database", "backup", "opt in", "enable", "closed"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "sync.local.status",
+        section: SectionId::Sync,
+        group: Some("Zotero on this computer"),
+        label: "Zotero library status",
+        description: Some("When Zotero was last read, how many changes wait to be written, and conflicts where both sides changed the same item."),
+        keywords: &["status", "sync now", "refresh", "pending", "conflicts", "last sync", "dismiss", "error", "zotero"],
+    },
     SettingMeta {
         id: "sync.account",
         section: SectionId::Sync,
@@ -521,6 +622,38 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Zotero account",
         description: Some("Sign in with your Zotero account to synchronize libraries, collections, and notes."),
         keywords: &["zotero", "account", "sign in", "login", "sync"],
+    },
+    SettingMeta {
+        id: "sync.account.files",
+        section: SectionId::Sync,
+        group: Some("Zotero Account"),
+        label: "Attachment files",
+        description: Some("Choose whether the PDF attachments of synced items follow your library. Download only keeps uploads off this computer."),
+        keywords: &["files", "attachments", "pdf", "download", "upload", "storage", "sync", "zotero"],
+    },
+    SettingMeta {
+        id: "sync.account.push",
+        section: SectionId::Sync,
+        group: Some("Zotero Account"),
+        label: "Send changes to zotero.org",
+        description: Some("Off keeps this library read-only: changes made here stay on this computer and are never sent."),
+        keywords: &["push", "send", "upload", "read only", "write", "changes", "zotero"],
+    },
+    SettingMeta {
+        id: "sync.account.auto",
+        section: SectionId::Sync,
+        group: Some("Zotero Account"),
+        label: "Sync automatically",
+        description: Some("Sync when Zinc starts and every few minutes while it runs, so the library stays current."),
+        keywords: &["automatic", "background", "interval", "start", "sync", "zotero"],
+    },
+    SettingMeta {
+        id: "sync.account.fulltext",
+        section: SectionId::Sync,
+        group: Some("Zotero Account"),
+        label: "Sync full text",
+        description: Some("Index the words inside PDFs and sync that index, so search finds them on every computer."),
+        keywords: &["full text", "fulltext", "index", "pdf", "search", "sync", "zotero"],
     },
     SettingMeta {
         id: "sync.status",
@@ -555,6 +688,33 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["incremental", "backup", "conflict", "sync"],
     },
     // ---- Files & Storage
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.index_pdf_pages",
+        section: SectionId::Files,
+        group: Some("Search Index"),
+        label: "PDF pages per file",
+        description: Some("Press Enter to save. Set to zero to skip PDF text."),
+        keywords: &["index", "full text", "search", "pdf", "limit"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.index_characters",
+        section: SectionId::Files,
+        group: Some("Search Index"),
+        label: "Characters per file",
+        description: Some("Press Enter to save. Set to zero to skip attachment text."),
+        keywords: &["index", "full text", "search", "characters", "limit"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.index_maintenance",
+        section: SectionId::Files,
+        group: Some("Search Index"),
+        label: "Search index maintenance",
+        description: Some("Rebuild to apply changed limits to previously indexed files."),
+        keywords: &["index", "full text", "search", "rebuild", "missing files"],
+    },
     SettingMeta {
         id: "files.database",
         section: SectionId::Files,
@@ -570,6 +730,42 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Attachments folder",
         description: Some("Where imported PDFs, e-books, and web snapshots are stored on your computer."),
         keywords: &["attachments", "storage", "folder", "pdf", "files", "directory"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.linked_folder",
+        section: SectionId::Files,
+        group: Some("Attachments"),
+        label: "Linked files folder",
+        description: Some("The folder new linked files go to, and the one Move Files to Folder… offers first."),
+        keywords: &["linked", "folder", "zotmoov", "custom", "move", "copy", "storage", "directory"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.patterns",
+        section: SectionId::Files,
+        group: Some("File Names"),
+        label: "Subfolder and file name patterns",
+        description: Some("Folders and file names made from an item's author, year, title, and collection."),
+        keywords: &["rename", "pattern", "subfolder", "folder", "file name", "author", "year", "title", "zotmoov"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.auto",
+        section: SectionId::Files,
+        group: Some("File Names"),
+        label: "Organize new files automatically",
+        description: Some("Rename new attachments, and move them into the linked files folder as they are added."),
+        keywords: &["automatic", "auto", "rename", "move", "linked", "zotmoov", "new files"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.base_dir",
+        section: SectionId::Files,
+        group: Some("Linked Files"),
+        label: "Linked attachment base directory",
+        description: Some("The folder relative linked paths resolve against; Zotero's own folder by default."),
+        keywords: &["base", "directory", "relative", "linked", "zotero", "path"],
     },
     // ---- Plugins
     SettingMeta {
@@ -671,6 +867,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["automatic", "auto", "check", "daily", "startup", "updates"],
     },
     SettingMeta {
+        id: "updates.auto_download",
+        section: SectionId::Updates,
+        group: Some("Checks"),
+        label: "Automatic downloads",
+        description: Some("Download an update as soon as a check finds one. It still installs only when you restart Zinc."),
+        keywords: &["automatic", "auto", "download", "update", "upgrade", "restart"],
+    },
+    SettingMeta {
         id: "updates.check",
         section: SectionId::Updates,
         group: Some("Checks"),
@@ -686,6 +890,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Diagnostic report",
         description: Some("Create a summary of library health, citation tools, and connected features for troubleshooting."),
         keywords: &["diagnostic", "report", "health", "troubleshoot", "logs", "debug"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "advanced.save_log_zip",
+        section: SectionId::Advanced,
+        group: Some("Diagnostics & Setup"),
+        label: "Save log as zip",
+        description: Some("Save a report of recent errors and the daily log files in one zip file to attach to a bug report. Passwords, keys and your user folder are removed."),
+        keywords: &["log", "logs", "zip", "report", "bug", "error", "save", "export", "support"],
     },
     SettingMeta {
         id: "advanced.first_run",
@@ -714,14 +927,41 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Check library file integrity and refresh item, collection, and tag counts."),
         keywords: &["verify", "library", "integrity", "check", "maintenance", "repair"],
     },
-    // ---- Early previews
+    #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {
-        id: "experimental.native_note_editor",
-        section: SectionId::Experimental,
-        group: Some("Early Previews"),
+        id: "advanced.relink_files",
+        section: SectionId::Advanced,
+        group: Some("Data & Maintenance"),
+        label: "Relink moved files",
+        description: Some("Look in a folder for PDF and EPUB files that moved, and reconnect the attachments that lost theirs. Names that match more than one file are skipped."),
+        keywords: &["relink", "missing", "moved", "files", "attachments", "broken", "links", "find", "repair"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "advanced.import_tag_colors",
+        section: SectionId::Advanced,
+        group: Some("Data & Maintenance"),
+        label: "Import tag colours from Zotero",
+        description: Some("Copy the coloured tags from your Zotero library. Colours you already set here are kept."),
+        keywords: &["import", "tag", "tags", "colors", "colours", "zotero", "coloured"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "advanced.import_saved_searches",
+        section: SectionId::Advanced,
+        group: Some("Data & Maintenance"),
+        label: "Import saved searches from Zotero",
+        description: Some("Copy the saved searches from your Zotero library. A search with a name you already use here is skipped."),
+        keywords: &["import", "saved", "searches", "search", "zotero", "smart"],
+    },
+    // ---- Notes
+    SettingMeta {
+        id: "general.native_note_editor",
+        section: SectionId::General,
+        group: Some("Notes"),
         label: "Edit notes natively",
-        description: Some("Write notes directly with a formatting toolbar (bold, lists, links, colors) instead of Markdown text. Your notes stay compatible with Zotero."),
-        keywords: &["notes", "editor", "rich text", "formatting", "toolbar", "wysiwyg", "markdown", "experimental"],
+        description: Some("Choose the rich editor with formatting tools or the Markdown text editor. Notes stay compatible with Zotero."),
+        keywords: &["notes", "editor", "rich text", "formatting", "toolbar", "wysiwyg", "markdown"],
     },
     // ---- Developer Tools
     SettingMeta {
@@ -739,6 +979,159 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Built-in library capabilities",
         description: Some("Core library, search, citation, note, and PDF features built directly into Zinc."),
         keywords: &["capabilities", "search", "citations", "notes", "pdf", "annotations"],
+    },
+    // ---- Better BibTeX
+    SettingMeta {
+        id: "bbt.formula",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Citation key formula",
+        description: Some("Set how new keys use the author, title and year."),
+        keywords: &["formula", "key", "author", "title", "year"],
+    },
+    SettingMeta {
+        id: "bbt.refresh_all",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Refresh all citation keys",
+        description: Some("Rebuild generated keys. Pinned keys stay unchanged."),
+        keywords: &["refresh", "update", "rebuild", "stale"],
+    },
+    SettingMeta {
+        id: "bbt.fold",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Fold accents in keys",
+        description: Some("Convert accented letters to plain letters."),
+        keywords: &["accent", "ascii", "transliterate"],
+    },
+    SettingMeta {
+        id: "bbt.case",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Ignore letter case in duplicate keys",
+        description: Some("Treat Smith2024 and smith2024 as duplicates."),
+        keywords: &["duplicate", "case", "uppercase", "lowercase"],
+    },
+    SettingMeta {
+        id: "bbt.skip_words",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Words to skip",
+        description: Some("Words omitted from title-based keys."),
+        keywords: &["skip", "stop words", "title"],
+    },
+    SettingMeta {
+        id: "bbt.postfix",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Duplicate key suffix",
+        description: Some("Choose how keys change when they would otherwise match."),
+        keywords: &["postfix", "suffix", "duplicates"],
+    },
+    SettingMeta {
+        id: "bbt.unsafe_chars",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Characters to remove",
+        description: Some("Characters removed from generated keys."),
+        keywords: &["unsafe", "characters", "punctuation"],
+    },
+    SettingMeta {
+        id: "bbt.ascii_bibtex",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Use plain letters in BibTeX",
+        description: Some("Write non-English letters as LaTeX commands."),
+        keywords: &["ascii", "unicode", "bibtex"],
+    },
+    SettingMeta {
+        id: "bbt.ascii_biblatex",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Use plain letters in BibLaTeX",
+        description: Some("Write non-English letters as LaTeX commands."),
+        keywords: &["ascii", "unicode", "biblatex"],
+    },
+    SettingMeta {
+        id: "bbt.brace",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Protect capital letters in titles",
+        description: Some("Keep title capitalization when exporting."),
+        keywords: &["braces", "capitalization", "title"],
+    },
+    SettingMeta {
+        id: "bbt.doi_url",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "DOI and URL",
+        description: Some("Choose which links to keep when an item has both."),
+        keywords: &["doi", "url", "links"],
+    },
+    SettingMeta {
+        id: "bbt.notes",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Include notes",
+        description: Some("Add child notes to bibliography exports."),
+        keywords: &["notes", "children"],
+    },
+    SettingMeta {
+        id: "bbt.extra_note",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Export Extra as a note",
+        description: Some("Put the Extra field in the exported note field."),
+        keywords: &["extra", "note"],
+    },
+    SettingMeta {
+        id: "bbt.postscript",
+        section: SectionId::Bbt,
+        group: Some("Export"),
+        label: "Postscript",
+        description: Some("Off. Export scripts do not run."),
+        keywords: &["postscript", "script", "disabled"],
+    },
+    SettingMeta {
+        id: "bbt.quick_copy",
+        section: SectionId::Bbt,
+        group: Some("Copy"),
+        label: "Copy Citation Key format",
+        description: Some("Choose the text copied for citation keys."),
+        keywords: &["quick copy", "latex", "pandoc", "typst", "cite"],
+    },
+    SettingMeta {
+        id: "bbt.cite_command",
+        section: SectionId::Bbt,
+        group: Some("Copy"),
+        label: "LaTeX citation command",
+        description: Some("Command used by the LaTeX copy format."),
+        keywords: &["cite", "citep", "autocite", "latex"],
+    },
+    SettingMeta {
+        id: "bbt.delay",
+        section: SectionId::Bbt,
+        group: Some("Automatic exports"),
+        label: "Update after a change",
+        description: Some("Wait this many seconds after an edit before exporting."),
+        keywords: &["delay", "debounce", "change"],
+    },
+    SettingMeta {
+        id: "bbt.idle",
+        section: SectionId::Bbt,
+        group: Some("Automatic exports"),
+        label: "Update after idle time",
+        description: Some("Wait this many quiet seconds before exporting."),
+        keywords: &["idle", "quiet", "delay"],
+    },
+    SettingMeta {
+        id: "bbt.autoexports",
+        section: SectionId::Bbt,
+        group: Some("Automatic exports"),
+        label: "Automatic exports",
+        description: Some("Add, update or remove files kept in sync with your library."),
+        keywords: &["auto export", "file", "bib", "path", "keep updated"],
     },
 ];
 
@@ -1013,10 +1406,7 @@ pub fn matching_shortcuts(query: &str) -> Vec<&'static ShortcutEntry> {
             let keys = sc.keys.to_ascii_lowercase();
             let kw = sc.keywords.to_ascii_lowercase();
             tokens.iter().all(|tok| {
-                group.contains(tok)
-                    || label.contains(tok)
-                    || keys.contains(tok)
-                    || kw.contains(tok)
+                group.contains(tok) || label.contains(tok) || keys.contains(tok) || kw.contains(tok)
             })
         })
         .collect()

@@ -524,3 +524,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "translators_parity_tests.rs"]
+mod parity_tests;

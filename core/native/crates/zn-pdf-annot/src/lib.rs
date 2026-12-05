@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn roundtrip_real_demo_article_pdf() {
         let pdf_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../gpui-ui/web/demo-article.pdf");
+            .join("../../../../gpui-rs/assets/demo-article.pdf");
         let orig = std::fs::read(&pdf_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", pdf_path.display()));
 

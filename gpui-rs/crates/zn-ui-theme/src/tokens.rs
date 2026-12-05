@@ -1,4 +1,4 @@
-use gpui::{BoxShadow, FontWeight, Global, Hsla, SharedString, point, px, rgb, rgba};
+use gpui::{point, px, rgb, rgba, BoxShadow, FontWeight, Global, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -131,7 +131,11 @@ impl FontChoice {
                 {
                     ".AppleSystemUIFont"
                 }
-                #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows"), not(target_os = "macos")))]
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    not(target_os = "windows"),
+                    not(target_os = "macos")
+                ))]
                 {
                     "DejaVu Sans"
                 }
@@ -196,7 +200,13 @@ impl Global for ThemeTokens {}
 
 impl Default for ThemeTokens {
     fn default() -> Self {
-        Self::build(ThemeMode::Light, ColorSchemeId::Paper, "#2f6fdc", FontChoice::Inter, 13.0)
+        Self::build(
+            ThemeMode::Light,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+        )
     }
 }
 
@@ -208,7 +218,23 @@ impl ThemeTokens {
         font_choice: FontChoice,
         base_size: f32,
     ) -> Self {
-        let dark = matches!(mode, ThemeMode::Dark);
+        Self::build_with_system(mode, false, scheme, custom_accent, font_choice, base_size)
+    }
+
+    /// `system_dark` is the platform appearance. It only matters when `mode` is `System`.
+    pub fn build_with_system(
+        mode: ThemeMode,
+        system_dark: bool,
+        scheme: ColorSchemeId,
+        custom_accent: &str,
+        font_choice: FontChoice,
+        base_size: f32,
+    ) -> Self {
+        let dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark,
+        };
         let scale = (base_size / 13.0).clamp(0.85, 1.35);
 
         let mut t = if !dark {
@@ -327,7 +353,15 @@ impl ThemeTokens {
             t.primary_soft = mix_hsla(p, 0.08, t.background);
             t.primary_tint = mix_hsla(p, 0.15, t.background);
             t.primary_line = mix_hsla(p, 0.30, t.background);
-            t.primary_deep = mix_hsla(p, if dark { 0.70 } else { 0.80 }, if dark { rgb(0xFFFFFF).into() } else { rgb(0x000000).into() });
+            t.primary_deep = mix_hsla(
+                p,
+                if dark { 0.70 } else { 0.80 },
+                if dark {
+                    rgb(0xFFFFFF).into()
+                } else {
+                    rgb(0x000000).into()
+                },
+            );
         }
 
         t

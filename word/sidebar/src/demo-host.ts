@@ -1,7 +1,7 @@
 // The website's live demo of the sidebar: the real sidebar code on the in-memory mock host, with a library of well-known public
 // papers and a pretend document that the parent page draws (website/src/pages/demo.astro). Imported by demo.ts before main.ts, so
 // main() picks up this host (globalThis.__znHost). Citations go where the parent page put the caret (setCursor), as in Word.
-import type { ZoteroItemData } from "../../../core/src/api-types";
+import type { ZoteroItemData } from "../../shared/src/api-types";
 import { createLocalCite } from "./local-cite";
 import { createMockHost } from "./mockhost";
 

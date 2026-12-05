@@ -9,19 +9,6 @@ const here = import.meta.dir;
 const out = join(process.env.ZN_WORD_DIST || join(here, "..", "dist"), "addin", "sidebar");
 mkdirSync(out, { recursive: true });
 
-const nativeBrowserStub: import("bun").BunPlugin = {
-	name: "word-sidebar-native-stub",
-	setup(b) {
-		b.onResolve({ filter: /[/\\]native(\.ts)?$/ }, (a) =>
-			a.importer.replaceAll("\\", "/").includes("/core/src/") ? { path: a.path, namespace: "native-stub" } : undefined,
-		);
-		b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({
-			contents: "export const nativeSlice = () => null; export const parseNativeHttpError = () => null;",
-			loader: "js",
-		}));
-	},
-};
-
 const result = await Bun.build({
 	entrypoints: [join(here, "src", "main.ts"), join(here, "src", "popup.ts"), join(here, "src", "agent-main.ts")],
 	outdir: out,
@@ -29,7 +16,6 @@ const result = await Bun.build({
 	format: "esm",
 	minify: !process.argv.includes("--dev"),
 	sourcemap: "none",
-	plugins: [nativeBrowserStub],
 });
 if (!result.success) {
 	for (const l of result.logs) console.error(l);

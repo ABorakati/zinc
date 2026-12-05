@@ -12,7 +12,7 @@ use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, DragSectionPayload, ItemSection, MenuAction,
+    ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey, ItemSection, MenuAction,
     SectionDestination, ShortcutRegistry, SyncState, ToastKind,
 };
 use zn_ui_theme::{format_number, hot_call, icon, mix_hsla, with_alpha, ThemeTokens};
@@ -254,6 +254,9 @@ impl ZincApp {
         let items_pane = cx.new(|cx| ItemsPaneView::new(state.clone(), cx));
         let item_pane = cx.new(|cx| ItemPaneView::new(state.clone(), cx));
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), cx));
+        if !is_demo {
+            settings_view.update(cx, |view, cx| view.start_auto_update_checks(cx));
+        }
         let overlay_host = cx.new(|cx| OverlayHostView::new(state.clone(), cx));
 
         let (shortcuts_revision, shortcuts) = {
@@ -311,6 +314,10 @@ impl ZincApp {
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
+        // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
+        // and the plugin timer pump on the background executor (desktop plugins only).
+        #[cfg(not(target_arch = "wasm32"))]
+        state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx));
         app
     }
 
@@ -529,6 +536,24 @@ impl ZincApp {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+W, Ctrl+1 to 9), the quick search box and
+        // adding an item.
+        match self
+            .state
+            .update(cx, |st, cx| st.handle_global_key(&ev.keystroke, cx))
+        {
+            GlobalKey::Handled => {
+                cx.stop_propagation();
+                return;
+            }
+            GlobalKey::FocusSearch => {
+                self.items_pane
+                    .update(cx, |pane, cx| pane.focus_search(window, cx));
+                cx.stop_propagation();
+                return;
+            }
+            GlobalKey::Ignored => {}
+        }
         let (next_pane, previous_pane, undo_layout) = {
             let shortcuts = &self.state.read(cx).shortcuts;
             (
@@ -692,6 +717,7 @@ impl ZincApp {
     fn on_toggle_menubar(&mut self, _: &ToggleMenubar, _: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.show_menubar = !s.show_menubar;
+            s.save_prefs_now();
             cx.notify();
         });
     }
@@ -2372,6 +2398,11 @@ impl Render for ZincApp {
 /// Hooks for the headless UI tests (`zn-ui-tests`). Not compiled into the app.
 #[cfg(feature = "test-support")]
 impl ZincApp {
+    /// The item list view (tests ask whether the quick search box has the keyboard).
+    pub fn test_items_pane(&self) -> &Entity<ItemsPaneView> {
+        &self.items_pane
+    }
+
     /// Turn "Customise layout" on or off, as the keyboard shortcut does.
     pub fn test_set_layout_edit(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.dock_layout.edit_mode != on {

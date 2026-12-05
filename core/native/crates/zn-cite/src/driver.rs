@@ -810,7 +810,7 @@ mod review_fix_tests {
     fn duplicate_citation_ids_rejected() {
         let style = std::fs::read_to_string(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../test/cite/fixtures/apa.csl"),
+                .join("tests/fixtures/apa.csl"),
         )
         .unwrap();
         let req = serde_json::json!({

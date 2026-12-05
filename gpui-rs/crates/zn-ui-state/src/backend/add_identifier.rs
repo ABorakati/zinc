@@ -13,7 +13,7 @@ use zn_wasm_runtime::{
     TranslatorCatalog, resolve_identifier_online, translator_js::translate_public_page,
 };
 
-use super::AppState;
+use super::{AppState, add_items_full::AddItemsRun};
 use crate::types::{LibraryView, ToastKind};
 
 enum Identifier {
@@ -83,11 +83,8 @@ fn resolve_online(catalog: &TranslatorCatalog, identifier: &Identifier) -> Looku
                     .items
                     .into_iter()
                     .filter_map(|value| match value {
-                        Value::Object(mut item) => {
-                            // The translator proposes attachments. Only the PDF finder attaches files.
-                            item.remove("attachments");
-                            Some(item)
-                        }
+                        // The translator's attachments stay on the item: `add_items_full` saves them with it.
+                        Value::Object(item) => Some(item),
                         _ => None,
                     })
                     .collect();
@@ -178,6 +175,28 @@ impl AppState {
         }
     }
 
+    /// Like `add_by_identifier_with`, for a lookup that can return several items (a page that lists results).
+    #[doc(hidden)]
+    pub fn add_by_identifier_with_many(
+        &mut self,
+        text: &str,
+        mut resolve: impl FnMut(&str) -> Option<Vec<ItemData>> + Send + 'static,
+        attach_pdf: impl FnMut(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (identifiers, unknown) = parse_input(text);
+        self.start_identifier_lookup(
+            identifiers,
+            unknown,
+            move |id| match resolve(id.value()) {
+                Some(items) => Lookup::Found(items),
+                None => Lookup::NotFound,
+            },
+            attach_pdf,
+            cx,
+        );
+    }
+
     /// Runs the same save and attachment flow with local test doubles instead of network access.
     #[doc(hidden)]
     pub fn add_by_identifier_with(
@@ -234,6 +253,7 @@ impl AppState {
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut unsupported = Vec::new();
+            let mut run = AddItemsRun::default();
             let mut not_saved = Vec::new();
             let mut added = Vec::new();
             for (index, identifier) in identifiers.into_iter().enumerate() {
@@ -253,13 +273,23 @@ impl AppState {
                             Lookup::Found(items) => {
                                 let mut missing_title = false;
                                 let mut save_failed = false;
-                                for item in items {
+                                let items = st.screen_found_items(
+                                    items,
+                                    library_id,
+                                    collection.as_deref(),
+                                    &mut run,
+                                );
+                                for mut item in items {
+                                    let info = run.begin_item(&mut item);
                                     match st.save_identifier_item(
                                         item,
                                         library_id,
                                         collection.as_deref(),
                                     ) {
-                                        Ok(key) => added.push(key),
+                                        Ok(key) => {
+                                            run.item_saved(&key, info);
+                                            added.push(key);
+                                        }
                                         Err(SaveError::MissingTitle) => missing_title = true,
                                         Err(SaveError::Database) => save_failed = true,
                                     }
@@ -292,7 +322,10 @@ impl AppState {
                     st.reload_all_sync();
                     if st.auto_attach_pdfs {
                         for key in added {
-                            attach_pdf(st, key, cx);
+                            // A PDF the page itself offered is saved with the item; no need to search for one.
+                            if !run.offers_pdf(&key) {
+                                attach_pdf(st, key, cx);
+                            }
                         }
                     }
                 }
@@ -316,7 +349,11 @@ impl AppState {
                 } else {
                     ToastKind::Success
                 };
-                st.toast(title, (!details.is_empty()).then_some(details), kind, cx);
+                // Questions waiting for the user say what happens next; "No items added" would contradict them.
+                if !(count == 0 && details.is_empty() && run.has_prompts()) {
+                    st.toast(title, (!details.is_empty()).then_some(details), kind, cx);
+                }
+                st.finish_add_items(run, cx);
             });
         })
         .detach();

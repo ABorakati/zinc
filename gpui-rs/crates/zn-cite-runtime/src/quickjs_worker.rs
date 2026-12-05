@@ -856,9 +856,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const GOLDEN: &str = include_str!("../js/citeproc_golden.json");
-    const APA: &str = include_str!("../../../../core/test/cite/fixtures/apa.csl");
-    const VANCOUVER: &str = include_str!("../../../../core/test/cite/fixtures/vancouver.csl");
-    const LOCALE: &str = include_str!("../../../../core/test/cite/fixtures/locales-en-US.xml");
+    const APA: &str = include_str!("../tests/fixtures/apa.csl");
+    const VANCOUVER: &str = include_str!("../tests/fixtures/vancouver.csl");
+    const LOCALE: &str = include_str!("../tests/fixtures/locales-en-US.xml");
 
     fn citeproc_path() -> Option<PathBuf> {
         crate::styles::discover_citeproc_js()

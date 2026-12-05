@@ -2625,7 +2625,7 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    const SCHEMA_JSON: &str = include_str!("../../../../../src/schema-data/schema.json");
+    const SCHEMA_JSON: &str = include_str!("../../../zn-base/schema/schema.json");
 
     fn no_running() -> bool {
         false
@@ -3068,4 +3068,6 @@ mod tests {
         drop(other);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    include!("writer_parity_tests.rs");
 }

@@ -29,9 +29,13 @@ await rm(genSrc, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
 await mkdir(genSrc, { recursive: true });
 
-// jco lives in plugin-host's node_modules (one install for the repo); fall back to bunx.
-const localJco = resolve(here, "..", "..", "..", "plugin-host", "node_modules", ".bin", process.platform === "win32" ? "jco.exe" : "jco");
-const cmd = (await Bun.file(localJco).exists())
+// jco lives in tools/plugin-kit's node_modules (the repo's one plugin tooling install; a checkout that only has plugin-host's works
+// too); fall back to bunx.
+const jcoName = process.platform === "win32" ? "jco.exe" : "jco";
+const localJcos = ["tools/plugin-kit", "plugin-host"].map((d) => resolve(here, "..", "..", "..", d, "node_modules", ".bin", jcoName));
+let localJco: string | undefined;
+for (const c of localJcos) if (await Bun.file(c).exists()) { localJco = c; break; }
+const cmd = localJco
 	? [localJco, "types", wit, "--world-name", world, "-o", out, "--quiet"]
 	: ["bunx", "@bytecodealliance/jco", "types", wit, "--world-name", world, "-o", out, "--quiet"];
 const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });

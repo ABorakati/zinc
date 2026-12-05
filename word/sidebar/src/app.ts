@@ -11,8 +11,8 @@
 //   - document preferences: converting citations between inline / footnotes / endnotes when the style class or the note
 //     type changes, and "Automatically update citations" off (a new or edited citation is formatted on its own only).
 // Not implemented: storing citations as bookmarks (the fieldType pref is kept as is), journal abbreviations (the pref is kept).
-import type { ZoteroItemData } from "../../../core/src/api-types";
-import { parseQuery } from "../../../core/src/search";
+import type { ZoteroItemData } from "../../shared/src/api-types";
+import { parseQuery } from "../../shared/src/search";
 import {
 	AppFormatter,
 	type CiteEngineName,

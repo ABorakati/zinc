@@ -71,7 +71,7 @@ fn engine_label(engine: CiteRuntimeEngine) -> &'static str {
 }
 
 /// Item previewed when nothing is selected.
-fn sample_preview_item() -> Value {
+pub(super) fn sample_preview_item() -> Value {
     json!({
         "key": "PREVIEW1",
         "itemType": "journalArticle",
@@ -118,7 +118,7 @@ impl Stopwatch {
 }
 
 /// Format `item` with one engine for the preview, never panicking.
-fn preview_one_engine(
+pub(super) fn preview_one_engine(
     runtime: &CiteRuntime,
     engine: CiteRuntimeEngine,
     style: &str,
@@ -126,7 +126,12 @@ fn preview_one_engine(
 ) -> EnginePreviewOutput {
     let started = Stopwatch::start();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.format_items(engine, style, std::slice::from_ref(item), CiteOutputFormat::Text)
+        runtime.format_items(
+            engine,
+            style,
+            std::slice::from_ref(item),
+            CiteOutputFormat::Text,
+        )
     }));
     let elapsed_ms = started.elapsed_ms();
     let (citation, bibliography, error) = match outcome {
@@ -178,7 +183,10 @@ pub fn compute_cite_preview(
         CiteRuntimeEngine::Hayagriva => cmp.hayagriva.clone(),
         CiteRuntimeEngine::CiteprocRs => cmp.citeproc_rs.clone(),
     };
-    CitePreviewResult { active, comparison: Some(cmp) }
+    CitePreviewResult {
+        active,
+        comparison: Some(cmp),
+    }
 }
 
 /// Format `details` for the clipboard (plain text, plus HTML when `want_html`), falling back to a
@@ -195,9 +203,16 @@ pub(super) fn format_copy_payload(
     if details.is_empty() {
         return (String::new(), String::new());
     }
-    let items: Vec<Value> = details.iter().map(|d| Value::Object(d.data.clone())).collect();
+    let items: Vec<Value> = details
+        .iter()
+        .map(|d| Value::Object(d.data.clone()))
+        .collect();
     let pick = |f: zn_cite_runtime::FormattedCitation| {
-        if bibliography { f.bibliography } else { f.citation }
+        if bibliography {
+            f.bibliography
+        } else {
+            f.citation
+        }
     };
     if let Ok(txt) = runtime.format_items(engine, style, &items, CiteOutputFormat::Text) {
         let plain = pick(txt);
@@ -215,7 +230,10 @@ pub(super) fn format_copy_payload(
     for det in details {
         let s = format_quick_citation(det, bibliography);
         if want_html {
-            html_parts.push(format!("<div class=\"csl-entry\">{}</div>", html_escape(&s)));
+            html_parts.push(format!(
+                "<div class=\"csl-entry\">{}</div>",
+                html_escape(&s)
+            ));
         }
         plain_parts.push(s);
     }
@@ -231,7 +249,11 @@ impl AppState {
     pub fn wanted_cite_preview(&self) -> CitePreviewRequest {
         let item = self.selected_detail.as_ref().map(|d| {
             let key = d.data.get("key").and_then(Value::as_str).unwrap_or("");
-            let stamp = d.data.get("dateModified").and_then(Value::as_str).unwrap_or("");
+            let stamp = d
+                .data
+                .get("dateModified")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             format!("{key}@{stamp}")
         });
         CitePreviewRequest {
@@ -274,6 +296,8 @@ impl AppState {
             let _ = this.update(cx, |st, cx| st.apply_cite_preview(generation, result, cx));
         })
         .detach();
+        // A style being previewed from the list follows the engine and item too.
+        self.rerun_style_preview(cx);
         cx.notify();
     }
 
@@ -322,8 +346,12 @@ impl AppState {
             CitationCopy {
                 keys: vec![key.to_owned()],
                 bibliography,
-                toast_title: if bibliography { "Copied bibliography" } else { "Copied citation" }
-                    .to_owned(),
+                toast_title: if bibliography {
+                    "Copied bibliography"
+                } else {
+                    "Copied citation"
+                }
+                .to_owned(),
                 show_text: true,
                 start_drag: false,
             },
@@ -352,7 +380,9 @@ impl AppState {
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let (plain, html) = job.await;
-            let _ = this.update(cx, |st, cx| st.finish_citation_copy(request, plain, html, cx));
+            let _ = this.update(cx, |st, cx| {
+                st.finish_citation_copy(request, plain, html, cx)
+            });
         })
         .detach();
     }
@@ -391,17 +421,31 @@ mod tests {
     #[test]
     fn single_engine_preview_runs_only_the_chosen_engine() {
         let runtime = CiteRuntime::new();
-        let out = compute_cite_preview(&runtime, "apa", CiteRuntimeEngine::Hayagriva, false, &item());
-        assert!(out.comparison.is_none(), "compare off must not run the other engines");
+        let out = compute_cite_preview(
+            &runtime,
+            "apa",
+            CiteRuntimeEngine::Hayagriva,
+            false,
+            &item(),
+        );
+        assert!(
+            out.comparison.is_none(),
+            "compare off must not run the other engines"
+        );
         assert_eq!(out.active.engine, CiteRuntimeEngine::Hayagriva);
         assert!(out.active.error.is_none(), "{:?}", out.active.error);
-        assert!(out.active.citation.contains("Smith"), "{}", out.active.citation);
+        assert!(
+            out.active.citation.contains("Smith"),
+            "{}",
+            out.active.citation
+        );
     }
 
     #[test]
     fn compare_all_preview_runs_all_three_engines() {
         let runtime = CiteRuntime::new();
-        let out = compute_cite_preview(&runtime, "apa", CiteRuntimeEngine::Hayagriva, true, &item());
+        let out =
+            compute_cite_preview(&runtime, "apa", CiteRuntimeEngine::Hayagriva, true, &item());
         let cmp = out.comparison.expect("comparison");
         assert_eq!(out.active, cmp.hayagriva);
         assert_eq!(cmp.citeproc_rs.engine, CiteRuntimeEngine::CiteprocRs);
