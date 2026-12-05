@@ -260,8 +260,12 @@ fn print_uses_the_platform_dialog_and_skips_the_sample() {
         assert_eq!(cmd.program, "powershell");
         assert!(cmd.args.iter().any(|a| a.contains("-Verb Print")));
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        assert_eq!(cmd.program, "lp");
+        assert_eq!(cmd.program, "open");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        assert_eq!(cmd.program, "xdg-open");
     }
 }

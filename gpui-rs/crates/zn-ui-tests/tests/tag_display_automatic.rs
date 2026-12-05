@@ -73,6 +73,7 @@ fn names(s: &AppState) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn display_automatic_on_lists_every_tag() {
     run_headless_gpui_with_fixture(fixture("auto-tags-on"), |fixture, _cx| {
         let mut s = open(fixture);
@@ -84,6 +85,7 @@ fn display_automatic_on_lists_every_tag() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn display_automatic_off_hides_only_tags_that_are_automatic_everywhere() {
     run_headless_gpui_with_fixture(fixture("auto-tags-off"), |fixture, _cx| {
         let mut s = open(fixture);
@@ -99,6 +101,7 @@ fn display_automatic_off_hides_only_tags_that_are_automatic_everywhere() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn the_tags_menu_switch_flips_the_list_and_survives_reopening() {
     run_headless_gpui_with_fixture(fixture("auto-tags-persist"), |fixture, cx| {
         {

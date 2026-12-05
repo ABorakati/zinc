@@ -105,6 +105,7 @@ fn the_first_run_page_shows_only_when_no_library_is_configured() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn choosing_create_makes_and_opens_a_library() {
     let fixture = TempLibraryFixture::empty("first-run-create").expect("fixture");
     run_headless_gpui_with_fixture(fixture, |fixture, cx| {
@@ -154,6 +155,7 @@ fn choosing_create_makes_and_opens_a_library() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn choosing_open_opens_the_picked_library_and_refuses_zotero_s_own_database() {
     let fixture = TempLibraryFixture::empty("first-run-open").expect("fixture");
     let source = db_path(&fixture);

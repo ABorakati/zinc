@@ -1180,6 +1180,7 @@ fn zotero_folders_are_found_and_checked_in_plain_words() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
     let fixture = TempLibraryFixture::empty("zotero-local-app").expect("fixture");
     let z = ZoteroDir::new("app");
@@ -1328,6 +1329,7 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn the_demo_library_has_nothing_to_sync_into() {
     let fixture = TempLibraryFixture::empty("zotero-local-demo").expect("fixture");
     run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {

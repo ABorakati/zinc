@@ -33,6 +33,7 @@ fn system_theme_is_dark_only_when_the_computer_is_dark() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn system_theme_restyles_the_app_when_the_computer_switches() {
     run_headless_gpui_with_fixture(
         TempLibraryFixture::empty("settings-system-theme").unwrap(),
@@ -66,6 +67,7 @@ fn system_theme_restyles_the_app_when_the_computer_switches() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn reader_defaults_survive_a_restart() {
     run_headless_gpui_with_fixture(
         TempLibraryFixture::empty("settings-reader").unwrap(),
@@ -90,6 +92,7 @@ fn reader_defaults_survive_a_restart() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn import_and_link_settings_survive_a_restart() {
     run_headless_gpui_with_fixture(
         TempLibraryFixture::empty("settings-import").unwrap(),
@@ -111,6 +114,7 @@ fn import_and_link_settings_survive_a_restart() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn sidebar_and_menu_bar_choices_survive_a_restart() {
     run_headless_gpui_with_fixture(
         TempLibraryFixture::empty("settings-sidebar").unwrap(),
@@ -137,6 +141,7 @@ fn sidebar_and_menu_bar_choices_survive_a_restart() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
 fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour() {
     run_headless_gpui_with_fixture(
         TempLibraryFixture::empty("settings-legacy").unwrap(),
