@@ -98,6 +98,14 @@ function Stop-ZincGracefully {
     $appNames = @("zinc-gpui.exe", "zotero-next-gpui.exe", "zhw.exe")
     $running = @(Get-MatchingProcesses -Names $appNames -UnderDir $Dir)
     foreach ($p in $running) {
+        # Zinc run as an MCP server (started by an AI app) or a JS precompile step has no window, so the
+        # polite close below never reaches it. It holds no unsaved state (SQLite commits are atomic): stop it.
+        if ($p.CommandLine -and $p.CommandLine -match '\s--(mcp-stdio|precompile-js)(\s|$)') {
+            Write-Host "[zinc-installer] Stopping windowless $($p.Name) (PID $($p.ProcessId))..."
+            try { & taskkill.exe /F /PID $p.ProcessId 2>&1 | Out-Null } catch { }
+            continue
+        }
+        # The app window gets a close request, so it saves pending edits before it exits.
         Write-Host "[zinc-installer] Closing $($p.Name) (PID $($p.ProcessId))..."
         try { & taskkill.exe /PID $p.ProcessId 2>&1 | Out-Null } catch { }
     }

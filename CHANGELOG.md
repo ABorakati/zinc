@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **New Windows installer:** `Zinc-<version>-win-x64-setup.exe` is now built with cargo-packager, as an NSIS installer (still per user, no administrator rights, with the Word add-in and browser connector as options). Installing it over a copy from the earlier installer removes that copy and keeps your library, attachments and settings. For scripted installs use `/S`, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` and `/D=<folder>`; the earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work, so installed copies can update. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and **Apps & features** lists Zinc as `Zinc`.
 
 ### Fixed
+- **Installing over a running Zinc MCP server:** when an AI app such as Claude or Antigravity was using Zinc's MCP server, Setup said "Zinc is running and did not close" and stopped. Setup now stops those windowless copies itself, and still asks an open Zinc window to close so it saves your edits first.
 
 - **Notifications close on their own:** ordinary messages pop up and close without piling up in the notification tray. Only an available update stays until you act on it, and Find Full Text or full-text indexing stays while it runs; its result pops up when it finishes.
 - **Clicking a note under an item opens it:** in the card and table views, clicking a child note now opens it in the item pane, expanding and scrolling to the Notes section when it was collapsed or out of view.
