@@ -1,0 +1,104 @@
+--- a/packages/cli/src/rustcwrapper.rs
++++ b/packages/cli/src/rustcwrapper.rs
+@@ -59,8 +59,11 @@
+     // We skip our own executable name (`wrapper-name`) to get the args passed to us.
+     let captured_args = args().skip(1).collect::<Vec<_>>();
+ 
++    // Record the real arguments: on Windows cargo moves a long rustc command line (a large app's
++    // `-L dependency=` list easily passes the 32 767-character limit) into an `@argfile`, and a
++    // capture holding only `@path` has no `--crate-name`, so it would never be written.
+     let rustc_args = RustcArgs {
+-        args: captured_args.clone(),
++        args: expand_argfiles(captured_args.clone()),
+         envs: vars().collect::<_>(),
+     };
+ 
+@@ -168,3 +171,36 @@
+ 
+     false
+ }
++
++/// Replaces each `@path` argument with the arguments in that file (one per line, the format cargo
++/// and rustc use). Unreadable files are kept as they are.
++pub fn expand_argfiles(args: Vec<String>) -> Vec<String> {
++    let mut out = Vec::with_capacity(args.len());
++    for arg in args {
++        match arg.strip_prefix('@').map(std::fs::read_to_string) {
++            Some(Ok(contents)) => out.extend(
++                contents
++                    .lines()
++                    .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()),
++            ),
++            _ => out.push(arg),
++        }
++    }
++    out
++}
++
++/// The arguments to spawn rustc with: `args` itself, or a single `@argfile` holding them when the
++/// command line would pass the Windows limit of 32 767 characters.
++pub fn spawnable_rustc_args(args: &[String]) -> Vec<String> {
++    let length: usize = args.iter().map(|a| a.len() + 3).sum();
++    if !cfg!(windows) || length < 30_000 {
++        return args.to_vec();
++    }
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let path = std::env::temp_dir().join(format!("dx-rustc-{}-{n}.args", std::process::id()));
++    match std::fs::write(&path, args.join("\n")) {
++        Ok(()) => vec![format!("@{}", path.display())],
++        Err(_) => args.to_vec(),
++    }
++}
+--- a/packages/cli/src/build/request.rs
++++ b/packages/cli/src/build/request.rs
+@@ -1580,7 +1580,7 @@
+                 let mut cmd = Command::new("rustc");
+                 cmd.current_dir(self.workspace_dir());
+                 cmd.env_clear();
+-                cmd.args(rustc_args.args[1..].iter());
++                cmd.args(crate::rustcwrapper::spawnable_rustc_args(&rustc_args.args[1..]));
+                 cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+                 cmd.env_remove("RUSTC_WRAPPER");
+                 cmd.env_remove(DX_RUSTC_WRAPPER_ENV_VAR);
+--- a/packages/cli/src/build/link.rs
++++ b/packages/cli/src/build/link.rs
+@@ -146,7 +146,16 @@
+         // Replay the rustcs for all modified workspace crates. This is not the final tip binary.
+         // Note that the final tip might include itself as a lib (lib.rs + main.rs) which gets covered here.
+         ctx.profile_phase("Workspace hotpatch replay");
+-        let replayed_crates = self.workspace_hotpatch_replay_order(modified_crates)?;
++        // Only crates the app build compiled have a capture; other workspace members that depend
++        // on a changed crate (tests, benches, another target's crates) are not in this binary.
++        let replayed_crates: Vec<String> = self
++            .workspace_hotpatch_replay_order(modified_crates)?
++            .into_iter()
++            .filter(|name| {
++                self.workspace_hotpatch_replay_args(workspace_rustc_args, name)
++                    .is_some()
++            })
++            .collect();
+         tracing::debug!("replaying crates: {replayed_crates:?}");
+         for crate_name in &replayed_crates {
+             let rustc_args = self
+@@ -547,7 +556,7 @@
+             idx += 1;
+         }
+ 
+-        cmd.args(&replay_args);
++        cmd.args(crate::rustcwrapper::spawnable_rustc_args(&replay_args));
+ 
+         // Restore the captured environment, filtering out wrapper env vars and
+         // stale cargo jobserver vars to prevent recursive invocation and warnings.
+@@ -616,7 +625,10 @@
+         // Exclude the tip crate — it's compiled separately via cargo_build after replay.
+         // Modified crates are tracked by *package* name, which can differ from the bin
+         // target name (`tip_crate_name()`), e.g. package `browser` with `[[bin]] name = "blitz"`.
+-        let tip = self.tip_package_name();
++        // Skip only the binary crate itself: a package with both lib.rs and main.rs whose binary
++        // has its own name keeps its library in the chain, and that library must be rebuilt
++        // against the changed crates or the binary cannot load it.
++        let tip = self.tip_crate_name();
+         let crates: HashSet<&String> = modified_crates
+             .iter()
+             .filter(|name| **name != tip)

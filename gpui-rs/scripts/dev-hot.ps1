@@ -1,14 +1,17 @@
 <#
 .SYNOPSIS
-  Run the desktop app under `dx serve --hot-patch`: code changes patch into the running app.
+  Run the desktop app under `dx serve`: saving a Rust file rebuilds what changed and restarts it.
 
 .DESCRIPTION
-  Builds Zinc in debug, opens it, and watches the source. Saving a Rust file rebuilds only what
-  changed and patches it into the running app (usually a few seconds), without restarting it or
-  losing the window's state. View `render` functions and the long-lived callbacks (subscriptions,
-  observers, pollers) wrapped in `zn_ui_theme::hot_call` pick up the new code at once. Changes that
-  the patcher cannot apply (struct layouts, new fields, statics, `Cargo.toml`) need a full rebuild:
-  press `r` in this window.
+  Builds Zinc in debug, opens it, and watches the source. Saving a Rust file rebuilds only the
+  crates that changed and restarts the app (about 30-60 s for a UI crate). Press `r` in this
+  window for a full rebuild.
+
+  -HotPatch switches to live code patching (Dioxus `subsecond`): the change is compiled into a
+  patch and swapped into the running app instead of restarting it. On Windows this is not working
+  yet for Zinc: the patch builds in about 10 s, but applying it crashes the app (see
+  `docs/developer-guide/building.md`, "Live code patching"). It needs a dx with the Windows fixes
+  described there.
 
   Needs `dx` (Dioxus CLI) 0.7.10, the version that matches `subsecond` in gpui-rs/Cargo.toml:
   https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10 (dx-x86_64-pc-windows-msvc.zip) into
@@ -23,7 +26,8 @@
 #>
 param(
     [string]$Library,
-    [string]$Data
+    [string]$Data,
+    [switch]$HotPatch
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -37,13 +41,16 @@ if ($Data) {
     $env:ZN_CONFIG_DIR = Join-Path $Data "config"
     $env:ZN_DATA_DIR = Join-Path $Data "data"
 }
+$dxArgs = @("serve", "--windows", "-p", "zn-gpui-app", "--bin", "zinc-gpui", "--open", "false")
+if ($HotPatch) {
+    # dx records each crate's rustc command through its own rustc wrapper. A compiler cache set
+    # as the global `build.rustc-wrapper` (kache, sccache) answers from its cache first, so dx
+    # never sees that command ("Missing rustc capture"): turn it off for this build only.
+    $dxArgs += @("--hot-patch", '--cargo-args=--config=build.rustc-wrapper=''""''')
+}
 Push-Location $GpuiRsRoot
 try {
-    # dx records the app crate's rustc command through its own rustc wrapper. A compiler cache
-    # set as the global `build.rustc-wrapper` (kache, sccache) answers from its cache first, so dx
-    # never sees that command ("Missing rustc capture"): turn it off for this build only.
-    dx serve --hot-patch --windows -p zn-gpui-app --bin zinc-gpui --open false `
-        "--cargo-args=--config=build.rustc-wrapper=''"
+    dx @dxArgs
 } finally {
     Pop-Location
 }

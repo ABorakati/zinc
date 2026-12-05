@@ -45,6 +45,26 @@ For final CI release builds with full fat LTO and single CGU (`[profile.dist]`):
 cd gpui-rs && cargo build --profile dist -p zn-gpui-app --bin zinc-gpui
 ```
 
+### Rebuild and restart on save (dx)
+
+`gpui-rs/scripts/dev-hot.ps1` runs the desktop app under `dx serve` (the Dioxus CLI, version 0.7.10 to match `subsecond` in `gpui-rs/Cargo.toml`; Windows build `dx-x86_64-pc-windows-msvc.zip` from the [v0.7.10 release](https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10), into `~/.cargo/bin`). Saving a Rust file rebuilds only what changed and restarts the app: about 25 s for a change in a UI crate. Press `r` in its window for a full rebuild. `-Library` and `-Data` point it at a test copy of a library and its own settings folder:
+
+```powershell
+./gpui-rs/scripts/dev-hot.ps1 -Library C:\path\to\copy\library.sqlite -Data C:\path\to\ZincTry
+```
+
+The first start compiles the whole app in dx's own `desktop-dev` profile; later starts reuse it.
+
+#### Live code patching (experimental, not working on Windows yet)
+
+`-HotPatch` asks dx to compile each change into a patch and swap it into the running app (Dioxus `subsecond`). The app is wired for it: the `hot-reload` feature of `zn-gpui-app` (on by default, debug builds only) turns on GPUI's patch transport, GPUI calls every view's `render` through `subsecond::HotFn`, and long-lived callbacks (subscriptions, observers, pollers) run through `zn_ui_theme::hot_call`. On Windows, stock dx 0.7.10 cannot patch Zinc; `gpui-rs/scripts/dx-0.7.10-windows-hotpatch.patch` fixes the three dx problems found:
+
+- Cargo 1.100's per-unit build layout puts one `-L dependency=` per dependency on the rustc command line (about 68,000 characters for `zinc-gpui`), so cargo hands it to rustc in an `@argfile`; dx's rustc wrapper then finds no `--crate-name` and records nothing ("Missing rustc capture"). The patch expands argfiles when recording and writes one again when replaying.
+- dx replays every workspace crate that depends on a changed crate, including ones the app does not contain (`zn-ui-tests`); the patch skips crates the app build never compiled.
+- dx leaves the tip package out of the replay; when the binary has its own name (`zinc-gpui` in package `zn-gpui-app`), that drops the library half, which the binary then cannot load.
+
+With the patched dx, a change to a UI crate becomes a patch in about 10 s, but applying it still crashes the app on Windows: a stack overflow while `render` is wrapped by both `HotFn` and `hot_call`, an access violation without the inner wrapper. A global `build.rustc-wrapper` (kache, sccache) must be off for patching; the script turns it off for `-HotPatch` runs.
+
 ### Faster debug builds with Cranelift (opt-in, nightly)
 
 For faster edit-compile loops on the `gpui-rs` desktop workspace, use the opt-in Cranelift codegen backend via the helper script (requires a `nightly` toolchain; installs `rustc-codegen-cranelift-preview` automatically if missing). The script is PowerShell (`gpui-rs/scripts/dev-cranelift.ps1`); there is no shell version:
