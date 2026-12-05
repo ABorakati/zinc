@@ -906,6 +906,10 @@ pub struct PersistedPrefs {
     /// from the default. Entries not listed use their default.
     #[serde(default)]
     pub item_menu_switches: std::collections::BTreeMap<String, bool>,
+    /// Where the main window was and how big, restored at the next launch. Older preference
+    /// files have no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame: Option<crate::window_frame::SavedWindowFrame>,
 }
 
 impl Default for PersistedPrefs {
@@ -962,6 +966,7 @@ impl Default for PersistedPrefs {
             fulltext_settings: None,
             item_menu_order: Vec::new(),
             item_menu_switches: Default::default(),
+            window_frame: None,
         }
     }
 }

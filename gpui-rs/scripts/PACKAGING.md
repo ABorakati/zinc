@@ -93,7 +93,9 @@ macOS and Linux packages and their sidecar files are written to `gpui-rs/dist/pa
 | Connector host in use | A browser restarts `zotero-next-host.exe` within a second of ending it: it is moved aside as `.old-<timestamp>` and deleted on a later install. |
 | Test hooks | `/ZNTESTHIVE="file"` registers the Word add-in into a private registry hive; `/ZNAPPDATA="dir"` redirects the settings folder of the cleanup. |
 
-Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc-installer-helper.ps1) for closing programs, the connector and Word registrations, and the library-safe settings cleanup (it never deletes `*.sqlite*`, `*.db`, a `library.json` target folder or `storage\`).
+Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc-installer-helper.ps1) for closing programs, the connector and Word registrations, and the settings cleanup. The cleanup deletes only the known files (`ui-state.json`, `startup.json`, `pane-layout.json` and the `logs\` files `zinc.log`, `zinc.log.1` to `.3`, `last-crash.log`, `.running`), then removes `logs\` and the settings folder if they are empty, and only inside real folders (never through a junction). It never reads `library.json` and never deletes `*.sqlite*`, `*.db`, `storage\`, attachments, `library.json` or any unknown file or folder. The Word add-in is only unregistered on uninstall (its `-RemoveData` is never used). A component the installer does not offer (built with `-SkipWord` or `-SkipConnector`) is left alone on an update: an installed Word add-in or connector is neither removed nor stopped.
+
+[`test-windows-installer.ps1`](test-windows-installer.ps1) checks this end to end. Run it with PowerShell 7.4+ on Windows. It renders `installer.nsi` with fixture payloads (no Zinc build), compiles it with `makensis` (pass `-MakensisPath`, or let it use `makensis` on `PATH` or the NSIS that cargo-packager downloaded), and runs the installers in a scratch folder under `gpui-rs/dist/` with private registry keys, shortcut folders and settings folder.
 
 ---
 

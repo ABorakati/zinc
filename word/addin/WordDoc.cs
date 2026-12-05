@@ -994,14 +994,16 @@ namespace ZoteroNext.Word
             else
             {
                 sel = Sel;
-                range = sel.Range;
                 storyType = (int)sel.StoryType;
+                if (storyType != wdMainTextStory && storyType != wdFootnotesStory && storyType != wdEndnotesStory)
+                    throw new InvalidOperationException("Move the cursor to the document body, a footnote, or an endnote before inserting a citation or bibliography.");
+                range = sel.Range;
             }
             if ((bool)range.Information(wdInFieldResult) || (bool)range.Information(wdInFieldCode))
             {
                 // never nest: continue after the field the cursor is in
                 int afterPos = FieldEndAround(d, storyType, (int)range.Start);
-                // d.Range(pos, pos) is always in the main text: the position belongs to the cursor's own story (a note, a text frame...)
+                // d.Range(pos, pos) is always in the main text, even when the position belongs to a note.
                 if (afterPos >= 0) { range = range.Duplicate; range.SetRange(afterPos, afterPos); }
             }
             if (kind == "bibl")

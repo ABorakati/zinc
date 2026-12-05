@@ -8,6 +8,7 @@ pub mod locate;
 pub mod menu_layout;
 pub mod shortcuts;
 pub mod types;
+pub mod window_frame;
 
 pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
 pub use backend::add_items_full::{

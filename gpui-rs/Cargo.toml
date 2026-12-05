@@ -94,3 +94,8 @@ opt-level = 3
 inherits = "release"
 lto = true
 codegen-units = 1
+
+# GPUI 1.30.2 with Zinc's right-to-left fixes (see third_party/README.md).
+[patch.crates-io]
+gpui = { package = "gpui-unofficial", path = "third_party/gpui" }
+gpui-windows-gpui-unofficial = { path = "third_party/gpui_windows" }

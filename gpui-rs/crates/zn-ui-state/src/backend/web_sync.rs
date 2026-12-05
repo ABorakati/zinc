@@ -510,6 +510,15 @@ mod native {
                 count(summary.files_uploaded, "file", "files")
             ));
         }
+        if summary.files_failed > 0 {
+            parts.push(format!(
+                "{} could not be synced",
+                count(summary.files_failed, "attachment file", "attachment files")
+            ));
+        }
+        if !summary.attachment_errors.is_empty() {
+            parts.push("attachment syncing did not finish".to_owned());
+        }
         let mut text = if parts.is_empty() {
             "Your library is up to date".to_owned()
         } else {

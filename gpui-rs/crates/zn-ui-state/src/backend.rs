@@ -301,6 +301,9 @@ pub struct AppState {
     pub reader_open_reading_view: bool,
     /// Experimental pref: edit notes with the built-in rich editor instead of Markdown source.
     pub native_note_editor: bool,
+    /// The main window's last frame, as loaded from preferences and updated by the desktop app
+    /// while the window moves. Written back with the other preferences.
+    pub window_frame: Option<crate::window_frame::SavedWindowFrame>,
     /// Keyboard shortcuts in force (defaults plus the person's changes).
     pub shortcuts: ShortcutRegistry,
     /// Goes up whenever `shortcuts` changes, so the app knows to rebuild its key bindings.
@@ -799,6 +802,7 @@ impl AppState {
             reader_spread_mode: prefs.reader_spread_mode,
             reader_open_reading_view: prefs.reader_open_reading_view,
             native_note_editor: prefs.native_note_editor,
+            window_frame: prefs.window_frame,
             shortcuts: ShortcutRegistry::from_overrides(&prefs.shortcut_overrides),
             shortcuts_revision: 0,
             auto_attach_pdfs: prefs.auto_attach_pdfs,
@@ -1004,6 +1008,7 @@ impl AppState {
                 fulltext_settings: Some(self.fulltext_settings.clone()),
                 item_menu_order: self.item_menu.to_prefs().0,
                 item_menu_switches: self.item_menu.to_prefs().1,
+                window_frame: self.window_frame.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {

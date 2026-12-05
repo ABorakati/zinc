@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Zinc reopens where you left it:** the window comes back at the same position and size, on the same screen, and maximized or full screen if it was. If that screen is no longer connected, or the window would end up mostly off screen, it opens centred as before. On Linux with Wayland, only the size is restored, because Wayland decides where windows go.
 - **Elastic scrolling:** scrolling past the top or bottom of the item list (cards and table), the sidebar and its tags, the item pane and Settings stretches the content a little with growing resistance, then springs back when you stop. The scroll position and scrollbar do not move. Turn it off in Settings > Appearance > Elastic scrolling.
 - **Settings > Diagnostics & Maintenance: relink moved files, import from Zotero, save the log:** "Relink moved files" looks in a folder you choose for PDF and EPUB files that moved and reconnects the attachments that lost theirs (a name that matches more than one file is skipped, never guessed). "Import tag colours from Zotero" and "Import saved searches from Zotero" copy them from your Zotero library without changing it; colours and search names you already have are kept. "Save log as zip" saves a report of recent errors and the daily log files for a bug report, with passwords, keys and your user folder removed. Zinc now keeps one log file per day and deletes logs older than 14 days.
 - **Citation styles: remove an installed style, and styles in the library folder:** a style you installed has a bin button in Settings > Citations. Built-in styles, the style in use and a style that other installed styles depend on are refused, with the reason. Styles in the `styles` folder next to your library (where the browser connector and Word put them before) now show up too.
@@ -30,6 +31,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Unread dots follow the old rule and file:** an item shows the dot only when it was added after Zinc began keeping read marks or you marked it unread, so an existing library no longer starts with a dot on every row. `read-state.json` keeps the old format (`_installedAt`, `items`), the first Zinc format is still read, and Space, M and Mark as Read / Unread save at once.
 - **Tag rename and delete reach every item:** child notes and attachments, trashed items and libraries of more than 5,000 items are all included.
+- **The library you chose stays the library:** a library set with `ZN_DB`, `ZN_LIBRARY` or Settings is never swapped for another library found in the default folders. If that file is missing, Zinc shows the first-run page instead of opening a different library.
+- **Sync reports attachment problems:** when some attachment files could not be uploaded or downloaded, or an attachment step failed, the sync result says so instead of showing a plain success.
+- **Word: inserting from a header, footer, text box or comment:** the citation and bibliography commands now stop with a message to move the cursor to the document body, a footnote or an endnote, instead of writing into the wrong place.
+- **Uninstall removes only Zinc's own settings and logs:** "Also remove your Zinc settings and logs" deletes the known settings files and logs, never libraries, attachments or other files, and the Word add-in is only unregistered.
+- **Arabic and Hebrew are drawn in the right order on Windows again:** Arabic letters join and read from the right, Hebrew is no longer reversed, and a line takes its direction from its first letter. Colored, underlined, struck-through and highlighted Arabic or Hebrew text now keeps its own style on every platform.
 
 ## [0.3.1] - 2026-12-03
 

@@ -21,7 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Attach the desktop packages to this existing release (e.g. v0.1.0); empty: build artifacts only"
+        description: >-
+          Attach packages to this existing release (e.g. v0.1.0). The dispatch ref must point to the same commit.
+          Leave empty to build artifacts only.
         required: false
         default: ""
 
@@ -36,6 +38,7 @@ env:
   CARGO_TERM_COLOR: always
   ZN_UPDATE_URL: ${{ vars.ZN_UPDATE_URL }}
   ZN_UPDATE_PUBKEY: ${{ vars.ZN_UPDATE_PUBKEY }}
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   test:
@@ -145,6 +148,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - &verify-release-tag
+        name: Verify the release tag points to the workflow commit
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag_path=$(jq -nr --arg tag "$RELEASE_TAG" '$tag | split("/") | map(@uri) | join("/")')
+          target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag_path" --jq '.object | [.type, .sha] | @tsv')
+          while [[ "$target" == tag$'\t'* ]]; do
+            target=$(gh api "repos/$GH_REPO/git/tags/${target#*$'\t'}" --jq '.object | [.type, .sha] | @tsv')
+          done
+          if [[ "$target" != commit$'\t'"$GITHUB_SHA" ]]; then
+            echo "::error::The release tag does not point to this workflow's commit. Run the workflow from the tag or a ref at the same commit."
+            exit 1
+          fi
+
       - name: Install Linux desktop packaging libraries
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -219,10 +240,8 @@ jobs:
       - name: Package Windows installer & portable ZIP (cargo-packager, with Word add-in and connector)
         if: matrix.os == 'windows-latest'
         shell: pwsh
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
         run: |
-          if ($env:TAG) { $env:ZN_RELEASE = $env:TAG.TrimStart('v') }
+          if ($env:RELEASE_TAG) { $env:ZN_RELEASE = $env:RELEASE_TAG -creplace '^v', '' }
           & gpui-rs/scripts/package.ps1
           if (-not (Test-Path gpui-rs/dist/release/*-setup.exe)) { throw 'no installer was built' }
           if (-not (Test-Path gpui-rs/dist/release/*-win-x64.zip)) { throw 'no portable zip was built' }
@@ -230,10 +249,8 @@ jobs:
       - name: Package macOS DMG & updater app.zip
         if: matrix.os == 'macos-latest'
         shell: bash
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
         run: |
-          if [ -n "$TAG" ]; then export ZN_RELEASE="${TAG#v}"; fi
+          if [ -n "$RELEASE_TAG" ]; then export ZN_RELEASE="${RELEASE_TAG#v}"; fi
           bash gpui-rs/scripts/package-macos.sh
 
       - name: Download pinned appimagetool (Linux)
@@ -249,10 +266,8 @@ jobs:
       - name: Package Linux AppImage & tar.gz
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
         run: |
-          if [ -n "$TAG" ]; then export ZN_RELEASE="${TAG#v}"; fi
+          if [ -n "$RELEASE_TAG" ]; then export ZN_RELEASE="${RELEASE_TAG#v}"; fi
           bash gpui-rs/scripts/package-linux.sh
 
       - name: Upload release artifacts
@@ -334,10 +349,8 @@ jobs:
 
       - name: Package with cargo-packager
         shell: pwsh
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
         run: |
-          if ($env:TAG) { $env:ZN_RELEASE = $env:TAG.TrimStart('v') }
+          if ($env:RELEASE_TAG) { $env:ZN_RELEASE = $env:RELEASE_TAG -creplace '^v', '' }
           & gpui-rs/scripts/package.ps1
 
       - name: Upload cargo-packager artifacts (macOS and Linux)
@@ -355,17 +368,18 @@ jobs:
   # Attaches the packaged Windows/macOS/Linux installers & archives to the release. It does not check anything out and runs
   # nothing from the repository: it downloads the artifacts, signs provenance attestations, and uploads them.
   release:
-    needs: package
-    if: github.event_name == 'release' || inputs.release_tag != ''
+    needs: [test, wasm32, package]
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write # gh release upload
       id-token: write # build provenance attestations of the desktop packages
       attestations: write
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
     steps:
+      # The tag can move after packaging. Check it again before attesting or uploading the artifacts.
+      - *verify-release-tag
+
       - name: Download packaged desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -404,4 +418,4 @@ jobs:
             echo "::error::No packaged desktop release assets found to upload."
             exit 1
           fi
-          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release upload --clobber -- "$RELEASE_TAG" "${files[@]}"

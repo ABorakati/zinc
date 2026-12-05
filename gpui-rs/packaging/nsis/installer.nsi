@@ -18,10 +18,10 @@
 ;   - silent install: /S (or the Inno switches /VERYSILENT /SILENT /SUPPRESSMSGBOXES, which already installed copies of
 ;     Zinc still send), /COMPONENTS="app,word,connector", /TASKS="desktopicon", /DIR="folder" (or /D=folder, last),
 ;     /ZNRELAUNCH (start Zinc again afterwards); /NORESTART and /LOG= are accepted and ignored
-;   - uninstall keeps every library and attachment; it asks before removing settings and logs (default No);
-;     silent: uninstall.exe /S [/REMOVEDATA]
+;   - uninstall keeps every library and attachment; it asks before removing settings and logs (default No) and then
+;     deletes only the known settings and log files; silent: uninstall.exe /S [/REMOVEDATA]
 ;   - test hooks: /ZNTESTHIVE="file" (Word add-in into a private registry hive), /ZNAPPDATA="dir" (settings folder)
-; Closing programs, registering the Word add-in and the connector, and the library-safe settings cleanup run in
+; Closing programs, registering the Word add-in and the connector, and the settings cleanup (known files only) run in
 ; zinc-installer-helper.ps1 (Windows PowerShell 5.1), called through nsExec.
 
 !if "{{compression}}" == "off"
@@ -122,6 +122,7 @@ Var ZnRc
 Var ZnDir
 Var ZnWhat
 Var ZnCloseAction
+Var ZnCloseFlags
 Var ZnExtra
 Var ZnTestHive
 Var ZnOptFound
@@ -261,7 +262,7 @@ Function ${UN}ZnEnsureClosed
     Abort "Zinc is running. Close it and run $ZnWhat again."
   ${EndIf}
   zn_ec_close:
-  StrCpy $ZnArgs '-Action $ZnCloseAction -InstallDir "$ZnDir"$ZnExtra'
+  StrCpy $ZnArgs '-Action $ZnCloseAction -InstallDir "$ZnDir"$ZnExtra$ZnCloseFlags'
   Call ${UN}ZnRunHelper
   ${If} $ZnRc != "0"
     Abort "Zinc is running and did not close. Close it and run $ZnWhat again."
@@ -456,7 +457,7 @@ Section "Uninstall"
   ; Settings and logs go only when asked (default No). The library and the attachments always stay.
   StrCpy $ZnRemoveData "0"
   IfSilent zn_un_silent
-  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "Also remove your Zinc settings and logs?$\r$\n$\r$\nYour library and PDF attachments are never removed. Choose No to keep everything." IDNO zn_un_asked
+  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "Also remove your Zinc settings and logs?$\r$\n$\r$\nYour library and PDF attachments are never removed. Choose No to keep settings and logs." IDNO zn_un_asked
   StrCpy $ZnRemoveData "1"
   Goto zn_un_asked
   zn_un_silent:
@@ -689,12 +690,23 @@ Function ZnPrepare
     ${EndIf}
   ${EndIf}
 
-  ; Zinc and the connector host in the install folder
+  ; Zinc and, when the connector is selected, the connector host in the install folder. Stopping the host deletes or
+  ; renames its exe, so an update that leaves the connector alone does not do it. (Removing the connector stops the
+  ; host itself, in RemoveComponent below.)
+  StrCpy $ZnCloseFlags ""
+!ifdef ZN_WITH_CONNECTOR
+  ${If} ${SectionIsSelected} ${SecConn}
+    StrCpy $ZnCloseFlags " -StopConnector"
+  ${EndIf}
+!endif
   StrCpy $ZnDir $INSTDIR
   Call ZnEnsureClosed
+  StrCpy $ZnCloseFlags ""
 
-  ; Word cannot change its add-in while it runs: a window asks, a silent run leaves the add-in as it is
+  ; Word cannot change its add-in while it runs: a window asks, a silent run leaves the add-in as it is.
+  ; Ask only when this build offers the add-in and it is installed or selected.
   StrCpy $ZnWordSkipped "0"
+!ifdef ZN_WITH_WORD
   StrCpy $0 "0"
   ${If} ${SectionIsSelected} ${SecWord}
     StrCpy $0 "1"
@@ -715,8 +727,11 @@ Function ZnPrepare
       StrCpy $ZnWordSkipped "1"
     ${EndIf}
   ${EndIf}
+!endif
 
-  ; Components that were installed and are not selected now
+  ; Components that were installed and are deselected now. A component this build does not offer is not
+  ; deselected: it stays installed and registered as it is.
+!ifdef ZN_WITH_CONNECTOR
   ${IfNot} ${SectionIsSelected} ${SecConn}
     ${If} ${FileExists} "$INSTDIR\connector\uninstall.ps1"
       DetailPrint "Removing the browser connector..."
@@ -725,6 +740,8 @@ Function ZnPrepare
       Delete "$SMPROGRAMS\Zinc Connector - how to install.lnk"
     ${EndIf}
   ${EndIf}
+!endif
+!ifdef ZN_WITH_WORD
   ${IfNot} ${SectionIsSelected} ${SecWord}
     ${If} ${FileExists} "$INSTDIR\word\uninstall.ps1"
     ${AndIf} $ZnWordSkipped == "0"
@@ -733,6 +750,7 @@ Function ZnPrepare
       Call ZnRunHelper
     ${EndIf}
   ${EndIf}
+!endif
 FunctionEnd
 
 ; The finish page offers the connector how-to only when the connector was installed
