@@ -104,6 +104,8 @@ jobs:
 
   fuzz-rust:
     name: Fuzz Rust (gpui-rs)
+    env:
+      CARGO_INCREMENTAL: "0"
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -126,16 +128,12 @@ jobs:
             libfontconfig1-dev \
             libssl-dev
 
-      - name: Cache Cargo registry and gpui-rs target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache Rust fuzz dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gpui-rs/target
-          key: cargo-gpui-rs-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gpui-rs/Cargo.lock', 'gpui-rs/Cargo.toml', 'gpui-rs/crates/**/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
-          restore-keys: |
-            cargo-gpui-rs-fuzz-${{ runner.os }}-${{ runner.arch }}-
+          workspaces: gpui-rs
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Fuzz Rust suite
         env:

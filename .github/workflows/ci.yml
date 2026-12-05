@@ -26,6 +26,8 @@ defaults:
 jobs:
   core:
     name: core/native (${{ matrix.os }})
+    env:
+      CARGO_INCREMENTAL: "0"
     runs-on: ${{ matrix.os }}
     # A cold cache (no saved target) builds the whole core workspace on Windows, which takes over 20 minutes.
     timeout-minutes: 40
@@ -72,21 +74,30 @@ jobs:
           mkdir -p core/vendor/fulltext-wasm
           [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
 
-      - name: Cache cargo (core/native)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            core/native/target
-          key: cargo-core-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock', 'core/native/Cargo.toml', 'core/native/crates/**/Cargo.toml') }}
-          restore-keys: cargo-core-${{ runner.os }}-
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
 
-      - name: Rust workspace tests & wasm32 check
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo test --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
-          cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
+      - name: Cache core/native test and wasm32 check dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core/native
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: nextest@0.9.152
+          fallback: none
+
+      - name: Run core/native workspace tests
+        run: cargo nextest run --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
+
+      - name: Run core/native doctests
+        run: cargo test --manifest-path core/native/Cargo.toml --workspace --locked --doc --target-dir core/native/target
+
+      - name: Check core/native zn-core-wasm for wasm32-unknown-unknown
+        run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
 
   word:
     name: word (windows-latest)

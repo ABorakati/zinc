@@ -1,6 +1,6 @@
 # Testing
 
-Zinc's primary pure-Rust workspaces (`gpui-rs/` and `core/native/`) run under `cargo test`. The TypeScript core compatibility suite, Word sidebar/Office.js suites, and legacy `gpui-ui` frontend run under Bun's test runner (never Node). Typecheck TypeScript packages with `bun check`, not `tsc`.
+Zinc's CI runs the primary pure-Rust workspaces (`gpui-rs/` and `core/native/`) with cargo-nextest and runs doctests separately with `cargo test --doc`. The TypeScript core compatibility suite, Word sidebar/Office.js suites, and legacy `gpui-ui` frontend run under Bun's test runner (never Node). Typecheck TypeScript packages with `bun check`, not `tsc`.
 
 The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows/ci.yml`, and `.github/workflows/fuzz-nightly.yml`). For the Bun suites, set up first as described in [Building](building.md): `bun install --frozen-lockfile` in `core`, `word/sidebar` and `gpui-ui`, `cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch`, and the fulltext placeholder file.
 
@@ -214,13 +214,13 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 
 ## Continuous integration
 
-- **`gpui-rs.yml`** runs on pushes, pull requests, and releases: builds and tests the 15-crate pure-Rust GPUI workspace across `windows-latest`, `ubuntu-latest`, and `macos-15`, runs `cargo check -p zn-gpui-web --target wasm32-unknown-unknown`, and publishes attested desktop binaries on tags.
+- **`gpui-rs.yml`** runs on pushes, pull requests, and releases: runs `cargo nextest run --workspace --profile ci` and `cargo test --workspace --doc` across `windows-latest`, `ubuntu-latest`, and `macos-latest`. The CI test profile includes the slow citeproc-js checks. The workflow also checks `zn-gpui-web` and `zn-core-wasm` on `wasm32-unknown-unknown` and builds attested desktop release packages.
 - **`web.yml`** builds the pure-Rust `zn-gpui-web` WebAssembly app (`gpui-rs/scripts/build-wasm-app.sh`) and deploys the Astro documentation site and live web demo to GitHub Pages.
 - **`ci.yml`** runs on every push and pull request (Bun pinned to 1.4.5) for the parts of the release that are not the app itself:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 40 min timeout (a cold Windows build takes over 20) | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of its source, `gpui-rs/crates/zn-vendor/src/main.rs`); create the empty fulltext placeholder; `cargo test` the `core/native` workspace and `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`. The browser connector's native host is the Rust `zn-connector-host`, tested in that workspace; the earlier TypeScript host in `connector-host/` runs on the deprecated TypeScript core and is no longer tested in CI |
+| `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 40 min timeout (a cold Windows build takes over 20) | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of its source, `gpui-rs/crates/zn-vendor/src/main.rs`); create the empty fulltext placeholder; run `cargo nextest run --workspace` and `cargo test --workspace --doc` in `core/native`, then `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`. The browser connector's native host is the Rust `zn-connector-host`, tested in that workspace; the earlier TypeScript host in `connector-host/` runs on the deprecated TypeScript core and is no longer tested in CI |
 | `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
 | `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 

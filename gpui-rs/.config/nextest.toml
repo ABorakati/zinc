@@ -6,8 +6,8 @@
 #
 # The citeproc-js checks below run thousands of citations through the JavaScript engines
 # (QuickJS and V8): the two equivalence programs take about 8 minutes, and each listed library
-# test 20 s to 4.5 minutes. The default profile leaves them out. CI runs `cargo test`, so they
-# still run on every push. Run them locally after changing citation code:
+# test 20 s to 4.5 minutes. The default profile leaves them out. CI uses the full suite.
+# Run it locally after changing citation code:
 #
 #   NEXTEST_PROFILE=full cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-cite-runtime
 
@@ -43,3 +43,9 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 
 [profile.full]
 default-filter = "all()"
+
+[profile.ci]
+inherits = "full"
+fail-fast = false
+# Report slow tests and leave the hard deadline to the workflow's job timeout.
+slow-timeout = "60s"
