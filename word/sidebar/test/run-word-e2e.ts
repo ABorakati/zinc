@@ -6,7 +6,7 @@
 //
 // Before: build the harness (pwsh word/build.ps1 -Harness). Formatting needs a test Zinc (an empty in-memory library, never
 // the user's): ZN_CITE_API=<url>, or the runner starts zinc-cite-api itself from $CARGO_TARGET_DIR (or gpui-rs/target)
-// release/ (build it: cargo build --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features
+// debug/ or release/ (build it: cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features
 // zn-cite-runtime/v8 --bin zinc-cite-api).
 // Optional: ZN_TEST_DB=<a COPY of a library.sqlite> runs word-e2e and the MCP suite too (they skip without it).
 // The other suites make their own small library with zinc-test-library (cargo build --offline --manifest-path
@@ -53,7 +53,10 @@ let zinc: Bun.Subprocess | null = null;
 let citeApi = process.env.ZN_CITE_API ?? "";
 if (!citeApi) {
 	const targets = [process.env.CARGO_TARGET_DIR, join(ROOT, "gpui-rs", "target")].filter((d): d is string => !!d);
-	const exe = targets.map((d) => join(d, "release", "zinc-cite-api.exe")).find((p) => existsSync(p));
+	// Debug first: this machine builds only debug locally (AGENTS.md); a release build is used if that is all there is.
+	const exe = targets
+		.flatMap((d) => ["debug", "release"].map((p) => join(d, p, "zinc-cite-api.exe")))
+		.find((p) => existsSync(p));
 	if (!exe) {
 		console.error("Set ZN_CITE_API, or build zinc-cite-api (see the header of this file).");
 		process.exit(2);
@@ -79,17 +82,20 @@ if (!citeApi) {
 
 // ---------------------------------------------------------------- the suites
 
-type Suite = { name: string; file: string; env?: Record<string, string> };
+type Suite = { name: string; file: string; env?: Record<string, string>; needsDb?: boolean };
 type SuiteResult = Suite & { code: number; pass: number; fail: number; skip: number; secs: number; log: string };
 const engines = (process.env.ZN_WORD_ENGINES ?? "citeproc-rs").split(",").map((e) => e.trim()).filter(Boolean);
-const suites: Suite[] = [
-	{ name: "core flow", file: "test/word-e2e.test.ts" },
+const allSuites: Suite[] = [
+	{ name: "core flow", file: "test/word-e2e.test.ts", needsDb: true },
 	{ name: "Track Changes and notes", file: "test/word-track.test.ts" },
 	{ name: "tracked edits, ibid, tables", file: "test/word-e2e-coverage.test.ts" },
-	{ name: "MCP agent", file: "test/mcp-e2e.test.ts" },
+	{ name: "MCP agent", file: "test/mcp-e2e.test.ts", needsDb: true },
 	...engines.map((e) => ({ name: `same as Zotero (${e})`, file: "test/word-e2e-identical.test.ts", env: { ZN_CITE_ENGINE: e } })),
 ];
-if (!process.env.ZN_TEST_DB) console.warn("ZN_TEST_DB is not set: the core flow and MCP suites will skip (they need a copy of a library).");
+// The suites that need a copy of a library are left out (not run, not failed) when there is none.
+const skipped = process.env.ZN_TEST_DB ? [] : allSuites.filter((s) => s.needsDb);
+const suites = allSuites.filter((s) => !skipped.includes(s));
+if (skipped.length) console.warn(`ZN_TEST_DB is not set: skipping ${skipped.map((s) => s.name).join(" and ")} (they need a copy of a library).`);
 
 const logDir = process.env.ZN_WORD_LOG_DIR || mkdtempSync(join(tmpdir(), "zn-word-e2e-"));
 mkdirSync(logDir, { recursive: true });
@@ -161,6 +167,9 @@ for (const r of results) {
 		for (const l of lines.slice(0, 6)) console.log("    " + l);
 	}
 }
+for (const s of skipped) console.log(`${pad(s.name, 32)}skipped   (set ZN_TEST_DB to a copy of a library)`);
 console.log(`\nAll suites: ${total.toFixed(0)} s. Logs: ${logDir}`);
+// A closed Word can take a few seconds to exit: wait for it before calling it left over.
+for (let i = 0; i < 15 && wordRunning(); i++) Bun.sleepSync(1000);
 if (wordRunning() && process.env.ZN_HARNESS_ALLOW_OTHER_WORD !== "1") console.warn("A WINWORD.EXE is still running after the tests.");
 process.exit(results.every((r) => r.code === 0) ? 0 : 1);
