@@ -218,6 +218,7 @@ pub fn render_header(
                             .flex()
                             .h(px(24.))
                             .items_center()
+                            .gap(px(4.))
                             .rounded(px(5.))
                             .bg(theme.primary)
                             .px(px(10.))
@@ -229,6 +230,7 @@ pub fn render_header(
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.commit_field_edit(cx);
                             }))
+                            .child(icon("save", 11., theme.primary_foreground))
                             .child(
                                 div()
                                     .text_size(px(11.5 * theme.scale))

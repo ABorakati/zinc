@@ -17,8 +17,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, format_number, icon,
-    item_type_icon, item_type_label, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
+    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, format_number,
+    glow_layer_rounded, icon, item_type_icon, item_type_label, mix_hsla, parse_hex_color, stretch_layer,
+    with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -254,9 +255,8 @@ impl Render for DragColumnGhostView {
             .items_center()
             .gap(px(6.))
             .rounded_full()
-            .border_1()
-            .border_color(with_alpha(theme.primary, 0.45))
-            .bg(mix_hsla(theme.primary, 0.08, theme.card))
+            .border_1().border_color(with_alpha(theme.foreground, 0.45))
+            .bg(mix_hsla(theme.foreground, 0.08, theme.card))
             .px(px(12.))
             .py(px(5.))
             .shadow(theme.raised_shadow())
@@ -1499,7 +1499,7 @@ fn render_table_header(
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> impl IntoElement + use<> {
-    let hover_bg = with_alpha(theme.accent, 0.60);
+    let hover_bg = theme.glass.row_hover;
     let drop_border = theme.primary;
     let drop_bg = with_alpha(theme.primary, 0.10);
     let resize_hover = with_alpha(theme.primary, 0.45);
@@ -1677,7 +1677,7 @@ fn render_table_header(
         .flex_none()
         .h(px(HEADER_H))
         .w_full()
-        .bg(theme.background)
+        .bg(theme.glass.bar)
         .border_b_1()
         .border_color(theme.border)
         .overflow_hidden()
@@ -1892,8 +1892,8 @@ fn render_table_row(
     let primary_att = item.primary_attachment.clone();
     let webpage_opt = webpage_of(item);
 
-    let hover_bg = with_alpha(theme.accent, 0.50);
-    let selected_bg = mix_hsla(theme.primary, 0.10, theme.card);
+    let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
     let twisty_hover = with_alpha(theme.foreground, 0.10);
 
     let state_click = state.clone();
@@ -1968,7 +1968,8 @@ fn render_table_row(
                     st.open_popup_menu(ev.position, 236., menu, cx);
                 });
             },
-        );
+        )
+        .child(glow_layer_rounded(theme, 0.));
 
     let item_lang = field_str(item, "language");
     let item_lang_opt = item_lang.as_deref();
@@ -2279,7 +2280,7 @@ fn render_table_child_row(
 ) -> impl IntoElement + use<> {
     let (ic_name, ic_color) = child_look(child, theme);
     let label = child_label(child);
-    let hover_bg = with_alpha(theme.accent, 0.50);
+    let hover_bg = theme.glass.row_hover;
 
     let state_c = state.clone();
     let child_key = child.key.clone();
@@ -2290,6 +2291,7 @@ fn render_table_child_row(
 
     div()
         .id(("table-child-row", row_idx))
+        .debug_selector(|| "table-child-row".into())
         .flex()
         .flex_none()
         .h(px(ROW_H))
@@ -2309,6 +2311,9 @@ fn render_table_child_row(
                 st.select_item(p_key.clone(), parent_index, false, false, cx);
                 if ev.click_count() >= 2 && child_type == "attachment" {
                     st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
+                } else if child_type == "note" {
+                    st.editing_note_key = Some(child_key.clone());
+                    cx.notify();
                 }
             });
         })

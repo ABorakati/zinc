@@ -1234,7 +1234,7 @@ pub fn render(
             button(
                 "dialog-ss-save-new",
                 "Save as New",
-                None,
+                Some("save"),
                 ButtonVariant::Outline,
                 30.,
                 theme,
@@ -1261,7 +1261,7 @@ pub fn render(
         button(
             "dialog-ss-create",
             if is_edit { "Save Changes" } else { "Save Search" },
-            Some("search"),
+            Some("save"),
             ButtonVariant::Primary,
             30.,
             theme,

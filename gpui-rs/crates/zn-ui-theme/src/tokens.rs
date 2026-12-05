@@ -1,6 +1,8 @@
 use gpui::{point, px, rgb, rgba, BoxShadow, FontWeight, Global, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
 
+use crate::glass::GlassTokens;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -157,6 +159,8 @@ pub struct ThemeTokens {
 
     pub font_sans: SharedString,
     pub font_title: SharedString,
+    /// Font of the item titles in the card list.
+    pub font_card_title: SharedString,
     pub font_mono: SharedString,
 
     pub canvas: Hsla,
@@ -194,6 +198,9 @@ pub struct ThemeTokens {
     pub error_foreground: Hsla,
     pub orange: Hsla,
     pub amber: Hsla,
+
+    /// Colours and numbers of the glass look (translucent list, pointer glow, pressed buttons).
+    pub glass: GlassTokens,
 }
 
 impl Global for ThemeTokens {}
@@ -248,6 +255,7 @@ impl ThemeTokens {
                 scale,
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
+                font_card_title: SharedString::from("Manrope"),
                 #[cfg(target_arch = "wasm32")]
                 font_mono: SharedString::from("Inter"),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -287,6 +295,7 @@ impl ThemeTokens {
                 error_foreground: rgb(0xB32A24).into(),
                 orange: rgb(0xD9622B).into(),
                 amber: rgb(0xF59E0B).into(),
+                glass: GlassTokens::build(false),
             }
         } else {
             Self {
@@ -299,6 +308,7 @@ impl ThemeTokens {
                 scale,
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
+                font_card_title: SharedString::from("Manrope"),
                 #[cfg(target_arch = "wasm32")]
                 font_mono: SharedString::from("Inter"),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -338,6 +348,7 @@ impl ThemeTokens {
                 error_foreground: rgb(0xF0877E).into(),
                 orange: rgb(0xD9622B).into(),
                 amber: rgb(0xF59E0B).into(),
+                glass: GlassTokens::build(true),
             }
         };
 
@@ -438,8 +449,15 @@ impl ThemeTokens {
         shadows
     }
 
-    /// Sidebar selected treeitem shadow matching `pill-shadow` in `theme.ts`.
+    /// Sidebar selected treeitem shadow: `pill-shadow` in `theme.ts` plus the steady soft glow
+    /// ring of the glass look.
     pub fn pill_shadow(&self) -> Vec<BoxShadow> {
+        let mut shadows = self.pill_drop_shadow();
+        shadows.extend(self.glass.ring_shadows());
+        shadows
+    }
+
+    fn pill_drop_shadow(&self) -> Vec<BoxShadow> {
         if self.dark {
             vec![
                 BoxShadow {
@@ -668,6 +686,23 @@ pub fn font_weight_semibold() -> FontWeight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_tokens_ignore_the_scheme_accent_and_card_titles_use_manrope() {
+        let paper = ThemeTokens::build(ThemeMode::Dark, ColorSchemeId::Paper, "#2f6fdc", FontChoice::Inter, 13.0);
+        assert_eq!(paper.font_card_title.as_ref(), "Manrope");
+        let custom = ThemeTokens::build(ThemeMode::Dark, ColorSchemeId::Custom, "#c0392b", FontChoice::Inter, 13.0);
+        assert_eq!(custom.glass, paper.glass, "the glass look must not take the accent colour");
+        let custom = ThemeTokens::build(ThemeMode::Light, ColorSchemeId::Custom, "#c0392b", FontChoice::Inter, 13.0);
+        assert!(paper.glass.panel.l < custom.glass.panel.l, "dark panel is darker than light");
+    }
+
+    #[test]
+    fn selected_sidebar_row_has_a_steady_glow_ring() {
+        let t = ThemeTokens::build(ThemeMode::Dark, ColorSchemeId::Paper, "#2f6fdc", FontChoice::Inter, 13.0);
+        let ring = t.pill_shadow();
+        assert!(ring.iter().any(|s| s.blur_radius == px(14.) && s.color.a > 0.0 && s.offset.y == px(0.)));
+    }
 
     #[test]
     fn system_font_uses_platform_native_ui_font() {

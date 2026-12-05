@@ -21,10 +21,10 @@ pub fn render_fulltext_view(
     let query = st.filter_query.trim().to_owned();
     let has_query = !query.is_empty();
 
-    // Warm Quiet Paper highlight tint blending yellow/amber with primary_soft
-    let match_bg = mix_hsla(theme.amber, 0.34, theme.primary_soft);
-    let hover_bg = with_alpha(theme.accent, 0.45);
-    let selected_bg = mix_hsla(theme.primary, 0.08, theme.card);
+    // Warm Quiet Paper highlight tint blending yellow/amber with the card surface
+    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
+    let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
     let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
     let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
     let open_pdf_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
@@ -297,8 +297,7 @@ pub fn render_fulltext_view(
                 .when(selected, |d| {
                     d.bg(selected_bg)
                         .border_1()
-                        .border_color(with_alpha(theme.primary, 0.30))
-                        .shadow(theme.selected_card_shadow())
+                        .border_color(theme.glass.row_selected_ring)
                 })
                 .when(!selected, |d| {
                     d.border_b_1()

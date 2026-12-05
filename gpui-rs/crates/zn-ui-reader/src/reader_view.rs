@@ -4375,6 +4375,8 @@ impl ReaderView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_foreground)
+                            .gap(px(4.))
+                            .child(icon("save", 11., theme.primary_foreground))
                             .child("Save"),
                     ),
             );

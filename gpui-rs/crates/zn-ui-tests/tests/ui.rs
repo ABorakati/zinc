@@ -33,6 +33,7 @@ mod item_section_panels;
 mod list_scrollbar;
 mod menus_extra;
 mod native_notes;
+mod note_child_open;
 mod notifications;
 mod plugin_host_ui;
 mod open_snapshot;

@@ -4,8 +4,8 @@ use gpui::{
 };
 use zn_ui_state::{ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, SortLevel, ViewMode};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, spinner, v_divider,
-    with_alpha,
+    ThemeTokens, WhenExt, ZnTextInput, format_number, icon, mix_hsla, pressable, spinner,
+    v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -43,7 +43,6 @@ pub fn render_toolbar(
         .gap(px(4.))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_wash))
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
             let items = quick_search_mode_menu(qmode);
             state_qm.update(cx, |st, cx| {
@@ -59,6 +58,7 @@ pub fn render_toolbar(
                 .child(qmode.label()),
         )
         .child(icon("chevron-down", 13., theme.muted_foreground));
+    let qmode_btn = pressable(qmode_btn, theme, hover_wash, false);
 
     // SearchBox
     let mut search_box = div()
@@ -102,7 +102,7 @@ pub fn render_toolbar(
     if has_query {
         let state_clr = state.clone();
         let input_clr = search_input.clone();
-        search_box = search_box.child(
+        search_box = search_box.child(pressable(
             div()
                 .id("toolbar-search-clear")
                 .flex()
@@ -113,7 +113,6 @@ pub fn render_toolbar(
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     input_clr.update(cx, |inp, cx| inp.set_text("", cx));
                     state_clr.update(cx, |st, cx| {
@@ -123,7 +122,10 @@ pub fn render_toolbar(
                     });
                 })
                 .child(icon("x", 13., theme.muted_foreground)),
-        );
+            theme,
+            hover_wash,
+            false,
+        ));
     }
 
     // ViewToggle (List / Classic)
@@ -164,7 +166,6 @@ pub fn render_toolbar(
         .justify_center()
         .rounded(px(8.))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_wash))
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
             state_tools.update(cx, |st, cx| {
                 let items = tools_menu(st);
@@ -172,6 +173,7 @@ pub fn render_toolbar(
             });
         })
         .child(icon("wrench", 16., theme.muted_foreground));
+    let tools_btn = pressable(tools_btn, theme, hover_wash, false);
 
     // Primary Add button
     let state_add = state.clone();
@@ -187,7 +189,6 @@ pub fn render_toolbar(
         .px(px(14.))
         .shadow(theme.primary_shadow())
         .cursor_pointer()
-        .hover(move |s| s.bg(primary_hover))
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
             let items = add_menu();
             state_add.update(cx, |st, cx| {
@@ -203,6 +204,7 @@ pub fn render_toolbar(
                 .whitespace_nowrap()
                 .child("Add"),
         );
+    let add_btn = pressable(add_btn, theme, primary_hover, false);
 
     div()
         .flex()
@@ -236,7 +238,13 @@ fn view_pill(
         theme.muted_foreground
     };
     let state_c = state.clone();
+    let hover_bg = if active {
+        theme.background
+    } else {
+        with_alpha(theme.foreground, 0.05)
+    };
 
+    pressable(
     div()
         .id(id)
         .flex()
@@ -265,7 +273,11 @@ fn view_pill(
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(label),
-        )
+        ),
+        theme,
+        hover_bg,
+        false,
+    )
 }
 
 pub fn render_sort_bar(
@@ -332,6 +344,16 @@ pub fn render_sort_bar(
                 0.70,
             ),
         ));
+    let group_chip = pressable(
+        group_chip,
+        theme,
+        if group_none {
+            theme.accent
+        } else {
+            with_alpha(theme.primary, 0.16)
+        },
+        true,
+    );
 
     // LevelChips
     let mut bar = div()
@@ -489,7 +511,7 @@ pub fn render_sort_bar(
     if sort_levels.len() < 4 {
         let state_add_lv = state.clone();
         let levels_for_menu = sort_levels.clone();
-        bar = bar.child(
+        bar = bar.child(pressable(
             div()
                 .id("sortbar-add-level")
                 .flex()
@@ -503,7 +525,6 @@ pub fn render_sort_bar(
                 .border_color(theme.border)
                 .px(px(8.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_accent))
                 .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     let items = add_sort_level_menu(&levels_for_menu);
                     state_add_lv.update(cx, |st, cx| {
@@ -518,7 +539,10 @@ pub fn render_sort_bar(
                         .whitespace_nowrap()
                         .child("Add level"),
                 ),
-        );
+            theme,
+            hover_accent,
+            false,
+        ));
     }
 
     // Spacer
@@ -548,7 +572,7 @@ pub fn render_sort_bar(
     // Customise ghost button (Cards view)
     if is_cards {
         let state_cust = state.clone();
-        bar = bar.child(
+        bar = bar.child(pressable(
             div()
                 .id("sortbar-customise-btn")
                 .flex()
@@ -559,7 +583,6 @@ pub fn render_sort_bar(
                 .rounded(px(6.))
                 .px(px(8.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_cust.update(cx, |st, cx| {
                         st.open_dialog = Some(ActiveDialog::CustomizeCards);
@@ -574,7 +597,10 @@ pub fn render_sort_bar(
                         .whitespace_nowrap()
                         .child("Customise"),
                 ),
-        );
+            theme,
+            hover_wash,
+            false,
+        ));
     }
 
     bar
@@ -619,9 +645,8 @@ pub fn render_duplicates_banner(
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .border_b_1()
-        .border_color(with_alpha(theme.primary, 0.22))
-        .bg(mix_hsla(theme.primary, 0.06, theme.card))
+        .border_b_1().border_color(with_alpha(theme.foreground, 0.22))
+        .bg(mix_hsla(theme.foreground, 0.06, theme.card))
         .px(px(20.))
         .py(px(10.))
         .child(
@@ -666,7 +691,7 @@ pub fn render_duplicates_banner(
                         ),
                 ),
         )
-        .child(
+        .child(pressable(
             div()
                 .id("duplicates-merge-btn")
                 .flex()
@@ -679,7 +704,6 @@ pub fn render_duplicates_banner(
                 .px(px(12.))
                 .shadow(theme.primary_shadow())
                 .cursor_pointer()
-                .hover(move |s| s.bg(primary_hover))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_merge.update(cx, |st, cx| {
                         st.run_menu_action(MenuAction::OpenDuplicateMerge, cx);
@@ -694,7 +718,10 @@ pub fn render_duplicates_banner(
                         .whitespace_nowrap()
                         .child("Merge duplicates…"),
                 ),
-        );
+            theme,
+            primary_hover,
+            false,
+        ));
 
     Some(banner.into_any_element())
 }

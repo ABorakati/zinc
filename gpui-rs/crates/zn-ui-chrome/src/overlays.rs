@@ -16,9 +16,9 @@ use zn_ui_state::{
     palette_hex,
 };
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
-    collection_folder_color, divider, hot_call, icon, item_type_icon, mix_hsla, parse_hex_color,
-    toggle_switch, with_alpha,
+    ButtonVariant, PRESS_OFFSET, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
+    collection_folder_color, divider, glow_layer_rounded, hot_call, icon, item_type_icon, mix_hsla,
+    parse_hex_color, toggle_switch, with_alpha,
 };
 
 use crate::RemoveTagColorTarget;
@@ -1214,7 +1214,7 @@ impl OverlayHostView {
         let can_up = place.scrolls && scroll_y < -1.0;
         let can_down = place.scrolls && -scroll_y < max_scroll - 1.0;
 
-        let accent = theme.accent;
+        let accent = theme.glass.menu_row_hover;
         let destructive = theme.destructive;
         let has_lead = menu.items.iter().any(|it| match it {
             PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
@@ -1299,6 +1299,9 @@ impl OverlayHostView {
                     } else {
                         accent
                     };
+                    let pressed_bg = theme.glass.pressed_fill(hover_bg);
+                    let row_glow = theme.glass.row_glow_shadows();
+                    let pressed_shadows = theme.glass.pressed_shadows();
                     let highlighted = menu.highlight == Some(idx);
 
                     let mut row = div()
@@ -1311,8 +1314,15 @@ impl OverlayHostView {
                         .rounded(px(5.))
                         .px(px(8.))
                         .h(px(zn_ui_state::item_height(item)))
-                        .when(!*disabled, |d| {
-                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        .when(!*disabled, move |d| {
+                            d.cursor_pointer()
+                                .relative()
+                                .hover(move |s| s.bg(hover_bg).shadow(row_glow))
+                                .active(move |s| {
+                                    s.bg(pressed_bg)
+                                        .shadow(pressed_shadows)
+                                        .top(px(PRESS_OFFSET))
+                                })
                         })
                         .when(highlighted, move |d| d.bg(hover_bg))
                         .when(*disabled, |d| d.opacity(0.45));
@@ -1326,6 +1336,7 @@ impl OverlayHostView {
                             cx.stop_propagation();
                             this.execute_menu_item(lbl.clone(), act.clone(), cx);
                         }));
+                        row = row.child(glow_layer_rounded(theme, 5.));
                     }
 
                     if has_lead {
@@ -1400,10 +1411,10 @@ impl OverlayHostView {
             .top(px(place.top))
             .w(px(place.width))
             .max_h(px(place.height))
-            .rounded(px(8.))
+            .rounded(px(10.))
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .border_color(theme.glass.menu_border)
+            .bg(theme.glass.menu)
             .shadow(theme.raised_shadow())
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1444,8 +1455,8 @@ impl OverlayHostView {
         // way, a click jumps a page.
         let edge = |dir: i8, cx: &mut Context<Self>| {
             let up = dir < 0;
-            let solid = theme.popover;
-            let clear = with_alpha(theme.popover, 0.0);
+            let solid = theme.glass.menu;
+            let clear = with_alpha(theme.glass.menu, 0.0);
             // Opaque at the edge, clear towards the entries.
             let fade = gpui::linear_gradient(
                 if up { 180. } else { 0. },
@@ -3375,7 +3386,7 @@ impl OverlayHostView {
                 button(
                     "dialog-ss-save-new",
                     "Save as New",
-                    None,
+                    Some("save"),
                     ButtonVariant::Outline,
                     30.,
                     theme,
@@ -3405,7 +3416,7 @@ impl OverlayHostView {
                 } else {
                     "Create Saved Search"
                 },
-                Some("search"),
+                Some(if is_edit { "save" } else { "search" }),
                 ButtonVariant::Primary,
                 30.,
                 theme,

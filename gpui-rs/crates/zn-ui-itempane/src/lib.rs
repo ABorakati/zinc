@@ -388,9 +388,11 @@ impl ItemPaneView {
             }
         }
 
-        // If `create_child_note` set `editing_note_key`, automatically open that note in Split mode.
-        // Only the view that shows the Notes section opens it.
-        let shows_notes = self.only_section.is_none_or(|s| s == ItemSection::Notes);
+        // Open the requested note in the view that actually contains the Notes section.
+        let shows_notes = match self.only_section {
+            Some(section) => section == ItemSection::Notes,
+            None => !state.read(cx).detached_sections.contains(&ItemSection::Notes),
+        };
         if let Some(nk) = editing_note.filter(|_| shows_notes) {
             if self.open_note_key.as_deref() != Some(nk.as_str()) {
                 let html = self.load_note_html(&nk, cx);
@@ -398,6 +400,14 @@ impl ItemPaneView {
                 self.open_note_key = Some(nk.clone());
                 self.note_view_mode = NoteViewMode::Split;
                 self.sync_note_input_text(&nk, &src, cx);
+                if self.only_section.is_none() {
+                    self.jump_to_section(ItemSection::Notes.id(), cx);
+                } else {
+                    self.state.update(cx, |s, cx| {
+                        s.collapsed_itempane_sections.remove(ItemSection::Notes.id());
+                        cx.notify();
+                    });
+                }
             }
         }
 

@@ -4616,7 +4616,7 @@ impl SettingsView {
                 let ctrl = button(
                     "settings-advanced-save-log-zip",
                     "Save Log as Zip…",
-                    Some("archive"),
+                    Some("save"),
                     ButtonVariant::Outline,
                     28.,
                     theme,

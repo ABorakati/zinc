@@ -103,7 +103,7 @@ impl FullTextSection {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().child(input.clone()))
                     .child(
-                        button(id, "Save", None, ButtonVariant::Outline, 28., theme).on_click(
+                        button(id, "Save", Some("save"), ButtonVariant::Outline, 28., theme).on_click(
                             move |_, _, cx| state.update(cx, |s, cx| field.save(s, &draft, cx)),
                         ),
                     )

@@ -22,7 +22,7 @@ use gpui::{
 use zn_ui_state::{
     AppState, CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, ToastKind, ViewMode,
 };
-use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
+use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 
 use crate::cards::{CardListRow, render_cards_view};
 
@@ -751,7 +751,7 @@ impl ItemsPaneView {
             }
         };
 
-        let mut root = card_surface(&theme)
+        let mut root = glass_panel(&theme)
             .flex()
             .flex_col()
             .size_full()
@@ -795,7 +795,6 @@ impl ItemsPaneView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(theme.card)
             .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
             .overflow_hidden()
             .key_context("ItemsPane")

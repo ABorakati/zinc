@@ -13,7 +13,7 @@ use zn_ui_state::{
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
     elastic_listener, format_number, icon, item_type_icon, item_type_label, mix_hsla,
-    parse_hex_color, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
+    glow_layer_rounded, parse_hex_color, pressable, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
 };
 
 use crate::drag::{build_drag_payload, DragGhostView};
@@ -601,7 +601,7 @@ fn render_group_header(
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
     let gkey = group_key.to_owned();
-    let hover_bg = with_alpha(theme.accent, 0.55);
+    let hover_bg = theme.glass.row_hover;
     let (pad_top, pad_bottom) = group_header_padding(theme.scale);
 
     // Natural height (padding + content) unless a uniform row height is required. A fixed,
@@ -706,7 +706,7 @@ fn render_card_row(
         item.title.clone()
     };
     let starred = is_starred(item);
-    let hover_card_bg = with_alpha(theme.accent, 0.40);
+    let hover_card_bg = theme.glass.row_hover;
     let hover_btn_bg = with_alpha(theme.foreground, 0.08);
     let orange_hover_bg = mix_hsla(theme.orange, 0.14, theme.card);
     let card_group: SharedString = format!("card-row-{row_idx}").into();
@@ -909,9 +909,9 @@ fn render_card_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(theme.font_title.clone())
-                .text_size(px((if compact { 14.5 } else { 15.8 }) * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
+                .font_family(theme.font_card_title.clone())
+                .text_size(px((if compact { 14. } else { 15. }) * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px((if compact { 19.5 } else { 21.5 }) * theme.scale))
                 .text_color(theme.foreground)
                 .truncate()
@@ -1217,11 +1217,16 @@ fn render_card_row(
     }
 
     // Actions & attachment/note count badges row
+    // The row clips overflowing buttons, so it gets 4 px of padding (cancelled by a negative
+    // margin at the sides) to leave room for the buttons' small shadows and hover glow.
     let mut actions_row = div()
         .flex()
         .items_center()
         .gap(px(6.))
         .mt(px(if compact { 4. } else { 7. }))
+        .mx(px(-4.))
+        .px(px(4.))
+        .pb(px(4.))
         .overflow_hidden();
     let mut has_any_action = false;
 
@@ -1433,17 +1438,20 @@ fn render_card_row(
         }))
         .overflow_hidden()
         .cursor_pointer()
-        .when(selected, |d| {
-            d.rounded(px(10.))
-                .bg(mix_hsla(theme.primary, 0.07, theme.card))
-                .shadow(theme.selected_card_shadow())
+        // Every card is rounded, whatever its state; the gap between rows separates them, so
+        // no divider line is drawn. Selected adds only an outline. It is a border, not a box
+        // shadow: GPUI paints a shadow under the whole card, and the translucent card fill
+        // would let it show through as a grey fill. The border is always there (transparent
+        // when not selected) so selecting a card does not shift its content by a pixel.
+        .rounded(px(10.))
+        .bg(theme.glass.row)
+        .border_1()
+        .border_color(if selected {
+            theme.glass.row_selected_ring
+        } else {
+            with_alpha(theme.glass.row_selected_ring, 0.)
         })
-        .when(!selected, |d| {
-            d.when(!expanded, |d| {
-                d.border_b_1().border_color(with_alpha(theme.border, 0.60))
-            })
-            .hover(move |s| s.bg(hover_card_bg))
-        })
+        .when(!selected, |d| d.hover(move |s| s.bg(hover_card_bg)))
         .on_drag(
             drag_payload,
             move |payload: &DragItemsPayload,
@@ -1495,6 +1503,8 @@ fn render_card_row(
                 });
             },
         )
+        // The glow follows the pointer on every card, selected or not; selection adds the outline.
+        .child(glow_layer_rounded(theme, 10.))
         .child(left_col)
         .child(right_col);
 
@@ -1532,7 +1542,7 @@ fn render_card_child_row(
     let label = child_label(child);
     let ann_count = child.annotation_count;
     let is_attachment = child.item_type == "attachment";
-    let hover_bg = with_alpha(theme.accent, 0.45);
+    let hover_bg = theme.glass.row_hover;
     let open_hover = mix_hsla(theme.orange, 0.17, theme.card);
 
     let state_c = state.clone();
@@ -1556,6 +1566,7 @@ fn render_card_child_row(
 
     let mut inner = div()
         .id(row_id)
+        .debug_selector(|| "card-child-row".into())
         .flex()
         .flex_1()
         .min_w_0()
@@ -1585,6 +1596,7 @@ fn render_card_child_row(
                 }
             });
         })
+        .child(glow_layer_rounded(theme, 8.))
         .child(
             div()
                 .flex()
@@ -1787,9 +1799,9 @@ fn card_action_btn(
         .bg(bg)
         .px(px(if compact { 6. } else { 10. }))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
         .child(icon(icon_name, if compact { 13. } else { 14. }, fg));
+    el = pressable(el, theme, hover_bg, true);
 
     if !compact {
         el = el.child(
@@ -1832,7 +1844,7 @@ fn count_chip(
         9.
     };
 
-    div()
+    let chip = div()
         .id(id)
         .flex()
         .flex_none()
@@ -1845,7 +1857,6 @@ fn count_chip(
         .bg(theme.card)
         .px(px(pad_x))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
         .child(icon(icon_name, if compact { 13. } else { 14. }, fg))
         .child(
@@ -1854,7 +1865,8 @@ fn count_chip(
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(label),
-        )
+        );
+    pressable(chip, theme, hover_bg, true)
 }
 
 fn meta_sep(size: gpui::Pixels, theme: &ThemeTokens) -> impl IntoElement {

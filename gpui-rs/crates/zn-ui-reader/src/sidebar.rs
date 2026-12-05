@@ -1126,6 +1126,8 @@ fn render_annotations_body(
                                         .text_size(px(10.5 * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.primary_foreground)
+                                        .gap(px(4.))
+                                        .child(icon("save", 11., theme.primary_foreground))
                                         .child("Save"),
                                 ),
                         ),

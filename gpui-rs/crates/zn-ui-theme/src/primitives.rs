@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
+use crate::glass::pressable;
 use crate::tokens::{ThemeTokens, with_alpha};
 
 /// Raised 14px rounded card matching `const CARD = "min-w-0 rounded-[14px] bg-background shadow-raised"`.
@@ -110,7 +111,7 @@ pub fn icon_button(
         theme.muted_foreground
     };
     let hover_bg = with_alpha(theme.foreground, 0.05);
-    let mut el = div()
+    let el = div()
         .id(id)
         .flex()
         .flex_none()
@@ -121,11 +122,10 @@ pub fn icon_button(
         .cursor_pointer()
         .child(icon(icon_name, icon_px, fg));
     if active {
-        el = el.bg(theme.border);
+        pressable(el.bg(theme.border), theme, theme.border, false)
     } else {
-        el = el.hover(move |s| s.bg(hover_bg));
+        pressable(el, theme, hover_bg, false)
     }
-    el
 }
 
 /// Toggle switch matching `ui/Switch` in Settings.
@@ -213,8 +213,8 @@ pub fn button(
         .rounded(px(7.))
         .px(px(12.))
         .bg(bg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg));
+        .cursor_pointer();
+    d = pressable(d, theme, hover_bg, variant != ButtonVariant::Ghost);
 
     if let Some(bc) = border {
         d = d.border_1().border_color(bc);

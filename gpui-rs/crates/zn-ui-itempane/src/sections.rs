@@ -18,7 +18,7 @@ use zn_ui_theme::bidi::{
 };
 use zn_ui_theme::{
     ThemeTokens, collection_folder_color, count_badge, icon, icon_button, item_type_icon,
-    item_type_label, parse_hex_color, with_alpha,
+    item_type_label, glow_layer_rounded, parse_hex_color, with_alpha,
 };
 
 use crate::plugin_view::render_plugin_section;
@@ -64,10 +64,14 @@ fn render_section_frame(
     } else {
         "chevron-down"
     };
-    let head_bg = with_alpha(theme.foreground, 0.03);
-    let head_hover = with_alpha(theme.foreground, 0.055);
+    let head_bg = theme.glass.row;
+    let head_hover = theme.glass.row_hover;
+    let glass = theme.glass;
 
+    // The glow and the hover fill cover the whole header row, edge to edge.
     let mut head_row = div()
+        .id(SharedString::from(format!("ip-sec-head-{id}")))
+        .relative()
         .flex()
         .flex_none()
         .h(px(36.))
@@ -76,21 +80,25 @@ fn render_section_frame(
         .gap(px(6.))
         .px(px(20.))
         .bg(head_bg)
+        .hover(move |s| s.bg(head_hover))
+        .border_b_1()
+        .border_color(glass.row_border)
+        .child(glow_layer_rounded(theme, 0.))
         .when_some(edit_sec, |row, sec| {
             row.child(section_drag_handle(view, sec, theme))
         })
         .child(
             div()
                 .id(SharedString::from(format!("ip-sec-toggle-{id}")))
+                .relative()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(5.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(head_hover))
+                .active(move |s| s.bg(glass.pressed_fill(head_hover)).shadow(glass.pressed_shadows()).top(px(1.)))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.state.update(cx, |s, cx| {
                         if s.collapsed_itempane_sections.contains(id) {
@@ -555,6 +563,7 @@ impl Render for CreatorDragGhost {
 fn creator_role_pill(
     index: usize,
     label: String,
+    creator_type: &str,
     item_key: &str,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
@@ -586,6 +595,7 @@ fn creator_role_pill(
                 this.open_creator_menu(&key, index, position, cx);
             }),
         )
+        .child(icon(creator_role_icon(creator_type), 11., theme.muted_foreground))
         .child(
             div()
                 .min_w_0()
@@ -776,17 +786,65 @@ fn creator_fields_row(
 // 1. Details (Info)
 // ---------------------------------------------------------------------------
 
-/// Icon beside an Info row's name, for the fields that have one.
+/// Icon beside an Info row's name. Every field gets one: fields without a specific icon share
+/// a plain text icon, so the labels stay aligned. Icons are Lucide, except `ai-doi` (Academicons).
 fn info_field_icon(field: &str) -> Option<&'static str> {
-    match field {
-        "title" => Some("type"),
-        "publicationTitle" | "bookTitle" | "proceedingsTitle" => Some("book-open"),
-        "websiteTitle" | "url" => Some("globe"),
-        "date" => Some("calendar"),
-        "volume" | "issue" => Some("list-ordered"),
-        "pages" => Some("file-text"),
-        "DOI" => Some("link-2"),
-        _ => None,
+    Some(match field {
+        "title" | "caseName" | "nameOfAct" | "partTitle" | "sessionTitle" => "type",
+        "abstractNote" => "align-left",
+        "publicationTitle" | "bookTitle" | "proceedingsTitle" | "encyclopediaTitle" | "dictionaryTitle" | "forumTitle" | "programTitle" | "blogTitle" | "seriesTitle" => "book-open",
+        "websiteTitle" | "url" => "globe",
+        "date" | "dateEnacted" | "issueDate" | "dateDecided" | "filingDate" | "originalDate" | "priorityDate" => "calendar",
+        "accessDate" => "calendar-check",
+        "volume" | "numberOfVolumes" | "codeVolume" | "reporterVolume" => "library-big",
+        "issue" | "number" | "reportNumber" | "billNumber" | "docketNumber" | "patentNumber" | "applicationNumber" | "priorityNumbers" | "episodeNumber" | "seriesNumber" | "documentNumber" | "publicLawNumber" | "session" | "codeNumber" | "partNumber" => "hash",
+        "pages" | "firstPage" | "codePages" => "file-text",
+        "numPages" => "file-digit",
+        "DOI" => "ai-doi",
+        "ISBN" | "ISSN" => "barcode",
+        "series" | "seriesText" | "libraryCatalog" => "library",
+        "edition" | "versionNumber" => "git-branch",
+        "publisher" | "label" | "company" | "distributor" | "network" | "studio" | "originalPublisher" | "repository" => "building-2",
+        "place" | "country" | "assignee" | "eventPlace" | "originalPlace" | "repositoryLocation" => "map-pin",
+        "language" => "languages",
+        "rights" => "scale",
+        "extra" => "sticky-note",
+        "journalAbbreviation" | "shortTitle" => "case-sensitive",
+        "archive" => "archive",
+        "archiveLocation" | "callNumber" => "bookmark",
+        "university" | "institution" | "issuingAuthority" | "organization" => "landmark",
+        "thesisType" | "reportType" | "genre" | "letterType" | "manuscriptType" | "mapType" | "presentationType" | "postType" | "websiteType" | "artworkMedium" | "audioRecordingFormat" | "videoRecordingFormat" | "interviewMedium" | "audioFileType" | "medium" | "format" | "type" => "shapes",
+        "runningTime" => "timer",
+        "conferenceName" | "meetingName" => "presentation",
+        "court" | "legislativeBody" | "committee" | "legalStatus" | "authority" | "code" => "gavel",
+        "section" | "codeSection" => "pilcrow",
+        "system" | "programmingLanguage" => "monitor",
+        "scale" | "artworkSize" => "ruler",
+        "citationKey" => "key-round",
+        "history" | "references" => "history",
+        "dateAdded" => "calendar-plus",
+        "dateModified" => "calendar-clock",
+        "PMCID" | "PMID" | "identifier" | "archiveID" => "fingerprint",
+        "reporter" => "newspaper",
+        "status" => "circle-dot",
+        "subject" => "tag",
+        _ => "text",
+    })
+}
+
+/// Icon in a creator-type pill, by creator type (Zotero's `creatorType`, e.g. "author").
+fn creator_role_icon(creator_type: &str) -> &'static str {
+    match creator_type {
+        "author" | "contributor" => "user",
+        "editor" | "seriesEditor" | "bookAuthor" | "reviewedAuthor" => "user-pen",
+        "translator" => "languages",
+        "director" | "producer" | "castMember" | "scriptwriter" | "guest" | "executiveProducer" | "seriesCreator" => "clapperboard",
+        "presenter" | "host" | "podcaster" | "narrator" => "mic",
+        "interviewee" | "interviewer" => "messages-square",
+        "recipient" => "mail",
+        "inventor" | "attorneyAgent" => "lightbulb",
+        "artist" | "cartographer" | "composer" | "performer" | "wordsBy" | "programmer" | "creator" | "sponsor" | "commenter" | "cosponsor" | "counsel" | "testimonyBy" | "originalCreator" | "chair" | "organizer" => "user-round",
+        _ => "user",
     }
 }
 
@@ -1005,7 +1063,7 @@ pub fn render_info_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let item_key = data_str(detail, "key").to_owned();
-    let (editing_field, citekey, plugin_sections, pane_width) = {
+    let (editing_field, citekey, plugin_sections) = {
         let st = view.state.read(cx);
         let ck = st.compute_citekey(detail);
         let secs: Vec<PluginSectionDef> = st
@@ -1021,11 +1079,9 @@ pub fn render_info_section(
             })
             .cloned()
             .collect();
-        (st.editing_field.clone(), ck, secs, st.itempane_width)
+        (st.editing_field.clone(), ck, secs)
     };
     let is_citekey_pinned = view.state.read(cx).bbt_is_pinned(&item_key);
-    // At very narrow panes the Copy and Pin buttons drop their labels, so they stay inside.
-    let show_citekey_labels = citekey_row_widths(pane_width).labels;
     let item_type_str = item_type_label(data_str(detail, "itemType"));
     let item_lang = {
         let l = data_str(detail, "language").trim();
@@ -1207,7 +1263,7 @@ pub fn render_info_section(
                     .child(item_type_str)
                     .into_any_element()
             };
-            col = col.child(render_meta_row("Item Type", None, type_value, theme));
+            col = col.child(render_meta_row("Item Type", Some("shapes"), type_value, theme));
             if let Some(pending) = pending_type.as_ref() {
                 col = col.child(render_meta_row(
                     "",
@@ -1217,158 +1273,84 @@ pub fn render_info_section(
                 ));
             }
 
-            // Better BibTeX Citekey chip row (computed/pinned + Copy + Pin)
+            // Better BibTeX citation key.
             {
                 let ck_copy = item_key.clone();
-                let key_pin = item_key.clone();
+                let menu_key = item_key.clone();
                 let hover_bg = theme.accent;
-                let pin_bg = if is_citekey_pinned {
-                    theme.primary_soft
-                } else {
-                    theme.background
-                };
-                let pin_border = if is_citekey_pinned {
-                    theme.primary_line
-                } else {
-                    theme.border
-                };
-                let pin_fg = if is_citekey_pinned {
-                    theme.primary_deep
-                } else {
-                    theme.foreground
-                };
-
-                let pin_hint = if is_citekey_pinned {
-                    "Pinned: this citation key is saved with the item and will not change when the title or authors change. Click to unpin."
-                } else {
-                    "Pin this citation key so it stays the same when the title or authors change."
-                };
-                let key_hint = citekey.clone();
-
+                let group = SharedString::from("ip-citekey-row");
                 let chip_row = div()
+                    .group(group.clone())
                     .flex()
-                    .flex_row()
                     .items_center()
                     .gap(px(5.))
                     .w_full()
                     .min_w_0()
-                    .overflow_hidden()
                     .px(px(4.))
                     .py(px(2.))
                     .child(
                         div()
                             .id("ip-citekey-chip")
-                            .flex()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .items_center()
-                            .gap(px(5.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if is_citekey_pinned {
-                                theme.primary_line
-                            } else {
-                                theme.border_soft
-                            })
-                            .bg(if is_citekey_pinned {
-                                theme.primary_soft
-                            } else {
-                                theme.muted
-                            })
-                            .px(px(7.))
-                            .py(px(2.))
-                            .when(is_citekey_pinned, |d| {
-                                d.child(icon("pin", 11., theme.primary_deep))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_citekey_pinned {
-                                        theme.primary_deep
-                                    } else {
-                                        theme.foreground
-                                    })
-                                    .truncate()
-                                    .child(citekey.clone()),
-                            )
-                            .tooltip(crate::header::text_tooltip(key_hint)),
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .tooltip(crate::header::text_tooltip(citekey.clone()))
+                            .child(citekey.clone()),
                     )
                     .child(
                         div()
                             .id("ip-citekey-copy")
-                            .flex()
                             .flex_none()
-                            .h(px(22.))
+                            .size(px(22.))
+                            .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .justify_center()
                             .rounded(px(5.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .px(px(6.))
+                            .opacity(0.)
+                            .group_hover(group.clone(), |s| s.opacity(1.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
+                            .tooltip(crate::header::text_tooltip("Copy citation key"))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                // Copy Citation Key: the Quick Copy text (\cite{key}, [@key], ...)
                                 this.state.update(cx, |s, cx| {
                                     s.copy_citation_keys(std::slice::from_ref(&ck_copy), cx);
                                 });
                             }))
-                            .child(icon("copy", 11., theme.muted_foreground))
-                            .when(show_citekey_labels, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11. * theme.scale))
-                                        .text_color(theme.foreground)
-                                        .whitespace_nowrap()
-                                        .child("Copy"),
-                                )
-                            }),
+                            .child(icon("copy", 11., theme.muted_foreground)),
                     )
+                    // Pin toggle: always shown while the key is pinned (it doubles as the pinned
+                    // mark and unpins on click); shown on hover otherwise, to pin.
                     .child(
                         div()
                             .id("ip-citekey-pin")
-                            .flex()
                             .flex_none()
-                            .h(px(22.))
+                            .size(px(22.))
+                            .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .justify_center()
                             .rounded(px(5.))
-                            .border_1()
-                            .border_color(pin_border)
-                            .bg(pin_bg)
-                            .px(px(6.))
+                            .when(!is_citekey_pinned, |d| {
+                                d.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                            })
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .tooltip(crate::header::text_tooltip(pin_hint))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.pin_citekey(&key_pin, cx);
-                                });
+                            .tooltip(crate::header::text_tooltip(if is_citekey_pinned {
+                                "Pinned: keeps this key when the title or authors change. Click to unpin."
+                            } else {
+                                "Pin this key so it stays the same when the title or authors change"
                             }))
-                            .child(icon("pin", 11., pin_fg))
-                            .when(show_citekey_labels, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11. * theme.scale))
-                                        .font_weight(if is_citekey_pinned {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(pin_fg)
-                                        .whitespace_nowrap()
-                                        .child(if is_citekey_pinned { "Pinned" } else { "Pin" }),
-                                )
-                            }),
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.state.update(cx, |s, cx| s.bbt_toggle_citekey_pin(&menu_key, cx));
+                            }))
+                            .child(icon(
+                                "pin",
+                                11.,
+                                if is_citekey_pinned { theme.foreground } else { theme.muted_foreground },
+                            )),
                     );
-
                 col = col.child(render_meta_row(
                     "Citekey",
                     Some("key-round"),
@@ -1451,7 +1433,7 @@ pub fn render_info_section(
                     )
                     .child(icon("grip-vertical", 12., theme.muted_foreground));
 
-                let role_pill = creator_role_pill(raw_idx, role_label, &item_key, theme, cx);
+                let role_pill = creator_role_pill(raw_idx, role_label, &creator.creator_type, &item_key, theme, cx);
                 let fields = creator_fields_row(
                     view,
                     &edit_field_id,
@@ -1671,7 +1653,7 @@ pub fn render_info_section(
 
             col = col.child(render_meta_row(
                 "Date Added",
-                None,
+                Some("calendar-plus"),
                 div()
                     .px(px(6.))
                     .py(px(3.))
@@ -1687,7 +1669,7 @@ pub fn render_info_section(
             ));
             col = col.child(render_meta_row(
                 "Date Modified",
-                None,
+                Some("calendar-clock"),
                 div()
                     .px(px(6.))
                     .py(px(3.))
@@ -1931,6 +1913,7 @@ pub fn render_notes_section(
                 let editor_box = if is_open {
                     Some(
                         div()
+                            .debug_selector(|| "ip-open-note-editor".into())
                             .mt(px(4.))
                             .mb(px(6.))
                             .w_full()
@@ -3714,4 +3697,46 @@ pub fn render_plugin_sections(
             wrap
         },
     )
+}
+
+#[cfg(test)]
+mod field_icon_tests {
+    use super::{creator_role_icon, info_field_icon};
+
+    fn icon_exists(name: &str) -> bool {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/icons")
+            .join(format!("{name}.svg"))
+            .is_file()
+    }
+
+    #[test]
+    fn every_field_and_creator_type_has_a_bundled_icon() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../core/native/crates/zn-base/schema/schema.json"
+        ))
+        .expect("schema");
+        let mut fields = std::collections::BTreeSet::new();
+        let mut roles = std::collections::BTreeSet::new();
+        for t in schema["itemTypes"].as_array().expect("itemTypes") {
+            for f in t["fields"].as_array().into_iter().flatten() {
+                fields.insert(f["field"].as_str().unwrap_or_default().to_owned());
+            }
+            for c in t["creatorTypes"].as_array().into_iter().flatten() {
+                roles.insert(c["creatorType"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        assert!(fields.len() > 50 && roles.len() > 10, "schema looks empty");
+        for f in &fields {
+            let name = info_field_icon(f).expect("every field has an icon");
+            assert!(icon_exists(name), "{f} -> {name}.svg is missing");
+        }
+        for r in &roles {
+            let name = creator_role_icon(r);
+            assert!(icon_exists(name), "{r} -> {name}.svg is missing");
+        }
+        assert_eq!(info_field_icon("DOI"), Some("ai-doi"));
+        assert_eq!(info_field_icon("someFutureField"), Some("text"));
+        assert_eq!(creator_role_icon("translator"), "languages");
+    }
 }

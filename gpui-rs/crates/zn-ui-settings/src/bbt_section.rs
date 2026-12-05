@@ -316,6 +316,17 @@ pub(crate) fn render_row(
     match meta.id {
         "bbt.formula" => formula_row(ui, meta, last, &s, theme, cx),
         "bbt.refresh_all" => refresh_row(ui, meta, last, theme, cx),
+        "bbt.auto_pin" => {
+            let on = s.auto_pin_delay > 0.0;
+            let ctrl = toggle_switch("settings-bbt-auto-pin", on, theme)
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        let _ = s.bbt_set_number("autoPinDelay", if on { 0.0 } else { 600.0 }, cx);
+                    });
+                })
+                .into_any_element();
+            setting_row(meta.label, meta.description, last, ctrl, theme)
+        }
         "bbt.fold" => toggle_row(meta, last, "settings-bbt-fold", s.citekey_fold, "citekeyFold", &state, theme),
         "bbt.case" => toggle_row(
             meta,
@@ -545,7 +556,7 @@ fn formula_row(
             button(
                 "settings-bbt-save-formula",
                 "Save formula",
-                None,
+                Some("save"),
                 ButtonVariant::Primary,
                 28.,
                 theme,

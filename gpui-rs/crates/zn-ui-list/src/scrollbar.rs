@@ -739,7 +739,7 @@ pub(crate) fn render_scrollbar(
             .shadow(theme.raised_shadow())
             .child(
                 div()
-                    .font_family(theme.font_title.clone())
+                    .font_family(theme.font_card_title.clone())
                     .text_size(px(13.5 * theme.scale))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.primary_foreground)

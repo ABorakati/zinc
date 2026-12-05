@@ -104,6 +104,10 @@ impl ItemPaneView {
         self.is_note_editing()
     }
 
+    pub fn test_open_note_key(&self) -> Option<String> {
+        self.open_note_key.clone()
+    }
+
     pub fn test_link_panel_open(&self) -> bool {
         self.native_panel == NotePanel::Link
     }

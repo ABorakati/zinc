@@ -16,7 +16,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     bidi::{auto_bidi, is_rtl},
-    collection_folder_color, count_badge, elastic_viewport, hot_call, icon, mix_hsla,
+    collection_folder_color, count_badge, elastic_viewport, sidebar_glow_layer, hot_call, icon, mix_hsla,
     parse_hex_color, with_alpha, ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt,
     ZnTextInput,
 };
@@ -593,6 +593,7 @@ impl SidebarView {
                 });
                 window.focus(&this.focus_handle, cx);
             }))
+            .child(sidebar_glow_layer(theme, 8.))
             .child(icon(icon_name, 16., icon_color))
             .child(
                 div()
@@ -799,6 +800,7 @@ impl SidebarView {
                                 });
                             }),
                         )
+                        .child(sidebar_glow_layer(theme, 8.))
                         .child(icon("search", 14., icon_color))
                         .child(
                             div()
@@ -1492,6 +1494,7 @@ impl SidebarView {
                     });
                 }),
             )
+            .child(sidebar_glow_layer(theme, 8.))
             .child(chevron_slot)
             .child(body);
 
@@ -1598,6 +1601,7 @@ impl SidebarView {
                         });
                         window.focus(&this.focus_handle, cx);
                     }))
+                    .child(sidebar_glow_layer(theme, 8.))
                     .child(icon("users", 16., icon_color))
                     .child(
                         div()

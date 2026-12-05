@@ -1014,6 +1014,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["refresh", "update", "rebuild", "stale"],
     },
     SettingMeta {
+        id: "bbt.auto_pin",
+        section: SectionId::Bbt,
+        group: Some("Citation keys"),
+        label: "Keep citation keys fixed once made",
+        description: Some("Pins each new citation key once the item has not changed for 10 minutes, so later edits to the title or authors do not change it."),
+        keywords: &["pin", "auto", "fixed", "stable"],
+    },
+    SettingMeta {
         id: "bbt.fold",
         section: SectionId::Bbt,
         group: Some("Citation keys"),
