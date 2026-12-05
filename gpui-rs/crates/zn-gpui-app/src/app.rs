@@ -160,7 +160,10 @@ fn pane_drag_source(
 ) -> gpui::Stateful<gpui::Div> {
     match slot {
         PaneSlot::Section(section) => el.on_drag(
-            DragSectionPayload { section, label: section.label().into() },
+            DragSectionPayload {
+                section,
+                label: section.label().into(),
+            },
             move |payload: &DragSectionPayload, _pos, _w, cx| {
                 let dragged = payload.section;
                 let _ = app.update(cx, |this, cx| {
@@ -171,7 +174,10 @@ fn pane_drag_source(
             },
         ),
         _ => el.on_drag(
-            DragPanePayload { slot, label: slot.label().to_owned() },
+            DragPanePayload {
+                slot,
+                label: slot.label().to_owned(),
+            },
             move |payload: &DragPanePayload, _pos, _w, cx| {
                 let dragged = payload.slot;
                 let _ = app.update(cx, |this, cx| {
@@ -717,12 +723,7 @@ impl ZincApp {
         });
     }
 
-    fn on_open_sync_status(
-        &mut self,
-        _: &OpenSyncStatus,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_open_sync_status(&mut self, _: &OpenSyncStatus, _: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.open_dialog = Some(ActiveDialog::SyncStatus);
             cx.notify();
@@ -732,6 +733,11 @@ impl ZincApp {
     fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
         let mut closed_overlay = false;
         self.state.update(cx, |s, cx| {
+            if s.notification_tray_open {
+                s.close_notification_tray(cx);
+                closed_overlay = true;
+                return;
+            }
             if s.open_menu.take().is_some() || s.open_dialog.take().is_some() {
                 closed_overlay = true;
                 cx.notify();
@@ -818,11 +824,7 @@ impl ZincApp {
         let btn_hover = with_alpha(theme.foreground, 0.08);
         let done_hover = with_alpha(theme.primary, 0.88);
 
-        let mut presets_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.));
+        let mut presets_row = div().flex().flex_wrap().items_center().gap(px(4.));
 
         for &preset in PaneLayoutPreset::ALL {
             let is_active = active_preset == Some(preset);
@@ -841,11 +843,7 @@ impl ZincApp {
                     } else {
                         theme.border
                     })
-                    .bg(if is_active {
-                        active_pill_bg
-                    } else {
-                        chip_bg
-                    })
+                    .bg(if is_active { active_pill_bg } else { chip_bg })
                     .px(px(9.))
                     .cursor_pointer()
                     .when(!is_active, |d| d.hover(move |s| s.bg(pill_hover)))
@@ -1221,36 +1219,36 @@ impl ZincApp {
                 let weak_drag = app_weak.clone();
                 left_strip = left_strip.child(
                     pane_drag_source(
-                    div()
-                        .id(SharedString::from(format!(
-                            "pane-drag-hdr-{col_idx}-{stack_idx}-{}",
-                            slot.id()
-                        )))
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded(px(6.))
-                        .px(px(6.))
-                        .cursor(CursorStyle::OpenHand)
-                        .hover(move |s| s.bg(tab_hover)),
+                        div()
+                            .id(SharedString::from(format!(
+                                "pane-drag-hdr-{col_idx}-{stack_idx}-{}",
+                                slot.id()
+                            )))
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(6.))
+                            .px(px(6.))
+                            .cursor(CursorStyle::OpenHand)
+                            .hover(move |s| s.bg(tab_hover)),
                         slot,
                         weak_drag,
                     )
-                        .child(icon("grip-vertical", 14., theme.primary_deep))
-                        .child(icon(slot.icon(), 12.5, theme.primary_deep))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(12. * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(slot.label()),
-                        ),
+                    .child(icon("grip-vertical", 14., theme.primary_deep))
+                    .child(icon(slot.icon(), 12.5, theme.primary_deep))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(slot.label()),
+                    ),
                 );
             } else {
                 for &tab_slot in visible_panes {
@@ -1258,34 +1256,31 @@ impl ZincApp {
                     let weak_drag = app_weak.clone();
                     left_strip = left_strip.child(
                         pane_drag_source(
-                        div()
-                            .id(SharedString::from(format!(
-                                "pane-edit-tab-{col_idx}-{stack_idx}-{}",
-                                tab_slot.id()
-                            )))
-                            .flex()
-                            .flex_none()
-                            .h(px(24.))
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(5.))
-                            .px(px(7.))
-                            .cursor(CursorStyle::OpenHand)
-                            .when(is_active, |d| {
-                                d.bg(theme.card)
-                                    .border_b_2()
-                                    .border_color(theme.primary)
-                            })
-                            .when(!is_active, |d| d.hover(move |s| s.bg(tab_hover)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                if this
-                                    .dock_layout
-                                    .activate_stack_tab(col_idx, stack_idx, tab_slot)
-                                {
-                                    cx.notify();
-                                }
-                            }))
-                            ,
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pane-edit-tab-{col_idx}-{stack_idx}-{}",
+                                    tab_slot.id()
+                                )))
+                                .flex()
+                                .flex_none()
+                                .h(px(24.))
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(5.))
+                                .px(px(7.))
+                                .cursor(CursorStyle::OpenHand)
+                                .when(is_active, |d| {
+                                    d.bg(theme.card).border_b_2().border_color(theme.primary)
+                                })
+                                .when(!is_active, |d| d.hover(move |s| s.bg(tab_hover)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    if this
+                                        .dock_layout
+                                        .activate_stack_tab(col_idx, stack_idx, tab_slot)
+                                    {
+                                        cx.notify();
+                                    }
+                                })),
                             tab_slot,
                             weak_drag,
                         )
@@ -1343,11 +1338,11 @@ impl ZincApp {
                         .justify_center()
                         .rounded(px(4.))
                         .when(can_move_left, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(btn_hover))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            d.cursor_pointer().hover(move |s| s.bg(btn_hover)).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.move_pane_left(active_slot, cx);
-                                }))
+                                }),
+                            )
                         })
                         .when(!can_move_left, |d| d.opacity(0.30))
                         .child(
@@ -1369,11 +1364,11 @@ impl ZincApp {
                         .justify_center()
                         .rounded(px(4.))
                         .when(can_move_right, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(btn_hover))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            d.cursor_pointer().hover(move |s| s.bg(btn_hover)).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.move_pane_right(active_slot, cx);
-                                }))
+                                }),
+                            )
                         })
                         .when(!can_move_right, |d| d.opacity(0.30))
                         .child(
@@ -1512,39 +1507,42 @@ impl ZincApp {
         };
 
         // Visual drop-target bands overlay rendered only while actively dragging a pane in edit mode.
-        let drop_overlay = if edit_mode {
-            dragging_pane.and_then(|dragged| {
-                // A section dragged over the item pane is dropped on the item pane's own
-                // sections (to reorder them or put the section back), so no bands cover it.
-                if matches!(dragged, PaneSlot::Section(_)) && stack.active == PaneSlot::Inspector {
-                    return None;
-                }
-                let top_target = DockDropTarget::SplitAbove {
-                    col: col_idx,
-                    stack: stack_idx,
-                };
-                let bottom_target = DockDropTarget::SplitBelow {
-                    col: col_idx,
-                    stack: stack_idx,
-                };
-                let left_target = DockDropTarget::BeforeColumn(col_idx);
-                let right_target = DockDropTarget::AfterColumn(col_idx);
-                let center_target = DockDropTarget::StackTab {
-                    col: col_idx,
-                    stack: stack_idx,
-                };
+        let drop_overlay =
+            if edit_mode {
+                dragging_pane.and_then(|dragged| {
+                    // A section dragged over the item pane is dropped on the item pane's own
+                    // sections (to reorder them or put the section back), so no bands cover it.
+                    if matches!(dragged, PaneSlot::Section(_))
+                        && stack.active == PaneSlot::Inspector
+                    {
+                        return None;
+                    }
+                    let top_target = DockDropTarget::SplitAbove {
+                        col: col_idx,
+                        stack: stack_idx,
+                    };
+                    let bottom_target = DockDropTarget::SplitBelow {
+                        col: col_idx,
+                        stack: stack_idx,
+                    };
+                    let left_target = DockDropTarget::BeforeColumn(col_idx);
+                    let right_target = DockDropTarget::AfterColumn(col_idx);
+                    let center_target = DockDropTarget::StackTab {
+                        col: col_idx,
+                        stack: stack_idx,
+                    };
 
-                let can_top = self.dock_layout.can_apply_drop(dragged, top_target);
-                let can_bottom = self.dock_layout.can_apply_drop(dragged, bottom_target);
-                let can_left = self.dock_layout.can_apply_drop(dragged, left_target);
-                let can_right = self.dock_layout.can_apply_drop(dragged, right_target);
-                let can_center = self.dock_layout.can_apply_drop(dragged, center_target);
+                    let can_top = self.dock_layout.can_apply_drop(dragged, top_target);
+                    let can_bottom = self.dock_layout.can_apply_drop(dragged, bottom_target);
+                    let can_left = self.dock_layout.can_apply_drop(dragged, left_target);
+                    let can_right = self.dock_layout.can_apply_drop(dragged, right_target);
+                    let can_center = self.dock_layout.can_apply_drop(dragged, center_target);
 
-                if !(can_top || can_bottom || can_left || can_right || can_center) {
-                    return None;
-                }
+                    if !(can_top || can_bottom || can_left || can_right || can_center) {
+                        return None;
+                    }
 
-                let active_label = stack.active.label();
+                    let active_label = stack.active.label();
 
                     let top_band = can_top.then(|| {
                         div().flex().flex_none().h(px(46.)).w_full().child(
@@ -1650,9 +1648,7 @@ impl ZincApp {
             .w_full()
             .overflow_hidden()
             .when(edit_mode, |d| {
-                d.rounded(px(12.))
-                    .border_1()
-                    .border_color(edit_outline)
+                d.rounded(px(12.)).border_1().border_color(edit_outline)
             })
             .when(!edit_mode && show_normal_tabs, |d| {
                 d.rounded(px(12.))
@@ -1687,6 +1683,10 @@ impl ZincApp {
     ) -> impl IntoElement + use<> {
         let hover_bg = with_alpha(theme.foreground, 0.06);
         let edit_mode = self.dock_layout.edit_mode;
+        let (unread, tray_open) = {
+            let st = self.state.read(cx);
+            (st.unread_notifications, st.notification_tray_open)
+        };
 
         let count_text = {
             let item_word = if total_items == 1 { "item" } else { "items" };
@@ -1770,12 +1770,7 @@ impl ZincApp {
                                     s.open_settings(Some("integrations"), cx);
                                 });
                             }))
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(conn_dot_color),
-                            )
+                            .child(div().size(px(6.)).rounded_full().bg(conn_dot_color))
                             .child(
                                 div()
                                     .text_size(px(11. * theme.scale))
@@ -1810,6 +1805,47 @@ impl ZincApp {
                                     .whitespace_nowrap()
                                     .child(sync_label),
                             ),
+                    )
+                    // Notification bell: unread count, opens the tray of past toasts
+                    .child(
+                        div()
+                            .id("status-notifications")
+                            .flex()
+                            .h(px(18.))
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded(px(4.))
+                            .px(px(5.))
+                            .cursor_pointer()
+                            .when(tray_open, |d| d.bg(with_alpha(theme.primary, 0.14)))
+                            .when(!tray_open, |d| d.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.state
+                                    .update(cx, |s, cx| s.toggle_notification_tray(cx));
+                            }))
+                            .child(icon(
+                                "bell",
+                                11.,
+                                if unread > 0 {
+                                    theme.primary_deep
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .when(unread > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary_deep)
+                                        .whitespace_nowrap()
+                                        .child(if unread > 9 {
+                                            "9+".to_owned()
+                                        } else {
+                                            unread.to_string()
+                                        }),
+                                )
+                            }),
                     )
                     // Customize Layout toggle button
                     .child(
@@ -1883,7 +1919,11 @@ impl ZincApp {
             )
     }
 
-    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         if !cx.has_active_drag() && self.dragging_pane.is_some() {
             self.dragging_pane = None;
         }
@@ -1908,7 +1948,8 @@ impl ZincApp {
                 self.section_panes.insert(section, view);
             }
         }
-        self.section_panes.retain(|k, _| docked_sections.contains(k));
+        self.section_panes
+            .retain(|k, _| docked_sections.contains(k));
 
         let theme = cx.global::<ThemeTokens>().clone();
         let (
@@ -1937,9 +1978,8 @@ impl ZincApp {
         };
 
         let viewport_w: f32 = window.viewport_size().width.into();
-        let is_narrow = viewport_w.is_finite()
-            && viewport_w > 0.0
-            && viewport_w < NARROW_COLLAPSE_W;
+        let is_narrow =
+            viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < NARROW_COLLAPSE_W;
 
         if is_narrow != self.last_viewport_narrow {
             self.last_viewport_narrow = is_narrow;
@@ -2015,7 +2055,8 @@ impl ZincApp {
             stacks: Vec<VisibleStack>,
         }
 
-        let mut visible_cols: Vec<VisibleColumn> = Vec::with_capacity(self.dock_layout.columns.len());
+        let mut visible_cols: Vec<VisibleColumn> =
+            Vec::with_capacity(self.dock_layout.columns.len());
         for (col_idx, col) in self.dock_layout.columns.iter().enumerate() {
             let mut stacks = Vec::new();
             let mut has_item_list = false;

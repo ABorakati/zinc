@@ -398,6 +398,59 @@ fn render_empty_hint(text: &str, theme: &ThemeTokens) -> Div {
         .child(text.to_owned())
 }
 
+/// Label column of an Info row (`render_meta_row`), in pixels at scale 1.
+const META_LABEL_W: f32 = 104.0;
+/// Gap between an Info row's label column and its value.
+const META_ROW_GAP: f32 = 12.0;
+/// Horizontal padding on each side of a section's body.
+const SECTION_BODY_PAD_X: f32 = 20.0;
+/// Horizontal padding on each side of the citekey chip row.
+const CITEKEY_ROW_PAD_X: f32 = 4.0;
+/// Gap between the citekey chip and the Copy / Pin buttons.
+const CITEKEY_BUTTON_GAP: f32 = 5.0;
+
+/// Space an Info row's value gets at `pane_width`: the pane minus the section body padding,
+/// the label column and the gap before the value.
+pub fn meta_value_width(pane_width: f32) -> f32 {
+    (pane_width - SECTION_BODY_PAD_X * 2.0 - META_LABEL_W - META_ROW_GAP).max(0.0)
+}
+
+/// Estimated width of one citekey chip button: its padding, icon, gap and label.
+fn citekey_button_width(label: &str, font_size: f32) -> f32 {
+    let label_w = label.chars().count() as f32 * font_size * 0.56;
+    (12.0 + 11.0 + 3.0 + label_w + 4.0).ceil()
+}
+
+/// Widths of the citekey row's parts at `pane_width`: the key chip (which shrinks with an
+/// ellipsis), the Copy and Pin buttons (which keep their size at the right of the row).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CitekeyRowWidths {
+    pub key: f32,
+    pub copy: f32,
+    pub pin: f32,
+}
+
+impl CitekeyRowWidths {
+    /// Width the row needs in total: the key chip, Copy, Pin and the gaps around them.
+    pub fn total(&self) -> f32 {
+        self.key + self.copy + self.pin + CITEKEY_BUTTON_GAP * 2.0
+    }
+}
+
+/// Split the value cell of the Citekey row at `pane_width` into its key chip and its buttons.
+/// The key takes what is left after the buttons, so `total()` never exceeds the value cell.
+pub fn citekey_row_widths(pane_width: f32) -> CitekeyRowWidths {
+    let copy = citekey_button_width("Copy", 11.0);
+    let pin = citekey_button_width("Pinned", 11.0);
+    let key = (meta_value_width(pane_width)
+        - CITEKEY_ROW_PAD_X * 2.0
+        - copy
+        - pin
+        - CITEKEY_BUTTON_GAP * 2.0)
+        .max(0.0);
+    CitekeyRowWidths { key, copy, pin }
+}
+
 fn render_meta_row(
     label: &str,
     icon_name: Option<&str>,
@@ -833,17 +886,30 @@ pub fn render_info_section(
                     theme.foreground
                 };
 
+                let pin_hint = if is_citekey_pinned {
+                    "Pinned: this citation key is saved in the item's Extra field and will not change when the title or authors change."
+                } else {
+                    "Pin this citation key so it stays the same when the title or authors change."
+                };
+                let key_hint = citekey.clone();
+
                 let chip_row = div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
                     .gap(px(5.))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px(px(4.))
                     .py(px(2.))
                     .child(
                         div()
+                            .id("ip-citekey-chip")
                             .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .items_center()
                             .gap(px(5.))
                             .rounded(px(5.))
@@ -865,6 +931,9 @@ pub fn render_info_section(
                             })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .font_family(theme.font_mono.clone())
                                     .text_size(px(11.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
@@ -873,9 +942,10 @@ pub fn render_info_section(
                                     } else {
                                         theme.foreground
                                     })
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .child(citekey.clone()),
-                            ),
+                            )
+                            .tooltip(crate::header::text_tooltip(key_hint)),
                     )
                     .child(
                         div()
@@ -927,6 +997,7 @@ pub fn render_info_section(
                             .px(px(6.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
+                            .tooltip(crate::header::text_tooltip(pin_hint))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.state.update(cx, |s, cx| {
                                     s.pin_citekey(&key_pin, cx);

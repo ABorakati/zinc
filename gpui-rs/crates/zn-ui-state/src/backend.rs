@@ -296,8 +296,15 @@ pub struct AppState {
     // Overlays
     pub open_menu: Option<OpenMenu>,
     pub open_dialog: Option<ActiveDialog>,
+    /// Toasts still on screen, oldest first; the overlay draws `visible_toasts`.
     pub toasts: Vec<ToastMessage>,
+    /// Notification history, newest first, capped at `TOAST_HISTORY_LIMIT`.
+    pub notifications: Vec<NotificationEntry>,
+    /// Notifications added since the tray last opened; the bell's unread badge.
+    pub unread_notifications: usize,
+    pub notification_tray_open: bool,
     next_toast_id: u64,
+    next_toast_hide_token: u64,
     export_collection_key: Option<String>,
 }
 
@@ -738,7 +745,11 @@ impl AppState {
             open_menu: None,
             open_dialog: None,
             toasts: Vec::new(),
+            notifications: Vec::new(),
+            unread_notifications: 0,
+            notification_tray_open: false,
             next_toast_id: 1,
+            next_toast_hide_token: 1,
             export_collection_key: None,
         };
 
@@ -895,22 +906,21 @@ impl AppState {
         cx.notify();
     }
 
+    /// Show a toast. Info and Success toasts hide themselves after `TOAST_AUTO_HIDE_SECS`;
+    /// Error toasts stay until the user dismisses them. Every toast is also kept in the tray.
     pub fn toast(&mut self, title: impl Into<String>, desc: Option<String>, kind: ToastKind, cx: &mut Context<Self>) {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        self.toasts.push(ToastMessage {
-            id,
-            title: title.into(),
-            description: desc,
-            kind,
-        });
-        if self.toasts.len() > 4 {
-            self.toasts.remove(0);
+        self.push_toast(id, title.into(), desc, kind);
+        if kind.auto_hide_secs().is_some() {
+            self.schedule_toast_hide(id, TOAST_AUTO_HIDE_SECS, cx);
         }
         cx.notify();
     }
 
-    pub(crate) fn upsert_toast(
+    /// Update a toast in place (progress), keeping one tray entry and restarting its timer.
+    /// A non-error toast therefore lives `TOAST_PROGRESS_AUTO_HIDE_SECS` past its last update.
+    pub fn upsert_toast(
         &mut self,
         id: Option<u64>,
         title: impl Into<String>,
@@ -924,20 +934,19 @@ impl AppState {
                 t.title = title;
                 t.description = desc;
                 t.kind = kind;
+                self.mirror_notification(existing_id);
+                if kind.auto_hide_secs().is_some() {
+                    self.schedule_toast_hide(existing_id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
+                }
                 cx.notify();
                 return existing_id;
             }
         }
         let new_id = self.next_toast_id;
         self.next_toast_id += 1;
-        self.toasts.push(ToastMessage {
-            id: new_id,
-            title,
-            description: desc,
-            kind,
-        });
-        if self.toasts.len() > 4 {
-            self.toasts.remove(0);
+        self.push_toast(new_id, title, desc, kind);
+        if kind.auto_hide_secs().is_some() {
+            self.schedule_toast_hide(new_id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
         }
         cx.notify();
         new_id
@@ -946,6 +955,129 @@ impl AppState {
     pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         self.toasts.retain(|t| t.id != id);
         cx.notify();
+    }
+
+    /// Toasts the overlay draws, oldest first: the newest `TOAST_VISIBLE_LIMIT` still on screen.
+    /// Older ones stay in the tray only.
+    pub fn visible_toasts(&self) -> &[ToastMessage] {
+        let start = self.toasts.len().saturating_sub(TOAST_VISIBLE_LIMIT);
+        &self.toasts[start..]
+    }
+
+    /// Put a toast on screen (dropping the oldest once the stack is full) and add its tray entry.
+    fn push_toast(&mut self, id: u64, title: String, desc: Option<String>, kind: ToastKind) {
+        self.record_notification(id, title.clone(), desc.clone(), kind);
+        self.toasts.push(ToastMessage {
+            id,
+            title,
+            description: desc,
+            kind,
+            hide_token: 0,
+        });
+        if self.toasts.len() > TOAST_HISTORY_LIMIT {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Add a notification (newest first, capped) and count it unread unless the tray is open.
+    fn record_notification(&mut self, id: u64, title: String, desc: Option<String>, kind: ToastKind) {
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id,
+                title,
+                description: desc,
+                kind,
+                created_at_ms: notifications_now_ms(),
+                unread: !self.notification_tray_open,
+            },
+        );
+        self.notifications.truncate(TOAST_HISTORY_LIMIT);
+        self.refresh_unread_count();
+    }
+
+    /// Copy the toast's current text into its tray entry, without adding a second entry.
+    fn mirror_notification(&mut self, id: u64) {
+        let Some(toast) = self.toasts.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let (title, desc, kind) = (toast.title.clone(), toast.description.clone(), toast.kind);
+        if let Some(entry) = self.notifications.iter_mut().find(|n| n.id == id) {
+            entry.title = title;
+            entry.description = desc;
+            entry.kind = kind;
+        }
+    }
+
+    fn refresh_unread_count(&mut self) {
+        self.unread_notifications = self.notifications.iter().filter(|n| n.unread).count();
+    }
+
+    pub fn open_notification_tray(&mut self, cx: &mut Context<Self>) {
+        self.notification_tray_open = true;
+        self.mark_notifications_read();
+        cx.notify();
+    }
+
+    pub fn close_notification_tray(&mut self, cx: &mut Context<Self>) {
+        if self.notification_tray_open {
+            self.notification_tray_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_notification_tray(&mut self, cx: &mut Context<Self>) {
+        if self.notification_tray_open {
+            self.close_notification_tray(cx);
+        } else {
+            self.open_notification_tray(cx);
+        }
+    }
+
+    /// Opening the tray clears the badge.
+    pub fn mark_notifications_read(&mut self) {
+        for entry in &mut self.notifications {
+            entry.unread = false;
+        }
+        self.unread_notifications = 0;
+    }
+
+    /// Drop one notification from the tray and its toast from the screen.
+    pub fn dismiss_notification(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.notifications.retain(|n| n.id != id);
+        self.toasts.retain(|t| t.id != id);
+        self.refresh_unread_count();
+        cx.notify();
+    }
+
+    /// Clear the tray history; toasts still on screen stay there.
+    pub fn clear_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications.clear();
+        self.unread_notifications = 0;
+        cx.notify();
+    }
+
+    /// Hide toast `id` after `secs` unless a newer call for it replaces this timer.
+    fn schedule_toast_hide(&mut self, id: u64, secs: u64, cx: &mut Context<Self>) {
+        self.next_toast_hide_token = self.next_toast_hide_token.wrapping_add(1);
+        let token = self.next_toast_hide_token;
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        toast.hide_token = token;
+        let delay = Duration::from_millis(secs.saturating_mul(1000));
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |st, cx| {
+                let current = st.toasts.iter().any(|t| t.id == id && t.hide_token == token);
+                if !current {
+                    return;
+                }
+                st.toasts.retain(|t| t.id != id);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Minimal first-paint load: fetches libraries, collections, saved searches, tag colors,

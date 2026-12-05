@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
-pub use zn_services::{ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict};
+pub use zn_services::{
+    ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
+};
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode};
 
 use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
@@ -193,7 +195,10 @@ impl SortLevel {
     }
 
     pub fn is_numeric(key: &str) -> bool {
-        matches!(key, "year" | "dateAdded" | "dateModified" | "accessDate" | "attachmentCount" | "noteCount")
+        matches!(
+            key,
+            "year" | "dateAdded" | "dateModified" | "accessDate" | "attachmentCount" | "noteCount"
+        )
     }
 
     pub fn dir_label(&self) -> &'static str {
@@ -364,11 +369,30 @@ pub struct SavedSearchDef {
     pub conditions: Vec<SavedSearchCondition>,
 }
 
+/// Seconds an Info or Success toast shows before it hides itself.
+pub const TOAST_AUTO_HIDE_SECS: u64 = 5;
+/// Seconds a toast updated in place (`upsert_toast`, progress) shows after its last update.
+pub const TOAST_PROGRESS_AUTO_HIDE_SECS: u64 = 10;
+/// Toast rows the overlay stacks at once; older ones stay in the notification tray.
+pub const TOAST_VISIBLE_LIMIT: usize = 3;
+/// Notifications the tray keeps, newest first.
+pub const TOAST_HISTORY_LIMIT: usize = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
     Success,
     Error,
+}
+
+impl ToastKind {
+    /// Seconds this kind of toast stays on screen; `None` means until the user dismisses it.
+    pub fn auto_hide_secs(self) -> Option<u64> {
+        match self {
+            ToastKind::Info | ToastKind::Success => Some(TOAST_AUTO_HIDE_SECS),
+            ToastKind::Error => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +401,48 @@ pub struct ToastMessage {
     pub title: String,
     pub description: Option<String>,
     pub kind: ToastKind,
+    /// The auto-hide timer that hides this toast; a newer timer makes an older one a no-op.
+    pub(crate) hide_token: u64,
+}
+
+/// One notification in the tray history, newest first.
+#[derive(Debug, Clone)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub title: String,
+    pub description: Option<String>,
+    pub kind: ToastKind,
+    /// Wall-clock milliseconds when the toast first appeared.
+    pub created_at_ms: i64,
+    /// Counted in the bell's unread badge until the tray opens.
+    pub unread: bool,
+}
+
+impl NotificationEntry {
+    /// The row's relative time ("2 min ago"), read against the clock now.
+    pub fn age_label(&self, now_ms: i64) -> String {
+        relative_age_label(now_ms.saturating_sub(self.created_at_ms))
+    }
+}
+
+/// Human relative time for a millisecond age, e.g. "just now", "2 min ago", "3 h ago", "2 d ago".
+pub fn relative_age_label(age_ms: i64) -> String {
+    let secs = age_ms.max(0) / 1000;
+    if secs < 45 {
+        "just now".to_owned()
+    } else if secs < 3600 {
+        format!("{} min ago", (secs / 60).max(1))
+    } else if secs < 2 * 86_400 {
+        format!("{} h ago", secs / 3600)
+    } else {
+        format!("{} d ago", secs / 86_400)
+    }
+}
+
+/// Wall-clock milliseconds for notification times. The browser build has no portable clock and
+/// reports `0`, so its ages read "just now".
+pub fn notifications_now_ms() -> i64 {
+    zn_ops::maintenance::now_ms()
 }
 
 /// Progress snapshot for an off-UI-thread PDF metadata retrieval batch.
@@ -403,9 +469,17 @@ pub enum TableColumnAction {
 pub enum MenuAction {
     SetQuickSearchMode(QuickSearchMode),
     SetGroupBy(GroupBy),
-    SetSortLevel { index: usize, key: String, dir: SortDir },
-    AddSortLevel { key: String },
-    RemoveSortLevel { index: usize },
+    SetSortLevel {
+        index: usize,
+        key: String,
+        dir: SortDir,
+    },
+    AddSortLevel {
+        key: String,
+    },
+    RemoveSortLevel {
+        index: usize,
+    },
     ToggleColumn(String),
     RestoreColumnOrder,
     AutofitColumn(String),
@@ -414,8 +488,14 @@ pub enum MenuAction {
     OpenNewItemDialog(String),
     OpenAddByIdentifierDialog,
     OpenNewCollectionDialog(Option<String>),
-    OpenRenameCollectionDialog { key: String, current: String },
-    ConfirmDeleteCollection { key: String, name: String },
+    OpenRenameCollectionDialog {
+        key: String,
+        current: String,
+    },
+    ConfirmDeleteCollection {
+        key: String,
+        name: String,
+    },
     ConfirmEmptyTrash,
     ToggleShowAutoTags,
     ClearTagFilter,
@@ -446,33 +526,68 @@ pub enum MenuAction {
     RetrieveMetadataForPdf(Vec<String>),
     PinCitekey(String),
     /// Change the creator type (Author, Editor, ...) of the creator at `index` on an item.
-    SetCreatorType { item_key: String, index: usize, creator_type: String },
+    SetCreatorType {
+        item_key: String,
+        index: usize,
+        creator_type: String,
+    },
     /// Move the creator at `index` to position `target` in the item's creator list.
-    MoveCreator { item_key: String, index: usize, target: usize },
+    MoveCreator {
+        item_key: String,
+        index: usize,
+        target: usize,
+    },
     /// Move an item pane section (up, down, or to a panel elsewhere in the window).
-    MoveItemSection { section: crate::item_sections::ItemSection, how: crate::item_sections::SectionMove },
-    RunPluginAction { plugin_id: String, action_id: String },
+    MoveItemSection {
+        section: crate::item_sections::ItemSection,
+        how: crate::item_sections::SectionMove,
+    },
+    RunPluginAction {
+        plugin_id: String,
+        action_id: String,
+    },
     Noop,
 
     // Collection customization & organization actions
     TogglePinCollection(String),
-    OpenCollectionStylePicker { key: String, tab: String },
-    SetCollectionColor { key: String, color: Option<String> },
-    SetCollectionIcon { key: String, icon: Option<String> },
-    SetCollectionSection { key: String, section: Option<String> },
+    OpenCollectionStylePicker {
+        key: String,
+        tab: String,
+    },
+    SetCollectionColor {
+        key: String,
+        color: Option<String>,
+    },
+    SetCollectionIcon {
+        key: String,
+        icon: Option<String>,
+    },
+    SetCollectionSection {
+        key: String,
+        section: Option<String>,
+    },
     OpenNewCollectionSectionDialog(Option<String>),
     OpenRenameCollectionSectionDialog(String),
     DeleteCollectionSection(String),
     SetCollectionSort(CollectionSortKey),
     SetCollectionGroup(CollectionGroupKey),
     MoveCollectionToTopLevel(String),
-    ExportCollection { key: String, name: String },
-    ConfirmDeleteCollectionAndItems { key: String, name: String },
+    ExportCollection {
+        key: String,
+        name: String,
+    },
+    ConfirmDeleteCollectionAndItems {
+        key: String,
+        name: String,
+    },
 
     // Saved search context actions
     EditSavedSearch(String),
     DuplicateSavedSearch(String),
-    OpenRenameSavedSearchDialog { key: String, current: String },
+    OpenRenameSavedSearchDialog {
+        key: String,
+        current: String,
+    },
     DeleteSavedSearch(String),
 
     // Tag management actions
@@ -511,31 +626,69 @@ pub struct OpenMenu {
 
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
-    NewCollection { parent_key: Option<String>, initial: String },
-    RenameCollection { key: String, current: String },
-    NewItem { item_type: String },
+    NewCollection {
+        parent_key: Option<String>,
+        initial: String,
+    },
+    RenameCollection {
+        key: String,
+        current: String,
+    },
+    NewItem {
+        item_type: String,
+    },
     AddByIdentifier,
-    TagColorPicker { tag: String },
-    ConfirmEmptyTrash { count: i64 },
-    ConfirmDeleteCollection { key: String, name: String },
-    ConfirmDeleteTag { tag: String },
+    TagColorPicker {
+        tag: String,
+    },
+    ConfirmEmptyTrash {
+        count: i64,
+    },
+    ConfirmDeleteCollection {
+        key: String,
+        name: String,
+    },
+    ConfirmDeleteTag {
+        tag: String,
+    },
     CustomizeCards,
     ImportFile,
-    ExportLibrary { scope: String },
+    ExportLibrary {
+        scope: String,
+    },
     SavedSearchBuilder,
     DuplicateMerge,
     PluginManager,
     ZoteroSignIn,
 
     // New dialogs (additive for full backward compatibility)
-    EditSavedSearch { key: String },
-    RenameSavedSearch { key: String, current: String },
-    RenameTag { tag: String },
-    MergeTag { tag: String },
-    CollectionStylePicker { key: String, tab: String },
-    NewCollectionSection { assign_collection_key: Option<String> },
-    RenameCollectionSection { name: String },
-    ConfirmDeleteCollectionAndItems { key: String, name: String },
+    EditSavedSearch {
+        key: String,
+    },
+    RenameSavedSearch {
+        key: String,
+        current: String,
+    },
+    RenameTag {
+        tag: String,
+    },
+    MergeTag {
+        tag: String,
+    },
+    CollectionStylePicker {
+        key: String,
+        tab: String,
+    },
+    NewCollectionSection {
+        assign_collection_key: Option<String>,
+    },
+    RenameCollectionSection {
+        name: String,
+    },
+    ConfirmDeleteCollectionAndItems {
+        key: String,
+        name: String,
+    },
     ShortcutHelp,
     DiagnosticReport,
     FirstRun,

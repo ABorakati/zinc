@@ -11,6 +11,7 @@ mod util;
 mod views;
 
 pub use native_note::NoteSaveOutcome;
+pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;

@@ -2,28 +2,28 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{
-    App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, list, px,
+    div, list, px, AnyView, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
     AppState, CardDensity, ChildSummary, CitationCopy, DragItemsPayload, GroupBy, ItemSummary,
     LibraryView, MenuAction, ViewMode,
 };
-use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction, safe_truncate_chars};
+use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, format_number, icon, item_type_icon, item_type_label, mix_hsla,
-    parse_hex_color, with_alpha,
+    format_number, icon, item_type_icon, item_type_label, mix_hsla, parse_hex_color, with_alpha,
+    ThemeTokens, WhenExt,
 };
 
-use crate::ItemsPaneView;
-use crate::drag::{DragGhostView, build_drag_payload};
+use crate::drag::{build_drag_payload, DragGhostView};
 use crate::groups::{
-    DisplayGroup, STAR_TAG, authors_text, child_label, child_look, compute_groups,
-    extra_attachments, field_str, is_regular, is_starred, needs_full_text, open_label, plural,
-    webpage_of,
+    authors_text, child_label, child_look, compute_groups, extra_attachments, field_str,
+    is_regular, is_starred, needs_full_text, open_label, plural, webpage_of, DisplayGroup,
+    STAR_TAG,
 };
 use crate::menus::item_context_menu;
+use crate::ItemsPaneView;
 
 /// Flattened row model for the virtualised Quiet Paper CardList.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +55,139 @@ pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
 pub(crate) fn card_row_height(compact: bool, show_abstract: bool, scale: f32) -> f32 {
     let base = if compact { 92.0 } else { 132.0 };
     let abstract_extra = if show_abstract {
-        if compact { 32.0 } else { 38.0 }
+        if compact {
+            32.0
+        } else {
+            38.0
+        }
     } else {
         0.0
     };
     (base + abstract_extra) * scale
+}
+
+/// Horizontal pixels a card adds around its tags row: the outer row's padding (10 px each side),
+/// the card's own padding (10 px each side), the left icon column (22 px) and the gap before the
+/// right column (12 px).
+pub const CARD_TAGS_CHROME_W: f32 = 74.0;
+
+/// Width a card's tags row may use at the given card width.
+pub fn tags_row_width(card_width: f32) -> f32 {
+    (card_width - CARD_TAGS_CHROME_W).max(0.0)
+}
+
+/// Estimated label advance of a tag pill as a fraction of its font size (sans, medium weight).
+const TAG_CHAR_W: f32 = 0.56;
+
+/// Gap between tag pills, matching the row's gap.
+pub const TAG_PILL_GAP: f32 = 4.0;
+
+/// Estimated width of the pill drawn for `tag`, padding and border included, capped at the pill's
+/// `max_w` (164 px).
+pub fn tag_pill_width(tag: &str, font_size: f32, pad_x: f32) -> f32 {
+    let chars = tag.chars().count().max(1) as f32;
+    (chars * font_size * TAG_CHAR_W + pad_x * 2.0 + 2.0)
+        .ceil()
+        .min(164.0)
+}
+
+/// Estimated width of the `+N` chip at `font_size`.
+pub fn tag_overflow_chip_width(hidden: usize, font_size: f32) -> f32 {
+    let chars = hidden.to_string().chars().count() as f32 + 1.0;
+    (chars * font_size * TAG_CHAR_W).ceil()
+}
+
+/// Which tag pills a card draws: `shown` pills (a prefix, in order), how many the `+N` chip hides,
+/// and whether the first pill shrinks with an ellipsis instead of being cut mid-word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagPillFit {
+    pub shown: usize,
+    pub hidden: usize,
+    pub truncate_first: bool,
+}
+
+/// Fit `pill_widths` into `available_width` without ever cutting a pill mid-word: keep the widest
+/// prefix that fits together with the `+N` chip for everything else. When not even the first pill
+/// fits, it shrinks with an ellipsis (`truncate_first`) and the chip is dropped. A width of zero
+/// or less (not measured yet) keeps every pill.
+pub fn fit_tag_pills(
+    pill_widths: &[f32],
+    available_width: f32,
+    gap: f32,
+    chip_width: f32,
+) -> TagPillFit {
+    let total = pill_widths.len();
+    if total == 0 {
+        return TagPillFit {
+            shown: 0,
+            hidden: 0,
+            truncate_first: false,
+        };
+    }
+    if !(available_width > 0.0) || !available_width.is_finite() {
+        return TagPillFit {
+            shown: total,
+            hidden: 0,
+            truncate_first: false,
+        };
+    }
+
+    let mut used = 0.0;
+    let mut shown = 0usize;
+    for (idx, width) in pill_widths.iter().enumerate() {
+        let with_pill = used + width + if idx == 0 { 0.0 } else { gap };
+        let hidden = total - (shown + 1);
+        let needed = with_pill + if hidden > 0 { gap + chip_width } else { 0.0 };
+        if needed > available_width {
+            break;
+        }
+        used = with_pill;
+        shown += 1;
+    }
+
+    if shown == 0 {
+        TagPillFit {
+            shown: 1,
+            hidden: total - 1,
+            truncate_first: true,
+        }
+    } else {
+        TagPillFit {
+            shown,
+            hidden: total - shown,
+            truncate_first: false,
+        }
+    }
+}
+
+/// One-line hover tooltip for a tag pill whose label is truncated.
+struct CardTooltip(SharedString);
+
+impl Render for CardTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .max_w(px(320.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+/// Hover tooltip showing a tag's full name.
+fn tag_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| CardTooltip(text.clone())).into()
 }
 
 fn item_citekey(item: &ItemSummary) -> Option<String> {
@@ -258,6 +386,10 @@ pub(crate) fn render_cards_view(
     })
     .size_full();
     let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
+    // The tag pills only draw what fits the row's measured width, so a resize re-renders the
+    // visible cards once with the new width and never cuts a pill mid-word.
+    let measured_width = this.card_pane_width.clone();
+    let entity_for_width = cx.entity().clone();
 
     div()
         .relative()
@@ -267,6 +399,16 @@ pub(crate) fn render_cards_view(
         .min_h_0()
         .w_full()
         .overflow_hidden()
+        .on_children_prepainted(move |bounds, _window, cx| {
+            let width = bounds
+                .iter()
+                .map(|b| f32::from(b.size.width))
+                .fold(0.0, f32::max);
+            if (width - measured_width.get()).abs() > 0.5 {
+                measured_width.set(width);
+                entity_for_width.update(cx, |_, cx| cx.notify());
+            }
+        })
         .child(vlist)
         .children(scrollbar)
         .into_any_element()
@@ -292,6 +434,7 @@ fn render_cards_range(
     let theme = cx.global::<ThemeTokens>().clone();
     let st = this.state.read(cx);
     let compact = st.card_density == CardDensity::Compact;
+    let card_width = this.card_pane_width.get();
     let row_h = card_row_height(compact, st.show_card_abstract, theme.scale);
     let header_h = if uniform_height {
         row_h
@@ -348,6 +491,7 @@ fn render_cards_range(
                         unread,
                         has_children,
                         *expanded,
+                        card_width,
                         &this.focus_handle,
                         &theme,
                     )
@@ -490,6 +634,7 @@ fn render_card_row(
     unread: bool,
     has_children: bool,
     expanded: bool,
+    card_width: f32,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
@@ -899,10 +1044,10 @@ fn render_card_row(
         }
     }
 
-    // Colored tag pills row (single clipped line in comfortable mode, compact chips in compact mode)
+    // Colored tag pills row: whole pills only, the rest counted by a "+N" chip
     if st.show_card_tags {
         let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
-        if let Some(ref tags) = item.tags {
+        if let Some(tags) = &item.tags {
             for t in tags {
                 if t.tag == STAR_TAG {
                     continue;
@@ -917,17 +1062,30 @@ fn render_card_row(
         badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
         if !badge_list.is_empty() {
-            let max_tags = if compact { 4 } else { 6 };
-            let overflow_count = badge_list.len().saturating_sub(max_tags);
+            let tag_font = (if compact { 10.2 } else { 11. }) * theme.scale;
+            let pill_pad = if compact { 6. } else { 8. };
+            let pill_widths: Vec<f32> = badge_list
+                .iter()
+                .map(|(name, _, _)| tag_pill_width(name, tag_font, pill_pad))
+                .collect();
+            let chip_width = tag_overflow_chip_width(badge_list.len(), 10.5 * theme.scale);
+            let fit = fit_tag_pills(
+                &pill_widths,
+                tags_row_width(card_width),
+                TAG_PILL_GAP,
+                chip_width,
+            );
             let mut tags_row = div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(TAG_PILL_GAP))
                 .mt(px(if compact { 3. } else { 5. }))
+                .w_full()
+                .min_w_0()
                 .overflow_hidden();
 
             for (t_idx, (tag_name, color_opt, _)) in
-                badge_list.into_iter().take(max_tags).enumerate()
+                badge_list.into_iter().take(fit.shown).enumerate()
             {
                 let (bg, border, text_c) = if let Some(c) = color_opt {
                     (
@@ -940,34 +1098,40 @@ fn render_card_row(
                 };
                 let state_tag = state.clone();
                 let tag_c = tag_name.clone();
+                let tag_tip = tag_name.clone();
                 let tag_dir = field_direction("tags", None, item_lang_opt).resolve(&tag_name);
                 let tag_display = if tag_dir == Dir::Rtl {
                     bidi_isolate(&tag_name, Dir::Rtl)
                 } else {
                     tag_name
                 };
+                // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
+                let shrink = fit.truncate_first && t_idx == 0;
                 let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
                 tags_row = tags_row.child(
                     div()
                         .id(tag_id)
                         .flex()
-                        .flex_none()
                         .h(px(if compact { 17. } else { 20. }))
-                        .max_w(px(164.))
                         .items_center()
                         .rounded_full()
                         .border_1()
                         .border_color(border)
                         .bg(bg)
-                        .px(px(if compact { 6. } else { 8. }))
+                        .px(px(pill_pad))
                         .cursor_pointer()
+                        .tooltip(tag_tooltip(tag_tip))
+                        .when(shrink, |d| d.flex_1().min_w_0().overflow_hidden())
+                        .when(!shrink, |d| d.flex_none().max_w(px(164.)))
                         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                             cx.stop_propagation();
                             state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
                         })
                         .child(
                             div()
-                                .text_size(px((if compact { 10.2 } else { 11. }) * theme.scale))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(tag_font))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(text_c)
                                 .truncate()
@@ -977,13 +1141,14 @@ fn render_card_row(
                 );
             }
 
-            if overflow_count > 0 {
+            if fit.hidden > 0 && !fit.truncate_first {
                 tags_row = tags_row.child(
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(10.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!("+{overflow_count}")),
+                        .child(format!("+{}", fit.hidden)),
                 );
             }
             right_col = right_col.child(tags_row);
@@ -1212,7 +1377,10 @@ fn render_card_row(
         })
         .on_drag(
             drag_payload,
-            move |payload: &DragItemsPayload, _pos: Point<Pixels>, window: &mut Window, cx: &mut App| {
+            move |payload: &DragItemsPayload,
+                  _pos: Point<Pixels>,
+                  window: &mut Window,
+                  cx: &mut App| {
                 let quick_copy = window.modifiers().shift;
                 if quick_copy {
                     let keys = payload.keys.clone();
@@ -1428,7 +1596,11 @@ fn render_card_child_row(
                         st.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
                     });
                 })
-                .child(icon("file-text", 13., mix_hsla(theme.orange, 0.72, theme.foreground)))
+                .child(icon(
+                    "file-text",
+                    13.,
+                    mix_hsla(theme.orange, 0.72, theme.foreground),
+                ))
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
@@ -1600,7 +1772,13 @@ fn meta_sep(size: gpui::Pixels, theme: &ThemeTokens) -> impl IntoElement {
 mod tests {
     use super::*;
 
-    fn sample_item(key: &str, title: &str, year: Option<i64>, atts: i64, notes: i64) -> ItemSummary {
+    fn sample_item(
+        key: &str,
+        title: &str,
+        year: Option<i64>,
+        atts: i64,
+        notes: i64,
+    ) -> ItemSummary {
         ItemSummary {
             key: key.into(),
             item_type: "journalArticle".into(),
@@ -1687,7 +1865,10 @@ mod tests {
         ));
         assert!(matches!(
             &rows[1],
-            CardListRow::Item { item_index: 0, expanded: true }
+            CardListRow::Item {
+                item_index: 0,
+                expanded: true
+            }
         ));
         assert!(matches!(
             &rows[2],
@@ -1699,7 +1880,10 @@ mod tests {
         ));
         assert!(matches!(
             &rows[4],
-            CardListRow::Item { item_index: 1, expanded: false }
+            CardListRow::Item {
+                item_index: 1,
+                expanded: false
+            }
         ));
         assert!(matches!(
             &rows[5],
@@ -1718,7 +1902,10 @@ mod tests {
         expanded.insert("X2".to_owned()); // has no children, so must stay unexpanded
 
         let mut children = HashMap::new();
-        children.insert("X1".to_owned(), vec![sample_child("P1", "attachment", "doc.pdf")]);
+        children.insert(
+            "X1".to_owned(),
+            vec![sample_child("P1", "attachment", "doc.pdf")],
+        );
 
         let rows = build_card_rows_from(
             &items,
@@ -1730,15 +1917,40 @@ mod tests {
         );
 
         assert_eq!(rows.len(), 3);
-        assert!(matches!(rows[0], CardListRow::Item { item_index: 0, expanded: true }));
-        assert!(matches!(rows[1], CardListRow::Child { parent_index: 0, is_last: true, .. }));
-        assert!(matches!(rows[2], CardListRow::Item { item_index: 1, expanded: false }));
+        assert!(matches!(
+            rows[0],
+            CardListRow::Item {
+                item_index: 0,
+                expanded: true
+            }
+        ));
+        assert!(matches!(
+            rows[1],
+            CardListRow::Child {
+                parent_index: 0,
+                is_last: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[2],
+            CardListRow::Item {
+                item_index: 1,
+                expanded: false
+            }
+        ));
     }
 
     #[test]
     fn join_meta_parts_omits_empty_and_never_doubles_dots() {
-        assert_eq!(join_meta_parts(["Nature", "2026", "Journal Article"]), "Nature · 2026 · Journal Article");
-        assert_eq!(join_meta_parts(["", "2026", "", "Book", "  "]), "2026 · Book");
+        assert_eq!(
+            join_meta_parts(["Nature", "2026", "Journal Article"]),
+            "Nature · 2026 · Journal Article"
+        );
+        assert_eq!(
+            join_meta_parts(["", "2026", "", "Book", "  "]),
+            "2026 · Book"
+        );
         assert_eq!(join_meta_parts(["", "   "]), "");
         assert!(!join_meta_parts(["", "2026", ""]).contains("·"));
     }

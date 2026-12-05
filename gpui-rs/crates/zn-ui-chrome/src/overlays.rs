@@ -9,8 +9,9 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    ConflictResolution, MenuAction, OpenMenu, PopupMenuItem, SavedSearchCondition, SyncState,
-    ToastKind, ToastMessage, ViewMode, palette_hex,
+    ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem, SavedSearchCondition,
+    SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms,
+    palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -32,6 +33,10 @@ const TAG_PALETTE: &[(&str, &str)] = &[
     ("Purple", "#A28AE5"),
     ("Plum", "#A6507B"),
 ];
+
+/// Debug selectors of the toast stack slots, so tests can prove the stack cap (one per slot).
+const TOAST_DEBUG_SELECTORS: [&str; TOAST_VISIBLE_LIMIT] =
+    ["overlay-toast-0", "overlay-toast-1", "overlay-toast-2"];
 
 const NEW_ITEM_TYPES: &[(&str, &str)] = &[
     ("journalArticle", "Journal Article"),
@@ -900,16 +905,18 @@ impl OverlayHostView {
 
         let theme = cx.global::<ThemeTokens>().clone();
 
-        let (open_menu, open_dialog, toasts) = {
+        let (open_menu, open_dialog, toasts, notifications, tray_open) = {
             let st = self.state.read(cx);
             (
                 st.open_menu.clone(),
                 st.open_dialog.clone(),
-                st.toasts.clone(),
+                st.visible_toasts().to_vec(),
+                st.notifications.clone(),
+                st.notification_tray_open,
             )
         };
 
-        if open_menu.is_none() && open_dialog.is_none() && toasts.is_empty() {
+        if open_menu.is_none() && open_dialog.is_none() && toasts.is_empty() && !tray_open {
             return div();
         }
 
@@ -926,7 +933,10 @@ impl OverlayHostView {
             root = root.child(self.render_dialog(&dialog, &theme, cx));
         }
 
-        if !toasts.is_empty() {
+        // The tray lists every toast, including the newest, so it stands in for the stack.
+        if tray_open {
+            root = root.child(self.render_notification_tray(&notifications, &theme, cx));
+        } else if !toasts.is_empty() {
             root = root.child(self.render_toasts(&toasts, &theme, cx));
         }
 
@@ -7222,7 +7232,7 @@ impl OverlayHostView {
             .gap(px(8.))
             .max_w(px(360.));
 
-        for toast in toasts {
+        for (slot, toast) in toasts.iter().take(TOAST_VISIBLE_LIMIT).enumerate() {
             let (ic_name, ic_color, border_color): (&'static str, Hsla, Hsla) = match toast.kind {
                 ToastKind::Info => ("info", theme.primary, theme.border),
                 ToastKind::Success => ("circle-check", theme.success_foreground, theme.border),
@@ -7254,6 +7264,10 @@ impl OverlayHostView {
             stack = stack.child(
                 div()
                     .id(("overlay-toast", toast_id as usize))
+                    .debug_selector({
+                        let selector = TOAST_DEBUG_SELECTORS[slot];
+                        move || selector.to_owned()
+                    })
                     .occlude()
                     .flex()
                     .min_w(px(240.))
@@ -7284,6 +7298,185 @@ impl OverlayHostView {
         }
 
         stack
+    }
+
+    /// Notification tray: the history above the status bar, newest first, with "Clear all" and a
+    /// per-row dismiss. The backdrop closes it on a click outside; Escape closes it from the app.
+    fn render_notification_tray(
+        &self,
+        notifications: &[NotificationEntry],
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let now_ms = notifications_now_ms();
+        let hover_bg = with_alpha(theme.foreground, 0.06);
+
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(theme.border_soft)
+            .child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.popover_foreground)
+                    .child("Notifications"),
+            );
+
+        if !notifications.is_empty() {
+            header = header.child(
+                div()
+                    .id("notifications-clear-all")
+                    .flex_none()
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.update(cx, |st, cx| st.clear_notifications(cx));
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Clear all"),
+                    ),
+            );
+        }
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(1.))
+            .px(px(4.))
+            .py(px(4.));
+
+        if notifications.is_empty() {
+            rows = rows.child(
+                div()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("No notifications"),
+            );
+        }
+
+        for entry in notifications {
+            let (ic_name, ic_color) = match entry.kind {
+                ToastKind::Info => ("info", theme.primary),
+                ToastKind::Success => ("circle-check", theme.success_foreground),
+                ToastKind::Error => ("circle-alert", theme.destructive),
+            };
+            let entry_id = entry.id;
+
+            let mut text_col = div().flex().flex_col().flex_1().min_w_0().gap(px(1.)).child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.popover_foreground)
+                    .child(entry.title.clone()),
+            );
+            if let Some(desc) = &entry.description {
+                text_col = text_col.child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(desc.clone()),
+                );
+            }
+
+            rows = rows.child(
+                div()
+                    .id(("notification-row", entry_id as usize))
+                    .flex()
+                    .flex_none()
+                    .items_start()
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .px(px(6.))
+                    .py(px(5.))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(div().mt(px(1.)).flex_none().child(icon(ic_name, 14., ic_color)))
+                    .child(text_col)
+                    .child(
+                        div()
+                            .mt(px(1.))
+                            .flex_none()
+                            .text_size(px(10.5 * theme.scale))
+                            .text_color(with_alpha(theme.muted_foreground, 0.85))
+                            .whitespace_nowrap()
+                            .child(entry.age_label(now_ms)),
+                    )
+                    .child(
+                        div()
+                            .id(("notification-dismiss", entry_id as usize))
+                            .mt(px(1.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.update(cx, |st, cx| st.dismiss_notification(entry_id, cx));
+                            }))
+                            .child(icon("x", 12., theme.muted_foreground)),
+                    ),
+            );
+        }
+
+        let panel = div()
+            .id("notification-tray-panel")
+            .occlude()
+            .absolute()
+            .bottom(px(28.))
+            .right(px(8.))
+            .w(px(320.))
+            .max_h(px(340.))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.raised_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(div().flex().flex_col().min_h_0().overflow_y_scroll().child(rows));
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("notification-tray-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.update(cx, |st, cx| st.close_notification_tray(cx));
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.update(cx, |st, cx| st.close_notification_tray(cx));
+                        }),
+                    ),
+            )
+            .child(panel)
     }
 }
 

@@ -24,6 +24,11 @@ use zn_ui_state::{
 use zn_ui_theme::{TextInputEvent, ThemeTokens, ZnTextInput, card_surface, hot_call};
 
 use crate::cards::{CardListRow, render_cards_view};
+
+pub use crate::cards::{
+    TAG_PILL_GAP, TagPillFit, fit_tag_pills, tag_overflow_chip_width, tag_pill_width,
+    tags_row_width,
+};
 use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
 use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
@@ -72,6 +77,7 @@ pub struct ItemsPaneView {
     pub(crate) card_list_state: ListState,
     pub(crate) card_list_count: usize,
     pub(crate) card_rows: Vec<CardListRow>,
+    pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_cols: Vec<TableCol>,
@@ -178,6 +184,7 @@ impl ItemsPaneView {
             card_list_state,
             card_list_count: 0,
             card_rows: Vec::new(),
+            card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             table_scroll_handle,
             table_rows: Vec::new(),
             table_cols: Vec::new(),
