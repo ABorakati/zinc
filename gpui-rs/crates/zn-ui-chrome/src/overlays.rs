@@ -1265,8 +1265,11 @@ impl OverlayHostView {
                         div()
                             .flex()
                             .flex_none()
+                            .items_center()
                             .px(px(8.))
-                            .py(px(4.))
+                            // Exactly the height the menu was sized for (`item_height`), so
+                            // the last entry is never cut off.
+                            .h(px(zn_ui_state::item_height(item)))
                             .child(
                                 div()
                                     .text_size(px(11. * theme.scale))
@@ -1307,7 +1310,7 @@ impl OverlayHostView {
                         .gap(px(8.))
                         .rounded(px(5.))
                         .px(px(8.))
-                        .py(px(6.))
+                        .h(px(zn_ui_state::item_height(item)))
                         .when(!*disabled, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                         })

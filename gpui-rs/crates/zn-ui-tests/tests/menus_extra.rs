@@ -1417,21 +1417,21 @@ fn arrow_keys_highlight_entries_and_scroll_them_into_view(cx: &mut TestAppContex
     r.press("down");
     assert_eq!(highlight(&r), Some(2), "a greyed-out entry is skipped");
 
-    for _ in 0..30 {
+    for _ in 0..40 {
         r.press("down");
     }
-    assert_eq!(highlight(&r), Some(32));
+    assert_eq!(highlight(&r), Some(42));
     r.settle();
     let (scrolled, _) = scroll(&r);
     assert!(scrolled > 0.0, "the menu followed the highlight down");
     let (row, view) = r
         .cx
-        .read(|cx| overlay.read(cx).menu_entry_bounds(32))
+        .read(|cx| overlay.read(cx).menu_entry_bounds(42))
         .expect("the highlighted entry was laid out");
     assert!(
         f32::from(row.top()) - scrolled >= f32::from(view.top()) - 1.0
             && f32::from(row.bottom()) - scrolled <= f32::from(view.bottom()) + 1.0,
-        "entry 32 ({row:?}) is inside the menu ({view:?}) when scrolled by {scrolled}"
+        "entry 42 ({row:?}) is inside the menu ({view:?}) when scrolled by {scrolled}"
     );
 
     r.press("end");
@@ -1447,6 +1447,47 @@ fn arrow_keys_highlight_entries_and_scroll_them_into_view(cx: &mut TestAppContex
 
     r.press("up");
     assert_eq!(highlight(&r), Some(59), "Up from the first entry wraps to the last");
+}
+
+/// A menu that fits the window shows every entry, the last one ("More ›") included: the rows are
+/// drawn exactly as tall as the menu was sized for, so nothing is cut off at the bottom.
+#[gpui::test]
+fn a_menu_that_fits_shows_its_last_entry_whole(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "menus-extra-popup-fits");
+    let action = |label: &str| PopupMenuItem::Action {
+        label: label.to_owned(),
+        icon: Some("file-text".to_owned()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled: false,
+        action: zn_ui_state::MenuAction::Noop,
+    };
+    let mut rows = Vec::new();
+    for group in [2, 3, 2, 4, 1] {
+        for i in 0..group {
+            rows.push(action(&format!("Entry {i}")));
+        }
+        rows.push(PopupMenuItem::Separator);
+    }
+    rows.push(action("More ›"));
+    let last = rows.len() - 1;
+    r.state.update(r.cx, |s, cx| {
+        s.open_popup_menu(point(px(20.), px(20.)), 260., rows, cx)
+    });
+    r.settle();
+    r.settle();
+    let overlay = r.cx.read(|cx| r.app.read(cx).test_overlay_host().clone());
+    let (_, max) = r.cx.read(|cx| overlay.read(cx).menu_scroll_state());
+    assert_eq!(max, 0.0, "the menu fits, so it does not scroll");
+    let (row, view) = r
+        .cx
+        .read(|cx| overlay.read(cx).menu_entry_bounds(last))
+        .expect("the last entry was laid out");
+    assert!(
+        f32::from(row.bottom()) <= f32::from(view.bottom()) + 0.5,
+        "the last entry ends inside the menu ({row:?} in {view:?})"
+    );
 }
 
 /// A menu too long for the window keeps its last group (here "Customise menu…") pinned below the
