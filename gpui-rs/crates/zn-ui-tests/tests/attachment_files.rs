@@ -307,6 +307,15 @@ fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
     fs::create_dir_all(&downloads).expect("downloads folder");
     fs::write(downloads.join("older.pdf"), b"%PDF-1.4 old").expect("older file");
     fs::write(downloads.join("newer.pdf"), b"%PDF-1.4 new file").expect("newer file");
+    // Written microseconds apart, the two can share a modified time on a coarse file-system
+    // clock: date the older one a minute back so "newest" is unambiguous.
+    fs::File::options()
+        .write(true)
+        .open(downloads.join("older.pdf"))
+        .and_then(|f| {
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        })
+        .expect("date the older file");
     fs::write(downloads.join("newest.pdf.crdownload"), b"%PDF-1.4 part").expect("partial file");
     let linked = temp_path(&fixture, "Linked Library");
     fs::create_dir_all(&linked).expect("linked folder");
