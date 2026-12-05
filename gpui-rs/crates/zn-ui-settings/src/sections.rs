@@ -17,6 +17,7 @@ pub enum SectionId {
     Updates,
     Advanced,
     Experimental,
+    About,
 }
 
 impl SectionId {
@@ -39,6 +40,7 @@ impl SectionId {
             Self::Updates => "updates",
             Self::Advanced => "advanced",
             Self::Experimental => "experimental",
+            Self::About => "about",
         }
     }
 
@@ -61,6 +63,7 @@ impl SectionId {
             "updates" => Self::Updates,
             "advanced" | "maintenance" | "system" => Self::Advanced,
             "experimental" => Self::Experimental,
+            "about" | "licences" | "licenses" | "credits" => Self::About,
             _ => Self::Appearance,
         }
     }
@@ -198,6 +201,13 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         icon: "flask-conical",
         description: "Early previews of new features, plus developer diagnostics and a built-in capabilities overview.",
         keywords: &["developer", "experimental", "diagnostics", "capabilities", "preview", "notes", "editor"],
+    },
+    SectionMeta {
+        id: SectionId::About,
+        label: "About",
+        icon: "info",
+        description: "Version, licence, bundled components, and open-source libraries.",
+        keywords: &["about", "licence", "license", "libraries", "credits", "open source", "version"],
     },
 ];
 
@@ -1156,6 +1166,35 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Automatic exports",
         description: Some("Add, update or remove files kept in sync with your library."),
         keywords: &["auto export", "file", "bib", "path", "keep updated"],
+    },
+    // ---- About
+    SettingMeta {
+        id: "about.zinc",
+        section: SectionId::About,
+        group: Some("Zinc"),
+        label: "Zinc",
+        description: Some("A Zotero-compatible reference manager. Licensed under GNU AGPL-3.0."),
+        keywords: &["about", "licence", "license", "libraries", "credits", "open source", "version", "agpl", "github"],
+    },
+    SettingMeta {
+        id: "about.bundled",
+        section: SectionId::About,
+        group: Some("Bundled with Zinc"),
+        label: "Bundled software, fonts, and icons",
+        description: Some("Open-source components, fonts, and icons included with Zinc."),
+        keywords: &[
+            "about", "licence", "license", "libraries", "credits", "open source", "version",
+            "zotero", "translators", "citeproc", "sqlite", "gpui", "fonts", "icons", "lucide",
+            "academicons", "ofl",
+        ],
+    },
+    SettingMeta {
+        id: "about.crates",
+        section: SectionId::About,
+        group: Some("Rust libraries"),
+        label: "Open-source Rust libraries",
+        description: Some("Rust packages compiled into Zinc. Click any row to open its repository."),
+        keywords: &["about", "licence", "license", "libraries", "credits", "open source", "version", "rust", "crates"],
     },
 ];
 

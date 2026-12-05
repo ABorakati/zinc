@@ -196,7 +196,7 @@ enum UpdateUiState {
 }
 
 /// "Zinc 0.3.0" for a packaged copy (from its version.txt), "Zinc (development build)" otherwise.
-fn zinc_version_label() -> String {
+pub(crate) fn zinc_version_label() -> String {
     match zn_services::updater::installed_version() {
         Some(stamp) => format!("Zinc {}", zn_services::updater::display_version(stamp)),
         None => "Zinc (development build)".to_owned(),
@@ -807,6 +807,8 @@ pub struct SettingsView {
     /// Settings > Sync > Zotero on this computer (see `zotero_local_section.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) zotero_local: crate::zotero_local_section::ZoteroLocalSection,
+    /// Settings > About (see `about_section.rs`).
+    pub(crate) about: crate::about_section::AboutSection,
 }
 
 impl SettingsView {
@@ -1082,9 +1084,11 @@ impl SettingsView {
             cx.new(|cx| crate::item_menu_section::ItemMenuSettingsView::new(state.clone(), cx));
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext = crate::fulltext_sources_section::FullTextSection::new(state.clone(), cx);
+        let about = crate::about_section::AboutSection::new(cx);
         Self {
             state,
             bbt,
+            about,
             locate_view,
             item_menu_view,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2534,6 +2538,7 @@ impl SettingsView {
             id if id.starts_with("bbt.") => {
                 crate::bbt_section::render_row(&self.bbt, meta, last, theme, cx)
             }
+            id if id.starts_with("about.") => self.about.render_row(meta, last, theme, cx),
             // ======================== APPEARANCE ========================
             "appearance.mode" => {
                 let ctrl = segmented(
@@ -8394,6 +8399,19 @@ mod tests {
         assert_eq!(upd_rows.len(), 5);
         let sync_rows = matching_settings_for_section(SectionId::Sync, &[]);
         assert!(sync_rows.iter().any(|r| r.id == "sync.conflict_policy"));
+
+        assert_eq!(ALL_SECTIONS.last().map(|s| s.id), Some(SectionId::About));
+        assert_eq!(SectionId::About.as_str(), "about");
+        assert_eq!(SectionId::from_str_or_default("about"), SectionId::About);
+        let about_rows = matching_settings_for_section(SectionId::About, &[]);
+        assert_eq!(about_rows.len(), 3);
+        for kw in ["about", "licence", "license", "libraries", "credits", "open source", "version"] {
+            let toks = query_tokens(kw);
+            assert!(
+                section_match_count(SectionId::About, &toks) > 0,
+                "keyword '{kw}' should match Settings > About"
+            );
+        }
     }
 
     #[test]

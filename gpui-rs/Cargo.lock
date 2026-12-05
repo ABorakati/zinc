@@ -11179,6 +11179,8 @@ name = "zn-ui-settings"
 version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
+ "serde",
+ "serde_json",
  "zn-base",
  "zn-cite-runtime",
  "zn-services",

@@ -1,3 +1,4 @@
+mod about_section;
 mod bbt_section;
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]

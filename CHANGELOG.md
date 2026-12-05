@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **About page in Settings:** shows Zinc's version and licence, the software, fonts and icons bundled with it, and every Rust library the app is built from with its licence. A filter box searches the libraries by name or licence, and clicking one opens its project page.
 
 - **A softer, glassier look:** the item list sits on a translucent grey panel; cards are rounded, and a soft glow follows the pointer over cards, table rows, sidebar rows, menu entries and the item pane's section headers. Buttons have a small shadow and look pressed while you click. The selected card shows a thin outline. None of this takes your accent colour; buttons, chips and the Add button still do.
 - **Icons beside every field:** every field in the item pane's Info section (DOI, ISBN, journal, publisher, place, language and the rest) and every creator role (author, editor, translator and others) has an icon, and Save buttons show a save icon.
