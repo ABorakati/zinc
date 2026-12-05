@@ -220,6 +220,25 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             self.end_gesture();
         }
 
+        // Zinc patch: the fingers lifted and the platform's momentum follows. Report the end of
+        // the fingers' part as an `Ended` step with no movement, then let the momentum arrive as
+        // `Moved` steps with no new `Started` - how macOS reports momentum - so elastic overscroll
+        // can spring back on lift and leave the momentum alone, as Edge does.
+        if current == DIRECTMANIPULATION_INERTIA
+            && previous == DIRECTMANIPULATION_RUNNING
+            && self.gesture_kind.get() == GestureKind::Scroll
+        {
+            self.pending_events
+                .borrow_mut()
+                .push(PlatformInput::Scroll(ScrollEvent {
+                    position: self.mouse_position(),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                    modifiers: current_modifiers(),
+                    touch_phase: TouchPhase::Ended,
+                    source: ScrollSource::Pointer,
+                }));
+        }
+
         if current == DIRECTMANIPULATION_READY {
             self.end_gesture();
 

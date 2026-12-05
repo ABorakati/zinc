@@ -3,14 +3,31 @@
 //! Scrolling past the top or bottom of a list stretches the content a little, with growing
 //! resistance, and springs back once the wheel or touchpad input stops.
 //!
-//! Speed matters the way it does on macOS, iOS and in Chromium: each wheel step past the edge
-//! stretches with the rubber-band curve (UIScrollView's `(1 - 1/(x c/d + 1)) d`, c = 0.55), and
-//! when fast input stops its momentum carries on: the raw overflow coasts outward, slowing with
-//! an exponential decay (as iOS momentum and Chromium's `ElasticOverscrollController` do), still
-//! through the same curve, and the spring takes over at the speed the coast ended with. A quick
-//! flick therefore bounces further out before it returns; a slow push settles straight back. The
-//! pause before the return follows the pace of the input: a fast stream lets go after about
-//! 30 ms, slow wheel clicks after up to 80 ms.
+//! This is a port of Chromium's `ElasticOverscrollControllerBezier`, the controller Edge uses on
+//! Windows (`third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller_bezier.cc`):
+//! * stretch: `tanh(2 * overscroll / bounds) * 0.1 * bounds` (`StretchAmountForAccumulatedOverscroll`,
+//!   `kOverscrollBoundaryMultiplier` = 0.1); the actual viewport height sets the boundary,
+//!   with 800 px used as the default before its size is known;
+//! * bounce forward when input has speed at the moment it lets go (or momentum runs into the
+//!   edge): it carries on outward by `35 * sqrt(v)` px, v in px/ms (`kOverbounceDistanceMultiplier`),
+//!   for `min(150 ms, 2.5 ms/px * that)` (`kOverbounceMaxDurationMilliseconds`,
+//!   `kOverbounceMillisecondsPerPixel`) along the cubic bezier (0.25, 1, 0.99, 1)
+//!   (`kBounceForwards*`); speeds under 200 px/s are ignored
+//!   (`kIgnoreForwardBounceVelocityThreshold`);
+//! * bounce back from there to rest in `min(300 ms, 15 ms/px * distance)`
+//!   (`kBounceBackMaxDurationMilliseconds`, `kBounceBackMillisecondsPerPixel`) along the cubic
+//!   bezier (0.05, 0.7, 0.25, 1) (`kBounceBackwards*`). Both curves have their first control
+//!   point scaled by the initial velocity as in `InitialVelocityBasedBezierCurve`.
+//!
+//! So a return takes 300 ms at most, 450 ms when it bounces forward first.
+//!
+//! A touchpad reports its gesture's phases (on Windows through DirectManipulation, as Edge reads
+//! them): while the fingers are down the stretch follows them and holds, however slowly they
+//! move; when they lift the return starts at once; and the platform's momentum that follows is
+//! not fed in as more pulling. Momentum that runs into an edge bounces once with its own speed
+//! and the rest of that momentum is absorbed. A notched mouse wheel (`ScrollDelta::Lines`) sends
+//! no phases and Chromium shows no overscroll for it, so it is left to the scroll container; a
+//! precise pixel step without phases holds for at most 60 ms before the return.
 //!
 //! The effect is purely visual: the content is shifted by the stretch while the real scroll
 //! offset never changes, so scrollbar thumbs and scroll-position logic do not move.
@@ -25,79 +42,227 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, DispatchPhase, Div, HitboxBehavior, IntoElement, MouseDownEvent, ParentElement,
-    ScrollEvent, ScrollHandle, Styled, Window, canvas, div, px,
+    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, MouseDownEvent,
+    ParentElement, ScrollDelta, ScrollEvent, ScrollHandle, Styled, TouchPhase, Window,
 };
 use web_time::Instant;
 
-/// The most the content can be stretched, in pixels. The stretch approaches this without ever
-/// reaching it.
+/// The most the content can be stretched in a default-size scroller, in pixels: Chromium's 10% of
+/// the scroller's height, for [`SCROLL_BOUNDS`] pixels. A real container uses 10% of its own
+/// height (see [`Overscroll::set_bounds`]); the stretch approaches the limit without reaching it.
 pub const MAX_STRETCH: f32 = 80.0;
 
-/// How much of the first pixels of wheel input shows as stretch (the slope at zero).
-const RESISTANCE: f32 = 0.55;
-/// How long a stretch from a single wheel step holds before it springs back.
+/// The scroller height [`MAX_STRETCH`] and the free functions [`stretch_for`] and
+/// [`overflow_for`] assume (`MAX_STRETCH` is a tenth of it).
+const SCROLL_BOUNDS: f32 = MAX_STRETCH / 0.1;
+
+/// `kBounceBackMaxDurationMilliseconds`.
+const BOUNCE_BACK_MAX_MS: f32 = 300.0;
+/// `kBounceBackMillisecondsPerPixel`.
+const BOUNCE_BACK_MS_PER_PX: f32 = 15.0;
+/// `kIgnoreForwardBounceVelocityThreshold`, pixels per second.
+const IGNORE_FORWARD_BOUNCE_SPEED: f32 = 200.0;
+/// `kOverbounceMaxDurationMilliseconds`.
+const OVERBOUNCE_MAX_MS: f32 = 150.0;
+/// `kOverbounceMillisecondsPerPixel`.
+const OVERBOUNCE_MS_PER_PX: f32 = 2.5;
+/// `kOverbounceDistanceMultiplier`.
+const OVERBOUNCE_DISTANCE_MULTIPLIER: f32 = 35.0;
+/// `kBounceForwardsX1`, `Y1`, `X2`, `Y2`.
+const BOUNCE_FORWARDS: [f64; 4] = [0.25, 1.0, 0.99, 1.0];
+/// `kBounceBackwardsX1`, `Y1`, `X2`, `Y2`.
+const BOUNCE_BACKWARDS: [f64; 4] = [0.05, 0.7, 0.25, 1.0];
+
+/// How long a stretch from a single wheel step holds before it returns.
 const FIRST_HOLD_SECS: f32 = 0.05;
 /// After several steps the hold is this many times the time between them, kept within
 /// [`MIN_HOLD_SECS`, `MAX_HOLD_SECS`]: input that stops is noticed quickly, without letting go
-/// between the clicks of a slow wheel.
+/// between the steps of a slow stream.
 const HOLD_PER_GAP: f32 = 1.5;
 const MIN_HOLD_SECS: f32 = 0.03;
-const MAX_HOLD_SECS: f32 = 0.08;
+const MAX_HOLD_SECS: f32 = 0.06;
 /// Steps closer together than this arrived in the same burst: they add to the stretch but say
 /// nothing about speed.
 const MIN_STEP_SECS: f32 = 1.0 / 240.0;
-/// Input still moving outward faster than this (raw wheel pixels per second) when it stops
-/// coasts on: the content carries on outward against the same resistance before it returns.
-const COAST_MIN_SPEED: f32 = 400.0;
-/// The fastest raw speed a coast starts with.
-const MAX_COAST_SPEED: f32 = 4000.0;
-/// Time constant of the coast's slowdown, seconds (iOS-style momentum decay).
-const COAST_DECAY_SECS: f32 = 0.06;
-/// The fastest outward or inward speed the spring-back starts with, in pixels per second.
-const MAX_RELEASE_SPEED: f32 = 2000.0;
-/// Natural frequency of the critically damped spring-back, per second. Starting at rest it
-/// settles from the full stretch in about 210 ms.
-const SPRING_RATE: f32 = 34.0;
-/// A stretch smaller than this many pixels counts as settled.
-const REST_BELOW: f32 = 0.5;
+/// The input's speed counts at the moment it lets go only if its last step is this recent.
+const LIFT_SPEED_MAX_IDLE_SECS: f32 = 0.05;
 /// A frame longer than this is stepped as this long, so a stall does not skip the animation.
 const MAX_FRAME_SECS: f32 = 0.05;
+/// Momentum steps come every frame; a pause longer than this means the momentum is over even if
+/// the platform never said so (a later wheel step is ordinary input again).
+const MOMENTUM_GAP_SECS: f32 = 0.15;
 
-/// Displayed stretch for a raw `overflow` of wheel movement past the edge. Odd (the sign is kept),
-/// strictly increasing, flatter the further it goes and always below [`MAX_STRETCH`].
+/// Displayed stretch for a raw `overflow` of input past the edge in a scroller `bounds` pixels
+/// high: Chromium's `StretchAmountForAccumulatedOverscroll`, `tanh(2 x / bounds) * 0.1 * bounds`.
+/// Odd (the sign is kept), strictly increasing, flatter the further it goes and never above
+/// a tenth of `bounds`.
+fn stretch_in(overflow: f32, bounds: f32) -> f32 {
+    0.1 * bounds * (2.0 * overflow / bounds).tanh()
+}
+
+/// The raw overflow that [`stretch_in`] turns into `stretch` (Chromium's
+/// `AccumulatedOverscrollForStretchAmount`, the atanh inverse).
+fn overflow_in(stretch: f32, bounds: f32) -> f32 {
+    let ratio = (stretch / (0.1 * bounds)).clamp(-0.999, 0.999);
+    ratio.atanh() / 2.0 * bounds
+}
+
+/// [`stretch_in`] for a scroller [`SCROLL_BOUNDS`] high.
 pub fn stretch_for(overflow: f32) -> f32 {
-    let x = overflow.abs();
-    let s = MAX_STRETCH * (1.0 - 1.0 / (1.0 + RESISTANCE * x / MAX_STRETCH));
-    s.min(MAX_STRETCH).copysign(overflow)
+    stretch_in(overflow, SCROLL_BOUNDS)
 }
 
-/// The raw overflow that [`stretch_for`] turns into `stretch`: how much wheel movement a stretch
-/// already on screen is worth.
+/// [`overflow_in`] for a scroller [`SCROLL_BOUNDS`] high.
 pub fn overflow_for(stretch: f32) -> f32 {
-    let s = stretch.abs().min(MAX_STRETCH * 0.999);
-    (MAX_STRETCH / RESISTANCE * s / (MAX_STRETCH - s)).copysign(stretch)
+    overflow_in(stretch, SCROLL_BOUNDS)
 }
 
-/// The stretch `elapsed` seconds into a critically damped spring-back from `from`, which starts
-/// moving at `speed` pixels per second (same sign as `from` is outward). It never crosses zero
-/// and never passes [`MAX_STRETCH`]; with an outward `speed` it first carries on outward, further
-/// the faster it was going, then returns.
-pub fn spring_back(from: f32, speed: f32, elapsed: f32) -> f32 {
-    let t = elapsed.max(0.0);
-    let x = (from + (speed + SPRING_RATE * from) * t) * (-SPRING_RATE * t).exp();
-    if x * from <= 0.0 {
-        return 0.0;
-    }
-    x.clamp(-MAX_STRETCH, MAX_STRETCH)
+/// `gfx::CubicBezier`: the curve from (0, 0) to (1, 1) with two control points, solved for y at
+/// a given x.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CubicBezier {
+    ax: f64,
+    bx: f64,
+    cx: f64,
+    ay: f64,
+    by: f64,
+    cy: f64,
 }
 
-/// When a spring-back from `from` at `speed` is furthest out (zero when it starts moving back).
-fn spring_peak_secs(from: f32, speed: f32) -> f32 {
-    if speed * from <= 0.0 {
-        return 0.0;
+impl CubicBezier {
+    fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
+        let cx = 3.0 * x1;
+        let bx = 3.0 * (x2 - x1) - cx;
+        let cy = 3.0 * y1;
+        let by = 3.0 * (y2 - y1) - cy;
+        Self {
+            ax: 1.0 - cx - bx,
+            bx,
+            cx,
+            ay: 1.0 - cy - by,
+            by,
+            cy,
+        }
     }
-    speed / (SPRING_RATE * (speed + SPRING_RATE * from))
+
+    /// Chromium's `InitialVelocityBasedBezierCurve`: the first control point is pulled under the
+    /// line y = velocity * x, `velocity` in px/ms.
+    fn with_velocity(velocity: f64, [x1, y1, x2, y2]: [f64; 4]) -> Self {
+        let velocity = velocity.abs();
+        let (mut x, mut y) = (x1, y1);
+        if x1 * velocity < y1 {
+            y = x1 * velocity;
+        } else {
+            x = y1 / velocity;
+        }
+        Self::new(x, y, x2, y2)
+    }
+
+    fn sample_x(&self, t: f64) -> f64 {
+        ((self.ax * t + self.bx) * t + self.cx) * t
+    }
+
+    fn sample_y(&self, t: f64) -> f64 {
+        ((self.ay * t + self.by) * t + self.cy) * t
+    }
+
+    fn sample_dx(&self, t: f64) -> f64 {
+        (3.0 * self.ax * t + 2.0 * self.bx) * t + self.cx
+    }
+
+    /// y at `x` (0 to 1): Newton's method, then bisection if it does not converge.
+    fn solve(&self, x: f64) -> f64 {
+        const EPSILON: f64 = 1e-7;
+        let x = x.clamp(0.0, 1.0);
+        let mut t = x;
+        for _ in 0..8 {
+            let err = self.sample_x(t) - x;
+            if err.abs() < EPSILON {
+                return self.sample_y(t);
+            }
+            let slope = self.sample_dx(t);
+            if slope.abs() < 1e-6 {
+                break;
+            }
+            t -= err / slope;
+        }
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        t = x;
+        while hi - lo > 1e-9 {
+            let v = self.sample_x(t);
+            if (v - x).abs() < EPSILON {
+                break;
+            }
+            if x > v {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = 0.5 * (lo + hi);
+        }
+        self.sample_y(t)
+    }
+}
+
+/// One bounce, as Chromium's `BezierOverscrollEntry`: forward from `initial` to `distance`, then
+/// back to zero. Stretches are signed; times are seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bounce {
+    initial: f32,
+    distance: f32,
+    /// The speed the bounce starts with, px/ms (zero when it was too slow to count).
+    velocity: f32,
+    forwards: f32,
+    backwards: f32,
+    elapsed: f32,
+}
+
+impl Bounce {
+    /// `DidEnterMomentumAnimatedState`: a bounce from the stretch `initial`, for input that lets
+    /// go at `speed` px/s outward in direction `dir` (used when there is no stretch yet), with
+    /// the stretch limited to `boundary` pixels.
+    fn new(initial: f32, dir: f32, speed: f32, boundary: f32) -> Self {
+        let velocity = if speed.abs() > IGNORE_FORWARD_BOUNCE_SPEED {
+            speed.abs() / 1000.0
+        } else {
+            0.0
+        };
+        let delta = OVERBOUNCE_DISTANCE_MULTIPLIER * velocity.sqrt();
+        let distance = boundary.min(initial.abs() + delta);
+        let distance = if initial == 0.0 {
+            distance.copysign(dir)
+        } else {
+            distance.copysign(initial)
+        };
+        Self {
+            initial,
+            distance,
+            velocity,
+            forwards: OVERBOUNCE_MAX_MS.min(OVERBOUNCE_MS_PER_PX * delta) / 1000.0,
+            backwards: BOUNCE_BACK_MAX_MS.min(BOUNCE_BACK_MS_PER_PX * distance.abs()) / 1000.0,
+            elapsed: 0.0,
+        }
+    }
+
+    fn stretch(&self) -> f32 {
+        let velocity = f64::from(self.velocity);
+        if self.elapsed < self.forwards {
+            let curve = CubicBezier::with_velocity(velocity, BOUNCE_FORWARDS);
+            let p = curve.solve(f64::from(self.elapsed / self.forwards)) as f32;
+            return self.initial * (1.0 - p) + self.distance * p;
+        }
+        let t = self.elapsed - self.forwards;
+        if t < self.backwards {
+            let curve = CubicBezier::with_velocity(velocity, BOUNCE_BACKWARDS);
+            let p = curve.solve(f64::from(t / self.backwards)) as f32;
+            return self.distance * (1.0 - p);
+        }
+        0.0
+    }
+
+    fn is_over(&self) -> bool {
+        self.elapsed >= self.forwards + self.backwards
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,20 +275,13 @@ enum Phase {
         overflow: f32,
         /// Average seconds between steps (0 until there were two).
         gap: f32,
-        /// Average raw speed of the input, wheel pixels per second (positive is outward).
+        /// Average raw speed of the input, pixels per second (positive is outward).
         speed: f32,
+        /// Fingers are on the touchpad: hold until they lift, however long the pause.
+        pinned: bool,
     },
-    /// Input stopped while moving fast: the raw overflow keeps going at `speed`, slowing down.
-    Coasting {
-        overflow: f32,
-        speed: f32,
-    },
-    /// The stretch springs back from `from`, starting at `speed`.
-    Releasing {
-        from: f32,
-        speed: f32,
-        elapsed: f32,
-    },
+    /// The stretch bounces forward (maybe) and back to rest.
+    Bounce(Bounce),
 }
 
 /// The overscroll physics for one scroll container. Positive stretch is content pulled down
@@ -131,27 +289,43 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Overscroll {
     phase: Phase,
+    /// Height of the scroller, pixels: its tenth is the most the content stretches.
+    bounds: f32,
 }
 
 impl Default for Overscroll {
     fn default() -> Self {
-        Self { phase: Phase::Rest }
+        Self {
+            phase: Phase::Rest,
+            bounds: SCROLL_BOUNDS,
+        }
     }
 }
 
 impl Overscroll {
+    /// Use `height`, the scroller's actual height in pixels, for the stretch limit (Chromium's
+    /// `OverscrollBoundary`, 10% of it) and curve. Ignored while a stretch is on screen, so the
+    /// content does not jump when the window is resized mid-gesture.
+    pub fn set_bounds(&mut self, height: f32) {
+        if !self.is_active() && height >= 1.0 && height.is_finite() {
+            self.bounds = height;
+        }
+    }
+
+    fn stretch_at(&self, overflow: f32) -> f32 {
+        stretch_in(overflow, self.bounds)
+    }
+
+    fn overflow_at(&self, stretch: f32) -> f32 {
+        overflow_in(stretch, self.bounds)
+    }
+
     /// The stretch to draw now, in pixels.
     pub fn stretch(&self) -> f32 {
         match self.phase {
             Phase::Rest => 0.0,
-            Phase::Held { overflow, .. } | Phase::Coasting { overflow, .. } => {
-                stretch_for(overflow)
-            }
-            Phase::Releasing {
-                from,
-                speed,
-                elapsed,
-            } => spring_back(from, speed, elapsed),
+            Phase::Held { overflow, .. } => self.stretch_at(overflow),
+            Phase::Bounce(bounce) => bounce.stretch(),
         }
     }
 
@@ -161,10 +335,45 @@ impl Overscroll {
     }
 
     /// Move the raw overflow by `delta` (same sign as the stretch pulls further, opposite sign
-    /// relaxes it). Starts a stretch from rest, and takes over a coast or spring-back in
-    /// progress. The stretch ends at rest when `delta` brings it back to zero. The time since
-    /// the previous step gives the input's speed, which decides whether it coasts on.
+    /// relaxes it). Starts a stretch from rest, and takes over a bounce in progress. The stretch
+    /// ends at rest when `delta` brings it back to zero. The time since the previous step gives
+    /// the input's speed, which decides whether the bounce goes forward first.
     pub fn push(&mut self, delta: f32) {
+        self.push_with(delta, false);
+    }
+
+    /// [`Self::push`] for a touchpad step with the fingers down: the stretch holds until
+    /// [`Self::lift`] (the fingers lift), not after a pause in the input.
+    pub fn push_pinned(&mut self, delta: f32) {
+        self.push_with(delta, true);
+    }
+
+    /// Momentum that runs into the edge at `speed` raw pixels per second: the content bounces
+    /// forward from `delta` past the edge by the speed's share, then back to rest.
+    pub fn bounce(&mut self, delta: f32, speed: f32) {
+        let current = match self.phase {
+            Phase::Rest => 0.0,
+            Phase::Held { overflow, .. } => overflow,
+            Phase::Bounce(_) => self.overflow_at(self.stretch()),
+        };
+        let overflow = current + delta;
+        if overflow == 0.0 {
+            self.phase = Phase::Rest;
+            return;
+        }
+        self.start_bounce(self.stretch_at(overflow), overflow, speed.abs());
+    }
+
+    fn start_bounce(&mut self, initial: f32, dir: f32, speed: f32) {
+        let bounce = Bounce::new(initial, dir, speed, 0.1 * self.bounds);
+        self.phase = if bounce.distance == 0.0 {
+            Phase::Rest
+        } else {
+            Phase::Bounce(bounce)
+        };
+    }
+
+    fn push_with(&mut self, delta: f32, pinned: bool) {
         let (current, mut gap, mut speed, idle) = match self.phase {
             Phase::Rest => (0.0, 0.0, 0.0, 0.0),
             Phase::Held {
@@ -172,9 +381,9 @@ impl Overscroll {
                 overflow,
                 gap,
                 speed,
+                ..
             } => (overflow, gap, speed, idle),
-            Phase::Coasting { overflow, .. } => (overflow, 0.0, 0.0, 0.0),
-            Phase::Releasing { .. } => (overflow_for(self.stretch()), 0.0, 0.0, 0.0),
+            Phase::Bounce(_) => (self.overflow_at(self.stretch()), 0.0, 0.0, 0.0),
         };
         let next = current + delta;
         let crossed = current != 0.0 && next.signum() != current.signum();
@@ -198,18 +407,37 @@ impl Overscroll {
             overflow: next,
             gap,
             speed,
+            pinned,
         };
     }
 
-    /// Start the spring-back now, from the stretch on screen and at rest (a click settles the
-    /// stretch without waiting for the input to time out). Returns whether anything changed.
-    pub fn release(&mut self) -> bool {
-        if let Phase::Held { overflow, .. } | Phase::Coasting { overflow, .. } = self.phase {
-            self.phase = Phase::Releasing {
-                from: stretch_for(overflow),
-                speed: 0.0,
-                elapsed: 0.0,
+    /// The input lets go (the fingers lift): start the return now from the stretch on screen,
+    /// bouncing forward first by the input's last speed if it was fast. Returns whether anything
+    /// changed.
+    pub fn lift(&mut self) -> bool {
+        if let Phase::Held {
+            overflow,
+            idle,
+            speed,
+            ..
+        } = self.phase
+        {
+            let speed = if idle <= LIFT_SPEED_MAX_IDLE_SECS {
+                speed.max(0.0)
+            } else {
+                0.0
             };
+            self.start_bounce(self.stretch_at(overflow), overflow, speed);
+            return true;
+        }
+        false
+    }
+
+    /// Start the return now, at rest, from the stretch on screen (a click settles the stretch
+    /// without waiting for the input to time out). Returns whether anything changed.
+    pub fn release(&mut self) -> bool {
+        if let Phase::Held { overflow, .. } = self.phase {
+            self.start_bounce(self.stretch_at(overflow), overflow, 0.0);
             return true;
         }
         false
@@ -229,67 +457,34 @@ impl Overscroll {
                 overflow,
                 gap,
                 speed,
+                pinned,
             } => {
                 let idle = idle + dt;
-                let hold = if gap > 0.0 {
+                let hold = if pinned {
+                    f32::INFINITY
+                } else if gap > 0.0 {
                     (HOLD_PER_GAP * gap).clamp(MIN_HOLD_SECS, MAX_HOLD_SECS)
                 } else {
                     FIRST_HOLD_SECS
                 };
-                self.phase = if idle < hold {
-                    Phase::Held {
+                if idle < hold {
+                    self.phase = Phase::Held {
                         idle,
                         overflow,
                         gap,
                         speed,
-                    }
-                } else if speed > COAST_MIN_SPEED {
-                    Phase::Coasting {
-                        overflow,
-                        speed: speed.min(MAX_COAST_SPEED).copysign(overflow),
-                    }
+                        pinned,
+                    };
                 } else {
-                    Phase::Releasing {
-                        from: stretch_for(overflow),
-                        speed: 0.0,
-                        elapsed: 0.0,
-                    }
-                };
+                    self.start_bounce(self.stretch_at(overflow), overflow, speed.max(0.0));
+                }
             }
-            Phase::Coasting { overflow, speed } => {
-                // Exact exponential decay: the distance covered in `dt` and the speed left.
-                let decay = (-dt / COAST_DECAY_SECS).exp();
-                let overflow = overflow + speed * COAST_DECAY_SECS * (1.0 - decay);
-                let speed = speed * decay;
-                self.phase = if speed.abs() > COAST_MIN_SPEED {
-                    Phase::Coasting { overflow, speed }
-                } else {
-                    // Hand over to the spring at the speed the stretch itself moves with.
-                    let x = overflow.abs();
-                    let slope = RESISTANCE / (1.0 + RESISTANCE * x / MAX_STRETCH).powi(2);
-                    Phase::Releasing {
-                        from: stretch_for(overflow),
-                        speed: (speed * slope).clamp(-MAX_RELEASE_SPEED, MAX_RELEASE_SPEED),
-                        elapsed: 0.0,
-                    }
-                };
-            }
-            Phase::Releasing {
-                from,
-                speed,
-                elapsed,
-            } => {
-                let elapsed = elapsed + dt;
-                let settled = spring_back(from, speed, elapsed).abs() < REST_BELOW
-                    && elapsed >= spring_peak_secs(from, speed);
-                self.phase = if settled {
+            Phase::Bounce(mut bounce) => {
+                bounce.elapsed += dt;
+                self.phase = if bounce.is_over() {
                     Phase::Rest
                 } else {
-                    Phase::Releasing {
-                        from,
-                        speed,
-                        elapsed,
-                    }
+                    Phase::Bounce(bounce)
                 };
             }
         }
@@ -364,11 +559,121 @@ pub fn route_wheel(stretch: f32, dy: f32, edges: ScrollEdges) -> WheelRoute {
     }
 }
 
+/// What the touchpad gesture's phases say so far (see the module notes).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Gesture {
+    /// Fingers are on the touchpad: a `Started` arrived and no `Ended` since.
+    fingers: bool,
+    /// The fingers lifted and the platform's momentum steps are arriving.
+    momentum: bool,
+    /// This momentum already bounced off the edge; the rest of it is absorbed.
+    spent: bool,
+    /// When the previous step arrived, in seconds on the caller's clock.
+    last: Option<f32>,
+}
+
+/// Whether a scroll step was taken by the overscroll or left to the scroll container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepResult {
+    /// The container scrolls as usual.
+    Pass,
+    /// The overscroll took the step (the container must not scroll); redraw.
+    Handled,
+    /// The stretch was dropped (the edge is gone): redraw, and the container scrolls as usual.
+    Dropped,
+}
+
+/// The overscroll physics plus the gesture it is in: turns scroll steps into stretch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElasticInput {
+    state: Overscroll,
+    gesture: Gesture,
+}
+
+impl ElasticInput {
+    /// The physics.
+    pub fn state(&self) -> &Overscroll {
+        &self.state
+    }
+
+    /// The physics, to step or settle.
+    pub fn state_mut(&mut self) -> &mut Overscroll {
+        &mut self.state
+    }
+
+    /// One vertical scroll step of `dy` pixels (positive scrolls up) in `phase`, at `now` seconds
+    /// on any steady clock, with the container on `edges`. A mouse wheel reports every step as
+    /// `Moved`; a touchpad brackets the fingers' part with `Started` / `Ended` and sends its
+    /// momentum after that as more `Moved` steps (macOS, and Windows' DirectManipulation).
+    pub fn step(&mut self, dy: f32, phase: TouchPhase, now: f32, edges: ScrollEdges) -> StepResult {
+        let g = &mut self.gesture;
+        let gap = g.last.map(|t| now - t);
+        g.last = Some(now);
+        if g.momentum && gap.is_some_and(|gap| gap > MOMENTUM_GAP_SECS) {
+            g.momentum = false;
+        }
+        match phase {
+            TouchPhase::Started => {
+                *g = Gesture {
+                    fingers: true,
+                    last: g.last,
+                    ..Gesture::default()
+                };
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if g.fingers {
+                    // The fingers lifted: spring back now, as Edge does, whatever comes next.
+                    g.fingers = false;
+                    g.momentum = true;
+                    // Momentum after a lift that left a stretch belongs to that stretch's bounce.
+                    g.spent = self.state.lift();
+                    if g.spent && dy == 0.0 {
+                        return StepResult::Handled;
+                    }
+                } else {
+                    // The platform's momentum ran out.
+                    g.momentum = false;
+                }
+            }
+            TouchPhase::Moved => {}
+        }
+        if dy == 0.0 {
+            return StepResult::Pass;
+        }
+        match route_wheel(self.state.stretch(), dy, edges) {
+            WheelRoute::Pass => StepResult::Pass,
+            WheelRoute::Cancel => {
+                self.state.cancel();
+                StepResult::Dropped
+            }
+            WheelRoute::Stretch => {
+                let g = &mut self.gesture;
+                let stretch = self.state.stretch();
+                let outward = stretch == 0.0 || dy.signum() == stretch.signum();
+                if g.momentum && outward {
+                    if !g.spent {
+                        g.spent = true;
+                        let speed = gap.map_or(0.0, |gap| dy.abs() / gap.max(MIN_STEP_SECS));
+                        self.state.bounce(dy, speed);
+                    }
+                } else if g.fingers {
+                    self.state.push_pinned(dy);
+                } else {
+                    self.state.push(dy);
+                }
+                StepResult::Handled
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    state: Overscroll,
+    input: ElasticInput,
     last_frame: Option<Instant>,
     enabled: bool,
+    /// The clock `ElasticInput::step` is given times on.
+    epoch: Option<Instant>,
 }
 
 /// The handle a view keeps for one scroll container. Cheap to clone; every clone is the same
@@ -383,12 +688,12 @@ impl ElasticScroll {
 
     /// The stretch to draw now, in pixels (positive moves the content down).
     pub fn stretch(&self) -> f32 {
-        self.0.borrow().state.stretch()
+        self.0.borrow().input.state().stretch()
     }
 
     /// Whether the content is stretched or springing back.
     pub fn is_active(&self) -> bool {
-        self.0.borrow().state.is_active()
+        self.0.borrow().input.state().is_active()
     }
 
     /// Call once per render of the owning view. Steps the animation by the time since the
@@ -400,9 +705,9 @@ impl ElasticScroll {
         let mut shared = self.0.borrow_mut();
         shared.enabled = on;
         if !on {
-            shared.state.cancel();
+            shared.input.state_mut().cancel();
         }
-        if !shared.state.is_active() {
+        if !shared.input.state().is_active() {
             shared.last_frame = None;
             return 0.0;
         }
@@ -413,13 +718,20 @@ impl ElasticScroll {
                 .min(MAX_FRAME_SECS)
         });
         shared.last_frame = Some(now);
-        if shared.state.advance(dt) {
+        if shared.input.state_mut().advance(dt) {
             window.request_animation_frame();
         } else {
             shared.last_frame = None;
         }
-        shared.state.stretch()
+        shared.input.state().stretch()
     }
+}
+
+/// Whether a scroll step is touchpad-like input the overscroll follows: exact pixel deltas.
+/// Chromium sends a notched mouse wheel (`ScrollDelta::Lines`) no gesture phases and shows no
+/// overscroll for it.
+fn follows_scroll(delta: &ScrollDelta) -> bool {
+    delta.precise()
 }
 
 /// The invisible layer that feeds vertical wheel input into `elastic`. Add it as the first child
@@ -427,8 +739,9 @@ impl ElasticScroll {
 /// scroll position is; it is called for every wheel step over the box.
 ///
 /// Wheel steps past an edge stretch the content and are kept from the container; a step the other
-/// way relaxes the stretch; any mouse press springs it back at once. Horizontal and modified
-/// (shift, control, platform) wheel steps are left alone.
+/// way relaxes the stretch; any mouse press springs it back at once. Touchpad phases are followed
+/// as [`ElasticInput::step`] describes. Horizontal and modified (shift, control, platform) wheel
+/// steps are left alone.
 pub fn elastic_listener<F>(elastic: &ElasticScroll, edges: F) -> impl IntoElement + use<F>
 where
     F: Fn() -> ScrollEdges + 'static,
@@ -436,8 +749,9 @@ where
     let elastic = elastic.clone();
     canvas(
         |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-        move |_bounds, hitbox, window, _cx| {
+        move |bounds, hitbox, window, _cx| {
             let view = window.current_view();
+            let height = f32::from(bounds.size.height);
             let wheel = elastic.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
@@ -448,7 +762,12 @@ where
                     return;
                 }
                 let delta = event.delta.pixel_delta(window.line_height());
-                if delta.y == px(0.) || delta.x.abs() > delta.y.abs() {
+                // A phase change (the fingers lifting) arrives as a step with no movement.
+                let ends = matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
+                if !follows_scroll(&event.delta)
+                    || (delta.y == px(0.) && !ends)
+                    || delta.x.abs() > delta.y.abs()
+                {
                     return;
                 }
                 let dy = f32::from(delta.y);
@@ -456,24 +775,26 @@ where
                 if !shared.enabled || cx.reduce_motion() {
                     return;
                 }
-                match route_wheel(shared.state.stretch(), dy, edges()) {
-                    WheelRoute::Pass => {}
-                    WheelRoute::Stretch => {
-                        shared.state.push(dy);
-                        drop(shared);
+                let now = cx.background_executor().now();
+                let epoch = *shared.epoch.get_or_insert(now);
+                let secs = now.saturating_duration_since(epoch).as_secs_f32();
+                shared.input.state_mut().set_bounds(height);
+                let result = shared.input.step(dy, event.touch_phase, secs, edges());
+                drop(shared);
+                match result {
+                    StepResult::Pass => {}
+                    StepResult::Handled => {
                         cx.stop_propagation();
                         cx.notify(view);
                     }
-                    WheelRoute::Cancel => {
-                        shared.state.cancel();
-                        drop(shared);
-                        cx.notify(view);
-                    }
+                    StepResult::Dropped => cx.notify(view),
                 }
             });
             let press = elastic.clone();
             window.on_mouse_event(move |_: &MouseDownEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Capture && press.0.borrow_mut().state.release() {
+                if phase == DispatchPhase::Capture
+                    && press.0.borrow_mut().input.state_mut().release()
+                {
                     cx.notify(view);
                 }
             });
@@ -525,6 +846,169 @@ mod tests {
 
     const FRAME: f32 = 1.0 / 60.0;
 
+    const TOP: ScrollEdges = ScrollEdges {
+        top: true,
+        bottom: false,
+    };
+
+    /// Steps `input` for `secs` of frames; returns the largest stretch seen.
+    fn run_frames(input: &mut ElasticInput, secs: f32) -> f32 {
+        let mut most = input.state().stretch().abs();
+        let mut t = 0.0;
+        while t < secs {
+            input.state_mut().advance(FRAME);
+            most = most.max(input.state().stretch().abs());
+            t += FRAME;
+        }
+        most
+    }
+
+    #[test]
+    fn a_touchpad_stretch_holds_while_the_fingers_rest_and_springs_back_when_they_lift() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0;
+        assert_eq!(
+            input.step(4.0, TouchPhase::Started, now, TOP),
+            StepResult::Handled
+        );
+        for _ in 0..20 {
+            now += 0.008;
+            input.step(4.0, TouchPhase::Moved, now, TOP);
+        }
+        let held = input.state().stretch();
+        assert!(held > 10.0, "{held}");
+        // Fingers resting on the pad: no steps for two seconds, the stretch stays.
+        run_frames(&mut input, 2.0);
+        assert_eq!(input.state().stretch(), held);
+        // They lift: back to rest within a quarter of a second.
+        now += 2.0;
+        assert_eq!(
+            input.step(0.0, TouchPhase::Ended, now, TOP),
+            StepResult::Handled
+        );
+        run_frames(&mut input, 0.32);
+        assert_eq!(input.state().stretch(), 0.0);
+        assert!(!input.state().is_active());
+    }
+
+    #[test]
+    fn lift_starts_the_return_within_one_frame() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0;
+        input.step(3.0, TouchPhase::Started, now, TOP);
+        // A slow pull, 150 px/s: under Chromium's 200 px/s threshold, so no forward bounce.
+        for _ in 0..60 {
+            input.state_mut().advance(0.02);
+            now += 0.02;
+            input.step(3.0, TouchPhase::Moved, now, TOP);
+        }
+        let before = input.state().stretch();
+        assert!(before > 20.0, "{before}");
+        input.step(0.0, TouchPhase::Ended, now, TOP);
+        input.state_mut().advance(FRAME);
+        assert!(
+            input.state().stretch() < before,
+            "no return after one frame"
+        );
+        // And it is over within Chromium's bounce back time.
+        run_frames(&mut input, 0.3);
+        assert_eq!(input.state().stretch(), 0.0);
+    }
+
+    /// Drives a fast pull, a lift, then 1 s of frames, with or without the platform's momentum
+    /// steps still arriving every 8 ms; returns the stretch after each frame.
+    fn lift_trace(momentum: bool) -> Vec<f32> {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0;
+        input.step(6.0, TouchPhase::Started, now, TOP);
+        for _ in 0..10 {
+            input.state_mut().advance(0.008);
+            now += 0.008;
+            input.step(6.0, TouchPhase::Moved, now, TOP);
+        }
+        assert_eq!(
+            input.step(0.0, TouchPhase::Ended, now, TOP),
+            StepResult::Handled
+        );
+        let mut dy = 6.0_f32;
+        let mut seen = Vec::new();
+        for _ in 0..125 {
+            now += 0.008;
+            if momentum {
+                assert_eq!(
+                    input.step(dy, TouchPhase::Moved, now, TOP),
+                    StepResult::Handled
+                );
+                dy *= 0.97;
+            }
+            input.state_mut().advance(0.008);
+            seen.push(input.state().stretch());
+        }
+        seen
+    }
+
+    #[test]
+    fn momentum_after_the_fingers_lift_does_not_delay_the_return() {
+        let with = lift_trace(true);
+        let without = lift_trace(false);
+        assert_eq!(with, without, "momentum steps changed the return");
+        assert!(with.iter().all(|s| *s >= 0.0 && *s <= MAX_STRETCH));
+        // Chromium's longest return: 150 ms forward bounce + 300 ms back.
+        assert_eq!(
+            with[(0.46 / 0.008) as usize],
+            0.0,
+            "settled while the momentum still ran"
+        );
+    }
+
+    #[test]
+    fn momentum_that_reaches_the_edge_bounces_once_and_the_rest_is_absorbed() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0;
+        // A flick in the middle of the list: nothing to stretch.
+        assert_eq!(
+            input.step(8.0, TouchPhase::Started, now, ScrollEdges::default()),
+            StepResult::Pass
+        );
+        input.step(0.0, TouchPhase::Ended, now, ScrollEdges::default());
+        // Its momentum reaches the top while still fast.
+        now += 0.008;
+        assert_eq!(
+            input.step(20.0, TouchPhase::Moved, now, TOP),
+            StepResult::Handled
+        );
+        let mut most = 0.0_f32;
+        // The rest of the momentum keeps arriving while it bounces: absorbed, no second bounce.
+        for i in 0..75 {
+            input.state_mut().advance(0.008);
+            most = most.max(input.state().stretch());
+            if i > 60 {
+                assert_eq!(input.state().stretch(), 0.0, "settled after the bounce");
+            }
+            now += 0.008;
+            assert_eq!(
+                input.step(10.0, TouchPhase::Moved, now, TOP),
+                StepResult::Handled
+            );
+        }
+        assert!(most > 5.0, "a fast arrival bounces visibly: {most}");
+        assert!(most <= MAX_STRETCH);
+    }
+
+    #[test]
+    fn a_wheel_step_after_the_momentum_ended_stretches_as_usual() {
+        let mut input = ElasticInput::default();
+        input.step(5.0, TouchPhase::Started, 0.0, TOP);
+        input.step(0.0, TouchPhase::Ended, 0.01, TOP);
+        run_frames(&mut input, 0.5);
+        // A mouse wheel half a second later: ordinary input, not momentum.
+        assert_eq!(
+            input.step(40.0, TouchPhase::Moved, 0.5, TOP),
+            StepResult::Handled
+        );
+        assert!(input.state().stretch() > 5.0);
+    }
+
     #[test]
     fn stretch_grows_with_input_but_less_and_less() {
         let mut prev = 0.0;
@@ -550,8 +1034,8 @@ mod tests {
         }
         // Reaches most of the cap with a long pull.
         assert!(stretch_for(5000.0) > MAX_STRETCH * 0.95);
-        // The first pixels follow the finger fairly closely.
-        assert!(stretch_for(10.0) > 4.0);
+        // The first pixels follow the finger at Chromium's slope (2 * 0.1).
+        assert!(stretch_for(10.0) > 1.9);
     }
 
     #[test]
@@ -566,46 +1050,71 @@ mod tests {
     }
 
     #[test]
-    fn spring_back_from_rest_never_overshoots_and_settles_in_a_quarter_second() {
-        for from in [3.0_f32, 20.0, 80.0, -3.0, -80.0] {
-            let mut prev = from;
-            let mut t = 0.0;
-            while t < 1.0 {
-                t += FRAME / 4.0;
-                let x = spring_back(from, 0.0, t);
-                assert!(x.abs() <= prev.abs() + 1e-6, "monotonic at {t}");
-                assert!(
-                    x == 0.0 || x.signum() == from.signum(),
-                    "overshoot at {t}: {x}"
-                );
-                prev = x;
+    fn the_curves_are_chromiums() {
+        // `StretchAmountForAccumulatedOverscroll` for an 800 px scroller.
+        assert!((stretch_for(100.0) - 80.0 * 0.25_f32.tanh()).abs() < 1e-4);
+        // Bezier end points, monotone, and bounce forward is quick at the start.
+        for curve in [BOUNCE_FORWARDS, BOUNCE_BACKWARDS] {
+            let c = CubicBezier::new(curve[0], curve[1], curve[2], curve[3]);
+            assert!(c.solve(0.0).abs() < 1e-6 && (c.solve(1.0) - 1.0).abs() < 1e-6);
+            let mut prev = 0.0;
+            for i in 1..=100 {
+                let y = c.solve(i as f64 / 100.0);
+                assert!(y >= prev - 1e-9, "{curve:?} not monotone at {i}");
+                prev = y;
             }
-            assert!(spring_back(from, 0.0, 0.0) == from);
-            // Starts at rest: the first step barely moves.
-            assert!((from - spring_back(from, 0.0, 0.003)).abs() < from.abs() * 0.01);
-            // Settled (under half a pixel) within a quarter of a second.
-            assert!(spring_back(from, 0.0, 0.25).abs() < REST_BELOW, "{from}");
         }
+        assert!(CubicBezier::new(0.25, 1.0, 0.99, 1.0).solve(0.5) > 0.8);
     }
 
     #[test]
-    fn release_speed_carries_the_stretch_further_the_faster_it_was() {
-        let peak = |speed: f32| {
-            (1..=60)
-                .map(|i| spring_back(40.0, speed, i as f32 * FRAME / 4.0))
-                .fold(40.0_f32, f32::max)
-        };
-        let (none, slow, fast) = (peak(0.0), peak(300.0), peak(2000.0));
-        assert_eq!(none, 40.0, "at rest it only comes back");
-        assert!(slow > none && fast > slow + 5.0, "{none} {slow} {fast}");
-        assert!(fast < MAX_STRETCH);
-        // Moving back already: it never crosses zero, even fast.
-        for t in 1..=120 {
-            assert!(spring_back(40.0, -2000.0, t as f32 / 240.0) >= 0.0);
-            assert!(spring_back(-40.0, 2000.0, t as f32 / 240.0) <= 0.0);
+    fn bounce_durations_and_distances_follow_chromium() {
+        // 1 px/ms: forward 35 px in 87.5 ms, back in the 300 ms cap.
+        let b = Bounce::new(0.0, 1.0, 1000.0, MAX_STRETCH);
+        assert_eq!(b.distance, 35.0);
+        assert!((b.forwards - 0.0875).abs() < 1e-6 && b.backwards == 0.3);
+        // Under 200 px/s the speed is ignored: only the 15 ms/px return.
+        let slow = Bounce::new(10.0, 1.0, 150.0, MAX_STRETCH);
+        assert_eq!((slow.forwards, slow.distance), (0.0, 10.0));
+        assert!((slow.backwards - 0.15).abs() < 1e-6);
+        // Fast: capped by the boundary and by 150 ms, in the direction of the stretch or input.
+        let fast = Bounce::new(0.0, -1.0, 9000.0, MAX_STRETCH);
+        assert_eq!(fast.distance, -MAX_STRETCH);
+        assert!((fast.forwards - 0.15).abs() < 1e-6 && fast.backwards == 0.3);
+        // The bounce starts where the stretch is, reaches the distance, and ends at rest.
+        let mut b = Bounce::new(10.0, 1.0, 1000.0, MAX_STRETCH);
+        assert_eq!(b.stretch(), 10.0);
+        b.elapsed = b.forwards;
+        assert!((b.stretch() - b.distance).abs() < 1e-3);
+        b.elapsed = b.forwards + b.backwards;
+        assert!(b.is_over() && b.stretch() == 0.0);
+    }
+
+    #[test]
+    fn the_stretch_limit_is_a_tenth_of_the_scroller_height() {
+        for height in [300.0_f32, 800.0, 1400.0] {
+            let mut o = Overscroll::default();
+            o.set_bounds(height);
+            o.push(1.0e6);
+            let limit = 0.1 * height;
+            assert!(
+                o.stretch() <= limit && o.stretch() > 0.99 * limit,
+                "{height}"
+            );
+            // The forward bounce of a fast flick stays inside it too.
+            o.cancel();
+            o.bounce(30.0, 9000.0);
+            let mut most = 0.0_f32;
+            while o.advance(FRAME) {
+                most = most.max(o.stretch());
+            }
+            assert!(most <= limit && most > 0.0, "{height}: {most}");
         }
-        // Even the fastest release settles within half a second.
-        assert!(spring_back(MAX_STRETCH, MAX_RELEASE_SPEED, 0.5).abs() < REST_BELOW);
+        // A stretch on screen keeps the height it started with.
+        let mut o = Overscroll::default();
+        o.push(50.0);
+        o.set_bounds(300.0);
+        assert_eq!(o.stretch(), stretch_for(50.0));
     }
 
     /// Feed `steps` wheel steps of `delta` with `gap` seconds between them, then run frames until
@@ -652,50 +1161,59 @@ mod tests {
         for w in seen[top..].windows(2) {
             assert!(w[1] <= w[0] + 1e-4, "grew while springing back: {w:?}");
         }
-        assert!(seen.iter().all(|s| *s >= 0.0 && *s < MAX_STRETCH));
+        assert!(seen.iter().all(|s| *s >= 0.0 && *s <= MAX_STRETCH));
         assert!(seen.len() >= 6, "snapped back in {} frames", seen.len());
         assert!(held > 0.0);
     }
 
     #[test]
-    fn fast_input_bounces_further_and_lets_go_sooner_than_slow_input() {
-        let (fast_held, fast) = stream_then_settle(20.0, 6, 1.0 / 120.0);
-        let (slow_held, slow) = stream_then_settle(20.0, 6, 0.07);
+    fn faster_input_bounces_further_before_it_returns() {
+        let extra = |delta: f32, gap: f32| {
+            let mut o = Overscroll::default();
+            for i in 0..8 {
+                if i > 0 {
+                    o.advance(gap);
+                }
+                o.push(delta);
+            }
+            let held = o.stretch();
+            let mut most = held;
+            while o.advance(FRAME) {
+                most = most.max(o.stretch());
+            }
+            most - held
+        };
         assert!(
-            (fast_held - slow_held).abs() < 1e-3,
-            "same input, same stretch"
-        );
-        let extra = |held: f32, seen: &[f32]| seen.iter().fold(held, |m, s| m.max(*s)) - held;
-        assert!(
-            extra(fast_held, &fast) > 1.0,
+            extra(20.0, 1.0 / 120.0) > 1.0,
             "a quick flick carries on outward"
         );
-        assert!(
-            extra(slow_held, &slow) < 0.2,
-            "a slow push settles straight back"
-        );
+        assert!(extra(1.0, FRAME) < 0.01, "a slow push only returns");
+    }
 
-        // The pause before the return follows the pace of the input.
-        let mut quick = Overscroll::default();
-        let mut steady = Overscroll::default();
-        for _ in 0..4 {
-            quick.advance(1.0 / 120.0);
-            quick.push(20.0);
-            steady.advance(0.07);
-            steady.push(20.0);
-        }
-        let (q, s) = (quick.stretch(), steady.stretch());
-        // The first frame after the hold starts the spring-back; the next one moves it.
-        for o in [&mut quick, &mut steady] {
-            o.advance(0.04);
-            o.advance(FRAME);
-        }
-        assert_ne!(quick.stretch(), q, "a fast stream lets go within 40 ms");
-        assert_eq!(
-            steady.stretch(),
-            s,
-            "slow clicks are not let go between clicks"
-        );
+    #[test]
+    fn a_wheel_step_lets_go_within_60_ms_and_a_notch_is_ignored() {
+        let mut o = Overscroll::default();
+        o.push(30.0);
+        let held = o.stretch();
+        o.advance(0.06);
+        o.advance(FRAME);
+        assert!(o.stretch() < held, "a single step held longer than 60 ms");
+        // A slow stream: the hold stays within 60 ms.
+        let mut o = Overscroll::default();
+        o.push(3.0);
+        o.advance(0.04);
+        o.push(3.0);
+        let held = o.stretch();
+        o.advance(0.06);
+        o.advance(FRAME);
+        assert!(o.stretch() < held);
+        // Chromium shows no overscroll for a notched wheel.
+        use gpui::point;
+        assert!(!follows_scroll(&ScrollDelta::Lines(point(0.0, 1.0))));
+        assert!(follows_scroll(&ScrollDelta::Pixels(point(
+            px(0.0),
+            px(4.0)
+        ))));
     }
 
     #[test]
