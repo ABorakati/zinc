@@ -1,0 +1,45 @@
+# Local test runs use cargo-nextest: every test runs in its own process, in parallel across all
+# test programs, so a run takes about as long as its slowest test instead of the sum of all
+# programs (`cargo test` runs the programs one after another).
+#
+#   cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace
+#
+# The citeproc-js checks below run thousands of citations through the JavaScript engines
+# (QuickJS and V8): the two equivalence programs take about 8 minutes, and each listed library
+# test 20 s to 4.5 minutes. The default profile leaves them out. CI runs `cargo test`, so they
+# still run on every push. Run them locally after changing citation code:
+#
+#   NEXTEST_PROFILE=full cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-cite-runtime
+
+[profile.default]
+default-filter = """
+not (
+    binary_id(zn-cite-runtime::session_equivalence)
+    | binary_id(zn-cite-runtime::citeproc_parity)
+    | (package(zn-cite-runtime) & kind(lib) & (
+        test(=quickjs_worker::tests::collation_matches_icu_oracle)
+        | test(=quickjs_worker::tests::compile_mode_writes_loadable_shipped_bytecode_that_is_used)
+        | test(=quickjs_worker::tests::corrupt_cache_falls_back_and_is_rewritten)
+        | test(=quickjs_worker::tests::macro_index_leaves_output_identical)
+        | test(=quickjs_worker::tests::memory_policy_evicts_cached_engines)
+        | test(=quickjs_worker::tests::panicking_job_fails_alone_and_worker_keeps_working)
+        | test(=quickjs_worker::tests::runaway_request_is_stopped_and_next_request_works)
+        | test(=quickjs_worker::tests::source_and_cached_workers_match_browser_golden_output)
+        | test(=resilience_tests::a_stop_never_reaches_the_next_request)
+        | test(=resilience_tests::dead_worker_is_replaced_for_formatting_and_sessions)
+        | test(=resilience_tests::runaway_engine_falls_back_to_hayagriva_and_recovers)
+        | test(=tests::all_catalogue_styles_format_cleanly_in_both_engines)
+        | test(=tests::available_styles_and_fallback_styles_format_cleanly)
+        | test(=tests::citeproc_js_survives_repeated_50_item_documents)
+        | test(=tests::concurrent_prewarm_and_format_build_one_engine_with_correct_output)
+        | test(=v8_worker::tests::concurrent_workers_with_different_snapshots_all_work)
+        | test(=v8_worker::tests::source_and_snapshot_workers_match_golden_and_collation_output)
+        | test(=v8_worker::tests::warm_snapshot_holds_a_built_engine)
+    ))
+)
+"""
+# A test still running after 60 s is reported as slow; one stuck for 10 minutes is stopped.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[profile.full]
+default-filter = "all()"
