@@ -106,6 +106,23 @@ if ($RunningWindows) {
     Get-ChildItem -Path $OutDir -Filter "*_x64-setup.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
+# cargo-packager 0.11 downloads AppRun with mode 0764 (0744 after the usual umask), and current
+# appimagetool refuses an AppRun other users cannot run. It skips files already in its tool cache,
+# so put an executable copy there first.
+if (-not $RunningWindows -and -not $RunningMacOS -and ($Formats -contains "appimage")) {
+    $cacheRoot = if ($env:XDG_CACHE_HOME) { $env:XDG_CACHE_HOME } else { Join-Path $HOME ".cache" }
+    $toolsDir = Join-Path $cacheRoot ".cargo-packager" | Join-Path -ChildPath "AppImage"
+    $arch = (& uname -m).Trim()
+    $appRun = Join-Path $toolsDir "AppRun-$arch"
+    if (-not (Test-Path -LiteralPath $appRun -PathType Leaf)) {
+        New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+        & curl -fsSL -o $appRun "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+        if ($LASTEXITCODE -ne 0) { throw "AppRun download failed with exit code $LASTEXITCODE" }
+    }
+    & chmod 755 $appRun
+    if ($LASTEXITCODE -ne 0) { throw "chmod of $appRun failed" }
+}
+
 $packagerArgs = @(
     "packager",
     "--release",
