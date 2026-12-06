@@ -249,7 +249,6 @@ EOF
     --packVersion "$VERSION"
     --packDir "$STAGE_DIR"
     --mainExe zinc-gpui
-    --bundleId io.github.aborakati.zinc
     --icon "$ICON_ICNS"
     --plist "$INFO_PLIST"
     --runtime "osx-$ARCH"
