@@ -293,6 +293,9 @@ pub struct AppState {
     /// An item whose attach form (`true`: a local file, `false`: a web address) the item pane should open as soon as
     /// it shows that item ("Add Attachment" in the item menu). The pane clears it.
     pub pending_attach_form: Option<(String, bool)>,
+    /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
+    /// it shows that item. The pane clears it.
+    pub pending_section_jump: Option<(String, String)>,
 
     // Settings state
     pub settings_section: String,
@@ -804,6 +807,7 @@ impl AppState {
             editing_field: None,
             pending_title_edit: None,
             pending_attach_form: None,
+            pending_section_jump: None,
             settings_section: "appearance".into(),
             settings_query: String::new(),
             theme_mode: prefs.theme_mode,
@@ -3166,6 +3170,37 @@ impl AppState {
                 );
             }
         }
+    }
+
+    /// Select an item, ensure the right sidebar is open, jump to its Notes section, and when it
+    /// has a single child note open that note directly for viewing/editing.
+    pub fn open_item_notes_in_pane(
+        &mut self,
+        item_key: String,
+        item_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_open = true;
+        self.collapsed_itempane_sections.remove("notes");
+        self.select_item(item_key.clone(), item_index, false, false, cx);
+        let child_note_keys: Vec<String> = self
+            .selected_detail
+            .as_ref()
+            .map(|detail| {
+                detail
+                    .children
+                    .iter()
+                    .filter(|c| c.item_type == "note")
+                    .map(|c| c.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if child_note_keys.len() == 1 {
+            self.editing_note_key = child_note_keys.into_iter().next();
+        }
+        self.active_itempane_section = "notes".into();
+        self.pending_section_jump = Some((item_key, "notes".into()));
+        cx.notify();
     }
 
     pub fn create_child_note(&mut self, parent_key: &str, cx: &mut Context<Self>) {

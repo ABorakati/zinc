@@ -1131,6 +1131,47 @@ impl ItemPaneView {
         }
     }
 
+    /// Scroll to a requested section (for example `"notes"` when clicking a card's note pill) once
+    /// the pane shows that item. A request for an item that is no longer selected is dropped.
+    fn open_pending_section_jump(&mut self, cx: &mut Context<Self>) {
+        let (key, section_id, shown, selected) = {
+            let s = self.state.read(cx);
+            let Some((key, section_id)) = s.pending_section_jump.clone() else {
+                return;
+            };
+            let target_section = ItemSection::parse(&section_id);
+            let here = match (self.only_section, target_section) {
+                (Some(only), Some(target)) => only == target,
+                (Some(_), None) => false,
+                (None, Some(target)) => !s.detached_sections.contains(&target),
+                (None, None) => true,
+            };
+            if !here {
+                return;
+            }
+            let shown = s
+                .selected_detail
+                .as_ref()
+                .is_some_and(|d| s.selected_keys.len() <= 1 && data_str(d, "key") == key);
+            (key, section_id, shown, s.primary_selected.clone())
+        };
+        if !shown {
+            if selected.as_deref() != Some(key.as_str()) {
+                self.state.update(cx, |s, _| s.pending_section_jump = None);
+            }
+            return;
+        }
+        self.state.update(cx, |s, _| s.pending_section_jump = None);
+        if self.only_section.is_none() {
+            self.jump_to_section(&section_id, cx);
+        } else {
+            self.state.update(cx, |s, cx| {
+                s.collapsed_itempane_sections.remove(&section_id);
+                cx.notify();
+            });
+        }
+    }
+
     /// After Duplicate Item or Create Parent Item the pane opens the new item's title for editing, once it shows
     /// that item. A request for an item that is no longer the selected one is dropped.
     fn open_pending_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1680,6 +1721,7 @@ impl ItemPaneView {
         self.ensure_native_editor(window, cx);
         self.open_pending_title_edit(window, cx);
         self.open_pending_attach_form(window, cx);
+        self.open_pending_section_jump(cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let elastic = self.elastic.clone();
         let stretch = elastic.frame(self.state.read(cx).elastic_scrolling, window, cx);

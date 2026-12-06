@@ -1667,7 +1667,9 @@ fn render_card_row(
                     theme,
                     move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
-                        state_notes.update(cx, |st, cx| st.toggle_item_children(&key_notes, cx));
+                        state_notes.update(cx, |st, cx| {
+                            st.open_item_notes_in_pane(key_notes.clone(), index, cx);
+                        });
                     },
                 ));
             }
@@ -1883,7 +1885,10 @@ fn render_card_child_row(
                 } else if child_type == "note" {
                     // open the note in the item pane, as creating a note does (selecting the
                     // parent above clears it first)
+                    st.right_open = true;
+                    st.collapsed_itempane_sections.remove("notes");
                     st.editing_note_key = Some(child_key.clone());
+                    st.pending_section_jump = Some((p_key.clone(), "notes".into()));
                     cx.notify();
                 }
             });

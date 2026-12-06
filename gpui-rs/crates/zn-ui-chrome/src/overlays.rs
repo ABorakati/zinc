@@ -1127,7 +1127,12 @@ impl OverlayHostView {
         let accent = theme.glass.menu_row_hover;
         let destructive = theme.destructive;
         let has_lead = menu.items.iter().any(|it| match it {
-            PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
+            PopupMenuItem::Action {
+                label,
+                icon,
+                checked,
+                ..
+            } => icon.is_some() || *checked || label.starts_with('‹'),
             _ => false,
         });
 
@@ -1249,6 +1254,9 @@ impl OverlayHostView {
                         row = row.child(glow_layer_rounded(theme, 5.));
                     }
 
+                    let (display_label, effective_icon, has_submenu_chevron) =
+                        menu_row_presentation(label, icon_name.as_deref());
+
                     if has_lead {
                         let mut lead = div()
                             .flex()
@@ -1258,7 +1266,7 @@ impl OverlayHostView {
                             .justify_center();
                         if *checked {
                             lead = lead.child(icon("check", 14., fg));
-                        } else if let Some(ic) = icon_name {
+                        } else if let Some(ic) = effective_icon {
                             let ic_color = if *danger {
                                 theme.destructive
                             } else {
@@ -1278,7 +1286,7 @@ impl OverlayHostView {
                             .text_ellipsis()
                             .text_size(px(13. * theme.scale))
                             .text_color(fg)
-                            .child(label.clone()),
+                            .child(display_label.to_owned()),
                     );
 
                     if let Some(sc) = shortcut {
@@ -1290,6 +1298,24 @@ impl OverlayHostView {
                                 .text_color(with_alpha(fg, 0.6))
                                 .whitespace_nowrap()
                                 .child(sc.clone()),
+                        );
+                    }
+
+                    if has_submenu_chevron {
+                        let chevron_color = if *danger {
+                            theme.destructive
+                        } else {
+                            theme.muted_foreground
+                        };
+                        row = row.child(
+                            div()
+                                .ml(px(8.))
+                                .flex()
+                                .size(px(14.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("chevron-right", 14., chevron_color)),
                         );
                     }
 
@@ -7757,6 +7783,21 @@ fn mj_is_safe_http_url(url: &str) -> bool {
         || (lower.starts_with("http://") && trimmed.len() > "http://".len())
 }
 
+/// Strip the internal Unicode submenu/back markers (`‹`, `›`) from popup menu labels so only
+/// the consistent Lucide SVG chevron icons (`chevron-left` / `chevron-right`) are drawn.
+fn menu_row_presentation<'a>(
+    label: &'a str,
+    icon_name: Option<&'a str>,
+) -> (&'a str, Option<&'a str>, bool) {
+    if let Some(rest) = label.strip_prefix('‹') {
+        return (rest.trim_start(), icon_name.or(Some("chevron-left")), false);
+    }
+    if let Some(rest) = label.strip_suffix('›') {
+        return (rest.trim_end(), icon_name, true);
+    }
+    (label, icon_name, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7825,5 +7866,29 @@ mod tests {
         assert_eq!(export_suggested_filename("ris"), "library.ris");
         assert_eq!(export_suggested_filename("csljson"), "library.json");
         assert_eq!(export_suggested_filename("csv"), "library.csv");
+    }
+
+    #[test]
+    fn menu_row_presentation_uses_svg_chevrons_without_text_glyphs() {
+        assert_eq!(
+            menu_row_presentation("‹ Back", Some("chevron-left")),
+            ("Back", Some("chevron-left"), false)
+        );
+        assert_eq!(
+            menu_row_presentation("‹ Back", None),
+            ("Back", Some("chevron-left"), false)
+        );
+        assert_eq!(
+            menu_row_presentation("More ›", Some("ellipsis")),
+            ("More", Some("ellipsis"), true)
+        );
+        assert_eq!(
+            menu_row_presentation("Add Attachment ›", Some("paperclip")),
+            ("Add Attachment", Some("paperclip"), true)
+        );
+        assert_eq!(
+            menu_row_presentation("Attach File…", Some("paperclip")),
+            ("Attach File…", Some("paperclip"), false)
+        );
     }
 }

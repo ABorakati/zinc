@@ -92,7 +92,12 @@ pub fn place_menu(x: f32, y: f32, width: f32, full: f32, window: (f32, f32)) -> 
 /// The width a menu is drawn at, from its requested width and its longest entry.
 pub fn menu_width(requested: f32, items: &[PopupMenuItem], scale: f32) -> f32 {
     let has_lead = items.iter().any(|it| match it {
-        PopupMenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
+        PopupMenuItem::Action {
+            label,
+            icon,
+            checked,
+            ..
+        } => icon.is_some() || *checked || label.starts_with('‹'),
         _ => false,
     });
     let auto = items
@@ -102,11 +107,18 @@ pub fn menu_width(requested: f32, items: &[PopupMenuItem], scale: f32) -> f32 {
                 label, shortcut, ..
             } => {
                 let lead_w = if has_lead { 24.0 } else { 0.0 };
-                let label_w = label.chars().count() as f32 * 7.8 * scale;
+                let (display_label, trail_w) = if let Some(rest) = label.strip_prefix('‹') {
+                    (rest.trim_start(), 0.0)
+                } else if let Some(rest) = label.strip_suffix('›') {
+                    (rest.trim_end(), 22.0)
+                } else {
+                    (label.as_str(), 0.0)
+                };
+                let label_w = display_label.chars().count() as f32 * 7.8 * scale;
                 let sc_w = shortcut
                     .as_ref()
                     .map_or(0.0, |s| 18.0 + s.chars().count() as f32 * 6.8 * scale);
-                lead_w + label_w + sc_w + 38.0
+                lead_w + label_w + sc_w + trail_w + 38.0
             }
             PopupMenuItem::Heading(text) => text.chars().count() as f32 * 7.2 * scale + 24.0,
             PopupMenuItem::Separator => 0.0,
