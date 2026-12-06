@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.4.0] - 2026-12-06
 
+The Rust app now does everything the earlier Bun-based Zinc did: the remaining features, menus, keys and settings were ported and checked against the old app's tests (about 2,400 tests in all). Search is several times faster, Windows gets a new installer, and the item list has a new look.
+
+Opening a library in 0.4.0 upgrades it to a new version, after saving a backup next to it. Older versions of Zinc cannot open an upgraded library, so update every copy of Zinc that uses it.
+
+
 ### Added
 - **Selected tags show above the item list:** when you filter by tags, they appear as chips in a bar under the search box, so the list is clearly filtered. Click × on a chip to drop that tag, or Clear to drop them all. On a narrow list the chips wrap onto a second line, and the rest collapse into "+N more", which opens the Tags pane. In the Tags pane, selected tags now stand out with a tick and a filled background.
 - **Update download progress:** Settings → Updates shows how far a download has got ("Downloading Zinc 0.3.2… 42% · 17.0 of 40.0 MB") with a bar under it.
@@ -31,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Keys:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / Ctrl+PageUp) switch tabs, Ctrl+1 to Ctrl+8 go to that tab, Ctrl+9 to the last, Ctrl+W closes the tab. Ctrl+F or Ctrl+Shift+K goes to the quick search box, Ctrl+N adds an item, Ctrl+Shift+N adds one by identifier, and Ctrl+Shift+F opens Advanced Search from anywhere in the window. All of them can be changed in Settings > Shortcuts, and the Keyboard Shortcuts list shows the keys now in force.
 
 ### Changed
+- **Faster search:** the search box waits until you stop typing (about a fifth of a second), then searches in the background with a spinner beside the box, so typing never stutters. "Everything" and "All Fields & Tags" now answer from the search indexes: on a 28,500-item library the first page for a common word takes 27 ms instead of 281 ms, and a name 10 ms instead of 89 ms. Tag searches use a new index, and the match count is exact.
 
 - **Card titles use Manrope** instead of the serif font, and so does the date or group shown beside the scrollbar while you drag it.
 - **A quieter citation key row:** the key in the item pane is plain text with a copy button and a pin button that appear when you point at the row; the pin stays visible while the key is pinned and unpins it with a click.
