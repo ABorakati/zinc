@@ -1,9 +1,9 @@
 # Vendored GPUI crates
 
-`gpui/` and `gpui_windows/` are the crates.io releases `gpui-unofficial` 1.30.2 and
-`gpui-windows-gpui-unofficial` 1.30.2, used through `[patch.crates-io]` in
-`gpui-rs/Cargo.toml`. The first commit that adds them changes nothing. Examples,
-tests and benches were left out of `gpui/` to keep the copy small.
+`gpui/`, `gpui_windows/` and `gpui_linux/` are the crates.io releases `gpui-unofficial` 1.30.2,
+`gpui-windows-gpui-unofficial` 1.30.2 and `gpui-linux-gpui-unofficial` 1.30.2, used through
+`[patch.crates-io]` in `gpui-rs/Cargo.toml`. The first commit that adds them changes nothing.
+Examples, tests and benches were left out of `gpui/` to keep the copy small.
 
 Zinc's changes are marked `Zinc:` in comments. They fix right-to-left text
 (Arabic, Hebrew and other right-to-left scripts) and are ported from the GPUIX
@@ -32,6 +32,19 @@ which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
   Right-to-left glyphs come in visual order, so the forward-only lookup painted
   a coloured, underlined, struck-through or highlighted Arabic or Hebrew span
   with the previous span's style. This affects every platform.
+
+## `gpui_linux/src/linux/wayland/scroll.rs` & `client.rs`
+
+- **1:1 touchpad deltas & `AxisSource` buffering.** Upstream `gpui_linux` multiplies Wayland
+  continuous touchpad deltas by `3.0` and drops `wl_pointer::Event::Axis` if `axis_source` is
+  still `Wheel` before `Frame`. Zinc buffers `Axis`, `AxisSource` and `AxisStop` until `Frame`
+  and uses `1.0` scale for logical surface pixels.
+- **`TouchPhase` lifecycle & kinetic momentum.** Wayland `libinput` leaves kinetic scrolling to
+  the client after `wl_pointer::Event::AxisStop`. Zinc tracks finger velocity, emits
+  `TouchPhase::Started`/`Moved`/`Ended` (matching macOS AppKit and Windows DirectManipulation
+  so `zn-ui-theme/src/overscroll.rs` rubber-bands cleanly), and drives a frame-rate-independent
+  `calloop` exponential-friction glide cancelled on finger touch-down, click, pointer leave,
+  or modifier changes.
 
 ## Not carried
 

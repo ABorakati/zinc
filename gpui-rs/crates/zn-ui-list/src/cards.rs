@@ -543,20 +543,23 @@ pub(crate) fn render_cards_view(
     stretch: f32,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
-    let (rows, is_empty, empty_msg) = {
+    let (row_key, is_empty, empty_msg) = {
         let st = this.state.read(cx);
-        let rows = build_card_rows(st);
-        let is_empty = st.items.is_empty() || rows.is_empty();
+        let key = crate::RowCacheKey::from_state(this.state_gen, st);
+        if this.card_rows_key != Some(key) {
+            this.card_rows = build_card_rows(st);
+            this.card_rows_key = Some(key);
+        }
+        let is_empty = st.items.is_empty() || this.card_rows.is_empty();
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
             LibraryView::Duplicates => "No duplicate items",
             _ => "No items",
         };
-        (rows, is_empty, empty_msg)
+        (key, is_empty, empty_msg)
     };
 
-    this.card_rows = rows;
     let row_count = this.card_rows.len();
 
     if is_empty {
@@ -582,8 +585,10 @@ pub(crate) fn render_cards_view(
     }
 
     // Heights of every row (from row counts and fixed row heights) let the scrollbar size and place
-    // its thumb for the whole list, including rows still loading in the background.
-    {
+    // its thumb for the whole list, including rows still loading in the background. Cached across
+    // scroll frames so scrolling stays O(1) instead of rebuilding prefix sums for all rows.
+    let sb_key = (row_key, ViewMode::Cards, theme.scale.to_bits());
+    if this.scrollbar_model_key != Some(sb_key) {
         let st = this.state.read(cx);
         let compact = st.card_density == CardDensity::Compact;
         let item_h = card_row_height(compact, st.show_card_abstract, st.show_card_tags, theme.scale);
@@ -598,6 +603,7 @@ pub(crate) fn render_cards_view(
             child_tail,
             unloaded,
         );
+        this.scrollbar_model_key = Some(sb_key);
     }
 
     let list_state = this.card_list_state.clone();

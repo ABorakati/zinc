@@ -79,22 +79,48 @@ pub fn group_header_padding(scale: f32) -> (f32, f32) {
 
 const PAGE_STEP: usize = 15;
 
+/// Lightweight O(1) cache key guarding `card_rows` and `table_rows` so scrolling (`cx.notify` on
+/// `ItemsPaneView` without any `AppState` change) does not re-group all items every frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowCacheKey {
+    pub(crate) state_gen: u64,
+    pub(crate) items_len: usize,
+    pub(crate) group_by: GroupBy,
+    pub(crate) collapsed_len: usize,
+    pub(crate) expanded_len: usize,
+}
+
+impl RowCacheKey {
+    pub(crate) fn from_state(state_gen: u64, st: &AppState) -> Self {
+        Self {
+            state_gen,
+            items_len: st.items.len(),
+            group_by: st.group_by,
+            collapsed_len: st.collapsed_groups.len(),
+            expanded_len: st.expanded_items.len(),
+        }
+    }
+}
+
 /// Center library pane: toolbar (quick search, List/Classic toggle, Tools, Add),
 /// Group/Sort bar, optional Duplicates banner, and virtualised Cards, virtualised
 /// Classic Table (with drag-to-resize and drag-to-reorder columns), or Full-text
 /// search results with full keyboard navigation.
 pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
+    pub(crate) state_gen: u64,
     pub(crate) search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) card_list_state: ListState,
     pub(crate) card_list_count: usize,
     pub(crate) card_rows: Vec<CardListRow>,
+    pub(crate) card_rows_key: Option<RowCacheKey>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
+    pub(crate) table_rows_key: Option<RowCacheKey>,
     pub(crate) table_cols: Vec<TableCol>,
     pub(crate) table_total_width: f32,
     pub(crate) table_header_scroll_x: f32,
@@ -103,6 +129,7 @@ pub struct ItemsPaneView {
     pub(crate) table_hscroll: crate::table::TableHScrollState,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
+    pub(crate) scrollbar_model_key: Option<(RowCacheKey, ViewMode, u32)>,
     /// Rubber-band stretch when the list is scrolled past its first or last row.
     pub(crate) elastic: ElasticScroll,
     _subscriptions: Vec<Subscription>,
@@ -169,7 +196,8 @@ impl ItemsPaneView {
         let input_for_state = search_input.clone();
         let mut last_is_ft = initial_is_ft;
 
-        let sub_state = cx.observe(&state, move |_this, st_entity, cx| {
+        let sub_state = cx.observe(&state, move |this, st_entity, cx| {
+            this.state_gen = this.state_gen.wrapping_add(1);
             hot_call(|| {
                 let (query, is_ft) = {
                     let st = st_entity.read(cx);
@@ -202,16 +230,19 @@ impl ItemsPaneView {
 
         Self {
             state,
+            state_gen: 1,
             search_input,
             focus_handle,
             card_list_state,
             card_list_count: 0,
             card_rows: Vec::new(),
+            card_rows_key: None,
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             table_scroll_handle,
             table_rows: Vec::new(),
+            table_rows_key: None,
             table_cols: Vec::new(),
             table_total_width: 0.0,
             table_header_scroll_x: 0.0,
@@ -219,6 +250,7 @@ impl ItemsPaneView {
             table_hscroll: Default::default(),
             resizing_col: None,
             scrollbar: Default::default(),
+            scrollbar_model_key: None,
             elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
         }

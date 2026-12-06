@@ -1216,11 +1216,15 @@ pub(crate) fn render_table_view(
         this.apply_table_column_action(action, theme, window, cx);
     }
 
-    let (cols, rows, is_empty, empty_msg, footer_text, sort_levels) = {
+    let (cols, row_key, is_empty, empty_msg, footer_text, sort_levels) = {
         let st = this.state.read(cx);
         let cols = resolve_columns(st);
-        let rows = build_table_rows(st);
-        let is_empty = st.items.is_empty() || rows.is_empty();
+        let key = crate::RowCacheKey::from_state(this.state_gen, st);
+        if this.table_rows_key != Some(key) {
+            this.table_rows = build_table_rows(st);
+            this.table_rows_key = Some(key);
+        }
+        let is_empty = st.items.is_empty() || this.table_rows.is_empty();
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
@@ -1242,7 +1246,7 @@ pub(crate) fn render_table_view(
         };
         (
             cols,
-            rows,
+            key,
             is_empty,
             empty_msg,
             footer_text,
@@ -1290,7 +1294,6 @@ pub(crate) fn render_table_view(
     );
 
     this.table_cols = cols;
-    this.table_rows = rows;
     let row_count = this.table_rows.len();
 
     let body = if is_empty {
@@ -1331,11 +1334,16 @@ pub(crate) fn render_table_view(
             .map(|s| f32::from(s.item.height))
             .filter(|h| *h > 0.0)
             .unwrap_or(ROW_H);
-        let unloaded = {
-            let st = this.state.read(cx);
-            (st.total_items.max(0) as usize).saturating_sub(st.items.len())
-        };
-        this.scrollbar.model = crate::scrollbar::table_model(&this.table_rows, row_h, unloaded);
+        let sb_key = (row_key, ViewMode::Table, row_h.to_bits());
+        if this.scrollbar_model_key != Some(sb_key) {
+            let unloaded = {
+                let st = this.state.read(cx);
+                (st.total_items.max(0) as usize).saturating_sub(st.items.len())
+            };
+            this.scrollbar.model =
+                crate::scrollbar::table_model(&this.table_rows, row_h, unloaded);
+            this.scrollbar_model_key = Some(sb_key);
+        }
         let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Table, theme, cx);
         this.table_hscroll.right_inset = if scrollbar.is_some() {
             crate::scrollbar::STRIP_W
