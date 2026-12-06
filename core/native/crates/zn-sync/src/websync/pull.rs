@@ -1565,6 +1565,52 @@ struct RemoteEnvelope {
     data: Map<String, Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VersionsWire {
+    Map(BTreeMap<String, i64>),
+    Empty([(); 0]),
+}
+
+/// Parse a Zotero `format=versions` JSON response. Zotero's PHP API encodes an empty associative
+/// array as `[]` instead of `{}`; accept `[]` as an empty map while rejecting non-empty arrays.
+fn parse_versions_map(body: &str) -> Result<BTreeMap<String, i64>, serde_json::Error> {
+    match serde_json::from_str::<VersionsWire>(body)? {
+        VersionsWire::Map(map) => Ok(map),
+        VersionsWire::Empty([]) => Ok(BTreeMap::new()),
+    }
+}
+
+fn get_versions_map(
+    ctx: &PullContext<'_>,
+    path: &str,
+    query: BTreeMap<String, String>,
+    expected_lib_v: Option<i64>,
+) -> CoreResult<Result<(BTreeMap<String, i64>, i64), ()>> {
+    let res = ctx.client.request(
+        ctx.http,
+        "GET",
+        path,
+        RequestInitEx {
+            query,
+            ..Default::default()
+        },
+    )?;
+    if !is_ok_status(res.status) {
+        return Err(failure(&res));
+    }
+    let version = library_version(&res).unwrap_or(0);
+    if let Some(expected) = expected_lib_v
+        && version != expected
+    {
+        return Ok(Err(()));
+    }
+    let body = std::str::from_utf8(&res.body)
+        .map_err(|e| CoreError::Io(format!("invalid UTF-8 in versions response: {e}")))?;
+    let parsed = parse_versions_map(body)?;
+    Ok(Ok((parsed, version)))
+}
+
 fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     let db = ctx.db;
     let ref_lib = ctx
@@ -1578,7 +1624,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     q_items.insert("since".to_owned(), since.to_string());
     q_items.insert("format".to_owned(), "versions".to_owned());
     q_items.insert("includeTrashed".to_owned(), "1".to_owned());
-    let (iv_map, lib_v) = match get_json::<BTreeMap<String, i64>>(ctx, &format!("{u}/items"), q_items, None)? {
+    let (iv_map, lib_v) = match get_versions_map(ctx, &format!("{u}/items"), q_items, None)? {
         Ok(v) => v,
         Err(()) => return Ok(PullAttempt::VersionChanged),
     };
@@ -1587,7 +1633,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     q_colls.insert("since".to_owned(), since.to_string());
     q_colls.insert("format".to_owned(), "versions".to_owned());
     let (cv_map, _) =
-        match get_json::<BTreeMap<String, i64>>(ctx, &format!("{u}/collections"), q_colls, Some(lib_v))? {
+        match get_versions_map(ctx, &format!("{u}/collections"), q_colls, Some(lib_v))? {
             Ok(v) => v,
             Err(()) => return Ok(PullAttempt::VersionChanged),
         };
@@ -1964,5 +2010,52 @@ mod tests {
         let known = known_versions(&db, EntityType::Item).unwrap();
         assert!(known.contains_key("PARENT01"));
         assert!(!known.contains_key("ORPHAN01"));
+    }
+
+    #[test]
+    fn parse_versions_map_accepts_empty_array_and_rejects_non_empty_array() {
+        assert!(parse_versions_map("{}").unwrap().is_empty());
+        assert!(parse_versions_map("[]").unwrap().is_empty());
+
+        let populated = parse_versions_map(r#"{"ABC": 42}"#).unwrap();
+        assert_eq!(populated.len(), 1);
+        assert_eq!(populated.get("ABC"), Some(&42));
+
+        assert!(parse_versions_map("[1]").is_err());
+    }
+
+    #[test]
+    fn pull_once_accepts_empty_array_from_versions_endpoints() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let http = TestHttp {
+            handler: Box::new(|_req| {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), "7".into());
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body: b"[]".to_vec(),
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+        let res = pull_once(&ctx).unwrap();
+        assert_eq!(res.library_version, 7);
+        assert_eq!(res.applied, 0);
+        assert_eq!(res.fetched, 0);
     }
 }

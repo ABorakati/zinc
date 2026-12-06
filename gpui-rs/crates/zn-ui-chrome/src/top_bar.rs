@@ -1,13 +1,20 @@
 use gpui::{
-    div, point, px, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    div, point, px, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
     ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ServiceStatus, SyncState,
-    ViewMode,
+    ViewMode, ZoteroSyncAccount,
 };
 use zn_ui_theme::{hot_call, icon, icon_button, with_alpha, ThemeMode, ThemeTokens, WhenExt};
+
+struct LocalSyncSnapshot {
+    on: bool,
+    busy: bool,
+    error: Option<String>,
+    last_read_at: Option<String>,
+}
 
 pub struct TopBarView {
     state: Entity<AppState>,
@@ -42,10 +49,31 @@ impl TopBarView {
             left_open,
             right_open,
             sync_status,
+            web_sync_running,
             sync_progress,
+            web_sync_last_finished,
+            zotero_account,
+            local_sync,
             service_status,
         ) = {
             let st = self.state.read(cx);
+            #[cfg(not(target_arch = "wasm32"))]
+            let local_sync = {
+                let view = st.zotero_local_view();
+                LocalSyncSnapshot {
+                    on: view.on,
+                    busy: view.on && view.status.busy,
+                    error: if view.on { view.status.last_error } else { None },
+                    last_read_at: if view.on { view.status.last_read_at } else { None },
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let local_sync = LocalSyncSnapshot {
+                on: false,
+                busy: false,
+                error: None,
+                last_read_at: None,
+            };
             (
                 st.show_menubar,
                 st.active_tab.clone(),
@@ -54,7 +82,11 @@ impl TopBarView {
                 st.left_open,
                 st.right_open,
                 st.sync_status.clone(),
+                st.web_sync.is_running(),
                 st.web_sync.progress().map(|progress| progress.label.clone()),
+                st.web_sync.last_finished_at().map(str::to_owned),
+                st.zotero_sync_account(),
+                local_sync,
                 st.service_status.clone(),
             )
         };
@@ -133,7 +165,11 @@ impl TopBarView {
                     right_open,
                     active_tab == ActiveTab::Settings,
                     &sync_status,
+                    web_sync_running,
                     sync_progress.as_deref(),
+                    web_sync_last_finished.as_deref(),
+                    &zotero_account,
+                    &local_sync,
                     &service_status,
                     eff_w,
                     is_compact,
@@ -905,7 +941,11 @@ impl TopBarView {
         right_open: bool,
         settings_active: bool,
         sync_status: &SyncState,
+        web_sync_running: bool,
         sync_progress: Option<&str>,
+        web_sync_last_finished: Option<&str>,
+        zotero_account: &ZoteroSyncAccount,
+        local_sync: &LocalSyncSnapshot,
         service_status: &ServiceStatus,
         eff_w: f32,
         is_compact: bool,
@@ -913,72 +953,172 @@ impl TopBarView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        enum SyncBadgeVisual {
+            Dot(Hsla, &'static str),
+            Icon(&'static str, Hsla),
+        }
+
         let hover_bg = with_alpha(theme.foreground, 0.05);
-        let (sync_icon, sync_icon_color, sync_fg, sync_bg, sync_border, sync_label): (
-            &'static str,
-            Hsla,
-            Hsla,
-            Hsla,
-            Hsla,
-            SharedString,
-        ) = match sync_status {
-            SyncState::Idle => (
-                "refresh-cw",
-                theme.muted_foreground,
-                theme.muted_foreground,
-                Hsla::transparent_black(),
-                Hsla::transparent_black(),
-                service_status
-                    .zotero_username
-                    .as_deref()
-                    .filter(|u| !u.is_empty())
-                    .map(|u| SharedString::from(u.to_owned()))
-                    .unwrap_or_else(|| "Zotero".into()),
-            ),
-            SyncState::Syncing => (
-                "refresh-cw",
-                theme.primary,
-                theme.primary_deep,
-                theme.primary_tint,
-                theme.primary_line,
-                sync_progress.unwrap_or("Syncing…").into(),
-            ),
-            SyncState::Synced(msg) => (
-                "circle-check",
-                theme.success_foreground,
-                theme.success_foreground,
-                with_alpha(theme.success, 0.65),
-                with_alpha(theme.success_foreground, 0.22),
-                if msg.is_empty() {
-                    "Synced".into()
-                } else {
-                    msg.clone().into()
-                },
-            ),
-            SyncState::Error(err) => (
-                "circle-alert",
-                theme.destructive,
-                theme.destructive,
-                theme.error,
-                with_alpha(theme.destructive, 0.35),
-                if err.is_empty() {
-                    "Sync error".into()
-                } else {
-                    "Sync error".into()
-                },
-            ),
-        };
 
         let services_live = service_status.connector_running || service_status.mcp_enabled;
         let service_dot_color = if services_live {
-            theme.success_foreground
+            theme.primary
         } else {
             with_alpha(theme.muted_foreground, 0.45)
         };
-        let service_label: SharedString = if services_live {
-            "Connected".into()
+        let service_label = if services_live {
+            "Local tools"
         } else {
-            "Offline".into()
+            "Tools off"
+        };
+        let service_tooltip = if services_live {
+            "Local tools active — Browser Connector, Word add-in, and AI tools (MCP). Click to manage in Settings."
+        } else {
+            "Local tools are paused. Click to open Integrations settings."
+        };
+
+        let online_connected = zotero_account.key_set
+            || (!local_sync.on && matches!(sync_status, SyncState::Synced(_)));
+        let sync_configured = local_sync.on || zotero_account.key_set;
+        let is_syncing = matches!(sync_status, SyncState::Syncing)
+            || web_sync_running
+            || zotero_account.busy
+            || local_sync.busy;
+        let sync_error = match sync_status {
+            SyncState::Error(err) => {
+                let trimmed = err.trim();
+                if !trimmed.is_empty() {
+                    Some(trimmed)
+                } else {
+                    local_sync
+                        .error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }
+            }
+            _ => local_sync
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        let has_sync_error =
+            matches!(sync_status, SyncState::Error(_)) || local_sync.error.is_some();
+
+        // Keep the top-bar sync pill label strictly compact; put detailed progress,
+        // summaries, timestamps, and error messages in the hover tooltip only.
+        let (sync_visual, sync_fg, sync_bg, sync_border, sync_label, sync_tooltip): (
+            SyncBadgeVisual,
+            Hsla,
+            Hsla,
+            Hsla,
+            &'static str,
+            String,
+        ) = if is_syncing {
+            let tip = if let Some(progress) = sync_progress.filter(|s| !s.trim().is_empty()) {
+                progress.to_owned()
+            } else if zotero_account.busy {
+                "Checking your Zotero account…".to_owned()
+            } else if local_sync.busy {
+                "Syncing with Zotero on this computer…".to_owned()
+            } else {
+                "Syncing with Zotero…".to_owned()
+            };
+            (
+                SyncBadgeVisual::Icon("refresh-cw", theme.primary),
+                theme.primary_deep,
+                theme.primary_tint,
+                theme.primary_line,
+                "Syncing…",
+                tip,
+            )
+        } else if has_sync_error {
+            let action_hint = if sync_configured {
+                "Click to retry sync"
+            } else {
+                "Click to open Sync settings"
+            };
+            let tip = match sync_error {
+                Some(msg) => format!("Sync error: {msg} · {action_hint}"),
+                None => format!("Sync error · {action_hint}"),
+            };
+            (
+                SyncBadgeVisual::Icon("circle-alert", theme.destructive),
+                theme.destructive,
+                theme.error,
+                with_alpha(theme.destructive, 0.35),
+                "Sync error",
+                tip,
+            )
+        } else if local_sync.on {
+            let mut parts = vec!["Syncing with Zotero on this computer".to_owned()];
+            if let SyncState::Synced(summary) = sync_status {
+                let s = summary.trim();
+                if !s.is_empty() && s != "Zotero library is up to date" {
+                    parts.push(s.to_owned());
+                }
+            }
+            if let Some(ts) = local_sync
+                .last_read_at
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("Last synced {}", format_sync_time(ts)));
+            }
+            parts.push("Click to sync now".to_owned());
+            (
+                SyncBadgeVisual::Icon("hard-drive", theme.success_foreground),
+                theme.success_foreground,
+                with_alpha(theme.success, 0.65),
+                with_alpha(theme.success_foreground, 0.22),
+                "Local sync",
+                parts.join(" · "),
+            )
+        } else if online_connected {
+            let username = {
+                let acct = zotero_account.username.trim();
+                if !acct.is_empty() {
+                    Some(acct)
+                } else {
+                    service_status
+                        .zotero_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                }
+            };
+            let mut parts = vec![match username {
+                Some(u) => format!("Connected to Zotero as {u}"),
+                None => "Connected to Zotero".to_owned(),
+            }];
+            if let SyncState::Synced(summary) = sync_status {
+                let s = summary.trim();
+                if !s.is_empty() && s != "Connected" && s != "Synced" {
+                    parts.push(s.to_owned());
+                }
+            }
+            if let Some(ts) = web_sync_last_finished.filter(|s| !s.is_empty()) {
+                parts.push(format!("Last synced {}", format_sync_time(ts)));
+            }
+            parts.push("Click to sync now".to_owned());
+            (
+                SyncBadgeVisual::Dot(theme.success_foreground, "circle-check"),
+                theme.success_foreground,
+                with_alpha(theme.success, 0.65),
+                with_alpha(theme.success_foreground, 0.22),
+                "Connected",
+                parts.join(" · "),
+            )
+        } else {
+            (
+                SyncBadgeVisual::Icon("refresh-cw", theme.muted_foreground),
+                theme.muted_foreground,
+                Hsla::transparent_black(),
+                theme.border_soft,
+                "Sync off",
+                "Zotero sync is off · Click to set up sync".to_owned(),
+            )
         };
 
         let show_service_pill = eff_w >= 540.0;
@@ -993,7 +1133,7 @@ impl TopBarView {
             .items_center()
             .gap(px(if is_narrow { 2. } else { 4. }));
 
-        // Subtle local integrations status pill (click opens Integrations settings)
+        // Badge 1: Local tools status pill (click opens Integrations settings)
         if show_service_pill {
             let mut svc = div()
                 .id("topbar-service-status")
@@ -1005,18 +1145,19 @@ impl TopBarView {
                 .rounded_full()
                 .border_1()
                 .border_color(if services_live {
-                    with_alpha(theme.success_foreground, 0.22)
+                    theme.border
                 } else {
                     theme.border_soft
                 })
                 .bg(if services_live {
-                    with_alpha(theme.success, 0.45)
+                    with_alpha(theme.foreground, 0.04)
                 } else {
                     Hsla::transparent_black()
                 })
                 .px(px(if show_service_label { 8. } else { 7. }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
+                .tooltip(topbar_tooltip(service_tooltip))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.open_settings(Some("integrations"), cx);
@@ -1032,7 +1173,7 @@ impl TopBarView {
             if show_service_label {
                 svc = svc.child(
                     div()
-                        .text_size(px(11. * theme.scale))
+                        .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if services_live {
                             theme.foreground
@@ -1046,11 +1187,26 @@ impl TopBarView {
             controls = controls.child(svc);
         }
 
-        // Live sync status pill (icon-only on narrow screens)
+        // Badge 2: Zotero sync status pill (icon-only on narrow screens)
+        let sync_indicator = match sync_visual {
+            SyncBadgeVisual::Dot(color, fallback_icon) => {
+                if show_sync_label {
+                    div()
+                        .size(px(6.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color)
+                        .into_any_element()
+                } else {
+                    icon(fallback_icon, 13., color).into_any_element()
+                }
+            }
+            SyncBadgeVisual::Icon(name, color) => icon(name, 13., color).into_any_element(),
+        };
         let mut sync_btn = div()
             .id("topbar-sync-btn")
             .flex()
-            .h(px(26.))
+            .h(px(24.))
             .when(!show_sync_label, |d| d.w(px(28.)).justify_center())
             .when(show_sync_label, |d| d.gap(px(5.)).px(px(9.)))
             .flex_none()
@@ -1061,12 +1217,22 @@ impl TopBarView {
             .bg(sync_bg)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .tooltip(topbar_tooltip(sync_tooltip))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
-                    st.run_menu_action(MenuAction::SyncNow, cx);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if st.zotero_local_view().on {
+                        st.zotero_local_sync_now(cx);
+                        return;
+                    }
+                    if st.zotero_sync_account().key_set {
+                        st.run_menu_action(MenuAction::SyncNow, cx);
+                    } else {
+                        st.open_settings(Some("sync"), cx);
+                    }
                 });
             }))
-            .child(icon(sync_icon, 13., sync_icon_color));
+            .child(sync_indicator);
         if show_sync_label {
             sync_btn = sync_btn.child(
                 div()
@@ -1142,6 +1308,39 @@ fn reader_tab_icon(content_type: &str) -> &'static str {
     } else {
         "file-text"
     }
+}
+
+struct TopBarTooltip(SharedString);
+
+impl Render for TopBarTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(5.))
+            .max_w(px(340.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .line_height(px(15. * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+fn topbar_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| TopBarTooltip(text.clone())).into()
+}
+
+fn format_sync_time(iso: &str) -> String {
+    iso.get(..16).unwrap_or(iso).replace('T', " ")
 }
 
 fn menu_action(

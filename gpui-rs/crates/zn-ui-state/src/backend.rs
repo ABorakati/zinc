@@ -342,6 +342,8 @@ pub struct AppState {
     duplicates_library_id: Option<i64>,
     boot_generation: u64,
     #[cfg(not(target_arch = "wasm32"))]
+    reload_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
     /// Tells the running background load to stop (set when the view changes under it).
     #[cfg(not(target_arch = "wasm32"))]
@@ -852,6 +854,8 @@ impl AppState {
             duplicates_library_id: None,
             boot_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
+            reload_generation: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             bg_hydrate_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             bg_hydrate_cancel: None,
@@ -933,6 +937,25 @@ impl AppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         state.start_zotero_local_sync_on_open();
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let local_on = state.zotero_local_is_on();
+            #[cfg(target_arch = "wasm32")]
+            let local_on = false;
+            let saved_library = !state.is_demo
+                && !state.db_path.trim().is_empty()
+                && state.db_path != ":memory:";
+            let account = state.zotero_sync.account().clone();
+            if saved_library && !local_on && account.key_set && account.user_id > 0 {
+                if !account.username.trim().is_empty() {
+                    state.service_status.zotero_username = Some(account.username.clone());
+                }
+                if matches!(state.sync_status, SyncState::Idle) {
+                    state.sync_status =
+                        SyncState::Synced(format!("Connected as {}", account.account_label()));
+                }
+            }
+        }
         trace_mark(
             "state_ready",
             &format!(
@@ -1343,6 +1366,10 @@ impl AppState {
     }
 
     pub fn reload_all_sync(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.reload_generation = self.reload_generation.wrapping_add(1);
+        }
         self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
         self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
         if self
@@ -1399,6 +1426,173 @@ impl AppState {
             self.duplicates_loaded = false;
         }
         self.reload_items_sync();
+    }
+
+    /// Reload libraries, collections, saved searches, tags (if open), duplicates (if active),
+    /// items, and selected item detail off the UI thread for file-backed libraries so background
+    /// sync completion never stalls painting. Falls back to synchronous reload for in-memory,
+    /// demo, and browser libraries.
+    pub fn reload_all_async(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+            cx.notify();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bg_ok =
+                !self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:";
+            if !bg_ok {
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                cx.notify();
+                return;
+            }
+            self.reload_generation = self.reload_generation.wrapping_add(1);
+            let generation = self.reload_generation;
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let want_tags = self.tags_section_open || self.tags_loaded;
+            let want_duplicates = matches!(self.view, LibraryView::Duplicates)
+                || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+            let query = self.items_query();
+            let primary_selected = self.primary_selected.clone();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
+                        let libraries = list_libraries(&ro_db, false).unwrap_or_default();
+                        let collections = list_collections(&ro_db, library_id).unwrap_or_default();
+                        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&ro_db)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(saved_search_from_db)
+                            .collect();
+                        let tags = want_tags
+                            .then(|| tag_visibility::list_tags_with_automatic(&ro_db, library_id));
+                        let tag_colors: HashMap<String, TagColor> = get_tag_colors(&ro_db)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| (c.name.clone(), c))
+                            .collect();
+                        let duplicate_groups = want_duplicates.then(|| {
+                            zn_services::detect_duplicate_sets(&ro_db, Some(library_id))
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|d| DuplicateGroupUi {
+                                    id: d.id,
+                                    keys: d.keys,
+                                    title: d.title,
+                                    reason: d.reason,
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        let items_result = filter_query::run_items_query(&ro_db, query);
+                        let selected_detail = primary_selected
+                            .as_deref()
+                            .and_then(|key| get_item_detail(&ro_db, key).ok().flatten());
+                        Some((
+                            db_path,
+                            library_id,
+                            libraries,
+                            collections,
+                            db_searches,
+                            tags,
+                            tag_colors,
+                            duplicate_groups,
+                            items_result,
+                            primary_selected,
+                            selected_detail,
+                        ))
+                    })
+                    .await;
+
+                let Some((
+                    db_path,
+                    library_id,
+                    libraries,
+                    collections,
+                    db_searches,
+                    tags,
+                    tag_colors,
+                    duplicate_groups,
+                    items_result,
+                    primary_selected,
+                    selected_detail,
+                )) = loaded
+                else {
+                    return;
+                };
+
+                let _ = this.update(cx, |st, cx| {
+                    if st.reload_generation != generation || st.db_path != db_path {
+                        return;
+                    }
+                    st.libraries = libraries;
+                    if st.library_id == library_id {
+                        st.collections = collections;
+                        if st
+                            .collection_styles
+                            .sync_stamps(&st.collections, zn_ops::maintenance::now_ms())
+                        {
+                            let _ = st.collection_styles.save_atomic();
+                        }
+                    }
+                    let db_keys: HashSet<String> =
+                        db_searches.iter().map(|s| s.key.clone()).collect();
+                    let mut merged = db_searches;
+                    for existing in &st.saved_search_defs {
+                        if !db_keys.contains(&existing.key) && existing.key.starts_with("MEM") {
+                            merged.push(existing.clone());
+                        }
+                    }
+                    st.saved_search_defs = merged;
+                    st.saved_searches = st
+                        .saved_search_defs
+                        .iter()
+                        .map(|s| SavedSearchInfo {
+                            key: s.key.clone(),
+                            name: s.name.clone(),
+                        })
+                        .collect();
+                    st.tag_colors = tag_colors;
+                    if st.library_id == library_id {
+                        if let Some((tags, auto_only)) = tags {
+                            st.tags = tags;
+                            st.auto_only_tags = auto_only;
+                            st.tags_loaded = true;
+                            st.tags_loading = false;
+                            st.tags_library_id = Some(library_id);
+                        } else if !(st.tags_section_open || st.tags_loaded) {
+                            st.tags.clear();
+                            st.auto_only_tags.clear();
+                            st.tags_loaded = false;
+                            st.tags_loading = false;
+                            st.tags_library_id = None;
+                        }
+                        if let Some(groups) = duplicate_groups {
+                            st.duplicate_count = groups.len() as i64;
+                            st.duplicate_groups = groups;
+                            st.duplicates_loaded = true;
+                            st.duplicates_library_id = Some(library_id);
+                        } else {
+                            st.duplicates_loaded = false;
+                        }
+                        st.apply_items_result(items_result);
+                        if st.primary_selected == primary_selected {
+                            st.selected_detail = selected_detail;
+                        } else {
+                            st.load_selected_detail_sync();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
@@ -4101,6 +4295,10 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::SyncNow => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.zotero_local_sync_now(cx) {
+                    return;
+                }
                 let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
                 self.start_web_sync(config, cx);
             }

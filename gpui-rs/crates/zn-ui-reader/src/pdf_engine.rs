@@ -743,6 +743,127 @@ pub fn crop_region_from_bgra(
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+/// Estimate the page paper color `(b, g, r)` from the rendered page's four corners.
+fn estimate_page_bg_bgr(w: u32, h: u32, bgra: &[u8]) -> (u8, u8, u8) {
+    if w == 0 || h == 0 {
+        return (255, 255, 255);
+    }
+    let corners = [
+        (0u32, 0u32),
+        (w.saturating_sub(1), 0u32),
+        (0u32, h.saturating_sub(1)),
+        (w.saturating_sub(1), h.saturating_sub(1)),
+    ];
+    let mut best = (255u8, 255u8, 255u8);
+    let mut best_luma = 0u32;
+    let mut found = false;
+    for (cx, cy) in corners {
+        let off = ((cy as usize) * (w as usize) + (cx as usize)) * 4;
+        if off + 3 < bgra.len() && bgra[off + 3] > 200 {
+            let (b, g, r) = (bgra[off], bgra[off + 1], bgra[off + 2]);
+            let luma = (b as u32) + (g as u32) + (r as u32);
+            if !found || luma > best_luma {
+                best = (b, g, r);
+                best_luma = luma;
+                found = true;
+            }
+        }
+    }
+    best
+}
+
+/// Crop a figure/table region from a rendered BGRA8 page bitmap, trimming blank page margins
+/// inside `rect` tightly around all non-background content pixels plus symmetric padding.
+pub fn crop_figure_from_bgra(
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    rect: NormalizedRect,
+) -> Option<Arc<RenderImage>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+
+    let nx0 = rect.x.clamp(0.0, 1.0);
+    let ny0 = rect.y.clamp(0.0, 1.0);
+    let nx1 = (rect.x + rect.w.max(0.01)).clamp(nx0, 1.0);
+    let ny1 = (rect.y + rect.h.max(0.01)).clamp(ny0, 1.0);
+
+    let rx0 = ((nx0 * w as f32).floor() as u32).min(w.saturating_sub(1));
+    let ry0 = ((ny0 * h as f32).floor() as u32).min(h.saturating_sub(1));
+    let rx1 = ((nx1 * w as f32).ceil() as u32).clamp(rx0 + 1, w);
+    let ry1 = ((ny1 * h as f32).ceil() as u32).clamp(ry0 + 1, h);
+
+    let (bg_b, bg_g, bg_r) = estimate_page_bg_bgr(w, h, bgra);
+    const DIFF_THR: u8 = 12;
+
+    let mut min_x = rx1;
+    let mut min_y = ry1;
+    let mut max_x = rx0;
+    let mut max_y = ry0;
+    let mut found_content = false;
+
+    for y in ry0..ry1 {
+        let row_base = (y as usize) * (w as usize);
+        for x in rx0..rx1 {
+            let off = (row_base + (x as usize)) * 4;
+            if bgra[off + 3] <= 10 {
+                continue;
+            }
+            if bgra[off].abs_diff(bg_b) > DIFF_THR
+                || bgra[off + 1].abs_diff(bg_g) > DIFF_THR
+                || bgra[off + 2].abs_diff(bg_r) > DIFF_THR
+            {
+                if !found_content {
+                    min_x = x;
+                    max_x = x;
+                    min_y = y;
+                    max_y = y;
+                    found_content = true;
+                } else {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    }
+
+    let (px0, py0, px1, py1) = if found_content {
+        let pad = ((w.min(h) as f32) * 0.014).round().clamp(6.0, 24.0) as u32;
+        let x0 = min_x.saturating_sub(pad).max(rx0);
+        let y0 = min_y.saturating_sub(pad).max(ry0);
+        let x1 = max_x.saturating_add(1).saturating_add(pad).min(rx1);
+        let y1 = max_y.saturating_add(1).saturating_add(pad).min(ry1);
+        (x0, y0, x1.max(x0 + 1), y1.max(y0 + 1))
+    } else {
+        (rx0, ry0, rx1, ry1)
+    };
+
+    let cw = px1 - px0;
+    let ch = py1 - py0;
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+
+    let mut cropped = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    let row_bytes = (cw as usize) * 4;
+    for row in 0..ch {
+        let src_off = (((py0 + row) as usize) * (w as usize) + (px0 as usize)) * 4;
+        let dst_off = (row as usize) * row_bytes;
+        cropped[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+    }
+
+    let rgba_img = RgbaImage::from_raw(cw, ch, cropped)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
 /// Batch-crop figure/table thumbnails from `bytes`, rasterizing each unique page only once.
 pub fn crop_figure_thumbnails_batch(
     bytes: &Arc<Vec<u8>>,
@@ -759,7 +880,7 @@ pub fn crop_figure_thumbnails_batch(
             rasterize_page_bgra(bytes, *page_index, scale, 0, PageAppearance::Normal)
         });
         if let Some((w, h, bgra)) = rendered.as_ref() {
-            if let Some(img) = crop_region_from_bgra(*w, *h, bgra, *rect) {
+            if let Some(img) = crop_figure_from_bgra(*w, *h, bgra, *rect) {
                 out.insert(key.clone(), img);
             }
         }
@@ -2449,6 +2570,38 @@ mod tests {
         assert!(
             sz.width.0 > 40 && sz.height.0 > 20,
             "cropped RenderImage should have non-empty pixel dimensions, got {sz:?}"
+        );
+    }
+
+    #[test]
+    fn crop_figure_from_bgra_trims_margins_and_preserves_multi_panel_content() {
+        let (w, h) = (400u32, 600u32);
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        // Paint two separated panels inside the search region: top panel (80..320, 100..220)
+        // and bottom panel (80..320, 280..420).
+        for y in (100u32..220).chain(280u32..420) {
+            for x in 80u32..320 {
+                let off = ((y * w + x) * 4) as usize;
+                bgra[off] = 40;
+                bgra[off + 1] = 80;
+                bgra[off + 2] = 160;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let search = NormalizedRect {
+            x: 0.02,
+            y: 0.05,
+            w: 0.96,
+            h: 0.85,
+        };
+        let cropped = crop_figure_from_bgra(w, h, &bgra, search)
+            .expect("crop_figure_from_bgra should crop painted panels");
+        let sz = cropped.size(0);
+        // Content span is 240x320 plus 2*6px padding -> ~252x332, trimmed well below 384x510.
+        assert!(
+            (248..=270).contains(&sz.width.0) && (328..=350).contains(&sz.height.0),
+            "expected tightly trimmed multi-panel figure (~252x332), got {sz:?}"
         );
     }
 

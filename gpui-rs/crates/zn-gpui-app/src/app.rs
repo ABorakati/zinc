@@ -390,20 +390,30 @@ impl ZincApp {
         let mut open_web_ids: HashSet<String> = HashSet::new();
         for tab in &tabs {
             #[cfg(not(target_arch = "wasm32"))]
-            let sign_in_url = state.read(cx).institutional_sign_in_url(&tab.id);
+            let sign_in_url = state
+                .read(cx)
+                .institutional_sign_in_url(&tab.id)
+                .map(str::to_owned);
             #[cfg(target_arch = "wasm32")]
-            let sign_in_url: Option<&str> = None;
+            let sign_in_url: Option<String> = None;
             if sign_in_url.is_none()
                 && !is_web_tab_content_type(&tab.content_type, tab.file_path.as_deref())
             {
                 continue;
             }
             open_web_ids.insert(tab.id.clone());
-            if !self.web_views.contains_key(&tab.id) {
+            let recreate_sign_in = sign_in_url.as_deref().is_some_and(|url| {
+                self.web_views
+                    .get(&tab.id)
+                    .is_some_and(|wv| wv.read(cx).target_url() != Some(url))
+            });
+            if recreate_sign_in || !self.web_views.contains_key(&tab.id) {
                 let kind = if let Some(url) = sign_in_url {
+                    let capture_pdf = !state.read(cx).is_standalone_sign_in_tab(&tab.id);
                     WebTabKind::InstitutionalSignIn {
                         title: tab.title.clone(),
-                        url: url.to_owned(),
+                        url,
+                        capture_pdf,
                     }
                 } else if is_epub_attachment(&tab.content_type, tab.file_path.as_deref()) {
                     WebTabKind::Epub {

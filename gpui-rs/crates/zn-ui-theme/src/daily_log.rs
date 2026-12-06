@@ -10,8 +10,8 @@
 //!   for a report. It removes API keys, tokens, passwords, cookies, long key-like strings, note and
 //!   title fields and the person's user folder. It is safe to run twice on the same text.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -302,11 +302,24 @@ pub fn build_record(
     message: &str,
     ctx: Option<Value>,
 ) -> String {
+    let safe = redact(message);
+    build_record_pre_redacted(time_iso, level, area, &safe, ctx)
+}
+
+/// One record as a single JSON line whose `safe_message` has already passed through [`redact`].
+/// The message is still cut to [`MAX_MESSAGE_CHARS`], and any `ctx` is redacted.
+pub fn build_record_pre_redacted(
+    time_iso: &str,
+    level: &str,
+    area: &str,
+    safe_message: &str,
+    ctx: Option<Value>,
+) -> String {
     let mut rec = json!({
         "time": time_iso,
         "level": level,
         "area": area,
-        "message": clip(&redact(message), MAX_MESSAGE_CHARS),
+        "message": clip(safe_message, MAX_MESSAGE_CHARS),
         "version": env!("CARGO_PKG_VERSION"),
         "build": if cfg!(debug_assertions) { "debug" } else { "release" },
         "os": os_text(),
@@ -387,9 +400,13 @@ pub struct DailyLog {
 
 #[derive(Default)]
 struct WriterState {
-    /// The day `written` belongs to.
+    /// The day `written` and `writer` belong to.
     day: String,
-    /// Bytes in that day's file.
+    /// Path to `day`'s active log file.
+    path: PathBuf,
+    /// Cached buffered writer for `path` (reopened on day rollover, rotation, or I/O error).
+    writer: Option<BufWriter<File>>,
+    /// Bytes written to that day's file (including buffered bytes).
     written: u64,
     pruned_day: String,
 }
@@ -418,39 +435,93 @@ impl DailyLog {
         &self.dir
     }
 
-    /// Append one record line to the file of the day that contains `days` (days since 1970-01-01).
+    /// Append one record line to the file of the day that contains `days` (days since 1970-01-01),
+    /// flushing the underlying buffer so the record is immediately visible on disk.
     pub fn append_on_day(&self, days: i64, line: &str) -> std::io::Result<()> {
+        self.append_on_day_with_flush(days, line, true)
+    }
+
+    /// Append one record line to today's file, flushing immediately.
+    pub fn append(&self, line: &str) -> std::io::Result<()> {
+        self.append_on_day_with_flush(today_days(), line, true)
+    }
+
+    /// Flush any buffered lines to disk.
+    pub fn flush(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(w) = st.writer.as_mut() {
+                let _ = w.flush();
+            }
+        }
+    }
+
+    fn append_with_flush(&self, line: &str, flush_now: bool) -> std::io::Result<()> {
+        self.append_on_day_with_flush(today_days(), line, flush_now)
+    }
+
+    fn append_on_day_with_flush(
+        &self,
+        days: i64,
+        line: &str,
+        flush_now: bool,
+    ) -> std::io::Result<()> {
         let day = day_string(days);
         let Ok(mut st) = self.state.lock() else {
             return Ok(());
         };
-        fs::create_dir_all(&self.dir)?;
-        let file = self.dir.join(file_name(&day, false));
         if st.day != day {
-            st.written = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            if let Some(mut w) = st.writer.take() {
+                let _ = w.flush();
+            }
+            fs::create_dir_all(&self.dir)?;
+            let path = self.dir.join(file_name(&day, false));
+            st.written = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             st.day = day.clone();
+            st.path = path;
         }
         if st.pruned_day != day {
             st.pruned_day = day.clone();
             let _ = prune_logs(&self.dir, days, self.keep_days);
         }
         let bytes = line.len() as u64 + 1;
-        if st.written > 0 && st.written + bytes > self.max_bytes {
+        if st.written > 0 && st.written.saturating_add(bytes) > self.max_bytes {
+            if let Some(mut w) = st.writer.take() {
+                let _ = w.flush();
+            }
             let old = self.dir.join(file_name(&day, true));
             let _ = fs::remove_file(&old);
-            let _ = fs::rename(&file, &old);
+            let _ = fs::rename(&st.path, &old);
             st.written = 0;
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&file)?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")?;
-        st.written += bytes;
+        if st.writer.is_none() {
+            fs::create_dir_all(&self.dir)?;
+            let f = OpenOptions::new().create(true).append(true).open(&st.path)?;
+            st.written = f.metadata().map(|m| m.len()).unwrap_or(0);
+            st.writer = Some(BufWriter::new(f));
+        }
+        let write_result = if let Some(w) = st.writer.as_mut() {
+            w.write_all(line.as_bytes())
+                .and_then(|()| w.write_all(b"\n"))
+                .and_then(|()| if flush_now { w.flush() } else { Ok(()) })
+        } else {
+            Ok(())
+        };
+        if write_result.is_err() {
+            // Reopen once in case the file or directory was removed externally.
+            st.writer = None;
+            fs::create_dir_all(&self.dir)?;
+            let f = OpenOptions::new().create(true).append(true).open(&st.path)?;
+            st.written = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut w = BufWriter::new(f);
+            w.write_all(line.as_bytes())?;
+            w.write_all(b"\n")?;
+            if flush_now {
+                w.flush()?;
+            }
+            st.writer = Some(w);
+        }
+        st.written = st.written.saturating_add(bytes);
         Ok(())
-    }
-
-    /// Append one record line to today's file.
-    pub fn append(&self, line: &str) -> std::io::Result<()> {
-        self.append_on_day(today_days(), line)
     }
 }
 
@@ -461,6 +532,10 @@ static GLOBAL: OnceLock<DailyLog> = OnceLock::new();
 /// Start writing daily log files into `dir`. The first call wins; later calls do nothing.
 pub fn init_global(dir: PathBuf) {
     let _ = GLOBAL.get_or_init(|| DailyLog::new(dir));
+}
+
+fn should_flush_level(level: &str) -> bool {
+    matches!(level, "warn" | "error" | "fatal")
 }
 
 /// Write one record to the app's daily log (nothing happens before [`init_global`]).
@@ -475,17 +550,41 @@ pub fn log_message(level: &str, area: &str, message: &str) {
         message,
         None,
     );
-    let _ = log.append(&line);
+    let _ = log.append_with_flush(&line, should_flush_level(level));
+}
+
+/// Flush the app's daily log buffer to disk (no-op before [`init_global`]).
+pub fn flush_global() {
+    if let Some(log) = GLOBAL.get() {
+        log.flush();
+    }
 }
 
 /// Write whatever the logger has buffered to disk.
 pub fn flush_logs() {
     log::logger().flush();
+    flush_global();
 }
 
 /// Write a `log` crate record to the app's daily log.
 pub fn log_record(level: log::Level, target: &str, message: &str) {
     log_message(level_word(level), area_for_target(target), message);
+}
+
+/// Write a `log` crate record whose `safe_message` has already been redacted, avoiding a second
+/// regex pass when called from [`crate::telemetry`].
+pub(crate) fn log_record_pre_redacted(level: log::Level, target: &str, safe_message: &str) {
+    let Some(log) = GLOBAL.get() else {
+        return;
+    };
+    let line = build_record_pre_redacted(
+        &crate::telemetry::utc_timestamp_iso8601(),
+        level_word(level),
+        area_for_target(target),
+        safe_message,
+        None,
+    );
+    let _ = log.append_with_flush(&line, level <= log::Level::Warn);
 }
 
 // ---------------------------------------------------------------------------------------- reading
@@ -841,5 +940,34 @@ mod tests {
         assert_eq!(area_for_target("zn_sync::websync::pull"), "websync");
         assert_eq!(area_for_target("zn_services::sync_service"), "sync");
         assert_eq!(area_for_target("zinc::boot"), "core");
+    }
+
+    #[test]
+    fn buffered_writes_flush_on_demand_and_pre_redacted_matches_build_record() {
+        let dir = temp_dir("buffered");
+        let today = days_from_civil(2026, 12, 6);
+        let log = DailyLog::new(dir.clone());
+        log.append_on_day_with_flush(today, "{\"n\":1}", false)
+            .unwrap();
+        log.append_on_day_with_flush(today, "{\"n\":2}", false)
+            .unwrap();
+        log.flush();
+        let day = day_string(today);
+        let text = fs::read_to_string(dir.join(file_name(&day, false))).unwrap();
+        assert_eq!(text, "{\"n\":1}\n{\"n\":2}\n");
+
+        let raw = "hello Bearer abcdef1234567890";
+        let pre = build_record_pre_redacted(
+            "2026-12-06T12:00:00.000Z",
+            "info",
+            "core",
+            &redact(raw),
+            None,
+        );
+        let full = build_record("2026-12-06T12:00:00.000Z", "info", "core", raw, None);
+        assert_eq!(pre, full);
+
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

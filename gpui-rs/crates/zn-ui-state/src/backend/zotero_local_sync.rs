@@ -824,6 +824,26 @@ impl AppState {
         self.zotero_local.folder_source = source;
     }
 
+    /// Whether "Sync with Zotero on this computer" is currently turned on.
+    pub(super) fn zotero_local_is_on(&self) -> bool {
+        self.zotero_local.on
+    }
+
+    /// Stop local Zotero sync without showing a separate toast or changing `sync_state.mode`
+    /// (used when switching to zotero.org sync).
+    pub(super) fn stop_zotero_local_sync_silently(&mut self) {
+        if !self.zotero_local.on && self.zotero_local.worker.is_none() {
+            return;
+        }
+        let _ = set_state(&*self.db, KEY_ON, None);
+        self.zotero_local.on = false;
+        self.stop_zotero_local_worker();
+        self.zotero_local.status = ZoteroLocalStatus::off(&self.zotero_local.data_dir);
+        self.zotero_local.conflicts.clear();
+        self.zotero_local.awaiting_manual = false;
+        self.zotero_local.error_shown = None;
+    }
+
     fn start_zotero_local_worker(&mut self) {
         self.stop_zotero_local_worker();
         let cfg = WorkerConfig {
@@ -1185,8 +1205,7 @@ impl AppState {
         self.zotero_local.status = status.clone();
 
         if brought_in || wrote {
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
+            self.reload_all_async(cx);
         }
 
         self.sync_status = if status.busy {
@@ -1214,7 +1233,7 @@ impl AppState {
             _ => {}
         }
 
-        // The answer to "Sync now".
+        // The answer to "Sync now", or a background sync that brought in / wrote changes.
         if self.zotero_local.awaiting_manual && !status.busy {
             self.zotero_local.awaiting_manual = false;
             if status.last_error.is_none() {
@@ -1237,6 +1256,38 @@ impl AppState {
                 };
                 self.toast(title, note, ToastKind::Success, cx);
             }
+        } else if (brought_in || wrote) && !status.busy && status.last_error.is_none() {
+            let mut parts = Vec::new();
+            if brought_in {
+                parts.push("brought in changes from Zotero".to_owned());
+            }
+            if wrote {
+                parts.push("wrote local changes to Zotero".to_owned());
+            }
+            if status.pending > 0 && status.state == ZoteroLocalState::Running && status.write_enabled
+            {
+                parts.push(format!(
+                    "{} waiting until Zotero closes",
+                    plural(status.pending, "change")
+                ));
+            }
+            let detail = if parts.is_empty() {
+                "Zotero library is up to date.".to_owned()
+            } else {
+                let joined = parts.join("; ");
+                let mut chars = joined.chars();
+                let sentence = chars
+                    .next()
+                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                    .unwrap_or_default();
+                format!("{sentence}.")
+            };
+            self.toast(
+                "Synced with Zotero",
+                Some(detail),
+                ToastKind::Success,
+                cx,
+            );
         }
         cx.notify();
     }

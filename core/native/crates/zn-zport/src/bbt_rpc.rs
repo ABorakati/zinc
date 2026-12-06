@@ -13,7 +13,7 @@ use zn_bbt::export_bibtex::{
 };
 use zn_bbt::formula::{
     compile, format_postfix, formula_config_from_settings, generate, pinned_key_of, valid_postfix,
-    MARK,
+    Compiled, FormulaConfig, MARK,
 };
 use zn_bbt::text::TexFlavor;
 use zn_bbt::types::{BbtExportFormat, BbtSettings, KeyInfo};
@@ -23,6 +23,7 @@ use zn_db::db::collections::{
 };
 use zn_db::db::keys::in_tx;
 use zn_db::db::libraries::USER_LIBRARY;
+use zn_db::migrations::rebuild_quick_index;
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_base::http::{header, text_response};
@@ -271,6 +272,53 @@ fn disambiguate(
     Ok(text.replace(MARK, &format!("-{self_key}")))
 }
 
+fn fold_citekey(candidate: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        candidate.to_lowercase()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+fn disambiguate_in_memory(
+    taken_keys: &HashSet<String>,
+    self_key: &str,
+    text: &str,
+    offset: usize,
+    template: &str,
+    case_insensitive: bool,
+    fallback: &str,
+) -> String {
+    let plain_check = text.replace(MARK, "");
+    if plain_check.is_empty() {
+        for i in -1..100_000i32 {
+            let c = if i < 0 {
+                fallback.to_owned()
+            } else {
+                format!("{fallback}{}", format_postfix("%(a)s", f64::from(i)))
+            };
+            if !taken_keys.contains(&fold_citekey(&c, case_insensitive)) {
+                return c;
+            }
+        }
+        return fallback.to_owned();
+    }
+    let mut i: i32 = if offset > 0 { offset as i32 - 1 } else { -1 };
+    for _ in 0..100_000 {
+        let post = if i < 0 {
+            String::new()
+        } else {
+            format_postfix(template, f64::from(i))
+        };
+        let candidate = text.replace(MARK, &post);
+        if !taken_keys.contains(&fold_citekey(&candidate, case_insensitive)) {
+            return candidate;
+        }
+        i += 1;
+    }
+    text.replace(MARK, &format!("-{self_key}"))
+}
+
 fn upsert_key_row(
     db: &dyn SqlBackend,
     item: &str,
@@ -300,6 +348,8 @@ fn sync_one(
     item_key: &str,
     s: &BbtSettings,
     fv: &str,
+    compiled: Option<&Compiled>,
+    cfg: &FormulaConfig,
     force: bool,
 ) -> CoreResult<bool> {
     let rows = db.query_rows(
@@ -350,11 +400,10 @@ fn sync_one(
             return Ok(true);
         }
     }
-    let Ok(compiled) = compile(&s.citekey_format) else {
+    let Some(compiled) = compiled else {
         return Ok(false);
     };
-    let cfg = formula_config_from_settings(s);
-    let Ok(generated) = generate(&compiled, &data_val, &cfg) else {
+    let Ok(generated) = generate(compiled, &data_val, cfg) else {
         return Ok(false);
     };
     let tmpl = if valid_postfix(&generated.postfix.template) {
@@ -388,13 +437,15 @@ pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
     }
     let s = get_bbt_settings(db)?;
     let fv = formula_version(&s);
+    let compiled = compile(&s.citekey_format).ok();
+    let cfg = formula_config_from_settings(&s);
     let mut n = 0usize;
     in_tx(db, || {
         for r in &dirty {
             let Some(ik) = r.get_str("item_key") else {
                 continue;
             };
-            if !sync_one(db, ik, &s, &fv, false)? {
+            if !sync_one(db, ik, &s, &fv, compiled.as_ref(), &cfg, false)? {
                 return Ok(());
             }
             db.execute(
@@ -428,9 +479,11 @@ pub fn ensure_keys(db: &dyn SqlBackend, item_keys: &[String]) -> CoreResult<()> 
     }
     let s = get_bbt_settings(db)?;
     let fv = formula_version(&s);
+    let compiled = compile(&s.citekey_format).ok();
+    let cfg = formula_config_from_settings(&s);
     in_tx(db, || {
         for k in missing {
-            let _ = sync_one(db, k, &s, &fv, false)?;
+            let _ = sync_one(db, k, &s, &fv, compiled.as_ref(), &cfg, false)?;
         }
         Ok(())
     })?;
@@ -488,41 +541,215 @@ pub fn items_for_citekey(
 }
 
 pub fn refresh_keys(db: &dyn SqlBackend, item_keys: Option<&[String]>) -> CoreResult<usize> {
-    flush_dirty(db)?;
-    let s = get_bbt_settings(db)?;
-    let fv = formula_version(&s);
-    let mut n = 0usize;
-    in_tx(db, || {
-        let keys: Vec<String> = if let Some(ik) = item_keys {
+    refresh_keys_with_progress(db, item_keys, |_, _| {})
+}
+
+pub fn refresh_keys_with_progress<F>(
+    db: &dyn SqlBackend,
+    item_keys: Option<&[String]>,
+    mut on_progress: F,
+) -> CoreResult<usize>
+where
+    F: FnMut(usize, usize),
+{
+    const PROGRESS_STRIDE: usize = 200;
+
+    if let Some(ik) = item_keys {
+        flush_dirty(db)?;
+        let s = get_bbt_settings(db)?;
+        let fv = formula_version(&s);
+        let compiled = compile(&s.citekey_format).ok();
+        let cfg = formula_config_from_settings(&s);
+        let mut n = 0usize;
+        in_tx(db, || {
             let j = serde_json::to_string(ik)?;
             db.execute(
                 "DELETE FROM bbt_keys WHERE pinned = 0 AND item_key IN (SELECT value FROM json_each(?))",
                 &[SqlValue::Text(j.clone())],
             )?;
-            db.query_rows(
-                "SELECT key FROM items WHERE key IN (SELECT value FROM json_each(?)) ORDER BY date_added, rowid",
-                &[SqlValue::Text(j)],
-            )?
-            .into_iter()
-            .filter_map(|r| r.get_str("key").map(str::to_owned))
-            .collect()
-        } else {
-            db.execute("DELETE FROM bbt_keys WHERE pinned = 0", &[])?;
-            db.query_rows(
-                "SELECT key FROM items WHERE parent_key IS NULL AND item_type NOT IN ('note','attachment','annotation') ORDER BY date_added, rowid",
+            let keys: Vec<String> = db
+                .query_rows(
+                    "SELECT key FROM items WHERE key IN (SELECT value FROM json_each(?)) ORDER BY date_added, rowid",
+                    &[SqlValue::Text(j)],
+                )?
+                .into_iter()
+                .filter_map(|r| r.get_str("key").map(str::to_owned))
+                .collect();
+            let total = keys.len();
+            on_progress(0, total);
+            for k in keys {
+                let _ = sync_one(db, &k, &s, &fv, compiled.as_ref(), &cfg, true)?;
+                n += 1;
+                if n < total && n % PROGRESS_STRIDE == 0 {
+                    on_progress(n, total);
+                }
+            }
+            on_progress(total, total);
+            Ok(())
+        })?;
+        return Ok(n);
+    }
+
+    // Bulk refresh path: compile formula once, disambiguate in memory with O(1) HashSet lookups
+    // per library, and perform the DB writes inside one atomic transaction with the per-row
+    // quick_search FTS5 triggers temporarily dropped and rebuilt once at the end.
+    let s = get_bbt_settings(db)?;
+    let fv = formula_version(&s);
+    let compiled = compile(&s.citekey_format).ok();
+    let cfg = formula_config_from_settings(&s);
+
+    let rows = db.query_rows(
+        "SELECT key, library_id, deleted, data FROM items
+         WHERE parent_key IS NULL AND item_type NOT IN ('note','attachment','annotation')
+         ORDER BY date_added, rowid",
+        &[],
+    )?;
+    let total = rows.len();
+    on_progress(0, total);
+
+    struct ParsedCandidate {
+        item_key: String,
+        library_id: i64,
+        deleted: bool,
+        data_val: Value,
+        hash: String,
+        pin: String,
+    }
+    struct PlannedKey {
+        item_key: String,
+        key: String,
+        pinned: bool,
+        formula: String,
+        hash: String,
+    }
+
+    let mut candidates = Vec::with_capacity(total);
+    let mut taken_by_lib: HashMap<i64, HashSet<String>> = HashMap::new();
+    for r in rows {
+        let Some(item_key) = r.get_str("key").map(str::to_owned) else {
+            continue;
+        };
+        let library_id = r.get_i64("library_id").unwrap_or(USER_LIBRARY);
+        let deleted = r.get_i64("deleted").unwrap_or(0) != 0;
+        let data_val: Value = serde_json::from_str(r.get_str("data").unwrap_or("{}"))?;
+        let hash = match data_val.as_object() {
+            Some(map) => data_hash(map),
+            None => data_hash(&Map::new()),
+        };
+        let pin = pinned_key_of(&data_val);
+        if !pin.is_empty() && !deleted {
+            taken_by_lib
+                .entry(library_id)
+                .or_default()
+                .insert(fold_citekey(&pin, s.key_case_insensitive));
+        }
+        candidates.push(ParsedCandidate {
+            item_key,
+            library_id,
+            deleted,
+            data_val,
+            hash,
+            pin,
+        });
+    }
+
+    let mut planned = Vec::with_capacity(candidates.len());
+    let mut visited = 0usize;
+    for cand in candidates {
+        if !cand.pin.is_empty() {
+            planned.push(PlannedKey {
+                item_key: cand.item_key,
+                key: cand.pin,
+                pinned: true,
+                formula: String::new(),
+                hash: cand.hash,
+            });
+        } else if let Some(ref compiled_formula) = compiled
+            && let Ok(generated) = generate(compiled_formula, &cand.data_val, &cfg)
+        {
+            let tmpl = if valid_postfix(&generated.postfix.template) {
+                generated.postfix.template.as_str()
+            } else {
+                "%(a)s"
+            };
+            let lib_taken = taken_by_lib.entry(cand.library_id).or_default();
+            let fallback = cand.item_key.to_lowercase();
+            let key = disambiguate_in_memory(
+                lib_taken,
+                &cand.item_key,
+                &generated.text,
+                generated.postfix.offset.max(0) as usize,
+                tmpl,
+                s.key_case_insensitive,
+                &fallback,
+            );
+            if !cand.deleted {
+                lib_taken.insert(fold_citekey(&key, s.key_case_insensitive));
+            }
+            planned.push(PlannedKey {
+                item_key: cand.item_key,
+                key,
+                pinned: false,
+                formula: fv.clone(),
+                hash: cand.hash,
+            });
+        }
+        visited += 1;
+        if visited < total && visited % PROGRESS_STRIDE == 0 {
+            on_progress(visited, total);
+        }
+    }
+
+    in_tx(db, || {
+        // SQLite DDL is transactional, so any error inside `in_tx` rolls back DROP TRIGGER too.
+        let bbt_triggers: Vec<(String, String)> = db
+            .query_rows(
+                "SELECT name, sql FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('quick_search_bbt_ai', 'quick_search_bbt_au', 'quick_search_bbt_ad')
+                   AND sql IS NOT NULL",
                 &[],
             )?
             .into_iter()
-            .filter_map(|r| r.get_str("key").map(str::to_owned))
-            .collect()
-        };
-        for k in keys {
-            let _ = sync_one(db, &k, &s, &fv, true)?;
-            n += 1;
+            .filter_map(|r| Some((r.get_str("name")?.to_owned(), r.get_str("sql")?.to_owned())))
+            .collect();
+
+        for (name, _) in &bbt_triggers {
+            db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
+        }
+
+        db.execute("DELETE FROM bbt_keys WHERE pinned = 0", &[])?;
+        db.execute(
+            "DELETE FROM bbt_keys WHERE item_key NOT IN (
+                SELECT key FROM items
+                WHERE parent_key IS NULL AND item_type NOT IN ('note','attachment','annotation')
+             )",
+            &[],
+        )?;
+        db.execute("DELETE FROM bbt_dirty", &[])?;
+
+        for row in &planned {
+            upsert_key_row(
+                db,
+                &row.item_key,
+                &row.key,
+                row.pinned,
+                &row.formula,
+                &row.hash,
+            )?;
+        }
+
+        if !bbt_triggers.is_empty() {
+            rebuild_quick_index(db)?;
+            for (_, sql) in &bbt_triggers {
+                db.execute_batch(sql)?;
+            }
         }
         Ok(())
     })?;
-    Ok(n)
+
+    on_progress(total, total);
+    Ok(visited)
 }
 
 // -----------------------------------------------------------------------------
@@ -3411,6 +3638,113 @@ mod tests {
         assert_eq!(pv["errors"]["missing"], "not found");
         assert_eq!(pv["items"][&key_a]["title"], "Deep learning for radiology");
         assert_eq!(pv["zotero"][&key_a]["itemID"], "AAAAAAA1");
+    }
+
+    #[test]
+    fn refresh_keys_with_progress_avoids_collisions_preserves_pins_and_syncs_quick_search() {
+        let (db, _) = setup();
+        // Add a second unpinned Smith 2020 article and a pinned item whose key collides
+        // case-insensitively with `auth.lower + year` ("smith2020").
+        create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Another radiology paper",
+                "creators": [{ "creatorType": "author", "firstName": "Ann", "lastName": "Smith" }],
+                "date": "2020-06-01"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("CCCCCCC3".into()),
+                now_iso: Some("2024-01-03T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Pinned collision paper",
+                "creators": [{ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" }],
+                "date": "2021",
+                "citationKey": "Smith2020"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("DDDDDDD4".into()),
+                now_iso: Some("2024-01-04T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+
+        // Switch formula to `auth.lower + year` so AAAAAAA1 & CCCCCCC3 collide with pinned `Smith2020`.
+        db.execute(
+            "INSERT INTO bbt_settings(name, value) VALUES('citekeyFormat', '\"auth.lower + year\"')
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            &[],
+        )
+        .unwrap();
+
+        let mut progress = Vec::new();
+        let visited = refresh_keys_with_progress(&db, None, |done, total| {
+            progress.push((done, total));
+        })
+        .unwrap();
+        // 4 regular items (AAAAAAA1, BBBBBBB2, CCCCCCC3, DDDDDDD4); NOTE0001 is excluded.
+        assert_eq!(visited, 4);
+        assert_eq!(progress.first().copied(), Some((0, 4)));
+        assert_eq!(progress.last().copied(), Some((4, 4)));
+
+        let infos = get_key_infos(
+            &db,
+            &[
+                "AAAAAAA1".into(),
+                "BBBBBBB2".into(),
+                "CCCCCCC3".into(),
+                "DDDDDDD4".into(),
+                "NOTE0001".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(infos["BBBBBBB2"], Some(KeyInfo { key: "brown-anatomy".into(), pinned: true }));
+        assert_eq!(infos["DDDDDDD4"], Some(KeyInfo { key: "Smith2020".into(), pinned: true }));
+        assert_eq!(infos["AAAAAAA1"], Some(KeyInfo { key: "smith2020a".into(), pinned: false }));
+        assert_eq!(infos["CCCCCCC3"], Some(KeyInfo { key: "smith2020b".into(), pinned: false }));
+        assert_eq!(infos["NOTE0001"], None);
+
+        // quick_search FTS5 index reflects the refreshed citation keys and triggers were restored.
+        let hits = db
+            .query_rows(
+                "SELECT count(*) AS n FROM quick_search WHERE quick_search MATCH '\"smith2020b\"'",
+                &[],
+            )
+            .unwrap()[0]
+            .get_i64("n")
+            .unwrap();
+        assert_eq!(hits, 1);
+        let old_hits = db
+            .query_rows(
+                "SELECT count(*) AS n FROM quick_search WHERE quick_search MATCH '\"smithDeepLearningRadiology2020\"'",
+                &[],
+            )
+            .unwrap()[0]
+            .get_i64("n")
+            .unwrap();
+        assert_eq!(old_hits, 0);
+        let trigger_count = db
+            .query_rows(
+                "SELECT count(*) AS n FROM sqlite_master
+                 WHERE type = 'trigger' AND name IN ('quick_search_bbt_ai', 'quick_search_bbt_au', 'quick_search_bbt_ad')",
+                &[],
+            )
+            .unwrap()[0]
+            .get_i64("n")
+            .unwrap();
+        assert_eq!(trigger_count, 3);
     }
 }
 

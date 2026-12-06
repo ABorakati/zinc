@@ -764,44 +764,29 @@ impl OverlayHostView {
             }
             Some(ActiveDialog::ZoteroSignIn) => {
                 let api_key = text;
-                let username = self.secondary_input.read(cx).text().trim().to_owned();
                 let webdav = self.tertiary_input.read(cx).text().trim().to_owned();
-                if api_key.is_empty() && username.is_empty() {
+                if api_key.is_empty() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Enter a Zotero API key or username",
-                            None,
+                            "Enter your Zotero API key",
+                            Some("Create a key at zotero.org/settings/keys and paste it here.".into()),
                             ToastKind::Error,
                             cx,
                         );
                     });
                     return;
                 }
+                // Clear the secret key from the input immediately after reading it.
+                self.dialog_input.update(cx, |inp, cx| inp.set_text("", cx));
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    if !username.is_empty() {
-                        st.service_status.zotero_username = Some(username.clone());
-                    } else {
-                        st.service_status.zotero_username = Some("Zotero API".into());
-                    }
                     st.service_status.webdav_url = if webdav.is_empty() {
                         None
                     } else {
-                        Some(webdav.clone())
+                        Some(webdav)
                     };
-                    st.sync_status = SyncState::Synced("Connected".into());
-                    let desc = if webdav.is_empty() {
-                        st.service_status.zotero_username.clone()
-                    } else {
-                        Some(format!(
-                            "{} · WebDAV configured",
-                            st.service_status
-                                .zotero_username
-                                .as_deref()
-                                .unwrap_or("Zotero")
-                        ))
-                    };
-                    st.toast("Connected to Zotero", desc, ToastKind::Success, cx);
+                    st.connect_zotero_sync_account(api_key, false, cx);
+                    cx.notify();
                 });
             }
             _ => {}
@@ -6673,7 +6658,7 @@ impl OverlayHostView {
                             ))
                             .child(oauth_step(
                                 "3",
-                                "Paste the key and your User ID below, then click Connect & Sync.",
+                                "Paste the key below, then click Connect.",
                             )),
                     ),
             )
@@ -6698,7 +6683,7 @@ impl OverlayHostView {
                 self.dialog_input.clone(),
             ))
             .child(dialog_field_label(
-                "Zotero Username / User ID",
+                "Zotero Username / User ID (optional, detected automatically)",
                 theme,
                 self.secondary_input.clone(),
             ))
@@ -6728,7 +6713,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-zotero-connect",
-                            "Connect & Sync",
+                            "Connect",
                             Some("refresh-cw"),
                             ButtonVariant::Primary,
                             30.,

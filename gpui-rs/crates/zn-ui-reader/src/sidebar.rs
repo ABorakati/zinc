@@ -10,7 +10,6 @@ use gpui::{
 };
 use zn_ui_theme::{ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, v_divider, with_alpha};
 
-use crate::pdf_engine::PageAppearance;
 use crate::reader_view::ReaderView;
 use crate::right_panel::{
     RightPanelAction, RightPanelProps, RightPanelTab, render_cited_by_tab, render_figures_tab,
@@ -604,11 +603,7 @@ fn render_thumbnails_body(
             frame = frame.child(
                 div()
                     .text_size(px(11. * theme.scale))
-                    .text_color(if appearance == PageAppearance::Dark {
-                        with_alpha(theme.foreground, 0.45)
-                    } else {
-                        theme.muted_foreground
-                    })
+                    .text_color(appearance.reading_muted_color())
                     .child(format!("{}", page_idx + 1)),
             );
         }

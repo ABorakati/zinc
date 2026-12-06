@@ -100,6 +100,8 @@ struct PageLine {
     page_index: usize,
     text: String,
     rect: Option<NormalizedRect>,
+    word_count: usize,
+    max_word_gap: f32,
 }
 
 fn collect_document_lines(doc: &PdfDocumentData) -> Vec<PageLine> {
@@ -121,6 +123,8 @@ fn collect_document_lines(doc: &PdfDocumentData) -> Vec<PageLine> {
                         page_index,
                         text: trimmed.to_owned(),
                         rect: None,
+                        word_count: trimmed.split_whitespace().count(),
+                        max_word_gap: 0.0,
                     });
                 }
             }
@@ -133,6 +137,7 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
     let mut lines: Vec<PageLine> = Vec::new();
     let mut cur_line_id: Option<u32> = None;
     let mut cur_text = String::new();
+    let mut cur_spans: Vec<(f32, f32)> = Vec::new();
     let mut x0 = f32::MAX;
     let mut y0 = f32::MAX;
     let mut x1 = f32::MIN;
@@ -140,12 +145,18 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
 
     let flush = |lines: &mut Vec<PageLine>,
                  cur_text: &mut String,
+                 cur_spans: &mut Vec<(f32, f32)>,
                  x0: &mut f32,
                  y0: &mut f32,
                  x1: &mut f32,
                  y1: &mut f32| {
         let trimmed = cur_text.trim();
         if !trimmed.is_empty() && *x0 <= *x1 && *y0 <= *y1 {
+            cur_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let max_word_gap = cur_spans
+                .windows(2)
+                .map(|w| (w[1].0 - w[0].1).max(0.0))
+                .fold(0.0f32, f32::max);
             lines.push(PageLine {
                 page_index,
                 text: trimmed.to_owned(),
@@ -155,9 +166,12 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
                     w: (*x1 - *x0).clamp(0.004, 1.0),
                     h: (*y1 - *y0).clamp(0.006, 1.0),
                 }),
+                word_count: cur_spans.len(),
+                max_word_gap,
             });
         }
         cur_text.clear();
+        cur_spans.clear();
         *x0 = f32::MAX;
         *y0 = f32::MAX;
         *x1 = f32::MIN;
@@ -166,7 +180,15 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
 
     for w in words {
         if cur_line_id != Some(w.line) {
-            flush(&mut lines, &mut cur_text, &mut x0, &mut y0, &mut x1, &mut y1);
+            flush(
+                &mut lines,
+                &mut cur_text,
+                &mut cur_spans,
+                &mut x0,
+                &mut y0,
+                &mut x1,
+                &mut y1,
+            );
             cur_line_id = Some(w.line);
         }
         let token = w.text.trim();
@@ -177,12 +199,21 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
             cur_text.push(' ');
         }
         cur_text.push_str(token);
+        cur_spans.push((w.x, w.x + w.w));
         x0 = x0.min(w.x);
         y0 = y0.min(w.y);
         x1 = x1.max(w.x + w.w);
         y1 = y1.max(w.y + w.h);
     }
-    flush(&mut lines, &mut cur_text, &mut x0, &mut y0, &mut x1, &mut y1);
+    flush(
+        &mut lines,
+        &mut cur_text,
+        &mut cur_spans,
+        &mut x0,
+        &mut y0,
+        &mut x1,
+        &mut y1,
+    );
     lines
 }
 
@@ -916,10 +947,314 @@ fn parse_figure_caption_start(line: &str) -> Option<(&'static str, usize, &str)>
     Some((kind, number, caption_tail))
 }
 
+fn median_f32_slice(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    Some(values[values.len() / 2])
+}
+
+fn estimate_document_body_height(all_lines: &[PageLine]) -> f32 {
+    let mut prose_hs: Vec<f32> = all_lines
+        .iter()
+        .filter_map(|l| {
+            let r = l.rect?;
+            if r.h > 0.005
+                && r.y >= 0.06
+                && (r.y + r.h) <= 0.94
+                && l.word_count >= 5
+                && l.max_word_gap <= 0.048
+                && r.w >= 0.27
+            {
+                Some(r.h)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if let Some(m) = median_f32_slice(&mut prose_hs) {
+        return m;
+    }
+    let mut all_hs: Vec<f32> = all_lines
+        .iter()
+        .filter_map(|l| l.rect.map(|r| r.h).filter(|&h| h > 0.005))
+        .collect();
+    median_f32_slice(&mut all_hs).unwrap_or(0.014)
+}
+
+fn is_heading_barrier(text: &str, rect: NormalizedRect, body_h: f32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 110 {
+        return false;
+    }
+    if rect.h >= body_h * 1.18 && trimmed.split_whitespace().count() <= 14 {
+        return true;
+    }
+    let lower = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    let canonical = matches!(
+        lower.as_str(),
+        "abstract"
+            | "introduction"
+            | "background"
+            | "related work"
+            | "methods"
+            | "methodology"
+            | "materials and methods"
+            | "experiments"
+            | "results"
+            | "evaluation"
+            | "discussion"
+            | "conclusion"
+            | "conclusions"
+            | "limitations"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "references"
+            | "bibliography"
+            | "appendix"
+    );
+    canonical && rect.h >= body_h * 0.90
+}
+
+fn compute_figure_region(
+    kind: &str,
+    caption_rect: Option<NormalizedRect>,
+    caption_range: std::ops::Range<usize>,
+    page_index: usize,
+    all_lines: &[PageLine],
+    all_caption_line_indices: &HashSet<usize>,
+    body_h: f32,
+) -> NormalizedRect {
+    let Some(base_rect) = caption_rect else {
+        return NormalizedRect {
+            x: 0.04,
+            y: 0.06,
+            w: 0.92,
+            h: 0.45,
+        };
+    };
+
+    let page_lines: Vec<(usize, &PageLine, NormalizedRect)> = all_lines
+        .iter()
+        .enumerate()
+        .filter(|(idx, l)| l.page_index == page_index && !caption_range.contains(idx))
+        .filter_map(|(idx, l)| l.rect.map(|r| (idx, l, r)))
+        .collect();
+
+    // Classify body prose lines on this page without mistaking figure labels or table rows for prose.
+    let core_prose: Vec<bool> = page_lines
+        .iter()
+        .map(|(idx, l, r)| {
+            !all_caption_line_indices.contains(idx)
+                && r.y >= 0.06
+                && (r.y + r.h) <= 0.94
+                && r.h >= body_h * 0.86
+                && l.max_word_gap <= 0.048
+                && l.word_count >= 5
+                && r.w >= 0.27
+        })
+        .collect();
+
+    let mut is_prose = vec![false; page_lines.len()];
+    for (k, (_, l, r)) in page_lines.iter().enumerate() {
+        if !core_prose[k] {
+            continue;
+        }
+        let has_para_neighbor = page_lines.iter().enumerate().any(|(m, (_, _, other))| {
+            if m == k || !core_prose[m] {
+                return false;
+            }
+            let same_margin = (r.x - other.x).abs() <= 0.035;
+            let vgap = if other.y >= r.y {
+                other.y - (r.y + r.h)
+            } else {
+                r.y - (other.y + other.h)
+            };
+            same_margin && vgap >= -body_h * 0.5 && vgap <= body_h * 2.4
+        });
+        let standalone_sentence = l.word_count >= 8
+            && r.w >= 0.35
+            && (r.x <= 0.16 || (0.48..=0.56).contains(&r.x))
+            && l.text
+                .trim_end()
+                .ends_with(|c: char| matches!(c, '.' | '?' | '!' | ':' | ']' | ')'));
+        if has_para_neighbor || standalone_sentence {
+            is_prose[k] = true;
+        }
+    }
+
+    // Include short trailing final lines of confirmed body paragraphs.
+    for k in 0..page_lines.len() {
+        if is_prose[k] || all_caption_line_indices.contains(&page_lines[k].0) {
+            continue;
+        }
+        let (_, l, r) = page_lines[k];
+        if r.y < 0.06 || (r.y + r.h) > 0.94 || r.h < body_h * 0.86 || l.max_word_gap > 0.048 {
+            continue;
+        }
+        let follows_prose = page_lines.iter().enumerate().any(|(m, (_, _, prev))| {
+            if !is_prose[m] {
+                return false;
+            }
+            let vgap = r.y - (prev.y + prev.h);
+            (r.x - prev.x).abs() <= 0.035 && vgap >= -body_h * 0.3 && vgap <= body_h * 2.2
+        });
+        if follows_prose {
+            is_prose[k] = true;
+        }
+    }
+
+    // Decide whether this figure/table spans the full page width or a single column in a 2-col layout.
+    let cap_left = base_rect.x;
+    let cap_right = base_rect.x + base_rect.w;
+    let (probe_y0, probe_y1) = if kind == "figure" {
+        if base_rect.y < 0.16 {
+            (base_rect.y, 0.94)
+        } else {
+            (0.06, base_rect.y + base_rect.h)
+        }
+    } else if base_rect.y > 0.82 {
+        (0.06, base_rect.y + base_rect.h)
+    } else {
+        (base_rect.y, 0.94)
+    };
+
+    let mut band_left = 0.02f32;
+    let mut band_right = 0.98f32;
+
+    if cap_right <= 0.515 {
+        let mut right_opp_count = 0usize;
+        let mut min_right_x = 1.0f32;
+        for (k, (idx, _, r)) in page_lines.iter().enumerate() {
+            let is_opp_content = is_prose[k] || all_caption_line_indices.contains(idx);
+            if is_opp_content && r.x >= 0.49 && (r.y + r.h) >= probe_y0 && r.y <= probe_y1 {
+                right_opp_count += 1;
+                min_right_x = min_right_x.min(r.x);
+            }
+        }
+        if right_opp_count >= 2 {
+            band_right = (min_right_x - 0.01)
+                .max(cap_right + 0.015)
+                .clamp(0.45, 0.56);
+        }
+    } else if cap_left >= 0.485 {
+        let mut left_opp_count = 0usize;
+        let mut max_left_x1 = 0.0f32;
+        for (k, (idx, _, r)) in page_lines.iter().enumerate() {
+            let is_opp_content = is_prose[k] || all_caption_line_indices.contains(idx);
+            if is_opp_content
+                && (r.x + r.w) <= 0.51
+                && (r.y + r.h) >= probe_y0
+                && r.y <= probe_y1
+            {
+                left_opp_count += 1;
+                max_left_x1 = max_left_x1.max(r.x + r.w);
+            }
+        }
+        if left_opp_count >= 2 {
+            band_left = (max_left_x1 + 0.01)
+                .min(cap_left - 0.015)
+                .clamp(0.44, 0.55);
+        }
+    }
+
+    band_left = band_left.min((cap_left - 0.01).max(0.01)).clamp(0.01, 0.94);
+    band_right = band_right
+        .max((cap_right + 0.01).min(0.99))
+        .clamp(band_left + 0.05, 0.99);
+
+    // Find nearest vertical barriers (running headers/footers, body prose, headings, other captions).
+    let mut top_barrier = 0.02f32;
+    let mut bottom_barrier = 0.98f32;
+
+    for (k, (idx, l, r)) in page_lines.iter().enumerate() {
+        let overlaps_x = (r.x + r.w) > (band_left + 0.02) && r.x < (band_right - 0.02);
+        if !overlaps_x {
+            continue;
+        }
+        let is_top_furniture = r.y < 0.06;
+        let is_bottom_furniture = (r.y + r.h) > 0.94;
+        let is_barrier = is_top_furniture
+            || is_bottom_furniture
+            || all_caption_line_indices.contains(idx)
+            || is_prose[k]
+            || is_heading_barrier(&l.text, *r, body_h);
+        if !is_barrier {
+            continue;
+        }
+        let line_bottom = r.y + r.h;
+        if line_bottom <= base_rect.y + 0.008 {
+            top_barrier = top_barrier.max(line_bottom);
+        } else if r.y >= base_rect.y + base_rect.h - 0.008 {
+            bottom_barrier = bottom_barrier.min(r.y);
+        }
+    }
+
+    let avail_top = (top_barrier + 0.006).clamp(0.015, base_rect.y);
+    let avail_bottom = (bottom_barrier - 0.006).clamp(base_rect.y + base_rect.h, 0.985);
+    let space_above = (base_rect.y - avail_top).max(0.0);
+    let space_below = (avail_bottom - (base_rect.y + base_rect.h)).max(0.0);
+
+    let (top, bottom) = if kind == "figure" {
+        if space_above < 0.07 && space_below > space_above + 0.08 {
+            // Top-captioned figure: graphic sits below the caption.
+            let t = (base_rect.y - 0.012).max(avail_top);
+            (t, avail_bottom)
+        } else {
+            // Standard figure: graphic sits above the caption.
+            let t = if space_above < 0.04 {
+                (base_rect.y - 0.30).clamp(0.02, base_rect.y)
+            } else {
+                avail_top
+            };
+            let b = (base_rect.y + base_rect.h + 0.012).min(avail_bottom);
+            (t, b)
+        }
+    } else if space_below < 0.07 && space_above > space_below + 0.08 {
+        // Bottom-captioned table: table sits above the caption.
+        let b = (base_rect.y + base_rect.h + 0.012).min(avail_bottom);
+        (avail_top, b)
+    } else {
+        // Standard table: table sits below the caption.
+        let t = (base_rect.y - 0.012).max(avail_top);
+        let b = if space_below < 0.04 {
+            (base_rect.y + base_rect.h + 0.25).clamp(base_rect.y + base_rect.h, 0.98)
+        } else {
+            avail_bottom
+        };
+        (t, b)
+    };
+
+    NormalizedRect {
+        x: band_left,
+        y: top.clamp(0.01, 0.95),
+        w: (band_right - band_left).max(0.05),
+        h: (bottom - top).clamp(0.05, 0.98),
+    }
+}
+
 /// Scan the PDF for `Figure N` / `Fig. N` / `Table N` captions and bounding boxes.
 pub fn extract_figures_from_pdf(doc: &PdfDocumentData) -> Vec<ExtractedFigure> {
     let all_lines = collect_document_lines(doc);
-    let mut results: Vec<ExtractedFigure> = Vec::new();
+    let body_h = estimate_document_body_height(&all_lines);
+
+    struct RawCaption {
+        id: String,
+        kind: String,
+        number: usize,
+        caption: String,
+        page_index: usize,
+        caption_rect: Option<NormalizedRect>,
+        line_start: usize,
+        line_end: usize,
+    }
+
+    let mut raw_captions: Vec<RawCaption> = Vec::new();
+    let mut all_caption_line_indices: HashSet<usize> = HashSet::new();
     let mut seen: HashSet<(String, usize)> = HashSet::new();
 
     let mut i = 0usize;
@@ -973,53 +1308,48 @@ pub fn extract_figures_from_pdf(doc: &PdfDocumentData) -> Vec<ExtractedFigure> {
             caption
         };
 
-        let base_rect = caption_rect.unwrap_or(NormalizedRect {
-            x: 0.08,
-            y: 0.25,
-            w: 0.84,
-            h: 0.06,
-        });
-        // Expand figure boxes upward/around the caption (graphic typically sits above caption)
-        // and table boxes slightly below the caption (table typically sits beneath caption).
-        let expanded = if kind == "figure" {
-            let top = (base_rect.y - 0.18).clamp(0.02, 0.95);
-            let left = (base_rect.x - 0.015).clamp(0.02, 0.95);
-            let right = (base_rect.x + base_rect.w + 0.015).clamp(left + 0.05, 0.98);
-            let bottom = (base_rect.y + base_rect.h + 0.015).clamp(top + 0.05, 0.98);
-            NormalizedRect {
-                x: left,
-                y: top,
-                w: right - left,
-                h: bottom - top,
-            }
-        } else {
-            let top = (base_rect.y - 0.012).clamp(0.02, 0.95);
-            let left = (base_rect.x - 0.015).clamp(0.02, 0.95);
-            let right = (base_rect.x + base_rect.w + 0.015).clamp(left + 0.05, 0.98);
-            let bottom = (base_rect.y + base_rect.h + 0.14).clamp(top + 0.05, 0.98);
-            NormalizedRect {
-                x: left,
-                y: top,
-                w: right - left,
-                h: bottom - top,
-            }
-        };
+        for idx in i..j {
+            all_caption_line_indices.insert(idx);
+        }
 
         if seen.insert((kind.to_owned(), number)) {
-            results.push(ExtractedFigure {
+            raw_captions.push(RawCaption {
                 id,
                 kind: kind.to_owned(),
                 number,
                 caption: final_caption,
                 page_index: line.page_index,
-                rect: expanded,
+                caption_rect,
+                line_start: i,
+                line_end: j,
             });
         }
 
         i = j;
     }
 
-    results
+    raw_captions
+        .into_iter()
+        .map(|raw| {
+            let rect = compute_figure_region(
+                &raw.kind,
+                raw.caption_rect,
+                raw.line_start..raw.line_end,
+                raw.page_index,
+                &all_lines,
+                &all_caption_line_indices,
+                body_h,
+            );
+            ExtractedFigure {
+                id: raw.id,
+                kind: raw.kind,
+                number: raw.number,
+                caption: raw.caption,
+                page_index: raw.page_index,
+                rect,
+            }
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1698,6 +2028,83 @@ mod tests {
         assert_eq!(figs[2].kind, "figure");
         assert_eq!(figs[2].number, 2);
         assert_eq!(figs[2].page_index, 1);
+    }
+
+    #[test]
+    fn figure_region_captures_full_tall_and_wide_figures_without_cropping() {
+        // Build a synthetic page with a short centered caption at y=0.72 and a tall full-width
+        // figure spanning y=0.08..0.70 (only a running header at y=0.03 above it).
+        let mut words = Vec::new();
+        let mut push_line = |line: u32, y: f32, h: f32, x_start: f32, tokens: &[&str]| {
+            let mut x = x_start;
+            for tok in tokens {
+                let w = (tok.len() as f32 * 0.0085).max(0.012);
+                words.push(TextWord {
+                    text: (*tok).to_owned(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    line,
+                });
+                x += w + 0.008;
+            }
+        };
+
+        // Running header
+        push_line(0, 0.03, 0.011, 0.10, &["Journal", "of", "Medicine"]);
+        // Small axis label inside tall figure near top-left
+        push_line(1, 0.12, 0.010, 0.08, &["100%"]);
+        // Short centered caption far below top of figure
+        push_line(2, 0.72, 0.013, 0.34, &["Figure", "1:", "Model", "overview."]);
+        // Two-line body paragraph below caption
+        push_line(
+            3,
+            0.78,
+            0.014,
+            0.10,
+            &["This", "paragraph", "discusses", "the", "main", "experimental", "findings", "in", "detail."],
+        );
+        push_line(
+            4,
+            0.80,
+            0.014,
+            0.10,
+            &["Additional", "controls", "confirm", "that", "effect", "sizes", "remain", "consistent."],
+        );
+
+        let doc = PdfDocumentData {
+            bytes: Arc::new(Vec::new()),
+            is_demo: false,
+            page_dims: vec![(612.0, 792.0)],
+            page_words: vec![words],
+            page_texts: vec![String::new()],
+            outline: Vec::new(),
+            annotations: Vec::new(),
+        };
+
+        let figs = extract_figures_from_pdf(&doc);
+        assert_eq!(figs.len(), 1);
+        let r = figs[0].rect;
+        // Must expand all the way up past the 0.18 old cap to just below the running header (~0.047)
+        assert!(r.y < 0.08, "tall figure top should not be cropped: {r:?}");
+        // Must span full page width, not just the narrow centered caption (0.34..0.55)
+        assert!(r.x < 0.05 && (r.x + r.w) > 0.95, "wide figure sides should not be cropped: {r:?}");
+        // Must include the caption without bleeding into the paragraph below (y=0.78)
+        assert!(r.y + r.h >= 0.73 && r.y + r.h < 0.78, "bottom should include caption only: {r:?}");
+
+        // Demo PDF Figure 1 must cover the entire 4-box diagram (x=72..540 -> 0.118..0.882)
+        let demo = PdfDocumentData::load(None, "Demo");
+        let demo_figs = extract_figures_from_pdf(&demo);
+        let fig1 = demo_figs
+            .iter()
+            .find(|f| f.id == "Figure 1")
+            .expect("demo PDF should contain Figure 1");
+        assert!(
+            fig1.rect.x <= 0.11 && (fig1.rect.x + fig1.rect.w) >= 0.89,
+            "demo Figure 1 must cover full width including rightmost box: {:?}",
+            fig1.rect
+        );
     }
 
     #[test]

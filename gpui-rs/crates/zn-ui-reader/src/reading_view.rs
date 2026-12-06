@@ -10,7 +10,7 @@ use gpui::{
     StyledImage, StyledText, UnderlineStyle, Window, div, img, px, rgb,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
-use zn_ui_theme::{ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
+use zn_ui_theme::{ColorSchemeId, ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
 
 use crate::citations_overlay::{
     ActiveReaderPopover, PopoverAction, PopoverRefView, render_citation_popover,
@@ -2844,6 +2844,122 @@ fn interleave_unmatched_figures<'a>(
 // Scholarly Quiet Paper Reading View renderer (GPUI 0.2.2)
 // ------------------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+struct ReadingPalette {
+    paper_bg: Hsla,
+    ink: Hsla,
+    muted_ink: Hsla,
+    rule_color: Hsla,
+    strong_rule_color: Hsla,
+    pill_track_bg: Hsla,
+    active_pill_bg: Hsla,
+    active_pill_border: Hsla,
+    hover_bg: Hsla,
+    figure_frame_bg: Hsla,
+    table_header_bg: Hsla,
+    table_alt_bg: Hsla,
+    accent: Hsla,
+    cite_bg: Hsla,
+    cite_hover_bg: Hsla,
+    fig_teal: Hsla,
+}
+
+fn reading_accent_color(theme: &ThemeTokens, appearance: PageAppearance) -> Hsla {
+    if theme.scheme != ColorSchemeId::Custom {
+        return rgb(theme.scheme.swatch_hex(appearance.is_dark())).into();
+    }
+    let mut c = theme.primary;
+    if appearance.is_dark() {
+        c.l = c.l.clamp(0.60, 0.80);
+    } else {
+        c.l = c.l.clamp(0.28, 0.46);
+    }
+    c
+}
+
+impl ReadingPalette {
+    fn build(appearance: PageAppearance, theme: &ThemeTokens) -> Self {
+        let paper_bg = appearance.paper_color();
+        let ink = appearance.reading_text_color();
+        let muted_ink = appearance.reading_muted_color();
+        let accent = reading_accent_color(theme, appearance);
+        match appearance {
+            PageAppearance::Normal => Self {
+                paper_bg,
+                ink,
+                muted_ink,
+                rule_color: rgb(0xE6E3DC).into(),
+                strong_rule_color: with_alpha(ink, 0.32),
+                pill_track_bg: rgb(0xECEAE4).into(),
+                active_pill_bg: rgb(0xFFFFFF).into(),
+                active_pill_border: with_alpha(ink, 0.12),
+                hover_bg: with_alpha(ink, 0.06),
+                figure_frame_bg: rgb(0xFFFFFF).into(),
+                table_header_bg: with_alpha(ink, 0.045),
+                table_alt_bg: with_alpha(ink, 0.02),
+                accent,
+                cite_bg: with_alpha(accent, 0.12),
+                cite_hover_bg: with_alpha(accent, 0.22),
+                fig_teal: rgb(0x0D9488).into(),
+            },
+            PageAppearance::Sepia => Self {
+                paper_bg,
+                ink,
+                muted_ink,
+                rule_color: with_alpha(ink, 0.16),
+                strong_rule_color: with_alpha(ink, 0.38),
+                pill_track_bg: with_alpha(ink, 0.08),
+                active_pill_bg: rgb(0xFCF8EE).into(),
+                active_pill_border: with_alpha(ink, 0.14),
+                hover_bg: with_alpha(ink, 0.08),
+                figure_frame_bg: rgb(0xFBF6E9).into(),
+                table_header_bg: with_alpha(ink, 0.065),
+                table_alt_bg: with_alpha(ink, 0.025),
+                accent,
+                cite_bg: with_alpha(accent, 0.13),
+                cite_hover_bg: with_alpha(accent, 0.24),
+                fig_teal: rgb(0x0F766E).into(),
+            },
+            PageAppearance::Dark => Self {
+                paper_bg,
+                ink,
+                muted_ink,
+                rule_color: with_alpha(ink, 0.14),
+                strong_rule_color: with_alpha(ink, 0.36),
+                pill_track_bg: rgb(0x252528).into(),
+                active_pill_bg: rgb(0x36363B).into(),
+                active_pill_border: with_alpha(ink, 0.16),
+                hover_bg: with_alpha(ink, 0.10),
+                figure_frame_bg: with_alpha(ink, 0.04),
+                table_header_bg: with_alpha(ink, 0.08),
+                table_alt_bg: with_alpha(ink, 0.03),
+                accent,
+                cite_bg: with_alpha(accent, 0.22),
+                cite_hover_bg: with_alpha(accent, 0.32),
+                fig_teal: rgb(0x2DD4BF).into(),
+            },
+        }
+    }
+}
+
+fn figure_inline_display_size(image: &RenderImage, col_max_width: f32) -> (f32, f32) {
+    let sz = image.size(0);
+    let img_w = (sz.width.0.max(1) as f32).max(1.0);
+    let img_h = (sz.height.0.max(1) as f32).max(1.0);
+    let aspect = img_w / img_h;
+    let max_w = (col_max_width - 24.0).clamp(320.0, 960.0);
+    // Figures are rasterized at 2x scale; display crisply up to column width while preserving aspect ratio.
+    let target_w = (img_w * 0.75).clamp(240.0, max_w);
+    let max_h = 560.0f32;
+    let mut w = target_w;
+    let mut h = w / aspect;
+    if h > max_h {
+        h = max_h;
+        w = (h * aspect).min(max_w);
+    }
+    (w.round().max(1.0), h.round().max(1.0))
+}
+
 /// Render the continuous full-width Quiet Paper scholarly Reading View with sticky typography bar,
 /// multi-column reflowed prose, true inline clickable citations & figure/table mentions,
 /// inline cropped figures, publication-grade tables, search highlights, and annotation highlights.
@@ -2864,56 +2980,20 @@ pub fn render_reading_view(
 ) -> Div {
     let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
 
-    let paper_bg = appearance.paper_color();
-    let ink = appearance.reading_text_color();
-    let muted_ink = appearance.reading_muted_color();
-    let rule_color = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.14),
-        PageAppearance::Sepia => with_alpha(ink, 0.16),
-        PageAppearance::Normal => theme.border_soft,
-    };
-    let strong_rule_color = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.36),
-        PageAppearance::Sepia => with_alpha(ink, 0.38),
-        PageAppearance::Normal => with_alpha(ink, 0.32),
-    };
-    let pill_track_bg = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.08),
-        PageAppearance::Sepia => with_alpha(ink, 0.07),
-        PageAppearance::Normal => theme.muted,
-    };
-    let active_pill_bg = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.18),
-        PageAppearance::Sepia => rgb(0xFCF8EE).into(),
-        PageAppearance::Normal => theme.background,
-    };
-    let hover_bg = with_alpha(ink, 0.07);
-    let figure_frame_bg: Hsla = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.04),
-        PageAppearance::Sepia => rgb(0xFBF6E9).into(),
-        PageAppearance::Normal => rgb(0xFFFFFF).into(),
-    };
-    let table_header_bg = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.08),
-        PageAppearance::Sepia => with_alpha(ink, 0.065),
-        PageAppearance::Normal => with_alpha(ink, 0.045),
-    };
-    let table_alt_bg = match appearance {
-        PageAppearance::Dark => with_alpha(ink, 0.03),
-        PageAppearance::Sepia => with_alpha(ink, 0.025),
-        PageAppearance::Normal => with_alpha(ink, 0.02),
-    };
-    let cite_bg = match appearance {
-        PageAppearance::Dark => with_alpha(theme.primary, 0.22),
-        PageAppearance::Sepia => with_alpha(theme.primary, 0.13),
-        PageAppearance::Normal => theme.primary_soft,
-    };
-    let cite_hover_bg = with_alpha(theme.primary, 0.24);
-    let fig_teal: Hsla = if appearance.is_dark() {
-        rgb(0x2DD4BF).into()
-    } else {
-        rgb(0x0D9488).into()
-    };
+    let palette = ReadingPalette::build(appearance, theme);
+    let paper_bg = palette.paper_bg;
+    let ink = palette.ink;
+    let muted_ink = palette.muted_ink;
+    let rule_color = palette.rule_color;
+    let strong_rule_color = palette.strong_rule_color;
+    let hover_bg = palette.hover_bg;
+    let figure_frame_bg = palette.figure_frame_bg;
+    let table_header_bg = palette.table_header_bg;
+    let table_alt_bg = palette.table_alt_bg;
+    let accent = palette.accent;
+    let cite_bg = palette.cite_bg;
+    let cite_hover_bg = palette.cite_hover_bg;
+    let fig_teal = palette.fig_teal;
 
     let blocks = doc.map(build_structured_blocks).unwrap_or_default();
     let page_count = doc.map_or(0, PdfDocumentData::page_count);
@@ -2963,14 +3043,8 @@ pub fn render_reading_view(
     let typography_bar = render_typography_bar(
         options,
         current_page,
-        ink,
-        muted_ink,
-        rule_color,
-        pill_track_bg,
-        active_pill_bg,
-        hover_bg,
-        paper_bg,
-        theme,
+        palette,
+        theme.scale,
         &dispatch,
     );
 
@@ -3127,6 +3201,7 @@ pub fn render_reading_view(
                         asset.image.as_ref(),
                         &body_font,
                         font_size,
+                        max_width,
                         ink,
                         muted_ink,
                         rule_color,
@@ -3136,7 +3211,7 @@ pub fn render_reading_view(
                         annotations,
                         &figure_page_lookup,
                         &ref_lookup,
-                        theme.primary,
+                        accent,
                         fig_teal,
                         theme.amber,
                         appearance,
@@ -3238,7 +3313,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
-                                theme.primary,
+                                accent,
                                 fig_teal,
                                 theme.amber,
                                 appearance,
@@ -3294,6 +3369,7 @@ pub fn render_reading_view(
                                 matched_img.and_then(|a| a.image.as_ref()),
                                 &body_font,
                                 font_size,
+                                max_width,
                                 ink,
                                 muted_ink,
                                 rule_color,
@@ -3303,7 +3379,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
-                                theme.primary,
+                                accent,
                                 fig_teal,
                                 theme.amber,
                                 appearance,
@@ -3347,6 +3423,7 @@ pub fn render_reading_view(
                                 matched_asset.and_then(|a| a.image.as_ref()),
                                 &body_font,
                                 font_size,
+                                max_width,
                                 ink,
                                 muted_ink,
                                 rule_color,
@@ -3355,6 +3432,7 @@ pub fn render_reading_view(
                                 table_alt_bg,
                                 figure_frame_bg,
                                 hover_bg,
+                                accent,
                                 theme,
                                 &dispatch,
                             ));
@@ -3396,7 +3474,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
-                                theme.primary,
+                                accent,
                                 fig_teal,
                                 theme.amber,
                                 appearance,
@@ -3434,7 +3512,7 @@ pub fn render_reading_view(
                                         })
                                         .text_size(px(10.5 * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.primary)
+                                        .text_color(accent)
                                         .child(format!("[{index}]")),
                                 )
                                 .child(
@@ -3670,13 +3748,16 @@ pub fn render_reading_view(
         let close_cb = Rc::clone(&dispatch);
         let pdf_cb = Rc::clone(&dispatch);
         let page_index = lb.page_index;
+        let has_image = lb.image.is_some();
         let mut panel = div()
             .id("reading-lightbox-panel")
             .flex()
             .flex_col()
+            .w_full()
+            .max_w(px(1160.))
+            .when(has_image, |d| d.h_full().max_h(px(860.)))
+            .when(!has_image, |d| d.max_h_full())
             .gap(px(12.))
-            .max_w(px(1040.))
-            .max_h_full()
             .p(px(16.))
             .rounded(px(10.))
             .border_1()
@@ -3687,6 +3768,7 @@ pub fn render_reading_view(
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -3719,7 +3801,7 @@ pub fn render_reading_view(
                                         );
                                     })
                                     .text_size(px(12. * theme.scale))
-                                    .text_color(theme.primary)
+                                    .text_color(accent)
                                     .child(format!("Show in PDF p.{}", page_index + 1)),
                             )
                             .child(
@@ -3743,16 +3825,20 @@ pub fn render_reading_view(
             panel = panel.child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
                     .items_center()
                     .justify_center()
                     .rounded(px(8.))
+                    .border_1()
+                    .border_color(rule_color)
                     .bg(figure_frame_bg)
-                    .p(px(10.))
+                    .p(px(12.))
                     .child(
                         img(image.clone())
-                            .w_full()
-                            .max_h(px(560.))
+                            .size_full()
                             .object_fit(ObjectFit::Contain),
                     ),
             );
@@ -3760,6 +3846,10 @@ pub fn render_reading_view(
         if !lb.caption.trim().is_empty() {
             panel = panel.child(
                 div()
+                    .id("reading-lightbox-caption")
+                    .flex_none()
+                    .max_h(px(130.))
+                    .overflow_y_scroll()
                     .font_family(body_font.clone())
                     .text_size(px((font_size - 2.0).max(12.5)))
                     .line_height(px(((font_size - 2.0).max(12.5) * 1.5).round()))
@@ -3775,7 +3865,7 @@ pub fn render_reading_view(
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(32.))
+                .p(px(28.))
                 .bg(with_alpha(rgb(0x000000).into(), 0.62))
                 .on_click(move |_, window, cx| {
                     scrim_cb(ReadingViewAction::CloseFigure, window, cx);
@@ -3865,6 +3955,7 @@ fn render_inline_figure_block(
     image: Option<&Arc<RenderImage>>,
     body_font: &SharedString,
     font_size: f32,
+    col_max_width: f32,
     ink: Hsla,
     muted_ink: Hsla,
     rule_color: Hsla,
@@ -3897,6 +3988,7 @@ fn render_inline_figure_block(
     if let Some(render_img) = image {
         let zoom_cb = Rc::clone(dispatch);
         let zoom_label = label.to_owned();
+        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width);
         block = block.child(
             div()
                 .id(SharedString::from(format!("reading-fig-zoom-{item_idx}")))
@@ -3926,7 +4018,8 @@ fn render_inline_figure_block(
                 .child(
                     img(render_img.clone())
                         .w_full()
-                        .max_h(px(380.))
+                        .max_w(px(disp_w))
+                        .h(px(disp_h))
                         .object_fit(ObjectFit::Contain),
                 ),
         );
@@ -3984,7 +4077,7 @@ fn render_inline_figure_block(
                         })
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary)
+                        .text_color(cite_color)
                         .whitespace_nowrap()
                         .child(format!("Open in PDF p.{}", page_index + 1)),
                 ),
@@ -4029,6 +4122,7 @@ fn render_inline_table_block(
     fallback_image: Option<&Arc<RenderImage>>,
     body_font: &SharedString,
     font_size: f32,
+    col_max_width: f32,
     ink: Hsla,
     muted_ink: Hsla,
     rule_color: Hsla,
@@ -4037,6 +4131,7 @@ fn render_inline_table_block(
     table_alt_bg: Hsla,
     figure_frame_bg: Hsla,
     hover_bg: Hsla,
+    accent: Hsla,
     theme: &ThemeTokens,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
@@ -4072,7 +4167,7 @@ fn render_inline_table_block(
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .child(icon("table", 13.5, theme.primary))
+                        .child(icon("table", 13.5, accent))
                         .child(
                             div()
                                 .text_size(px(12.5 * theme.scale))
@@ -4096,7 +4191,7 @@ fn render_inline_table_block(
                         })
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary)
+                        .text_color(accent)
                         .whitespace_nowrap()
                         .child(format!("Open in PDF p.{}", page_index + 1)),
                 ),
@@ -4189,8 +4284,12 @@ fn render_inline_table_block(
         table = table.child(div().w_full().h(px(1.5)).bg(strong_rule_color));
         wrap = wrap.child(table);
     } else if let Some(render_img) = fallback_image {
+        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width);
+        let zoom_cb = Rc::clone(dispatch);
+        let zoom_label = display_label.to_owned();
         wrap = wrap.child(
             div()
+                .id(SharedString::from(format!("reading-tbl-zoom-{item_idx}")))
                 .flex()
                 .flex_col()
                 .w_full()
@@ -4201,10 +4300,23 @@ fn render_inline_table_block(
                 .border_color(rule_color)
                 .bg(figure_frame_bg)
                 .p(px(12.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    zoom_cb(
+                        ReadingViewAction::OpenFigure {
+                            label: zoom_label.clone(),
+                            page_index,
+                        },
+                        window,
+                        cx,
+                    );
+                })
                 .child(
                     img(render_img.clone())
                         .w_full()
-                        .max_h(px(380.))
+                        .max_w(px(disp_w))
+                        .h(px(disp_h))
                         .object_fit(ObjectFit::Contain),
                 ),
         );
@@ -4213,23 +4325,25 @@ fn render_inline_table_block(
     wrap
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_typography_bar(
     options: &ReadingViewOptions,
     current_page: usize,
-    ink: Hsla,
-    muted_ink: Hsla,
-    rule_color: Hsla,
-    pill_track_bg: Hsla,
-    active_pill_bg: Hsla,
-    hover_bg: Hsla,
-    paper_bg: Hsla,
-    theme: &ThemeTokens,
+    palette: ReadingPalette,
+    scale: f32,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
     let font_size = options.clamped_font_size();
     let max_width = options.clamped_max_width();
     let is_full = options.is_full_width();
+
+    let ink = palette.ink;
+    let muted_ink = palette.muted_ink;
+    let rule_color = palette.rule_color;
+    let pill_track_bg = palette.pill_track_bg;
+    let active_pill_bg = palette.active_pill_bg;
+    let active_pill_border = palette.active_pill_border;
+    let hover_bg = palette.hover_bg;
+    let paper_bg = palette.paper_bg;
 
     // Font family segmented control: Literata | Source Serif 4 | Inter
     let font_choices: [(&str, &str, &str); 3] = [
@@ -4260,13 +4374,19 @@ fn render_typography_bar(
                 .justify_center()
                 .px(px(8.))
                 .rounded(px(4.))
+                .border_1()
                 .cursor_pointer()
-                .when(active, |d| d.bg(active_pill_bg))
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .when(active, |d| {
+                    d.bg(active_pill_bg).border_color(active_pill_border)
+                })
+                .when(!active, |d| {
+                    d.border_color(Hsla::transparent_black())
+                        .hover(move |s| s.bg(hover_bg))
+                })
                 .on_click(move |_, window, cx| {
                     cb(ReadingViewAction::SetFont(target_family.clone()), window, cx);
                 })
-                .text_size(px(11. * theme.scale))
+                .text_size(px(11. * scale))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -4283,6 +4403,8 @@ fn render_typography_bar(
     let inc_cb = Rc::clone(dispatch);
     let dec_size = (font_size - 1.0).max(ReadingViewOptions::MIN_FONT_SIZE);
     let inc_size = (font_size + 1.0).min(ReadingViewOptions::MAX_FONT_SIZE);
+    let at_min = font_size <= ReadingViewOptions::MIN_FONT_SIZE + 0.01;
+    let at_max = font_size >= ReadingViewOptions::MAX_FONT_SIZE - 0.01;
 
     let size_group = div()
         .flex()
@@ -4307,13 +4429,13 @@ fn render_typography_bar(
                 })
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(ink)
+                .text_color(if at_min { muted_ink } else { ink })
                 .child("A-"),
         )
         .child(
             div()
                 .px(px(3.))
-                .text_size(px(10.5 * theme.scale))
+                .text_size(px(10.5 * scale))
                 .text_color(muted_ink)
                 .whitespace_nowrap()
                 .child(format!("{}px", font_size.round() as u32)),
@@ -4335,7 +4457,7 @@ fn render_typography_bar(
                 })
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(ink)
+                .text_color(if at_max { muted_ink } else { ink })
                 .child("A+"),
         );
 
@@ -4387,13 +4509,19 @@ fn render_typography_bar(
                 .justify_center()
                 .px(px(8.))
                 .rounded(px(4.))
+                .border_1()
                 .cursor_pointer()
-                .when(active, |d| d.bg(active_pill_bg))
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .when(active, |d| {
+                    d.bg(active_pill_bg).border_color(active_pill_border)
+                })
+                .when(!active, |d| {
+                    d.border_color(Hsla::transparent_black())
+                        .hover(move |s| s.bg(hover_bg))
+                })
                 .on_click(move |_, window, cx| {
                     cb(ReadingViewAction::SetMeasure(width_px), window, cx);
                 })
-                .text_size(px(11. * theme.scale))
+                .text_size(px(11. * scale))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -4417,6 +4545,8 @@ fn render_typography_bar(
         .h(px(24.))
         .px(px(9.))
         .rounded(px(5.))
+        .border_1()
+        .border_color(rule_color)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| {
@@ -4425,7 +4555,7 @@ fn render_typography_bar(
         .child(icon("arrow-left", 12., muted_ink))
         .child(
             div()
-                .text_size(px(11. * theme.scale))
+                .text_size(px(11. * scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink)
                 .whitespace_nowrap()
@@ -5075,5 +5205,67 @@ mod tests {
         assert_eq!(reading_scroll_offset_for_child(3, 420.0, Some(900.0)), 404.0);
         assert_eq!(reading_scroll_offset_for_child(8, 1200.0, Some(900.0)), 900.0);
         assert_eq!(reading_scroll_offset_for_child(3, 420.0, None), 404.0);
+    }
+
+    #[test]
+    fn reading_palette_maintains_high_contrast_across_all_app_and_paper_themes() {
+        use zn_ui_theme::{FontChoice, ThemeMode};
+
+        fn relative_luminance(c: Hsla, backdrop: Hsla) -> f32 {
+            let fg: gpui::Rgba = c.into();
+            let bg: gpui::Rgba = backdrop.into();
+            let r = fg.r * fg.a + bg.r * (1.0 - fg.a);
+            let g = fg.g * fg.a + bg.g * (1.0 - fg.a);
+            let b = fg.b * fg.a + bg.b * (1.0 - fg.a);
+            let lin = |ch: f32| {
+                if ch <= 0.03928 {
+                    ch / 12.92
+                } else {
+                    ((ch + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+
+        fn contrast_ratio(fg: Hsla, bg: Hsla, paper: Hsla) -> f32 {
+            let l1 = relative_luminance(fg, paper);
+            let l2 = relative_luminance(bg, paper);
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for &scheme in ColorSchemeId::ALL {
+                let theme = ThemeTokens::build(mode, scheme, "#2f6fdc", FontChoice::Inter, 13.0);
+                for appearance in [
+                    PageAppearance::Normal,
+                    PageAppearance::Sepia,
+                    PageAppearance::Dark,
+                ] {
+                    let p = ReadingPalette::build(appearance, &theme);
+                    let active_cr = contrast_ratio(p.ink, p.active_pill_bg, p.paper_bg);
+                    let inactive_cr = contrast_ratio(p.muted_ink, p.pill_track_bg, p.paper_bg);
+                    let body_cr = contrast_ratio(p.ink, p.paper_bg, p.paper_bg);
+                    let accent_cr = contrast_ratio(p.accent, p.paper_bg, p.paper_bg);
+
+                    assert!(
+                        active_cr >= 7.0,
+                        "active pill text must be crisp ({mode:?}/{scheme:?}/{appearance:?}): got {active_cr:.2}"
+                    );
+                    assert!(
+                        inactive_cr >= 4.0,
+                        "inactive pill text must be legible ({mode:?}/{scheme:?}/{appearance:?}): got {inactive_cr:.2}"
+                    );
+                    assert!(
+                        body_cr >= 7.0,
+                        "body ink must be crisp ({mode:?}/{scheme:?}/{appearance:?}): got {body_cr:.2}"
+                    );
+                    assert!(
+                        accent_cr >= 3.4,
+                        "paper accent must be readable ({mode:?}/{scheme:?}/{appearance:?}): got {accent_cr:.2}"
+                    );
+                }
+            }
+        }
     }
 }

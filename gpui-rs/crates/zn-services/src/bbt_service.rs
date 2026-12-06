@@ -20,7 +20,7 @@ use zn_db::db::keys::in_tx;
 use zn_zport::bbt_rpc::{
     BbtHost, Pick, check_export_target, ensure_keys, export_better_format, flush_dirty,
     fnv1a_b36, formula_version, format_picks, gather_bbt_items, get_bbt_settings, get_key_infos,
-    refresh_keys,
+    refresh_keys, refresh_keys_with_progress,
 };
 
 pub use zn_bbt::types::{
@@ -348,6 +348,18 @@ pub fn unpin_key(db: &dyn SqlBackend, item_key: &str) -> CoreResult<KeyInfo> {
 /// Returns how many items were visited.
 pub fn refresh_citation_keys(db: &dyn SqlBackend, item_keys: Option<&[String]>) -> CoreResult<usize> {
     refresh_keys(db, item_keys)
+}
+
+/// Like [`refresh_citation_keys`], invoking `on_progress(done, total)` periodically while working.
+pub fn refresh_citation_keys_with_progress<F>(
+    db: &dyn SqlBackend,
+    item_keys: Option<&[String]>,
+    on_progress: F,
+) -> CoreResult<usize>
+where
+    F: FnMut(usize, usize),
+{
+    refresh_keys_with_progress(db, item_keys, on_progress)
 }
 
 /// The stored settings (defaults for anything not stored).

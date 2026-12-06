@@ -19,8 +19,8 @@ use zn_services::bbt_service::{
 };
 use zn_ui_state::{AppState, Collection, ToastKind};
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, toggle_switch,
-    with_alpha,
+    ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, format_number, icon,
+    toggle_switch, with_alpha,
 };
 
 use crate::controls::{choice_dropdown_str, segmented, setting_row, setting_row_block};
@@ -603,8 +603,17 @@ fn refresh_row(
     theme: &ThemeTokens,
     cx: &mut Context<SettingsView>,
 ) -> Div {
-    let stale = ui.state.read(cx).bbt_stale_keys();
-    let description = if stale > 0 {
+    let (refreshing, progress, stale) = {
+        let st = ui.state.read(cx);
+        let refreshing = st.bbt_refreshing_keys();
+        let progress = st.bbt_refresh_progress();
+        let stale = if refreshing { 0 } else { st.bbt_stale_keys() };
+        (refreshing, progress, stale)
+    };
+    let description = if refreshing {
+        "Regenerating unpinned citation keys in the background. You can keep using your library."
+            .to_owned()
+    } else if stale > 0 {
         format!(
             "{stale} citation key{} out of date with the formula. Refresh all citation keys to regenerate {}.",
             if stale == 1 { " is" } else { "s are" },
@@ -613,24 +622,39 @@ fn refresh_row(
     } else {
         meta.description.unwrap_or("").to_owned()
     };
+    let label = if refreshing {
+        match progress {
+            Some((done, total)) if total > 0 => format!(
+                "Refreshing ({} / {})\u{2026}",
+                format_number(done as i64),
+                format_number(total as i64),
+            ),
+            _ => "Refreshing\u{2026}".to_owned(),
+        }
+    } else {
+        "Refresh all citation keys".to_owned()
+    };
     let state = ui.state.clone();
-    let ctrl = button(
+    let mut btn = button(
         "settings-bbt-refresh-all",
-        "Refresh all citation keys",
+        label,
         Some("refresh-cw"),
-        if stale > 0 {
+        if !refreshing && stale > 0 {
             ButtonVariant::Primary
         } else {
             ButtonVariant::Outline
         },
         28.,
         theme,
-    )
-    .on_click(move |_ev, _window, cx| {
-        state.update(cx, |s, cx| s.bbt_refresh_citekeys(None, cx));
-    })
-    .into_any_element();
-    setting_row(meta.label, Some(description.as_str()), last, ctrl, theme)
+    );
+    if refreshing {
+        btn = btn.opacity(0.65).cursor_default();
+    } else {
+        btn = btn.on_click(move |_ev, _window, cx| {
+            state.update(cx, |s, cx| s.bbt_refresh_citekeys(None, cx));
+        });
+    }
+    setting_row(meta.label, Some(description.as_str()), last, btn.into_any_element(), theme)
 }
 
 fn quick_copy_row(

@@ -9,6 +9,8 @@ use zn_connector::references::ids::normalize_doi;
 use crate::fulltext_finder::FullTextMatch;
 use crate::http_client::percent_encode;
 
+pub use zn_connector::fulltext::host::InstitutionSettings;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FullTextSource {
@@ -74,6 +76,8 @@ pub struct FullTextSettings {
     pub unpaywall_email: String,
     pub semantic_scholar_key: String,
     pub core_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub institution: Option<InstitutionSettings>,
 }
 
 impl Default for FullTextSettings {
@@ -84,20 +88,133 @@ impl Default for FullTextSettings {
             unpaywall_email: String::new(),
             semantic_scholar_key: String::new(),
             core_key: String::new(),
+            institution: None,
         }
     }
+}
+
+pub(crate) fn is_configured_institution(inst: &InstitutionSettings) -> bool {
+    let has_text = |opt: Option<&String>| opt.is_some_and(|s| !s.trim().is_empty());
+    inst.id.as_deref() != Some("none")
+        && (has_text(inst.openathens_domain.as_ref())
+            || has_text(inst.shibboleth_entity_id.as_ref())
+            || has_text(inst.proxy_prefix.as_ref()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstitutionSearchHit {
+    pub id: Option<String>,
+    pub name: String,
+    pub openathens_domain: Option<String>,
+    pub shibboleth_entity_id: Option<String>,
+    pub proxy_prefix: Option<String>,
+    pub methods: Vec<String>,
+    pub source: &'static str,
+}
+
+impl InstitutionSearchHit {
+    pub fn into_settings(self) -> InstitutionSettings {
+        InstitutionSettings {
+            id: self.id,
+            name: self.name,
+            realm: None,
+            openathens_domain: self.openathens_domain,
+            shibboleth_entity_id: self.shibboleth_entity_id,
+            proxy_prefix: self.proxy_prefix,
+            login_mode: None,
+        }
+    }
+}
+
+pub fn search_institutions(query: &str, online: bool) -> Vec<InstitutionSearchHit> {
+    let trimmed = query.trim();
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut hits: Vec<InstitutionSearchHit> =
+        zn_connector::fulltext::host::search_presets(trimmed)
+            .into_iter()
+            .map(|preset| InstitutionSearchHit {
+                id: Some(preset.id),
+                name: preset.name,
+                openathens_domain: preset.openathens_domain,
+                shibboleth_entity_id: preset.shibboleth_entity_id,
+                proxy_prefix: preset.proxy_prefix,
+                methods: preset
+                    .methods
+                    .into_iter()
+                    .map(|m| m.as_str().to_owned())
+                    .collect(),
+                source: "preset",
+            })
+            .collect();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if online && trimmed.chars().count() >= 3 {
+        let http = crate::http_client::UreqHttpBackend::new(4, std::time::Duration::from_secs(3));
+        let url = format!(
+            "https://md.seamlessaccess.org/entities/?q={}",
+            percent_encode(trimmed)
+        );
+        let request = zn_base::traits::HttpRequest {
+            method: "GET".to_owned(),
+            url,
+            headers: std::collections::BTreeMap::from([(
+                "Accept".to_owned(),
+                "application/json".to_owned(),
+            )]),
+            body: None,
+            timeout_ms: Some(3_000),
+        };
+        if let Ok(response) = http.send(request)
+            && (200..300).contains(&response.status)
+            && let Ok(json) = serde_json::from_slice::<Value>(&response.body)
+        {
+            let mut seen: std::collections::HashSet<String> = hits
+                .iter()
+                .filter_map(|h| h.shibboleth_entity_id.as_deref())
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for fed in zn_connector::fulltext::host::parse_federation_search(&json) {
+                let key = fed.shibboleth_entity_id.to_ascii_lowercase();
+                if seen.insert(key) {
+                    hits.push(InstitutionSearchHit {
+                        id: None,
+                        name: fed.name,
+                        openathens_domain: None,
+                        shibboleth_entity_id: Some(fed.shibboleth_entity_id),
+                        proxy_prefix: None,
+                        methods: vec!["saml".to_owned()],
+                        source: "federation",
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = online;
+
+    hits
 }
 
 impl FullTextSettings {
     /// Read the open-access credentials written by previous Zinc versions.
     pub fn load_legacy(fs: &dyn zn_base::traits::FsBackend, directory: &str) -> Self {
         let legacy = zn_connector::fulltext::host::load_settings_with(fs, directory);
+        let institution = legacy.institution.filter(is_configured_institution);
         Self {
             unpaywall_email: legacy.unpaywall_email.unwrap_or_default(),
             semantic_scholar_key: legacy.semantic_scholar_key.unwrap_or_default(),
             core_key: legacy.core_key.unwrap_or_default(),
+            institution,
             ..Self::default()
         }
+    }
+
+    /// Returns the configured institution only when it is active and has at least one access method.
+    pub fn configured_institution(&self) -> Option<&InstitutionSettings> {
+        self.institution
+            .as_ref()
+            .filter(|inst| is_configured_institution(inst))
     }
 
     /// Preserve the user's order and append any sources added by a newer version.
@@ -867,5 +984,51 @@ mod tests {
             timeout_ms: None,
         });
         assert!(matches!(result, Err(CoreError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn configured_institution_rejects_none_and_blank_entries() {
+        let mut settings = FullTextSettings::default();
+        assert_eq!(settings.configured_institution(), None);
+
+        settings.institution = Some(InstitutionSettings {
+            id: Some("none".to_owned()),
+            name: "No institution".to_owned(),
+            openathens_domain: Some("kcl.ac.uk".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(settings.configured_institution(), None);
+
+        settings.institution = Some(InstitutionSettings {
+            id: Some("custom".to_owned()),
+            name: "Blank".to_owned(),
+            openathens_domain: Some("   ".to_owned()),
+            shibboleth_entity_id: Some(String::new()),
+            proxy_prefix: None,
+            ..Default::default()
+        });
+        assert_eq!(settings.configured_institution(), None);
+
+        settings.institution = Some(InstitutionSettings {
+            id: Some("kcl".to_owned()),
+            name: "King's College London".to_owned(),
+            openathens_domain: Some("kcl.ac.uk".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            settings.configured_institution().map(|i| i.name.as_str()),
+            Some("King's College London")
+        );
+    }
+
+    #[test]
+    fn search_institutions_offline_finds_presets_and_converts() {
+        let hits = search_institutions("oxford", false);
+        assert!(!hits.is_empty());
+        let first = hits.into_iter().next().unwrap();
+        assert_eq!(first.source, "preset");
+        assert!(first.methods.iter().any(|m| m == "saml"));
+        let settings = first.into_settings();
+        assert!(is_configured_institution(&settings));
     }
 }

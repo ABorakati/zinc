@@ -160,6 +160,18 @@ fn a_pinned_key_survives_refresh_and_unpinning_makes_a_new_one() {
                 .expect("save formula");
             assert!(app.bbt_stale_keys() > 0, "the old key is out of date");
             app.bbt_refresh_citekeys(None, cx);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.bbt_refreshing_keys() {
+                app.poll_bbt_refresh_keys(cx);
+                if !app.bbt_refreshing_keys() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "background citation key refresh did not finish in time"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(
                 app.bbt_key_info(SMITH),
                 Some(("MyKey2020".to_owned(), true))

@@ -1,7 +1,7 @@
 //! Pull side: apply changes read from Zotero into the Zinc database inside one transaction
 //! with the `'suppress'` flag set so triggers stay quiet (`core/src/sync/apply.ts`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -11,7 +11,7 @@ use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, relative_under, stored_form_for_new_link,
 };
-use zn_search::search::fts::index_item;
+use zn_search::search::fts::index_item_in_transaction;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::build::main_db_file;
 use crate::sync::protocol::{EntityType, ZoteroChanges, ZoteroDelete, ZoteroJson, ZoteroUpsert};
@@ -263,24 +263,26 @@ fn in_other_library(
         .is_some_and(|lib| lib != library_id))
 }
 
-fn break_collection_loops(c: &Ctx<'_>) -> CoreResult<()> {
-    c.db.execute(
+fn break_collection_loops_for<'a>(
+    db: &dyn SqlBackend,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> CoreResult<()> {
+    db.execute(
         "UPDATE collections SET parent_key = NULL WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM collections)",
         &[],
     )?;
-    for start in &c.batch_collections {
+    for start in keys {
         let mut seen: HashSet<String> = HashSet::new();
-        let mut cur = Some(start.clone());
+        let mut cur = Some(start.to_owned());
         while let Some(k) = cur {
             if !seen.insert(k.clone()) {
-                c.db.execute(
+                db.execute(
                     "UPDATE collections SET parent_key = NULL WHERE key = ?",
-                    &[SqlValue::Text(start.clone())],
+                    &[SqlValue::Text(start.to_owned())],
                 )?;
                 break;
             }
-            cur = c
-                .db
+            cur = db
                 .query_rows(
                     "SELECT parent_key FROM collections WHERE key = ?",
                     &[SqlValue::Text(k)],
@@ -1141,6 +1143,72 @@ fn delete_remote(c: &mut Ctx<'_>, mut entity_type: EntityType, key: &str) -> Cor
     Ok(())
 }
 
+/// Maximum objects applied per SQLite write transaction so large initial pulls
+/// release the writer lock frequently and keep the UI responsive.
+const APPLY_BATCH_SIZE: usize = 200;
+
+fn run_apply_chunk(
+    ctx: &mut Ctx<'_>,
+    f: impl FnOnce(&mut Ctx<'_>) -> CoreResult<()>,
+) -> CoreResult<()> {
+    in_tx(ctx.db, || {
+        ctx.db
+            .execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
+        ctx.db.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        let res = f(ctx);
+        let _ = ctx
+            .db
+            .execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
+        res
+    })
+}
+
+/// Orders collection upserts parent-before-child so chunked transactions commit without
+/// dangling `parent_key` foreign keys. Any nodes participating in a batch-internal cycle
+/// (and their descendants) are returned in the second vector to be applied together with
+/// `break_collection_loops_for`.
+fn order_collection_upserts<'a>(
+    colls: Vec<&'a ZoteroUpsert>,
+    batch_collections: &HashSet<String>,
+) -> (Vec<&'a ZoteroUpsert>, Vec<&'a ZoteroUpsert>) {
+    let mut children_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut ready: VecDeque<usize> = VecDeque::new();
+    for (idx, u) in colls.iter().enumerate() {
+        let parent = u
+            .data
+            .get("parentCollection")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != u.key.as_str() && batch_collections.contains(*s));
+        match parent {
+            None => ready.push_back(idx),
+            Some(p) => children_of.entry(p).or_default().push(idx),
+        }
+    }
+    let mut visited = vec![false; colls.len()];
+    let mut ordered = Vec::with_capacity(colls.len());
+    while let Some(idx) = ready.pop_front() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        ordered.push(colls[idx]);
+        if let Some(kids) = children_of.remove(colls[idx].key.as_str()) {
+            for kid in kids {
+                if !visited[kid] {
+                    ready.push_back(kid);
+                }
+            }
+        }
+    }
+    let mut cyclic = Vec::new();
+    for (idx, u) in colls.into_iter().enumerate() {
+        if !visited[idx] {
+            cyclic.push(u);
+        }
+    }
+    (ordered, cyclic)
+}
+
 pub fn apply_changes_with(
     db: &dyn SqlBackend,
     changes: &RemoteChanges,
@@ -1185,6 +1253,41 @@ pub fn apply_changes_with(
         }
     }
 
+    let mut coll_upserts = Vec::new();
+    let mut top_item_upserts = Vec::new();
+    let mut child_item_upserts = Vec::new();
+    let mut ann_upserts = Vec::new();
+    for &u in &upserts {
+        match u.entity_type {
+            EntityType::Collection => coll_upserts.push(u),
+            EntityType::Item => {
+                let has_parent = u
+                    .data
+                    .get("parentItem")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if has_parent {
+                    child_item_upserts.push(u);
+                } else {
+                    top_item_upserts.push(u);
+                }
+            }
+            EntityType::Annotation => ann_upserts.push(u),
+        }
+    }
+    let (ordered_colls, cyclic_colls) = order_collection_upserts(coll_upserts, &batch_collections);
+
+    let mut ann_deletes = Vec::new();
+    let mut item_deletes = Vec::new();
+    let mut coll_deletes = Vec::new();
+    for &d in &deletes {
+        match d.entity_type {
+            EntityType::Annotation => ann_deletes.push(d),
+            EntityType::Item => item_deletes.push(d),
+            EntityType::Collection => coll_deletes.push(d),
+        }
+    }
+
     let mut ctx = Ctx {
         db,
         library_id,
@@ -1201,60 +1304,133 @@ pub fn apply_changes_with(
         batch_parent,
     };
 
-    in_tx(ctx.db, || {
-        ctx.db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
-        ctx.db.execute_batch("PRAGMA defer_foreign_keys = ON")?;
-        let res = (|| -> CoreResult<()> {
-            for u in &upserts {
-                if u.entity_type == EntityType::Collection {
-                    safely(&mut ctx, |c| {
+    let total_ops = upserts.len() + deletes.len();
+    if total_ops <= APPLY_BATCH_SIZE {
+        if total_ops > 0 {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in &ordered_colls {
+                    safely(c, |c| {
                         upsert_collection(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
-            }
-            break_collection_loops(&ctx)?;
-            for u in &upserts {
-                if u.entity_type == EntityType::Item {
-                    safely(&mut ctx, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                for u in &cyclic_colls {
+                    safely(c, |c| {
+                        upsert_collection(c, &u.key, &u.data, &u.date_modified)
+                    })?;
                 }
-            }
-            ctx.db.execute(
-                "DELETE FROM items WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM items)",
-                &[],
-            )?;
-            let batch_items_json =
-                serde_json::to_string(&ctx.batch_items.iter().collect::<Vec<_>>())?;
-            ctx.db.execute(
-                "DELETE FROM items WHERE key IN (SELECT value FROM json_each(?)) AND parent_key IN (SELECT key FROM items WHERE parent_key IS NOT NULL)",
-                &[SqlValue::Text(batch_items_json)],
-            )?;
-            for u in &upserts {
-                if u.entity_type == EntityType::Annotation {
-                    safely(&mut ctx, |c| {
+                break_collection_loops_for(
+                    c.db,
+                    ordered_colls
+                        .iter()
+                        .chain(cyclic_colls.iter())
+                        .map(|u| u.key.as_str()),
+                )?;
+                for u in &top_item_upserts {
+                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                }
+                for u in &child_item_upserts {
+                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                }
+                c.db.execute(
+                    "DELETE FROM items WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM items)",
+                    &[],
+                )?;
+                let batch_items_json =
+                    serde_json::to_string(&c.batch_items.iter().collect::<Vec<_>>())?;
+                c.db.execute(
+                    "DELETE FROM items WHERE key IN (SELECT value FROM json_each(?)) AND parent_key IN (SELECT key FROM items WHERE parent_key IS NOT NULL)",
+                    &[SqlValue::Text(batch_items_json)],
+                )?;
+                for u in &ann_upserts {
+                    safely(c, |c| {
                         upsert_annotation(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
-            }
-            for d in &deletes {
-                if d.entity_type == EntityType::Annotation {
-                    safely(&mut ctx, |c| delete_remote(c, d.entity_type, &d.key))?;
+                for delete_group in [&ann_deletes, &item_deletes, &coll_deletes] {
+                    for d in delete_group {
+                        safely(c, |c| delete_remote(c, d.entity_type, &d.key))?;
+                    }
                 }
-            }
-            for d in &deletes {
-                if d.entity_type == EntityType::Item {
-                    safely(&mut ctx, |c| delete_remote(c, d.entity_type, &d.key))?;
+                Ok(())
+            })?;
+        }
+    } else {
+        for chunk in ordered_colls.chunks(APPLY_BATCH_SIZE) {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in chunk {
+                    safely(c, |c| {
+                        upsert_collection(c, &u.key, &u.data, &u.date_modified)
+                    })?;
                 }
-            }
-            for d in &deletes {
-                if d.entity_type == EntityType::Collection {
-                    safely(&mut ctx, |c| delete_remote(c, d.entity_type, &d.key))?;
+                break_collection_loops_for(c.db, chunk.iter().map(|u| u.key.as_str()))
+            })?;
+        }
+        if !cyclic_colls.is_empty() {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in &cyclic_colls {
+                    safely(c, |c| {
+                        upsert_collection(c, &u.key, &u.data, &u.date_modified)
+                    })?;
                 }
+                break_collection_loops_for(c.db, cyclic_colls.iter().map(|u| u.key.as_str()))
+            })?;
+        }
+
+        for chunk in top_item_upserts.chunks(APPLY_BATCH_SIZE) {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in chunk {
+                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                }
+                Ok(())
+            })?;
+        }
+        for chunk in child_item_upserts.chunks(APPLY_BATCH_SIZE) {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in chunk {
+                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                }
+                c.db.execute(
+                    "DELETE FROM items WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM items)",
+                    &[],
+                )?;
+                let chunk_keys: Vec<&str> = chunk
+                    .iter()
+                    .filter(|u| c.batch_items.contains(&u.key))
+                    .map(|u| u.key.as_str())
+                    .collect();
+                if !chunk_keys.is_empty() {
+                    let chunk_keys_json = serde_json::to_string(&chunk_keys)?;
+                    c.db.execute(
+                        "DELETE FROM items WHERE key IN (SELECT value FROM json_each(?)) AND parent_key IN (SELECT key FROM items WHERE parent_key IS NOT NULL)",
+                        &[SqlValue::Text(chunk_keys_json)],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+
+        for chunk in ann_upserts.chunks(APPLY_BATCH_SIZE) {
+            run_apply_chunk(&mut ctx, |c| {
+                for u in chunk {
+                    safely(c, |c| {
+                        upsert_annotation(c, &u.key, &u.data, &u.date_modified)
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+
+        for delete_group in [&ann_deletes, &item_deletes, &coll_deletes] {
+            for chunk in delete_group.chunks(APPLY_BATCH_SIZE) {
+                run_apply_chunk(&mut ctx, |c| {
+                    for d in chunk {
+                        safely(c, |c| delete_remote(c, d.entity_type, &d.key))?;
+                    }
+                    Ok(())
+                })?;
             }
-            Ok(())
-        })();
-        let _ = ctx.db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        res
-    })?;
+        }
+    }
 
     let mut erased: HashSet<(EntityType, &str)> = HashSet::new();
     for d in &deletes {
@@ -1290,18 +1466,28 @@ pub fn apply_changes_with(
     }
 
     if !ctx.unindex.is_empty() {
-        in_tx(ctx.db, || {
-            for r in &ctx.unindex {
-                ctx.db.execute(
-                    "DELETE FROM search WHERE rowid = ?",
-                    &[SqlValue::Integer(*r)],
-                )?;
-            }
-            Ok(())
-        })?;
+        for chunk in ctx.unindex.chunks(APPLY_BATCH_SIZE) {
+            in_tx(ctx.db, || {
+                for r in chunk {
+                    ctx.db.execute(
+                        "DELETE FROM search WHERE rowid = ?",
+                        &[SqlValue::Integer(*r)],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
     }
-    for k in &ctx.reindex {
-        let _ = index_item(ctx.db, k);
+    if !ctx.reindex.is_empty() {
+        let reindex_keys: Vec<String> = ctx.reindex.iter().cloned().collect();
+        for chunk in reindex_keys.chunks(APPLY_BATCH_SIZE) {
+            in_tx(ctx.db, || {
+                for k in chunk {
+                    let _ = index_item_in_transaction(ctx.db, k);
+                }
+                Ok(())
+            })?;
+        }
     }
 
     Ok(ctx.report)
@@ -2358,5 +2544,55 @@ mod tests {
         assert!(same_content(&a, &b));
         let c = json!({ "key": "A", "title": "Other", "tags": [{ "tag": "a" }, { "tag": "b" }], "collections": ["Y", "X"] });
         assert!(!same_content(&a, &c));
+    }
+
+    #[test]
+    fn large_batch_applies_across_multiple_chunks_preserving_relations() {
+        let db = library();
+        let z = Zdir::new();
+        let mut upserts = Vec::new();
+        // Child collection appears before its parent to verify topological ordering across chunks.
+        upserts.push(up_coll("COLLCHD1", "Child", Some("COLLPAR1"), T1));
+        upserts.push(up_coll("COLLPAR1", "Parent", None, T1));
+        // Cyclic collections must still be broken cleanly without failing FK constraints.
+        upserts.push(up_coll("COLLCYC1", "Cycle A", Some("COLLCYC2"), T1));
+        upserts.push(up_coll("COLLCYC2", "Cycle B", Some("COLLCYC1"), T1));
+        // 250 parent items + 250 child notes (500 items total > APPLY_BATCH_SIZE), children first.
+        for i in 0..250usize {
+            let parent_key = format!("PAR{i:05}");
+            let child_key = format!("CHD{i:05}");
+            upserts.push(up_item(
+                &child_key,
+                json!({ "itemType": "note", "parentItem": parent_key, "note": format!("<p>note {i}</p>") }),
+                T1,
+            ));
+        }
+        for i in 0..250usize {
+            let parent_key = format!("PAR{i:05}");
+            upserts.push(up_item(
+                &parent_key,
+                json!({
+                    "itemType": "journalArticle",
+                    "title": format!("Paper {i}"),
+                    "collections": ["COLLCHD1"]
+                }),
+                T1,
+            ));
+        }
+
+        let report = apply_ok(&db, &z, upserts, vec![]);
+        assert_eq!(report.applied, 504, "{report:?}");
+        assert_eq!(report.skipped, 0);
+        assert!(report.failed.is_none());
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 500);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collections"), 4);
+        assert_eq!(
+            text(&db, "SELECT parent_key FROM collections WHERE key = 'COLLCHD1'").as_deref(),
+            Some("COLLPAR1")
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        let hits = search_items(&db, "Paper 249", SearchOpts::default()).unwrap();
+        assert!(hits.hits.iter().any(|h| h.key == "PAR00249"));
     }
 }

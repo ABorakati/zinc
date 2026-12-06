@@ -1302,57 +1302,37 @@ impl CiteRuntime {
         format: CiteOutputFormat,
         started: ElapsedTimer,
     ) -> Result<FormattedCitation> {
-        if matches!(format, CiteOutputFormat::Html) {
-            // One engine for the citation and the bibliography: building an engine works out how to
-            // tell every pair of similar references apart, so two engines (one per call below) do
-            // that work twice. The output is the same (citation, entries and wrapper), checked for
-            // APA, Vancouver, IEEE, Chicago notes and OSCOLA at 100 and 1000 items. Plain text keeps
-            // the two calls, since this path makes its text from the HTML and they can differ.
-            let mut seen = std::collections::HashSet::with_capacity(csl_items.len());
-            let mut ids = Vec::with_capacity(csl_items.len());
-            let mut items = Vec::with_capacity(csl_items.len());
-            for (idx, item) in csl_items.into_iter().enumerate() {
-                // the same id `format_document_citeproc_rs` gives the item; a repeated id keeps
-                // its first item, as `zinc_format_items` does
-                let id = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("item_{idx}"));
-                if seen.insert(id.clone()) {
-                    ids.push(id);
-                    items.push(item);
-                }
+        // One engine for both the citation and the bibliography (HTML and plain text): building
+        // an engine works out how to disambiguate every pair of similar references, so building
+        // two engines does that work twice.
+        let mut seen = std::collections::HashSet::with_capacity(csl_items.len());
+        let mut ids = Vec::with_capacity(csl_items.len());
+        let mut items = Vec::with_capacity(csl_items.len());
+        for (idx, item) in csl_items.into_iter().enumerate() {
+            // the same id `format_document_citeproc_rs` gives the item; a repeated id keeps
+            // its first item, as `zinc_format_items` does
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("item_{idx}"));
+            if seen.insert(id.clone()) {
+                ids.push(id);
+                items.push(item);
             }
-            let cluster = CiteCluster::from_ids("items", &ids);
-            let (citations, bibliography, _) =
-                self.format_document_citeproc_rs(style_xml, lang, items, &[cluster], &[], format)?;
-            return Ok(FormattedCitation {
-                engine_used: CiteRuntimeEngine::CiteprocRs,
-                citation: citations
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
-                bibliography: bibliography.trim().to_owned(),
-                elapsed_ms: started.elapsed_ms(),
-            });
         }
-
-        let fmt_name = format.as_str();
-        let citation = self
-            .run_zinc_format(style_xml, lang, csl_items.clone(), "citation", fmt_name)?
-            .unwrap_or_default();
-        // Some note-only styles omit `<bibliography>`; return an empty string rather than failing.
-        let bibliography = self
-            .run_zinc_format(style_xml, lang, csl_items, "bibliography", fmt_name)?
-            .unwrap_or_default();
-
+        let cluster = CiteCluster::from_ids("items", &ids);
+        let (citations, bibliography, _) =
+            self.format_document_citeproc_rs(style_xml, lang, items, &[cluster], &[], format)?;
         Ok(FormattedCitation {
             engine_used: CiteRuntimeEngine::CiteprocRs,
-            citation: citation.trim().to_owned(),
+            citation: citations
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
             bibliography: bibliography.trim().to_owned(),
             elapsed_ms: started.elapsed_ms(),
         })

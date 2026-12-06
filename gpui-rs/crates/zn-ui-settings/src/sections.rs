@@ -154,8 +154,12 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::FullText,
         label: "Find Full Text",
         icon: "search",
-        description: "Choose where Zinc looks for open-access PDFs and which sources it tries first.",
-        keywords: &["find pdf", "open access", "resolver", "attachment", "full text"],
+        description: "Set up university or library sign-in (OpenAthens, Shibboleth, or EZproxy) and choose which open-access PDF sources Zinc tries first.",
+        keywords: &[
+            "find pdf", "open access", "resolver", "attachment", "full text",
+            "institution", "university", "library", "sso", "sign in",
+            "openathens", "shibboleth", "saml", "ezproxy", "proxy", "proxies",
+        ],
     },
     SectionMeta {
         id: SectionId::Plugins,
@@ -168,8 +172,12 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Integrations,
         label: "Integrations",
         icon: "plug",
-        description: "Connect your web browser, Word processor, and AI tools.",
-        keywords: &["word", "libreoffice", "chrome", "edge", "browser", "connector", "ai", "mcp", "importers"],
+        description: "Connect your web browser, Word processor, and AI tools via MCP.",
+        keywords: &[
+            "word", "libreoffice", "chrome", "edge", "browser", "connector", "ai", "mcp",
+            "model context protocol", "claude", "chatgpt", "codex", "antigravity", "pi",
+            "importers",
+        ],
     },
     SectionMeta {
         id: SectionId::Shortcuts,
@@ -223,9 +231,48 @@ pub struct SettingMeta {
 pub const ALL_SETTINGS: &[SettingMeta] = &[
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {
+        id: "fulltext.institution",
+        section: SectionId::FullText,
+        group: Some("Institutional Access"),
+        label: "Institution & Library SSO",
+        description: Some("Pick your university or library to enable OpenAthens, Shibboleth, or EZproxy access, then sign in with your library account."),
+        keywords: &[
+            "institution", "university", "library", "sso", "sign in",
+            "openathens", "shibboleth", "saml", "ezproxy", "proxy",
+        ],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.openathens_domain",
+        section: SectionId::FullText,
+        group: Some("Institutional Access"),
+        label: "OpenAthens domain",
+        description: Some("Your institution's OpenAthens domain (for example, kcl.ac.uk). Used to route article pages through OpenAthens."),
+        keywords: &["openathens", "domain", "sso", "library"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.shibboleth_entity_id",
+        section: SectionId::FullText,
+        group: Some("Institutional Access"),
+        label: "Shibboleth / SAML entity ID",
+        description: Some("Your institution's Shibboleth Identity Provider URL for federated library sign-in."),
+        keywords: &["shibboleth", "saml", "idp", "entityid", "sso", "federation"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "fulltext.proxy_prefix",
+        section: SectionId::FullText,
+        group: Some("Institutional Access"),
+        label: "Library proxy (EZproxy) address",
+        description: Some("EZproxy login URL (for example, https://login.ezproxy.example.edu/login?url=) or Zotero proxy pattern (%h.ezproxy.example.edu/%p)."),
+        keywords: &["ezproxy", "proxy", "prefix", "library proxy"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
         id: "fulltext.sources",
         section: SectionId::FullText,
-        group: None,
+        group: Some("Open-Access Sources"),
         label: "Sources",
         description: Some("Enabled sources are tried from top to bottom."),
         keywords: &["OpenAlex", "Europe PMC", "bioRxiv", "medRxiv", "PubMed Central", "arXiv", "Unpaywall", "Semantic Scholar", "CORE", "item page", "order"],
@@ -234,7 +281,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "fulltext.email",
         section: SectionId::FullText,
-        group: None,
+        group: Some("Open-Access Sources"),
         label: "Unpaywall email",
         description: Some("Sent with Unpaywall lookups. Leave blank to skip Unpaywall."),
         keywords: &["Unpaywall", "email"],
@@ -243,7 +290,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "fulltext.semantic_scholar_key",
         section: SectionId::FullText,
-        group: None,
+        group: Some("Open-Access Sources"),
         label: "Semantic Scholar API key",
         description: Some("Optional. A key can help avoid rate limits."),
         keywords: &["Semantic Scholar", "API key"],
@@ -252,7 +299,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "fulltext.core_key",
         section: SectionId::FullText,
-        group: None,
+        group: Some("Open-Access Sources"),
         label: "CORE API key",
         description: Some("Used to search CORE when its public access is limited."),
         keywords: &["CORE", "API key"],
@@ -849,10 +896,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     SettingMeta {
         id: "integrations.mcp",
         section: SectionId::Integrations,
-        group: Some("AI Tools"),
-        label: "AI Assistant Integration",
-        description: Some("Allow compatible AI assistants to search your library, read annotations, and format references."),
-        keywords: &["ai", "assistant", "mcp", "claude", "agent", "integration"],
+        group: Some("AI Tools (MCP)"),
+        label: "AI Tools (MCP Server)",
+        description: Some("Zinc runs a local Model Context Protocol (MCP) server so AI assistants can search your library, read citations, and inspect PDFs and annotations."),
+        keywords: &[
+            "mcp", "model context protocol", "ai", "assistant", "agent", "claude",
+            "claude desktop", "claude code", "chatgpt", "codex", "antigravity", "pi",
+            "stdio", "http", "server", "integration",
+        ],
     },
     // ---- Shortcuts
     SettingMeta {

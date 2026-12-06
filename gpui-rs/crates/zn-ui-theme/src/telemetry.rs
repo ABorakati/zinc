@@ -49,7 +49,7 @@ impl FileSink {
         })
     }
 
-    fn write_line(&mut self, line: &str) {
+    fn write_line(&mut self, line: &str, flush_now: bool) {
         let bytes = line.as_bytes();
         if self.written.saturating_add(bytes.len() as u64 + 1) >= MAX_LOG_BYTES {
             let _ = self.writer.flush();
@@ -66,7 +66,9 @@ impl FileSink {
         }
         if self.writer.write_all(bytes).is_ok() && self.writer.write_all(b"\n").is_ok() {
             self.written = self.written.saturating_add(bytes.len() as u64 + 1);
-            let _ = self.writer.flush();
+            if flush_now {
+                let _ = self.writer.flush();
+            }
         }
     }
 
@@ -83,6 +85,11 @@ struct ZincLogger {
 
 impl Log for ZincLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        // `salsa` (used by `citeproc-rs`) emits hundreds of `info!` lines per citation preview.
+        let target = metadata.target();
+        if (target == "salsa" || target.starts_with("salsa::")) && metadata.level() > Level::Warn {
+            return false;
+        }
         metadata.level() <= self.file_level || metadata.level() <= self.stderr_level
     }
 
@@ -93,6 +100,7 @@ impl Log for ZincLogger {
         let ts = utc_timestamp_iso8601();
         let raw_msg = format!("{}", record.args());
         let safe_msg = redact_sensitive(&raw_msg);
+        let flush_now = record.level() <= Level::Warn;
         let line = format!(
             "{ts} {:<5} [{}] {safe_msg}",
             record.level(),
@@ -101,10 +109,10 @@ impl Log for ZincLogger {
         if record.level() <= self.file_level {
             if let Ok(mut guard) = self.sink.lock() {
                 if let Some(sink) = guard.as_mut() {
-                    sink.write_line(&line);
+                    sink.write_line(&line, flush_now);
                 }
             }
-            crate::daily_log::log_record(record.level(), record.target(), &safe_msg);
+            crate::daily_log::log_record_pre_redacted(record.level(), record.target(), &safe_msg);
         }
         if record.level() <= self.stderr_level {
             eprintln!("[{} {}] {safe_msg}", record.level(), record.target());
@@ -117,6 +125,7 @@ impl Log for ZincLogger {
                 sink.flush();
             }
         }
+        crate::daily_log::flush_global();
     }
 }
 
@@ -230,6 +239,8 @@ pub fn mark_clean_exit() {
     );
     if let Some(logger) = LOGGER.get() {
         logger.flush();
+    } else {
+        crate::daily_log::flush_global();
     }
     let _ = fs::remove_file(log_dir().join(".running"));
 }
@@ -333,6 +344,9 @@ impl Drop for TraceSpan {
 
 /// Reads the last `max_lines` from `logs/zinc.log` (redacted for safe sharing in Diagnostic Report).
 pub fn read_recent_logs(max_lines: usize) -> String {
+    if let Some(logger) = LOGGER.get() {
+        logger.flush();
+    }
     read_recent_logs_in(&log_dir(), max_lines)
 }
 
@@ -479,10 +493,13 @@ fn install_panic_hook(dir: PathBuf) {
         if let Some(logger) = LOGGER.get() {
             if let Ok(mut guard) = logger.sink.lock() {
                 if let Some(sink) = guard.as_mut() {
-                    sink.write_line(&format!(
-                        "{ts} ERROR [zinc::panic] thread={thread_name} at {location}: {}",
-                        redact_sensitive(&payload)
-                    ));
+                    sink.write_line(
+                        &format!(
+                            "{ts} ERROR [zinc::panic] thread={thread_name} at {location}: {}",
+                            redact_sensitive(&payload)
+                        ),
+                        true,
+                    );
                     sink.flush();
                 }
             }
@@ -603,8 +620,8 @@ mod tests {
     fn file_sink_writes_rotates_and_reads_recent_lines() {
         let dir = temp_log_dir("rotate");
         let mut sink = FileSink::open(dir.clone()).unwrap();
-        sink.write_line("line 1 Bearer secret_abc");
-        sink.write_line("line 2 ok");
+        sink.write_line("line 1 Bearer secret_abc", false);
+        sink.write_line("line 2 ok", false);
         sink.flush();
 
         let tail = read_recent_logs_in(&dir, 5);
@@ -614,6 +631,31 @@ mod tests {
         rotate_logs(&dir);
         assert!(dir.join("zinc.log.1").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logger_filters_noisy_salsa_logs_below_warn() {
+        let logger = ZincLogger {
+            file_level: LevelFilter::Trace,
+            stderr_level: LevelFilter::Warn,
+            sink: Mutex::new(None),
+        };
+        let meta = |level: Level, target: &'static str| {
+            log::Metadata::builder().level(level).target(target).build()
+        };
+
+        assert!(!logger.enabled(&meta(Level::Trace, "salsa::derived::slot")));
+        assert!(!logger.enabled(&meta(Level::Debug, "salsa::derived::slot")));
+        assert!(!logger.enabled(&meta(Level::Info, "salsa::derived::slot")));
+        assert!(!logger.enabled(&meta(Level::Info, "salsa")));
+
+        assert!(logger.enabled(&meta(Level::Warn, "salsa::derived::slot")));
+        assert!(logger.enabled(&meta(Level::Error, "salsa::derived::slot")));
+        assert!(logger.enabled(&meta(Level::Warn, "salsa")));
+        assert!(logger.enabled(&meta(Level::Error, "salsa")));
+
+        assert!(logger.enabled(&meta(Level::Info, "zinc::boot")));
+        assert!(logger.enabled(&meta(Level::Debug, "zn_cite_runtime")));
     }
 
     #[test]

@@ -14,9 +14,11 @@ use zn_connector::references::ids::normalize_doi;
 use crate::http_client::UreqHttpBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fulltext_sources::PublicFullTextHttp;
-use crate::fulltext_sources::{self, FullTextSettings, FullTextSource};
+use crate::fulltext_sources::{
+    self, FullTextSettings, FullTextSource, InstitutionSettings, is_configured_institution,
+};
 use crate::http_client::percent_encode;
-use crate::proxies::ProxyConfig;
+use crate::proxies::{ProxyConfig, ProxyRule};
 
 /// Contact sent with OpenAlex lookups.
 const POLITE_EMAIL: &str = "zinc@zotero-next.local";
@@ -557,6 +559,121 @@ fn is_doi_resolver(url: &str) -> bool {
     })
 }
 
+fn landing_candidates<'a>(
+    doi: Option<&'a str>,
+    url: Option<&'a str>,
+    discovered_landing: Option<&'a str>,
+) -> ([Option<&'a str>; 3], Option<String>) {
+    let url = url.map(str::trim).filter(|u| !u.is_empty());
+    let (item, item_doi) = match url {
+        Some(u) if is_doi_resolver(u) => (None, Some(u)),
+        other => (other, None),
+    };
+    let doi_url = doi.and_then(normalize_doi).map(|d| {
+        let path: Vec<String> = d.split('/').map(percent_encode).collect();
+        format!("https://doi.org/{}", path.join("/"))
+    });
+    ([item, discovered_landing, item_doi], doi_url)
+}
+
+fn normalize_openathens_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    let host = without_scheme.trim_end_matches('/').trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    let parsed = ParsedUrl::parse(&format!("https://{host}/")).ok()?;
+    if parsed.hostname.is_empty() || is_private_host(&parsed.hostname) {
+        return None;
+    }
+    Some(parsed.hostname)
+}
+
+fn openathens_redirector_url(domain: &str, target: &str) -> Option<String> {
+    let host = normalize_openathens_domain(domain)?;
+    Some(format!(
+        "https://go.openathens.net/redirector/{}?url={}",
+        percent_encode(&host),
+        percent_encode(target)
+    ))
+}
+
+fn route_via_proxy_prefix(prefix: &str, candidate: &str) -> Option<String> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() || prefix.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if ["%u", "%h", "%p", "%d", "%f"]
+        .iter()
+        .any(|token| prefix.contains(token))
+    {
+        let temp = ProxyConfig {
+            enabled: true,
+            auto_detect: false,
+            proxies: vec![ProxyRule {
+                scheme: prefix.to_owned(),
+                hosts: Vec::new(),
+                auto_associate: false,
+            }],
+        };
+        if temp.from_proxy(candidate).is_some() {
+            return safe_http_url(&temp, candidate).map(|_| candidate.to_owned());
+        }
+        let proxied = temp.to_proxy(candidate)?;
+        return safe_http_url(&temp, &proxied).map(|_| proxied);
+    }
+    let lower = prefix.to_ascii_lowercase();
+    let routed = if lower.starts_with("http://") || lower.starts_with("https://") {
+        if prefix.contains('?') {
+            if prefix.ends_with('=') || prefix.ends_with('&') {
+                format!("{prefix}{}", percent_encode(candidate))
+            } else {
+                format!("{prefix}&url={}", percent_encode(candidate))
+            }
+        } else {
+            let base = prefix.trim_end_matches('/');
+            if base.to_ascii_lowercase().ends_with("/login") {
+                format!("{base}?url={}", percent_encode(candidate))
+            } else {
+                format!("{base}/login?url={}", percent_encode(candidate))
+            }
+        }
+    } else {
+        let trimmed = prefix.trim_end_matches('/');
+        let host = if trimmed.to_ascii_lowercase().ends_with("/login") {
+            &trimmed[..trimmed.len() - "/login".len()]
+        } else {
+            trimmed
+        };
+        if host.is_empty() || host.chars().any(|c| matches!(c, '/' | '?' | '#' | '@')) {
+            return None;
+        }
+        format!("https://{host}/login?url={}", percent_encode(candidate))
+    };
+    let empty = ProxyConfig {
+        enabled: false,
+        auto_detect: false,
+        proxies: Vec::new(),
+    };
+    safe_http_url(&empty, &routed).map(|_| routed)
+}
+
 /// Landing-page address to open through the library proxy.
 ///
 /// Tries the item URL, then a landing page found by the open-access lookup, then the DOI
@@ -572,16 +689,9 @@ pub fn institutional_landing_url(
     if !config.enabled {
         return None;
     }
-    let url = url.map(str::trim).filter(|u| !u.is_empty());
-    let (item, item_doi) = match url {
-        Some(u) if is_doi_resolver(u) => (None, Some(u)),
-        other => (other, None),
-    };
-    let doi_url = doi.and_then(normalize_doi).map(|d| {
-        let path: Vec<String> = d.split('/').map(percent_encode).collect();
-        format!("https://doi.org/{}", path.join("/"))
-    });
-    let candidates = [item, discovered_landing, item_doi, doi_url.as_deref()];
+    let ([item, discovered, item_doi], doi_url) =
+        landing_candidates(doi, url, discovered_landing);
+    let candidates = [item, discovered, item_doi, doi_url.as_deref()];
     for candidate in candidates.into_iter().flatten() {
         if safe_http_url(config, candidate).is_none() {
             continue;
@@ -595,6 +705,125 @@ pub fn institutional_landing_url(
             }
         }
     }
+    None
+}
+
+/// Landing-page address to open through either a configured library proxy rule or the
+/// user's saved institutional access settings (OpenAthens, EZproxy, or Shibboleth).
+pub fn institutional_access_landing_url(
+    config: &ProxyConfig,
+    institution: Option<&InstitutionSettings>,
+    doi: Option<&str>,
+    url: Option<&str>,
+    discovered_landing: Option<&str>,
+) -> Option<String> {
+    if let Some(proxied) = institutional_landing_url(config, doi, url, discovered_landing) {
+        return Some(proxied);
+    }
+    let inst = institution.filter(|i| is_configured_institution(i))?;
+    let ([item, discovered, item_doi], doi_url) =
+        landing_candidates(doi, url, discovered_landing);
+    let candidate = [item, discovered, item_doi, doi_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|c| safe_http_url(config, c).is_some())?;
+
+    if let Some(domain) = inst.openathens_domain.as_deref()
+        && let Some(routed) = openathens_redirector_url(domain, candidate)
+    {
+        return Some(routed);
+    }
+    if let Some(prefix) = inst.proxy_prefix.as_deref()
+        && let Some(routed) = route_via_proxy_prefix(prefix, candidate)
+    {
+        return Some(routed);
+    }
+    if inst
+        .shibboleth_entity_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some(candidate.to_owned());
+    }
+    None
+}
+
+/// Starting address for a standalone library sign-in session (from Settings) so the
+/// embedded web view can save institutional SSO cookies before running Find Full Text.
+pub fn institutional_sign_in_warmup_url(
+    config: &ProxyConfig,
+    institution: Option<&InstitutionSettings>,
+) -> Option<String> {
+    let warm_target = zn_connector::fulltext::host::WARM_TARGET;
+    if let Some(inst) = institution.filter(|i| is_configured_institution(i)) {
+        if let Some(domain) = inst.openathens_domain.as_deref()
+            && let Some(routed) = openathens_redirector_url(domain, warm_target)
+        {
+            return Some(routed);
+        }
+        if let Some(prefix) = inst.proxy_prefix.as_deref()
+            && let Some(routed) = route_via_proxy_prefix(prefix, warm_target)
+        {
+            return Some(routed);
+        }
+        if let Some(entity_id) = inst
+            .shibboleth_entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut trimmed_inst = inst.clone();
+            trimmed_inst.openathens_domain = Some(String::new());
+            trimmed_inst.proxy_prefix = Some(String::new());
+            trimmed_inst.shibboleth_entity_id = Some(entity_id.to_owned());
+            let resolved = zn_connector::fulltext::host::resolve_institution(Some(&trimmed_inst));
+            if let Some(target) = zn_connector::fulltext::host::warmup_target(&resolved.engine) {
+                return Some(target.url);
+            }
+        }
+    }
+
+    if config.enabled && !config.proxies.is_empty() {
+        if let Some(proxied) = config.to_proxy(warm_target)
+            && safe_http_url(config, &proxied).is_some()
+        {
+            return Some(proxied);
+        }
+        for rule in &config.proxies {
+            for host in &rule.hosts {
+                let host = host.trim();
+                if host.is_empty() {
+                    continue;
+                }
+                let candidate = format!("https://{host}/");
+                if let Some(proxied) = config.to_proxy(&candidate)
+                    && safe_http_url(config, &proxied).is_some()
+                {
+                    return Some(proxied);
+                }
+            }
+        }
+        for rule in &config.proxies {
+            if rule.scheme.to_ascii_lowercase().contains("login") {
+                let temp = ProxyConfig {
+                    enabled: true,
+                    auto_detect: false,
+                    proxies: vec![ProxyRule {
+                        scheme: rule.scheme.clone(),
+                        hosts: Vec::new(),
+                        auto_associate: false,
+                    }],
+                };
+                if let Some(proxied) = temp.to_proxy(warm_target)
+                    && safe_http_url(&temp, &proxied).is_some()
+                {
+                    return Some(proxied);
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -830,7 +1059,6 @@ pub fn resolve_doi_landing(doi: &str) -> Option<String> {
 #[cfg(test)]
 mod institutional_tests {
     use super::*;
-    use crate::proxies::ProxyRule;
 
     fn config(hosts: &[&str]) -> ProxyConfig {
         ProxyConfig {
@@ -964,5 +1192,157 @@ mod institutional_tests {
             classify(page(u, 200, "text/html", "<html><body>Abstract only.</body></html>")),
             Step::Done(InstitutionalPdf::NotFound)
         ));
+    }
+
+    #[test]
+    fn institutional_access_supports_openathens_redirector() {
+        let empty = ProxyConfig::default();
+        let inst = InstitutionSettings {
+            id: Some("kcl".to_owned()),
+            name: "King's College London".to_owned(),
+            openathens_domain: Some("https://kcl.ac.uk/".to_owned()),
+            ..Default::default()
+        };
+        let landing = institutional_access_landing_url(
+            &empty,
+            Some(&inst),
+            Some("10.1038/nature12373"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            landing,
+            "https://go.openathens.net/redirector/kcl.ac.uk?url=https%3A%2F%2Fdoi.org%2F10.1038%2Fnature12373"
+        );
+        let warmup = institutional_sign_in_warmup_url(&empty, Some(&inst)).unwrap();
+        assert_eq!(
+            warmup,
+            "https://go.openathens.net/redirector/kcl.ac.uk?url=https%3A%2F%2Fwww.nature.com%2F"
+        );
+    }
+
+    #[test]
+    fn institutional_access_supports_ezproxy_prefix_and_templates() {
+        let empty = ProxyConfig::default();
+        let login_prefix = InstitutionSettings {
+            name: "Example U".to_owned(),
+            proxy_prefix: Some("https://login.ezproxy.example.edu/login?url=".to_owned()),
+            ..Default::default()
+        };
+        let routed = institutional_access_landing_url(
+            &empty,
+            Some(&login_prefix),
+            None,
+            Some("https://www.nature.com/articles/s41586"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            routed,
+            "https://login.ezproxy.example.edu/login?url=https%3A%2F%2Fwww.nature.com%2Farticles%2Fs41586"
+        );
+        assert_eq!(
+            institutional_sign_in_warmup_url(&empty, Some(&login_prefix)).as_deref(),
+            Some("https://login.ezproxy.example.edu/login?url=https%3A%2F%2Fwww.nature.com%2F")
+        );
+
+        let bare_host = InstitutionSettings {
+            name: "Bare Host U".to_owned(),
+            proxy_prefix: Some("login.ezproxy.example.edu".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            institutional_access_landing_url(
+                &empty,
+                Some(&bare_host),
+                None,
+                Some("https://www.nature.com/articles/s41586"),
+                None,
+            )
+            .as_deref(),
+            Some("https://login.ezproxy.example.edu/login?url=https%3A%2F%2Fwww.nature.com%2Farticles%2Fs41586")
+        );
+
+        let template = InstitutionSettings {
+            name: "Template U".to_owned(),
+            proxy_prefix: Some("%h.ezproxy.example.edu/%p".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            institutional_access_landing_url(
+                &empty,
+                Some(&template),
+                None,
+                Some("https://www.nature.com/articles/s41586"),
+                None,
+            )
+            .as_deref(),
+            Some("https://www-nature-com.ezproxy.example.edu/articles/s41586")
+        );
+        assert_eq!(
+            institutional_sign_in_warmup_url(&empty, Some(&template)).as_deref(),
+            Some("https://www-nature-com.ezproxy.example.edu/")
+        );
+    }
+
+    #[test]
+    fn institutional_access_supports_shibboleth_and_proxy_config_fallback() {
+        let empty = ProxyConfig::default();
+        let shib = InstitutionSettings {
+            id: Some("oxford".to_owned()),
+            name: "University of Oxford".to_owned(),
+            shibboleth_entity_id: Some("https://registry.shibboleth.ox.ac.uk/idp".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            institutional_access_landing_url(
+                &empty,
+                Some(&shib),
+                Some("10.1038/nature12373"),
+                Some("https://www.nature.com/articles/nature12373"),
+                None,
+            )
+            .as_deref(),
+            Some("https://www.nature.com/articles/nature12373")
+        );
+        let warmup = institutional_sign_in_warmup_url(&empty, Some(&shib)).unwrap();
+        assert!(
+            warmup.starts_with("https://sp.nature.com/saml/login?idp=https%3A%2F%2Fregistry.shibboleth.ox.ac.uk%2Fidp&targetUrl="),
+            "{warmup}"
+        );
+
+        // ProxyConfig takes precedence when it matches, and supplies warmup when no institution is set.
+        let cfg = config(&["publisher.test"]);
+        let via_proxy = institutional_access_landing_url(
+            &cfg,
+            Some(&shib),
+            None,
+            Some("https://publisher.test/paper"),
+            None,
+        )
+        .unwrap();
+        assert!(via_proxy.starts_with("http://127.0.0.1:8080/"), "{via_proxy}");
+
+        let proxy_warmup = institutional_sign_in_warmup_url(&cfg, None).unwrap();
+        assert_eq!(proxy_warmup, "http://127.0.0.1:8080/publisher.test/");
+
+        let disabled = InstitutionSettings {
+            id: Some("none".to_owned()),
+            name: "No institution".to_owned(),
+            openathens_domain: Some("kcl.ac.uk".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            institutional_access_landing_url(
+                &empty,
+                Some(&disabled),
+                None,
+                Some("https://www.nature.com/articles/1"),
+                None,
+            ),
+            None
+        );
+        assert_eq!(institutional_sign_in_warmup_url(&empty, Some(&disabled)), None);
     }
 }

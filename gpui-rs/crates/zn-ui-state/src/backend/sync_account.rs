@@ -23,8 +23,9 @@ use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use serde::{Deserialize, Serialize};
+use zn_sync::websync::state::{SyncModeName, set_sync_mode, sync_mode};
 
-use crate::types::ToastKind;
+use crate::types::{SyncState, ToastKind};
 
 use super::AppState;
 
@@ -703,6 +704,18 @@ impl AppState {
                 self.zotero_sync.account.busy = false;
                 self.zotero_sync.account.error = None;
                 self.zotero_sync.save();
+                self.service_status.zotero_username = None;
+                if matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg)) {
+                    let _ = set_sync_mode(&*self.db, SyncModeName::Off);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let local_on = self.zotero_local_is_on();
+                #[cfg(target_arch = "wasm32")]
+                let local_on = false;
+                if !local_on && matches!(self.sync_status, SyncState::Synced(_) | SyncState::Error(_))
+                {
+                    self.sync_status = SyncState::Idle;
+                }
                 self.toast(
                     "Disconnected from zotero.org",
                     Some("The API key was removed from this computer.".to_owned()),
@@ -842,21 +855,35 @@ impl AppState {
         self.zotero_sync.account.other_account = false;
         self.zotero_sync.pending_key = None;
         self.zotero_sync.save();
+        let was_local = self.zotero_local_is_on();
+        if was_local {
+            self.stop_zotero_local_sync_silently();
+        }
+        let _ = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg);
+        self.service_status.zotero_username = (!self.zotero_sync.account.username.trim().is_empty())
+            .then(|| self.zotero_sync.account.username.clone());
         let label = self.zotero_sync.account.account_label();
+        self.sync_status = SyncState::Synced(format!("Connected as {label}"));
         if switched {
-            self.toast(
-                format!("Switched to {label}"),
-                Some(
-                    "Changes not yet sent go to the new account as new items. Nothing was deleted."
-                        .to_owned(),
-                ),
-                ToastKind::Success,
-                cx,
-            );
+            let mut note =
+                "Changes not yet sent go to the new account as new items. Nothing was deleted."
+                    .to_owned();
+            if was_local {
+                note.push_str(
+                    " Syncing with Zotero on this computer is now off: only one runs at a time.",
+                );
+            }
+            self.toast(format!("Switched to {label}"), Some(note), ToastKind::Success, cx);
         } else {
+            let mut note = "Sync settings apply to this account.".to_owned();
+            if was_local {
+                note.push_str(
+                    " Syncing with Zotero on this computer is now off: only one runs at a time.",
+                );
+            }
             self.toast(
                 format!("Connected as {label}"),
-                Some("Sync settings apply to this account.".to_owned()),
+                Some(note),
                 ToastKind::Success,
                 cx,
             );

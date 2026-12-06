@@ -14,6 +14,36 @@ impl AppState {
         self.find_and_attach_pdfs(vec![parent_key], false, cx);
     }
 
+    pub fn set_fulltext_institution(
+        &mut self,
+        institution: Option<zn_services::fulltext_sources::InstitutionSettings>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fulltext_settings.institution = institution;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn has_institutional_access(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_institution_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.toast(
+            "Library sign-in is not available in the browser version",
+            None,
+            crate::types::ToastKind::Info,
+            cx,
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn is_standalone_sign_in_tab(&self, _tab_id: &str) -> bool {
+        false
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(super) fn find_and_attach_pdfs(
         &mut self,
@@ -50,11 +80,12 @@ mod native {
     use zn_db::db::libraries::get_library;
     use zn_db::files::storage::{FilesConfig, NativeFs, storage_view_with};
     use zn_services::fulltext_finder::{
-        InstitutionalPdf, find_institutional_pdf, institutional_landing_url, institutional_pdf_url,
-        download_open_access_pdf, resolve_doi_landing,
+        InstitutionalPdf, download_open_access_pdf, find_institutional_pdf,
+        institutional_access_landing_url, institutional_pdf_url, institutional_sign_in_warmup_url,
+        resolve_doi_landing,
     };
+    use zn_services::fulltext_sources::{FullTextSettings, InstitutionSettings};
     use zn_services::proxies::ProxyConfig;
-    use zn_services::fulltext_sources::FullTextSettings;
     use zn_services::{FullTextMatch, UreqHttpBackend};
 
     use crate::types::{ActiveTab, ReaderTabInfo, ToastKind};
@@ -145,6 +176,7 @@ mod native {
         http: &UreqHttpBackend,
         finder: Option<&FullTextPdfFinder>,
         proxy: &ProxyConfig,
+        institution: Option<&InstitutionSettings>,
         settings: &FullTextSettings,
         item: &SqlRow,
     ) -> Result<PdfLookup, AttachError> {
@@ -176,17 +208,19 @@ mod native {
             Ok(pdf) => return Ok(pdf),
             Err(issue) => issue,
         };
-        if !proxy.enabled || proxy.proxies.is_empty() {
+        let has_proxy = proxy.enabled && !proxy.proxies.is_empty();
+        if !has_proxy && institution.is_none() {
             return Err(issue);
         }
         let mut landing = found.ok().and_then(|m| m.landing_url);
-        let mut proxied = institutional_landing_url(proxy, doi, url, landing.as_deref());
+        let mut proxied =
+            institutional_access_landing_url(proxy, institution, doi, url, landing.as_deref());
         // A DOI-only item can have a publisher rule even when the DOI resolver has none.
         if proxied.is_none()
             && finder.is_none()
             && let Some(page) = doi.and_then(resolve_doi_landing)
         {
-            proxied = institutional_landing_url(proxy, doi, url, Some(&page));
+            proxied = institutional_access_landing_url(proxy, institution, doi, url, Some(&page));
             landing = Some(page);
         }
         let Some(proxied) = proxied else {
@@ -234,9 +268,64 @@ mod native {
     }
 
     impl AppState {
-        fn proxied_item_page(&self, key: &str, item: &SqlRow) -> Option<String> {
-            institutional_landing_url(
+        pub fn has_institutional_access(&self) -> bool {
+            self.fulltext_settings.configured_institution().is_some()
+                || (self.proxy_config().enabled && !self.proxy_config().proxies.is_empty())
+        }
+
+        pub fn open_institution_sign_in(&mut self, cx: &mut Context<Self>) {
+            let Some(url) = institutional_sign_in_warmup_url(
                 self.proxy_config(),
+                self.fulltext_settings.configured_institution(),
+            ) else {
+                self.toast(
+                    "Set up an institution or library proxy first",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+                return;
+            };
+            const PORTAL_TAB_ID: &str = "library-sign-in:portal";
+            let title = self
+                .fulltext_settings
+                .configured_institution()
+                .map(|inst| inst.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("Library sign-in — {name}"))
+                .unwrap_or_else(|| "Library sign-in".to_owned());
+            self.institutional_pdf
+                .tab_urls
+                .insert(PORTAL_TAB_ID.to_owned(), url);
+            if let Some(existing) = self.reader_tabs.iter_mut().find(|t| t.id == PORTAL_TAB_ID) {
+                existing.title = title;
+            } else {
+                self.reader_tabs.push(ReaderTabInfo {
+                    id: PORTAL_TAB_ID.to_owned(),
+                    item_key: String::new(),
+                    title,
+                    file_path: None,
+                    content_type: String::new(),
+                });
+            }
+            self.settings_open = false;
+            self.active_tab = ActiveTab::Reader(PORTAL_TAB_ID.to_owned());
+            cx.notify();
+        }
+
+        pub fn is_standalone_sign_in_tab(&self, tab_id: &str) -> bool {
+            self.institutional_pdf.tab_urls.contains_key(tab_id)
+                && self
+                    .reader_tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_some_and(|tab| tab.item_key.is_empty())
+        }
+
+        fn proxied_item_page(&self, key: &str, item: &SqlRow) -> Option<String> {
+            institutional_access_landing_url(
+                self.proxy_config(),
+                self.fulltext_settings.configured_institution(),
                 item.get_str("doi"),
                 item.get_str("url"),
                 self.institutional_pdf
@@ -247,9 +336,7 @@ mod native {
         }
 
         pub fn can_find_pdf_via_library(&self, key: &str) -> bool {
-            let config = self.proxy_config();
-            config.enabled
-                && !config.proxies.is_empty()
+            self.has_institutional_access()
                 && inspect_parent(&*self.db, key)
                     .ok()
                     .flatten()
@@ -269,7 +356,12 @@ mod native {
                 }
             };
             let Some(url) = self.proxied_item_page(key, &parent) else {
-                self.toast("No library proxy for this item", None, ToastKind::Info, cx);
+                self.toast(
+                    "No institutional access or library proxy matches this item",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
                 return;
             };
             if let Some(tab) = self.reader_tabs.iter().find(|tab| {
@@ -321,6 +413,9 @@ mod native {
             else {
                 return;
             };
+            if key.is_empty() {
+                return;
+            }
             let key = key.to_owned();
             match self.store_fulltext_pdf(&key, None, bytes, cx) {
                 Ok(true) => {
@@ -410,6 +505,7 @@ mod native {
             let finder = self.fulltext_pdf_finder.clone();
             let settings = Arc::new(self.fulltext_settings.clone());
             let proxy = Arc::new(self.proxy_config().clone());
+            let institution = self.fulltext_settings.configured_institution().cloned();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let http = UreqHttpBackend::web();
                 let total = keys.len();
@@ -432,10 +528,18 @@ mod native {
                             let finder = finder.clone();
                             let settings = Arc::clone(&settings);
                             let proxy = Arc::clone(&proxy);
+                            let institution = institution.clone();
                             let downloaded = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    lookup_pdf(&http, finder.as_ref(), &proxy, &settings, &parent)
+                                    lookup_pdf(
+                                        &http,
+                                        finder.as_ref(),
+                                        &proxy,
+                                        institution.as_ref(),
+                                        &settings,
+                                        &parent,
+                                    )
                                 })
                                 .await;
                             match downloaded {

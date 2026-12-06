@@ -6,11 +6,19 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use gpui::{ClipboardItem, Context};
 use serde_json::{Map, Value};
 use zn_base::error::CoreError;
 use zn_db::db::items::ItemDetail;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_services::bbt_service::{
     self, AutoExport, AutoExportOptions, AutoExportStatus, BbtSettings, FormulaPreview,
     NewAutoExport,
@@ -23,11 +31,31 @@ use super::AppState;
 /// Items given a key per poll while the library is being filled in after opening.
 const BACKFILL_CHUNK: usize = 200;
 
+#[cfg(not(target_arch = "wasm32"))]
+enum BbtRefreshMsg {
+    Progress(usize, usize),
+    Done(Result<usize, String>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BbtRefreshJob {
+    generation: u64,
+    db_path: String,
+    toast_id: u64,
+    rx: mpsc::Receiver<BbtRefreshMsg>,
+}
+
 /// What the app remembers between polls about Better BibTeX.
 #[derive(Default)]
 pub struct BbtAppState {
     backfill_done: bool,
     backfill_made: usize,
+    refreshing_keys: bool,
+    refresh_progress: Option<(usize, usize)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    refresh_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    refresh_job: Option<BbtRefreshJob>,
     #[cfg(not(target_arch = "wasm32"))]
     scheduler: bbt_service::AutoExportScheduler,
     published_selection: Vec<String>,
@@ -61,6 +89,23 @@ impl AppState {
 
     /// [`Self::bbt_tick`] with the time given in milliseconds (tests use it).
     pub fn bbt_tick_at(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.bbt.refreshing_keys {
+            self.poll_bbt_refresh_keys(cx);
+        }
+        // Never touch SQLite on the UI thread while a background sync or bulk key refresh
+        // holds the write lock; otherwise this 400 ms timer stalls the UI for busy_timeout.
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_sync_busy = {
+            let status = self.zotero_local_view().status;
+            status.busy || status.state == super::zotero_local_sync::ZoteroLocalState::Starting
+        };
+        #[cfg(target_arch = "wasm32")]
+        let local_sync_busy = false;
+        if self.web_sync.is_running() || local_sync_busy || self.bbt.refreshing_keys {
+            return;
+        }
+
         let mut keys_changed = false;
         if let Ok(n) = bbt_service::flush_keys(&*self.db)
             && n > 0
@@ -236,9 +281,32 @@ impl AppState {
         }
     }
 
+    /// Whether a background "Refresh all citation keys" job is currently running.
+    pub fn bbt_refreshing_keys(&self) -> bool {
+        self.bbt.refreshing_keys
+    }
+
+    /// Current `(done, total)` progress of the active citation-key refresh, if any.
+    pub fn bbt_refresh_progress(&self) -> Option<(usize, usize)> {
+        self.bbt.refresh_progress
+    }
+
     /// Make the keys of these items again from the formula (pinned keys stay).
     pub fn bbt_refresh_citekeys(&mut self, item_keys: Option<Vec<String>>, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
+            return;
+        }
+        if self.bbt.refreshing_keys {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if item_keys.is_none()
+            && !self.is_demo
+            && !self.db_path.trim().is_empty()
+            && self.db_path != ":memory:"
+            && std::path::Path::new(&self.db_path).is_file()
+        {
+            self.start_bbt_refresh_keys_bg(cx);
             return;
         }
         match bbt_service::refresh_citation_keys(&*self.db, item_keys.as_deref()) {
@@ -261,6 +329,184 @@ impl AppState {
                 );
             }
             Err(e) => self.bbt_report("Could not refresh the citation keys", &e, cx),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_bbt_refresh_keys_bg(&mut self, cx: &mut Context<Self>) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+        let db_path = self.db_path.clone();
+        let worker_path = db_path.clone();
+        let (tx, rx) = mpsc::channel::<BbtRefreshMsg>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("zinc-bbt-refresh".to_owned())
+            .spawn(move || {
+                let outcome = (|| -> Result<usize, String> {
+                    let db =
+                        RusqliteBackend::open_existing(&worker_path).map_err(|e| message_of(&e))?;
+                    bbt_service::refresh_citation_keys_with_progress(&db, None, |done, total| {
+                        let _ = tx.send(BbtRefreshMsg::Progress(done, total));
+                    })
+                    .map_err(|e| message_of(&e))
+                })();
+                let _ = tx.send(BbtRefreshMsg::Done(outcome));
+            })
+        {
+            self.toast(
+                "Could not refresh the citation keys",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+
+        self.bbt.refresh_generation += 1;
+        let generation = self.bbt.refresh_generation;
+        self.bbt.refreshing_keys = true;
+        self.bbt.refresh_progress = None;
+        let toast_id = self.upsert_toast(
+            None,
+            "Refreshing citation keys\u{2026}",
+            None,
+            ToastKind::Info,
+            cx,
+        );
+        self.bbt.refresh_job = Some(BbtRefreshJob {
+            generation,
+            db_path,
+            toast_id,
+            rx,
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                let keep_going = this
+                    .update(cx, |st, cx| st.poll_bbt_refresh_keys(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Drains any pending progress or completion messages from an active background
+    /// citation-key refresh. Returns `true` while the refresh is still running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_bbt_refresh_keys(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.bbt.refresh_job.as_ref() else {
+            return false;
+        };
+        let mut latest: Option<(usize, usize)> = None;
+        let mut done: Option<Result<usize, String>> = None;
+        loop {
+            match job.rx.try_recv() {
+                Ok(BbtRefreshMsg::Progress(d, t)) => latest = Some((d, t)),
+                Ok(BbtRefreshMsg::Done(res)) => {
+                    done = Some(res);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("Citation key refresh stopped unexpectedly".to_owned()));
+                    break;
+                }
+            }
+        }
+        if let Some(result) = done {
+            if let Some(job) = self.bbt.refresh_job.take() {
+                self.finish_bbt_refresh_keys_bg(
+                    job.generation,
+                    job.db_path,
+                    job.toast_id,
+                    result,
+                    cx,
+                );
+            }
+            return false;
+        }
+        if let Some((d, t)) = latest {
+            let generation = job.generation;
+            let toast_id = job.toast_id;
+            self.apply_bbt_refresh_progress(generation, toast_id, d, t, cx);
+        }
+        self.bbt.refreshing_keys
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_bbt_refresh_progress(
+        &mut self,
+        generation: u64,
+        toast_id: u64,
+        done: usize,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.bbt.refresh_generation || !self.bbt.refreshing_keys {
+            return;
+        }
+        self.bbt.refresh_progress = Some((done, total));
+        let title = if total > 0 {
+            format!(
+                "Refreshing citation keys ({} / {})\u{2026}",
+                zn_ui_theme::format_number(done as i64),
+                zn_ui_theme::format_number(total as i64),
+            )
+        } else {
+            "Refreshing citation keys\u{2026}".to_owned()
+        };
+        self.upsert_toast(Some(toast_id), title, None, ToastKind::Info, cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_bbt_refresh_keys_bg(
+        &mut self,
+        generation: u64,
+        db_path: String,
+        toast_id: u64,
+        result: Result<usize, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.bbt.refresh_generation {
+            return;
+        }
+        self.bbt.refreshing_keys = false;
+        self.bbt.refresh_progress = None;
+        self.dismiss_notification(toast_id, cx);
+        let same_library = self.db_path == db_path;
+        match result {
+            Ok(n) => {
+                if same_library {
+                    self.bbt_after_key_edit(cx);
+                }
+                self.toast(
+                    if n == 0 {
+                        "All citation keys were up to date".to_owned()
+                    } else {
+                        format!(
+                            "Refreshed {} citation key{}",
+                            zn_ui_theme::format_number(n as i64),
+                            if n == 1 { "" } else { "s" }
+                        )
+                    },
+                    None,
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(msg) => {
+                self.toast(
+                    "Could not refresh the citation keys",
+                    Some(msg),
+                    ToastKind::Error,
+                    cx,
+                );
+                cx.notify();
+            }
         }
     }
 

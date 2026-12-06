@@ -4835,11 +4835,7 @@ impl ReaderView {
                             .child(
                                 div()
                                     .text_size(px(12. * theme.scale))
-                                    .text_color(if self.appearance.is_dark() {
-                                        with_alpha(theme.foreground, 0.5)
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                    .text_color(self.appearance.reading_muted_color())
                                     .child(format!("Rendering page {}…", disp_idx + 1)),
                             ),
                     );

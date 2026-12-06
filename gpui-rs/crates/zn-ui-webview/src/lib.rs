@@ -104,6 +104,7 @@ pub enum WebTabKind {
     InstitutionalSignIn {
         title: String,
         url: String,
+        capture_pdf: bool,
     },
 }
 
@@ -258,7 +259,13 @@ impl WebTabView {
             target_url.clone(),
         )));
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(kind, WebTabKind::InstitutionalSignIn { .. }) {
+        if matches!(
+            kind,
+            WebTabKind::InstitutionalSignIn {
+                capture_pdf: true,
+                ..
+            }
+        ) {
             host.borrow_mut().enable_institutional_capture();
             Self::spawn_capture_poll(state.clone(), tab_id.clone(), cx);
         }
@@ -483,7 +490,7 @@ impl WebTabView {
                 };
                 (heading, "Book reader".to_owned(), "book-open")
             }
-            WebTabKind::InstitutionalSignIn { title, url } => {
+            WebTabKind::InstitutionalSignIn { title, url, .. } => {
                 let heading = live_title
                     .filter(|t| !t.trim().is_empty())
                     .or_else(|| {
@@ -551,7 +558,20 @@ impl Render for WebTabView {
         let tab_id = self.tab_id.clone();
         let display_title = auto_bidi(&safe_truncate_chars(&title, 72));
         let display_subtitle = safe_truncate_chars(&subtitle, 42);
-        let is_sign_in = matches!(self.kind, WebTabKind::InstitutionalSignIn { .. });
+        let is_capture_sign_in = matches!(
+            self.kind,
+            WebTabKind::InstitutionalSignIn {
+                capture_pdf: true,
+                ..
+            }
+        );
+        let is_standalone_sign_in = matches!(
+            self.kind,
+            WebTabKind::InstitutionalSignIn {
+                capture_pdf: false,
+                ..
+            }
+        );
         let has_browser_url = external_browser_url(
             &self.kind,
             self.host.borrow().current_url().as_deref(),
@@ -729,7 +749,7 @@ impl Render for WebTabView {
                         })),
                     )
                     .child(v_divider(16., &theme))
-                    .children(is_sign_in.then(|| {
+                    .children(is_capture_sign_in.then(|| {
                         button(
                             SharedString::from(format!("web-find-pdf-{tab_id}")),
                             "Try again",
@@ -876,6 +896,55 @@ impl Render for WebTabView {
                 )
         };
 
+        let sign_in_banner = is_standalone_sign_in.then(|| {
+            let close_id = tab_id.clone();
+            div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(14.))
+                .py(px(8.))
+                .bg(theme.primary_tint)
+                .border_b_1()
+                .border_color(theme.primary_line)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("shield", 14., theme.primary))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.5 * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(
+                                    "Sign in with your library account to save your session for Find Full Text, then close this tab when finished.",
+                                ),
+                        ),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("web-sign-in-done-{tab_id}")),
+                        "Done",
+                        Some("check"),
+                        ButtonVariant::Primary,
+                        26.,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.close_reader_tab(&close_id, cx);
+                        });
+                    })),
+                )
+        });
+
         div()
             .flex()
             .flex_col()
@@ -883,6 +952,7 @@ impl Render for WebTabView {
             .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
             .child(toolbar)
+            .children(sign_in_banner)
             .child(content_area)
     }
 }
@@ -1046,6 +1116,62 @@ impl Render for WebTabView {
                     })),
             );
 
+        let is_standalone_sign_in = matches!(
+            self.kind,
+            WebTabKind::InstitutionalSignIn {
+                capture_pdf: false,
+                ..
+            }
+        );
+        let sign_in_banner = is_standalone_sign_in.then(|| {
+            let close_id = tab_id.clone();
+            div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(14.))
+                .py(px(8.))
+                .bg(theme.primary_tint)
+                .border_b_1()
+                .border_color(theme.primary_line)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("shield", 14., theme.primary))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.5 * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(
+                                    "Sign in with your library account to save your session for Find Full Text, then close this tab when finished.",
+                                ),
+                        ),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("web-sign-in-done-{tab_id}")),
+                        "Done",
+                        Some("check"),
+                        ButtonVariant::Primary,
+                        26.,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.close_reader_tab(&close_id, cx);
+                        });
+                    })),
+                )
+        });
+
         div()
             .flex()
             .flex_col()
@@ -1053,6 +1179,7 @@ impl Render for WebTabView {
             .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
             .child(toolbar)
+            .children(sign_in_banner)
             .child(content_area)
     }
 }
@@ -1128,6 +1255,7 @@ mod tests {
             title: "University Library".to_owned(),
             url: "https://idp.university.edu/sso?target=https%3A%2F%2Fdoi.org%2F10.1000%2Fxyz"
                 .to_owned(),
+            capture_pdf: true,
         };
         assert_eq!(
             build_web_tab_url(&sso, 23119).as_deref(),

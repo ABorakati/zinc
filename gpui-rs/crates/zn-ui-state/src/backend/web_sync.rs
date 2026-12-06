@@ -240,6 +240,30 @@ impl AppState {
             self.report_web_sync_problem(error, cx);
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use zn_sync::websync::state::{SyncModeName, get_state, set_sync_mode};
+
+            if self.zotero_local_is_on() {
+                self.report_web_sync_problem(
+                    WebSyncError::new(
+                        WebSyncErrorKind::TurnedOff,
+                        "Sync with Zotero on this computer is turned on",
+                        Some(
+                            "Turn off local Zotero sync in Settings, under Sync, before syncing with zotero.org.",
+                        ),
+                    ),
+                    cx,
+                );
+                return false;
+            }
+            // Recover signed-in users whose library sync mode was left at "off" (e.g. after
+            // turning local Zotero sync off) or never initialized yet.
+            let stored_mode = get_state(&*self.db, "mode").ok().flatten();
+            if matches!(stored_mode.as_deref(), None | Some("off")) {
+                let _ = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg);
+            }
+        }
         self.begin_web_sync(config, cx)
     }
 
@@ -734,8 +758,7 @@ mod native {
                             self.service_status.zotero_username = Some(name);
                         }
                         self.services.acknowledge_db_self_write();
-                        self.reload_all_sync();
-                        self.load_selected_detail_sync();
+                        self.reload_all_async(cx);
                         self.sync_status = SyncState::Synced(text.clone());
                     } else {
                         self.sync_status = status_before.unwrap_or(SyncState::Idle);
@@ -763,9 +786,12 @@ mod native {
                     if same_library {
                         // Changes applied before the stop are already in the library.
                         self.services.acknowledge_db_self_write();
-                        self.reload_all_sync();
-                        self.load_selected_detail_sync();
+                        self.reload_all_async(cx);
                     }
+                    self.report_web_sync_problem(error, cx);
+                }
+                Err(error) if error.is_precondition() => {
+                    self.sync_status = status_before.unwrap_or(SyncState::Idle);
                     self.report_web_sync_problem(error, cx);
                 }
                 Err(error) => {

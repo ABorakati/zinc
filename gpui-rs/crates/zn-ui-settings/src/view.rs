@@ -836,12 +836,14 @@ pub struct SettingsView {
     /// Settings > Better BibTeX (see `bbt_section.rs`).
     pub(crate) bbt: crate::bbt_section::BbtSettingsUi,
     #[cfg(not(target_arch = "wasm32"))]
-    fulltext: crate::fulltext_sources_section::FullTextSection,
+    pub(crate) fulltext: crate::fulltext_sources_section::FullTextSection,
     /// Settings > Sync > Zotero on this computer (see `zotero_local_section.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) zotero_local: crate::zotero_local_section::ZoteroLocalSection,
     /// Settings > About (see `about_section.rs`).
     pub(crate) about: crate::about_section::AboutSection,
+    /// Selected AI client in Settings > Integrations > AI Tools (MCP Server).
+    pub(crate) mcp_client: crate::mcp_section::McpClient,
 }
 
 impl SettingsView {
@@ -1122,6 +1124,7 @@ impl SettingsView {
             state,
             bbt,
             about,
+            mcp_client: crate::mcp_section::McpClient::default(),
             locate_view,
             item_menu_view,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1316,7 +1319,7 @@ impl SettingsView {
         });
     }
 
-    fn select_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
+    pub(crate) fn select_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
         self.mobile_nav_open = false;
         self.shortcut_capture = None;
         self.shortcut_capture_sub = None;
@@ -4383,20 +4386,15 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
-            "integrations.mcp" => {
-                let ctrl = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(if snap.service_status.mcp_enabled {
-                        status_badge("Active", BadgeTone::Success, theme)
-                    } else {
-                        status_badge("Available", BadgeTone::Primary, theme)
-                    })
-                    .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
-            }
+            "integrations.mcp" => crate::mcp_section::render_mcp_row(
+                self.mcp_client,
+                &state,
+                meta,
+                last,
+                snap.service_status.mcp_enabled || snap.service_status.connector_running,
+                theme,
+                cx,
+            ),
 
             // ======================== SHORTCUTS ========================
             "shortcuts.reference" => {
@@ -7762,17 +7760,21 @@ impl SettingsView {
                 },
             ),
             (
-                "AI Assistant Integration",
-                "Allows compatible AI tools to search your library and citations".into(),
-                if svc.mcp_enabled {
-                    "Enabled".into()
+                "AI Tools (MCP Server)",
+                "Local Model Context Protocol (MCP) server for AI assistants".into(),
+                if cfg!(target_arch = "wasm32") {
+                    "Desktop only".into()
+                } else if svc.mcp_enabled {
+                    "Running".into()
                 } else {
-                    "Standby".into()
+                    "Available".into()
                 },
-                if svc.mcp_enabled {
+                if cfg!(target_arch = "wasm32") {
+                    BadgeTone::Muted
+                } else if svc.mcp_enabled {
                     BadgeTone::Success
                 } else {
-                    BadgeTone::Muted
+                    BadgeTone::Primary
                 },
             ),
             (
