@@ -9,10 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
 ### Added
+- **Selected tags show above the item list:** when you filter by tags, they appear as chips in a bar under the search box, so the list is clearly filtered. Click × on a chip to drop that tag, or Clear to drop them all. On a narrow list the chips wrap onto a second line, and the rest collapse into "+N more", which opens the Tags pane. In the Tags pane, selected tags now stand out with a tick and a filled background.
 - **Update download progress:** Settings → Updates shows how far a download has got ("Downloading Zinc 0.3.2… 42% · 17.0 of 40.0 MB") with a bar under it.
 - **About page in Settings:** shows Zinc's version and licence, the software, fonts and icons bundled with it, and every Rust library the app is built from with its licence. A filter box searches the libraries by name or licence, and clicking one opens its project page.
-
 - **A softer, glassier look:** the item list sits on a translucent grey panel; cards are rounded, and a soft glow follows the pointer over cards, table rows, sidebar rows, menu entries and the item pane's section headers. Buttons have a small shadow and look pressed while you click. The selected card shows a thin outline. None of this takes your accent colour; buttons, chips and the Add button still do.
 - **Icons beside every field:** every field in the item pane's Info section (DOI, ISBN, journal, publisher, place, language and the rest) and every creator role (author, editor, translator and others) has an icon, and Save buttons show a save icon.
 - **Keep citation keys fixed once made:** a new switch in Settings > Better BibTeX pins each new citation key once the item has not changed for 10 minutes, so later edits to the title or authors no longer change it. It is off by default and uses Better BibTeX's own setting, so both apps agree.
@@ -35,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **New Windows installer:** `Zinc-<version>-win-x64-setup.exe` is now built with cargo-packager, as an NSIS installer (still per user, no administrator rights, with the Word add-in and browser connector as options). Installing it over a copy from the earlier installer removes that copy and keeps your library, attachments and settings. For scripted installs use `/S`, `/COMPONENTS="app,word,connector"`, `/ZNRELAUNCH` and `/D=<folder>`; the earlier `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` still work, so installed copies can update. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and **Apps & features** lists Zinc as `Zinc`.
 
 ### Fixed
+- **Settings drop-down menus:** an open menu now floats over the page instead of making its row taller, and an option's name no longer runs into its description.
 - **Installing over a running Zinc MCP server:** when an AI app such as Claude or Antigravity was using Zinc's MCP server, Setup said "Zinc is running and did not close" and stopped. Setup now stops those windowless copies itself, and still asks an open Zinc window to close so it saves your edits first.
 
 - **Notifications close on their own:** ordinary messages pop up and close without piling up in the notification tray. Only an available update stays until you act on it, and Find Full Text or full-text indexing stays while it runs; its result pops up when it finishes.
@@ -566,7 +569,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.3.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ABorakati/zinc/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ABorakati/zinc/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.3.0
 [0.2.8.1]: https://github.com/ABorakati/zinc/compare/v0.2.8...v0.2.8.1
